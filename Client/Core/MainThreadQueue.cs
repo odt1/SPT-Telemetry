@@ -8,7 +8,7 @@ namespace OdtTelemetry.Core;
 internal sealed class MainThreadQueue
 {
     private readonly ConcurrentQueue<Action> _queue = new();
-    private int _mainThreadId = -1;
+    private volatile int _mainThreadId = -1;
 
     internal void BindMainThread()
     {
@@ -54,19 +54,31 @@ internal sealed class MainThreadQueue
 
         if (timeoutMs <= 0) return tcs.Task;
 
-        return WithTimeout(tcs.Task, timeoutMs);
+        return WithTimeout(tcs, timeoutMs);
     }
 
-    private static async Task<T> WithTimeout<T>(Task<T> task, int timeoutMs)
+    private static async Task<T> WithTimeout<T>(TaskCompletionSource<T> tcs, int timeoutMs)
     {
-        var delay = Task.Delay(timeoutMs);
+        using var cts = new CancellationTokenSource();
+        var task = tcs.Task;
+        var delay = Task.Delay(timeoutMs, cts.Token);
         var winner = await Task.WhenAny(task, delay).ConfigureAwait(false);
         if (winner == task)
         {
+            cts.Cancel();
             return await task.ConfigureAwait(false);
         }
 
-        throw new TimeoutException($"Main-thread operation timed out after {timeoutMs} ms.");
+        var timeoutEx = new TimeoutException($"Main-thread operation timed out after {timeoutMs} ms.");
+        if (tcs.TrySetException(timeoutEx))
+        {
+            // Observe the faulted task so UnobservedTaskException is never raised.
+            _ = task.Exception;
+            throw timeoutEx;
+        }
+
+        // Completed concurrently right as timeout fired; propagate actual outcome.
+        return await task.ConfigureAwait(false);
     }
 
     internal void Drain(int maxItems = 64)

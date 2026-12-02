@@ -26,11 +26,11 @@
       ]
     },
     {
-      "name": "ExtCascades_1",
+      "name": "ExtCascades_2",
       "mutations": [
         {
           "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):External Shadow Cascades While Scoped",
-          "value": 1
+          "value": 2
         }
       ]
     },
@@ -44,11 +44,11 @@
       ]
     },
     {
-      "name": "ExtClutterCull_On",
+      "name": "ExtClutterCull_Off",
       "mutations": [
         {
           "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):Clamp External Clutter Layers While Scoped",
-          "value": true
+          "value": false
         }
       ]
     },
@@ -62,11 +62,11 @@
       ]
     },
     {
-      "name": "OpticCascades_2",
+      "name": "OpticCascades_Off",
       "mutations": [
         {
           "target": "bepinex:com.Shibatsu.DynamicExternalResolution:3. CPU Opt - Tier 3 (Experimental):Optic Shadow Cascades",
-          "value": 2
+          "value": 0
         }
       ]
     },
@@ -80,6 +80,10 @@
         {
           "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):External Shadow Cascades While Scoped",
           "value": 0
+        },
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):Clamp External Clutter Layers While Scoped",
+          "value": false
         },
         {
           "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):Clamp External Window Glass While Scoped",

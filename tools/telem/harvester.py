@@ -17,7 +17,7 @@ from typing import Any
 from . import DEFAULT_SPT_ROOT
 
 _GC_LINE_RE = re.compile(r"GC mode switched|GC::Collect|totalMemoryBeforeCleanUp|GameStarted")
-_ERR_LINE_RE = re.compile(r"Crash!!!|Exception|\[Error\s*:|\[Fatal\s*:|\bmono\b", re.IGNORECASE)
+_ERR_LINE_RE = re.compile(r"Crash!!!|Exception|\[Error\s*:|\[Fatal\s*:", re.IGNORECASE)
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -183,7 +183,7 @@ def _harvest_crashes(logs_dir: Path, *, include_event_log: bool) -> dict[str, An
         )
         try:
             res = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-Command", ps_script],
+                ["pwsh", "-NoProfile", "-Command", ps_script],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -251,7 +251,7 @@ def harvest_raid_review(spt_root: Path, logs_dir: Path) -> dict[str, Any]:
             if raid_table:
                 cols = [r[1] for r in cur.execute(f'PRAGMA table_info("{raid_table}")').fetchall()]
                 order_col = next(
-                    (c for c in ("time", "createdAt", "created_at", "timestamp", "id") if c in cols),
+                    (c for c in ("id", "createdAt", "created_at", "timestamp", "time") if c in cols),
                     "rowid",
                 )
                 row = cur.execute(f'SELECT * FROM "{raid_table}" ORDER BY "{order_col}" DESC LIMIT 1').fetchone()
@@ -263,19 +263,31 @@ def harvest_raid_review(spt_root: Path, logs_dir: Path) -> dict[str, Any]:
                             latest_raid_id = raid_dict[id_key]
                             break
 
-            for wanted in ("kills", "bot_objective", "airdrop_flight", "airdrop_landing"):
+            wanted_tables = (
+                "orbit_bot_objective",
+                "player_status",
+                "player",
+                "kills",
+                "airdrop_flight",
+                "airdrop_landing",
+                "bot_objective",
+            )
+            for wanted in wanted_tables:
                 actual = existing_tables.get(wanted)
                 if not actual:
                     continue
                 cols = [r[1] for r in cur.execute(f'PRAGMA table_info("{actual}")').fetchall()]
                 fk_col = next((c for c in ("raidId", "raid_id") if c in cols), None)
+                tbl_order = '"id"' if "id" in cols else "rowid"
                 if fk_col and latest_raid_id is not None:
                     rows = cur.execute(
-                        f'SELECT * FROM "{actual}" WHERE "{fk_col}" = ? LIMIT 500',
+                        f'SELECT * FROM "{actual}" WHERE "{fk_col}" = ? ORDER BY {tbl_order} DESC LIMIT 500',
                         (latest_raid_id,),
                     ).fetchall()
                 else:
-                    rows = cur.execute(f'SELECT * FROM "{actual}" ORDER BY rowid DESC LIMIT 200').fetchall()
+                    rows = cur.execute(
+                        f'SELECT * FROM "{actual}" ORDER BY {tbl_order} DESC LIMIT 500'
+                    ).fetchall()
                 exported["tables"][wanted] = [dict(r) for r in rows]
         except sqlite3.Error as exc:
             exported["error"] = str(exc)
@@ -316,11 +328,19 @@ def _harvest_modprofiler(spt_root: Path, logs_dir: Path) -> dict[str, Any]:
 
     try:
         meta_obj = json.loads(latest_meta.read_text(encoding="utf-8-sig"))
-        info["meta_summary"] = {
-            k: meta_obj[k]
-            for k in ("fps", "total_frames", "gc_count", "alloc_mb_s", "measurement", "overhead_floor_us_per_call")
-            if k in meta_obj
-        }
+        meas = meta_obj.get("measurement") if isinstance(meta_obj.get("measurement"), dict) else {}
+        meta_summary: dict[str, Any] = {}
+        for k in ("avg_fps", "frames", "gc_collections_since_reset", "alloc_mb_s", "overhead_floor_us_per_call"):
+            if k in meas:
+                meta_summary[k] = meas[k]
+            elif k in meta_obj:
+                meta_summary[k] = meta_obj[k]
+        for k in ("fps", "total_frames", "gc_count"):
+            if k in meta_obj and k not in meta_summary:
+                meta_summary[k] = meta_obj[k]
+        spikes = meta_obj.get("spikes")
+        meta_summary["spike_count"] = len(spikes) if isinstance(spikes, list) else 0
+        info["meta_summary"] = meta_summary
         # Copy metadata (and small recent CSV if modified within the last 6 hours).
         if age_sec <= 6 * 3600:
             shutil.copy2(latest_meta, logs_dir / latest_meta.name)

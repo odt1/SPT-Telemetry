@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
+using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using UnityEngine;
@@ -54,28 +56,36 @@ internal sealed class BenchRunner
 {
     private readonly TelemetryRegistry _registry;
     private readonly RingRecorder _recorder;
+    private readonly SurgicalProbeRunner _probes;
 
     private bool _running;
+    private volatile bool _writing;
+    private volatile Task _writeTask;
     private ExperimentSpec _spec;
     private List<BenchPhaseSpec> _expanded;
     private List<ExecutedPhaseRecord> _executed;
     private CaptureHandle _capture;
+    private string _lastCaptureId;
+    private string _lastCaptureDir;
     private int _phaseCursor;
     private bool _inSettle;
     private float _phaseEndsAt;
+    private string _lastAbortReason;
 
     private readonly Stack<(IMutatorHandler Handler, string Target, object Saved)> _activeUndo = new();
     private bool _weFrozeCam;
     private bool _weLockedWeather;
-    private object _lastResult;
+    private volatile object _lastResult;
 
-    internal bool IsRunning => _running;
+    internal bool IsRunning => _running || _writing;
     internal object LastResult => _lastResult;
+    internal Task CurrentWriteTask => _writeTask;
 
-    internal BenchRunner(TelemetryRegistry registry, RingRecorder recorder)
+    internal BenchRunner(TelemetryRegistry registry, RingRecorder recorder, SurgicalProbeRunner probes = null)
     {
         _registry = registry;
         _recorder = recorder;
+        _probes = probes;
     }
 
     internal static List<BenchPhaseSpec> ExpandPhases(ExperimentSpec spec)
@@ -97,49 +107,89 @@ internal sealed class BenchRunner
             return expanded;
         }
 
-        expanded.Add(new BenchPhaseSpec { Name = $"Base_{baseIdx++}", Baseline = true });
+        var firstExplicitBaseline = spec.Phases.FirstOrDefault(p => p.Baseline);
+        var baselineMutations = firstExplicitBaseline?.Mutations != null && firstExplicitBaseline.Mutations.Count > 0
+            ? firstExplicitBaseline.Mutations
+            : null;
+
+        BenchPhaseSpec MakeBaselinePhase() => new()
+        {
+            Name = $"Base_{baseIdx++}",
+            Baseline = true,
+            Mutations = baselineMutations != null
+                ? new List<MutationSpec>(baselineMutations)
+                : new List<MutationSpec>()
+        };
+
+        expanded.Add(MakeBaselinePhase());
         foreach (var tp in testPhases)
         {
             expanded.Add(tp);
-            expanded.Add(new BenchPhaseSpec { Name = $"Base_{baseIdx++}", Baseline = true });
+            expanded.Add(MakeBaselinePhase());
         }
         return expanded;
     }
 
     internal object Start(ExperimentSpec spec, string capturesRoot)
     {
-        if (_running) throw new InvalidOperationException("A benchmark is already running.");
+        if (_running || _writing) throw new InvalidOperationException("A benchmark is already running or finalizing.");
+        if (_probes != null && _probes.IsRunning) throw new InvalidOperationException("Cannot start a benchmark while a surgical probe is running.");
         if (_recorder.IsCapturing) throw new InvalidOperationException("Stop active capture before starting a benchmark.");
         if (spec == null || spec.Phases == null || spec.Phases.Count == 0)
             throw new ArgumentException("ExperimentSpec must include at least one phase.");
 
-        _spec = spec;
-        _expanded = ExpandPhases(spec);
-        _executed = new List<ExecutedPhaseRecord>(_expanded.Count);
+        var expanded = ExpandPhases(spec);
 
-        // Validate all mutator targets up-front before touching any live setting.
-        foreach (var phase in _expanded)
+        // Pre-validate every mutator target (including handler.Get) before touching any live setting or starting Base_0.
+        var validatedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var phase in expanded)
         {
             if (phase.Mutations == null) continue;
             foreach (var mut in phase.Mutations)
             {
-                if (string.IsNullOrWhiteSpace(mut.Target) || _registry.FindMutator(mut.Target) == null)
+                if (string.IsNullOrWhiteSpace(mut.Target))
+                {
+                    throw new ArgumentException($"Empty mutator target in phase '{phase.Name}'.");
+                }
+                var handler = _registry.FindMutator(mut.Target);
+                if (handler == null)
                 {
                     throw new ArgumentException($"Unknown mutator target '{mut.Target}' in phase '{phase.Name}'.");
+                }
+                if (validatedTargets.Add(mut.Target))
+                {
+                    try
+                    {
+                        _ = handler.Get(mut.Target);
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new ArgumentException($"Mutator pre-validation failed for '{mut.Target}' in phase '{phase.Name}': {ex.Message}", ex);
+                    }
                 }
             }
         }
 
+        _spec = spec;
+        _expanded = expanded;
+        _executed = new List<ExecutedPhaseRecord>(_expanded.Count);
+        _lastAbortReason = null;
+
         _capture = _recorder.StartCapture(capturesRoot, $"bench_{spec.Name}", spec.EnablePlayerLoop);
+        _lastCaptureId = _capture.Id;
+        _lastCaptureDir = _capture.Directory;
         _running = true;
         _phaseCursor = -1;
 
+        _weFrozeCam = false;
         if (spec.FreezeCam && _registry.TryGetAction("raid", "freeze_cam", out var freezeAct))
         {
             try
             {
-                freezeAct(new JObject { ["enabled"] = true });
-                _weFrozeCam = true;
+                object res = freezeAct(new JObject { ["enabled"] = true });
+                bool? wasEnabled = ReadReturnedBool(res, "was_enabled");
+                bool? isEnabled = ReadReturnedBool(res, "enabled");
+                _weFrozeCam = (isEnabled ?? true) && !(wasEnabled ?? false);
             }
             catch (Exception ex)
             {
@@ -147,12 +197,15 @@ internal sealed class BenchRunner
             }
         }
 
+        _weLockedWeather = false;
         if (spec.LockWeather && _registry.TryGetAction("weather", "lock", out var lockWeatherAct))
         {
             try
             {
-                lockWeatherAct(new JObject { ["locked"] = true });
-                _weLockedWeather = true;
+                object res = lockWeatherAct(new JObject { ["locked"] = true });
+                bool? wasLocked = ReadReturnedBool(res, "was_locked");
+                bool? isLocked = ReadReturnedBool(res, "locked");
+                _weLockedWeather = (isLocked ?? true) && !(wasLocked ?? false);
             }
             catch (Exception ex)
             {
@@ -161,6 +214,11 @@ internal sealed class BenchRunner
         }
 
         AdvancePhase();
+
+        if (!_running)
+        {
+            throw new InvalidOperationException($"Benchmark aborted on initial phase: {_lastAbortReason ?? "unknown"}");
+        }
 
         return new
         {
@@ -200,7 +258,7 @@ internal sealed class BenchRunner
             EtwEmitter.Emit("PhaseMeasureStart", rec.Name, _phaseCursor, isSettle: false);
             EventBus.Emit("bench_phase_measure", "bench", new { index = _phaseCursor, name = rec.Name });
             _phaseEndsAt = now + Math.Max(0.1f, _spec.MeasureSec);
-            HudBanner.SetPersistent($"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {rec.Name} (MEAS)");
+            HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {rec.Name} (MEAS)");
         }
         else
         {
@@ -222,22 +280,46 @@ internal sealed class BenchRunner
 
     internal object Abort(string reason = "user_abort")
     {
-        if (!_running) return new { status = "idle" };
-        Finish(aborted: true, reason: reason);
-        return _lastResult;
+        if (!_running)
+        {
+            return new { status = _writing ? "finalizing" : "idle", writing = _writing, last_result = _lastResult };
+        }
+        if (!_inSettle && _phaseCursor >= 0 && _phaseCursor < _executed.Count && _executed[_phaseCursor].MeasureEndQpc == 0)
+        {
+            _executed[_phaseCursor].MeasureEndQpc = Stopwatch.GetTimestamp();
+        }
+        return Finish(aborted: true, reason: reason);
     }
 
     internal object GetStatus()
     {
-        if (!_running)
+        if (!_running && !_writing)
         {
-            return new { running = false, last_result = _lastResult };
+            return new { running = false, writing = false, last_result = _lastResult };
+        }
+
+        if (!_running && _writing)
+        {
+            return new
+            {
+                running = true,
+                writing = true,
+                experiment = _spec?.Name,
+                capture_id = _lastCaptureId,
+                capture_dir = _lastCaptureDir,
+                phase_index = _phaseCursor,
+                total_phases = _expanded?.Count ?? 0,
+                phase_name = "finalizing",
+                in_settle = false,
+                remaining_phase_sec = 0f
+            };
         }
 
         var current = _phaseCursor >= 0 && _phaseCursor < _expanded.Count ? _expanded[_phaseCursor] : null;
         return new
         {
             running = true,
+            writing = false,
             experiment = _spec?.Name,
             capture_id = _capture?.Id,
             capture_dir = _capture?.Directory,
@@ -253,7 +335,15 @@ internal sealed class BenchRunner
     {
         if (_running)
         {
-            try { Finish(aborted: true, reason: "shutdown"); } catch { }
+            if (!_inSettle && _phaseCursor >= 0 && _phaseCursor < _executed.Count && _executed[_phaseCursor].MeasureEndQpc == 0)
+            {
+                _executed[_phaseCursor].MeasureEndQpc = Stopwatch.GetTimestamp();
+            }
+            try { Finish(aborted: true, reason: "shutdown", synchronousWrite: true); } catch { }
+        }
+        else if (_writeTask != null)
+        {
+            try { _writeTask.Wait(3000); } catch { }
         }
     }
 
@@ -298,12 +388,12 @@ internal sealed class BenchRunner
         {
             _executed[_phaseCursor].MeasureStartQpc = qpc;
             _phaseEndsAt = Time.realtimeSinceStartup + Math.Max(0.1f, _spec.MeasureSec);
-            HudBanner.SetPersistent($"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {phase.Name} (MEAS)");
+            HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {phase.Name} (MEAS)");
         }
         else
         {
             _phaseEndsAt = Time.realtimeSinceStartup + _spec.SettleSec;
-            HudBanner.SetPersistent($"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {phase.Name} (SETTLE)");
+            HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {phase.Name} (SETTLE)");
         }
     }
 
@@ -336,9 +426,10 @@ internal sealed class BenchRunner
         }
     }
 
-    private void Finish(bool aborted, string reason)
+    private object Finish(bool aborted, string reason, bool synchronousWrite = false)
     {
         _running = false;
+        _lastAbortReason = aborted ? reason : null;
         RestoreActiveMutations();
 
         if (_weLockedWeather && _registry.TryGetAction("weather", "lock", out var lockWeatherAct))
@@ -354,27 +445,64 @@ internal sealed class BenchRunner
         }
 
         CaptureHandle cap = null;
+        FrameSample[] snapshot = null;
         try
         {
-            if (_recorder.IsCapturing) cap = _recorder.StopCapture();
+            if (_recorder.IsCapturing)
+            {
+                cap = _recorder.StopCaptureSnapshot(out snapshot);
+            }
         }
         catch (Exception ex)
         {
             Plugin.Log?.LogWarning($"[ODT-Telemetry] Bench StopCapture error: {ex.Message}");
         }
+        _capture = null;
 
-        if (cap != null)
+        var specSnap = _spec;
+        var executedSnap = _executed != null
+            ? new List<ExecutedPhaseRecord>(_executed)
+            : new List<ExecutedPhaseRecord>();
+        int phasesCompleted = executedSnap.Count(p => p.MeasureEndQpc > 0);
+        int frameCount = snapshot?.Length ?? cap?.FrameCount ?? 0;
+
+        object resultObj = new
         {
+            status = aborted ? "aborted" : "completed",
+            reason,
+            experiment = specSnap?.Name,
+            capture_id = cap?.Id,
+            capture_dir = cap?.Directory,
+            frames = frameCount,
+            phases_completed = phasesCompleted
+        };
+
+        void WriteOutputsAtomic()
+        {
+            if (cap == null) return;
+
+            try
+            {
+                RingRecorder.WriteFramesCsv(cap.FramesCsvPath, snapshot ?? Array.Empty<FrameSample>());
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogError($"[ODT-Telemetry] Failed writing bench frames.csv: {ex.Message}");
+            }
+
             try
             {
                 string phasesPath = Path.Combine(cap.Directory, "phases.json");
-                File.WriteAllText(phasesPath, JsonConvert.SerializeObject(new
+                string tmpPath = phasesPath + ".tmp";
+                string json = JsonConvert.SerializeObject(new
                 {
-                    experiment = _spec,
+                    experiment = specSnap,
                     aborted,
                     abort_reason = reason,
-                    phases = _executed
-                }, Formatting.Indented), new UTF8Encoding(false));
+                    phases = executedSnap
+                }, Formatting.Indented);
+                File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
+                RingRecorder.ReplaceFileAtomic(tmpPath, phasesPath);
             }
             catch (Exception ex)
             {
@@ -382,18 +510,44 @@ internal sealed class BenchRunner
             }
         }
 
-        _lastResult = new
+        if (synchronousWrite)
         {
-            status = aborted ? "aborted" : "completed",
-            reason,
-            experiment = _spec?.Name,
-            capture_id = cap?.Id,
-            capture_dir = cap?.Directory,
-            frames = cap?.FrameCount ?? 0,
-            phases_completed = _executed?.Count ?? 0
-        };
+            WriteOutputsAtomic();
+            _lastResult = resultObj;
+            _writing = false;
+            _writeTask = null;
+        }
+        else
+        {
+            _writing = true;
+            _writeTask = Task.Run(() =>
+            {
+                try
+                {
+                    WriteOutputsAtomic();
+                }
+                finally
+                {
+                    _lastResult = resultObj;
+                    _writing = false;
+                }
+            });
+        }
 
-        HudBanner.SetPersistent(null);
-        HudBanner.Flash(aborted ? $"Bench ABORTED ({reason})" : $"Bench DONE: {_spec?.Name} ({cap?.FrameCount ?? 0} frames)", 4.0f);
+        HudBanner.SetPersistent("bench", null);
+        HudBanner.Flash(aborted ? $"Bench ABORTED ({reason})" : $"Bench DONE: {specSnap?.Name} ({frameCount} frames)", 4.0f);
+        return resultObj;
+    }
+
+    private static bool? ReadReturnedBool(object obj, string propName)
+    {
+        if (obj == null) return null;
+        if (obj is JObject jo) return jo.Value<bool?>(propName);
+        var prop = obj.GetType().GetProperty(propName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.IgnoreCase);
+        if (prop != null && prop.GetIndexParameters().Length == 0 && prop.GetValue(obj) is bool b)
+        {
+            return b;
+        }
+        return null;
     }
 }

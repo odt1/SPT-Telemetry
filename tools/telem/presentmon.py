@@ -25,8 +25,9 @@ NORMALIZED_COLUMNS = [
 ]
 
 # Lowercased header aliases covering PresentMon 2.6.0 (--v2_metrics --qpc_time) and 1.x fallback.
+# Note: CPUStartQPCTime / CPUStartQPCTimeInMs are in milliseconds and handled separately below.
 _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
-    "cpu_start_qpc": ("cpustartqpc", "cpustartqpctime", "qpctime", "cpu_start_qpc"),
+    "cpu_start_qpc": ("cpustartqpc", "timeinqpc", "qpctime", "cpu_start_qpc"),
     "frame_time_ms": ("frametime", "msbetweenpresents", "msbetweenappstart", "frame_time_ms"),
     "cpu_busy_ms": ("cpubusy", "mscpubusy", "cpu_busy_ms"),
     "cpu_wait_ms": ("cpuwait", "mscpuwait", "cpu_wait_ms"),
@@ -68,12 +69,24 @@ class PresentMonSession:
         self.session_name = session_name
         self.proc: subprocess.Popen[str] | None = None
         self.output_csv: Path | None = None
+        self.stderr_log_path: Path | None = None
+        self._stderr_file: Any = None
         self.started: bool = False
         self.warning: str | None = None
 
+    def _close_stderr_file(self) -> None:
+        if self._stderr_file is not None:
+            try:
+                self._stderr_file.close()
+            except Exception:
+                pass
+            self._stderr_file = None
+
     def start(self, output_csv: Path) -> dict[str, Any]:
+        self._close_stderr_file()
         self.output_csv = Path(output_csv)
         self.output_csv.parent.mkdir(parents=True, exist_ok=True)
+        self.stderr_log_path = self.output_csv.parent / "presentmon_stderr.log"
         self.started = False
         self.warning = None
 
@@ -96,16 +109,15 @@ class PresentMonSession:
         ]
 
         try:
+            self._stderr_file = self.stderr_log_path.open("w", encoding="utf-8", errors="replace")
             self.proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                stderr=self._stderr_file,
                 creationflags=_CREATE_NO_WINDOW,
             )
         except OSError as exc:
+            self._close_stderr_file()
             self.warning = f"Failed to start PresentMon: {exc}"
             return {"ok": False, "started": False, "warning": self.warning}
 
@@ -113,12 +125,18 @@ class PresentMonSession:
         time.sleep(0.35)
         rc = self.proc.poll()
         if rc is not None:
-            stderr_text = ""
             try:
-                _, stderr_text = self.proc.communicate(timeout=2)
+                self.proc.wait(timeout=2)
             except Exception:
                 pass
             self.proc = None
+            self._close_stderr_file()
+            stderr_text = ""
+            try:
+                if self.stderr_log_path and self.stderr_log_path.is_file():
+                    stderr_text = self.stderr_log_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
             detail = (stderr_text or "").strip().splitlines()
             first = detail[0] if detail else f"exit code {rc}"
             if "admin" in first.lower() or "elevat" in first.lower() or "access" in first.lower() or rc == 2:
@@ -135,6 +153,7 @@ class PresentMonSession:
 
     def stop(self) -> dict[str, Any]:
         if not self.started and self.proc is None:
+            self._close_stderr_file()
             return {"ok": False, "stopped": False, "warning": self.warning}
 
         # Ask PresentMon to terminate its named ETW session cleanly so CSV buffers flush.
@@ -169,19 +188,16 @@ class PresentMonSession:
                     except Exception:
                         pass
             finally:
-                if self.proc.stderr:
-                    try:
-                        self.proc.stderr.close()
-                    except Exception:
-                        pass
                 self.proc = None
 
+        self._close_stderr_file()
         self.started = False
         exists = bool(self.output_csv and self.output_csv.is_file() and self.output_csv.stat().st_size > 0)
         return {
             "ok": exists,
             "stopped": True,
             "output_csv": str(self.output_csv) if self.output_csv else None,
+            "stderr_log": str(self.stderr_log_path) if self.stderr_log_path else None,
             "warning": None if exists else "PresentMon stopped with empty or missing CSV output.",
         }
 
@@ -266,7 +282,10 @@ def normalize_presentmon_csv(
             col_map[target] = found
 
         displayed_time_col = lower_to_actual.get("displayedtime")
-        cpu_start_ms_col = lower_to_actual.get("cpustartqpctimeinms")
+        cpu_start_ms_col = (
+            lower_to_actual.get("cpustartqpctimeinms")
+            or lower_to_actual.get("cpustartqpctime")
+        )
 
         norm_csv.parent.mkdir(parents=True, exist_ok=True)
         with norm_csv.open("w", encoding="utf-8", newline="") as fout:

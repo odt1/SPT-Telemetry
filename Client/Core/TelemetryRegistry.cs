@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace OdtTelemetry.Core;
@@ -67,20 +68,20 @@ internal interface IMutatorHandler
 
 internal sealed class ProbeTargetSpec
 {
-    public string Assembly { get; set; }
-    public string Type { get; set; }
-    public string Method { get; set; }
-    public string Label { get; set; }
-    public string[] ParameterTypes { get; set; }
+    [JsonProperty("assembly")] public string Assembly { get; set; }
+    [JsonProperty("type")] public string Type { get; set; }
+    [JsonProperty("method")] public string Method { get; set; }
+    [JsonProperty("label")] public string Label { get; set; }
+    [JsonProperty("parameter_types")] public string[] ParameterTypes { get; set; }
 }
 
 internal sealed class ProbeSpec
 {
-    public string Name { get; set; } = "custom";
-    public float DurationSec { get; set; } = 5.0f;
-    public bool CaptureCallers { get; set; }
-    public int MaxStackWalks { get; set; } = 4000;
-    public List<ProbeTargetSpec> Targets { get; set; } = new();
+    [JsonProperty("name")] public string Name { get; set; } = "custom";
+    [JsonProperty("duration_sec")] public float DurationSec { get; set; } = 5.0f;
+    [JsonProperty("capture_callers")] public bool CaptureCallers { get; set; }
+    [JsonProperty("max_stack_walks")] public int MaxStackWalks { get; set; } = 4000;
+    [JsonProperty("targets")] public List<ProbeTargetSpec> Targets { get; set; } = new();
 }
 
 internal sealed class TelemetryRegistry

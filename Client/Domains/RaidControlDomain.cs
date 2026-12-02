@@ -25,6 +25,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
     private static volatile bool _freezeInput;
     private Harmony _inputHarmony;
     private bool _inputPatchAttempted;
+    private bool _wasInRaid;
 
     public string Name => "raid";
 
@@ -46,6 +47,14 @@ internal sealed class RaidControlDomain : ITelemetryDomain
 
         scalars.InRaid = inRaid;
         scalars.InHideout = inHideout;
+
+        if (_wasInRaid && !inRaid && _freezeInput)
+        {
+            _freezeInput = false;
+            EventBus.Emit("freeze_cam_auto_cleared", "raid", new { reason = "exited_raid" });
+            Plugin.Log?.LogInfo("[ODT-Telemetry] Automatically cleared freeze_cam on raid exit.");
+        }
+        _wasInRaid = inRaid;
 
         if (gw != null && !string.IsNullOrEmpty(gw.LocationId))
         {
@@ -89,6 +98,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
     public void OnShutdown()
     {
         _freezeInput = false;
+        _wasInRaid = false;
         if (_inputHarmony != null)
         {
             try
@@ -283,8 +293,27 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             ? gw.LocationId
             : (gw is HideoutGameWorld ? "hideout" : SceneManager.GetActiveScene().name);
 
+        string actionAlias = body?.Value<string>("action")?.Trim();
+        string nameAlias = body?.Value<string>("name");
         string saveName = body?.Value<string>("save");
         string loadName = body?.Value<string>("load");
+        if (string.IsNullOrWhiteSpace(saveName) && string.Equals(actionAlias, "save", StringComparison.OrdinalIgnoreCase))
+        {
+            saveName = nameAlias;
+            if (string.IsNullOrWhiteSpace(saveName))
+            {
+                throw new ArgumentException("raid/pose with action='save' requires 'name'.");
+            }
+        }
+        if (string.IsNullOrWhiteSpace(loadName) && string.Equals(actionAlias, "load", StringComparison.OrdinalIgnoreCase))
+        {
+            loadName = nameAlias;
+            if (string.IsNullOrWhiteSpace(loadName))
+            {
+                throw new ArgumentException("raid/pose with action='load' requires 'name'.");
+            }
+        }
+
         float? x = body?.Value<float?>("x");
         float? y = body?.Value<float?>("y");
         float? z = body?.Value<float?>("z");
@@ -330,49 +359,98 @@ internal sealed class RaidControlDomain : ITelemetryDomain
                 throw new KeyNotFoundException($"Saved pose '{loadName}' not found in {PosesFilePath}.");
             }
 
+            bool mapMismatch = !string.IsNullOrEmpty(pose.Map) &&
+                !string.Equals(pose.Map, currentMap, StringComparison.OrdinalIgnoreCase);
+            bool force = body?.Value<bool?>("force") ?? false;
+            if (mapMismatch && !force)
+            {
+                throw new InvalidOperationException(
+                    $"Saved pose '{loadName.Trim()}' belongs to map '{pose.Map}', but current map is '{currentMap}'. Pass '\"force\": true' to teleport anyway.");
+            }
+
             player.Teleport(new Vector3(pose.X, pose.Y, pose.Z), onServerToo: false);
             if (player.MovementContext != null)
             {
                 player.MovementContext.Rotation = new Vector2(pose.Yaw, pose.Pitch);
             }
 
-            bool mapMismatch = !string.IsNullOrEmpty(pose.Map) &&
-                !string.Equals(pose.Map, currentMap, StringComparison.OrdinalIgnoreCase);
+            Vector2 achievedRot = player.Rotation;
+            float achievedYaw = achievedRot.x;
+            float achievedPitch = achievedRot.y;
 
-            EventBus.Emit("pose_loaded", "raid", new { name = loadName.Trim(), map = currentMap, pose.X, pose.Y, pose.Z, map_mismatch = mapMismatch });
+            EventBus.Emit("pose_loaded", "raid", new
+            {
+                name = loadName.Trim(),
+                map = currentMap,
+                pose.X,
+                pose.Y,
+                pose.Z,
+                achieved_yaw = achievedYaw,
+                achieved_pitch = achievedPitch,
+                map_mismatch = mapMismatch
+            });
             return new
             {
                 action = "loaded",
                 name = loadName.Trim(),
                 pose,
                 current_map = currentMap,
-                map_mismatch = mapMismatch
+                map_mismatch = mapMismatch,
+                achieved_yaw = achievedYaw,
+                achieved_pitch = achievedPitch
             };
         }
 
-        if (x.HasValue && y.HasValue && z.HasValue)
+        bool hasAnyPos = x.HasValue || y.HasValue || z.HasValue;
+        bool hasAllPos = x.HasValue && y.HasValue && z.HasValue;
+        if (hasAnyPos && !hasAllPos)
         {
-            if (player == null) throw new InvalidOperationException("Cannot teleport: MainPlayer is not active.");
-            player.Teleport(new Vector3(x.Value, y.Value, z.Value), onServerToo: false);
+            throw new ArgumentException("x, y, and z must all be provided together");
+        }
 
-            Vector2 curRot = player.Rotation;
-            float newYaw = yaw ?? curRot.x;
-            float newPitch = pitch ?? curRot.y;
-            if ((yaw.HasValue || pitch.HasValue) && player.MovementContext != null)
+        bool hasRot = yaw.HasValue || pitch.HasValue;
+        if (hasAllPos || hasRot)
+        {
+            if (player == null) throw new InvalidOperationException("Cannot update pose: MainPlayer is not active.");
+            if (hasAllPos)
             {
-                player.MovementContext.Rotation = new Vector2(newYaw, newPitch);
+                player.Teleport(new Vector3(x.Value, y.Value, z.Value), onServerToo: false);
             }
 
-            EventBus.Emit("pose_teleported", "raid", new { map = currentMap, x = x.Value, y = y.Value, z = z.Value, yaw = newYaw, pitch = newPitch });
+            if (hasRot && player.MovementContext != null)
+            {
+                Vector2 curRot = player.Rotation;
+                float targetYaw = yaw ?? curRot.x;
+                float targetPitch = pitch ?? curRot.y;
+                player.MovementContext.Rotation = new Vector2(targetYaw, targetPitch);
+            }
+
+            Vector3 actualPos = player.Position;
+            Vector2 achievedRot = player.Rotation;
+            float achievedYaw = achievedRot.x;
+            float achievedPitch = achievedRot.y;
+
+            string poseAction = hasAllPos ? "teleported" : "rotated";
+            EventBus.Emit(hasAllPos ? "pose_teleported" : "pose_rotated", "raid", new
+            {
+                map = currentMap,
+                x = actualPos.x,
+                y = actualPos.y,
+                z = actualPos.z,
+                yaw = achievedYaw,
+                pitch = achievedPitch
+            });
             return new
             {
-                action = "teleported",
+                action = poseAction,
                 map = currentMap,
-                x = x.Value,
-                y = y.Value,
-                z = z.Value,
-                yaw = newYaw,
-                pitch = newPitch
+                x = actualPos.x,
+                y = actualPos.y,
+                z = actualPos.z,
+                yaw = achievedYaw,
+                pitch = achievedPitch,
+                achieved_yaw = achievedYaw,
+                achieved_pitch = achievedPitch
             };
         }
 
@@ -398,6 +476,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
 
     private object ActionFreezeCam(JObject body)
     {
+        bool wasEnabled = _freezeInput;
         bool enabled = body?.Value<bool?>("enabled") ?? !_freezeInput;
         if (enabled)
         {
@@ -405,10 +484,11 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         }
         _freezeInput = enabled;
 
-        EventBus.Emit("freeze_cam", "raid", new { enabled, patched = _inputHarmony != null });
+        EventBus.Emit("freeze_cam", "raid", new { enabled, was_enabled = wasEnabled, patched = _inputHarmony != null });
         return new
         {
             enabled = _freezeInput,
+            was_enabled = wasEnabled,
             patched = _inputHarmony != null
         };
     }
@@ -424,26 +504,24 @@ internal sealed class RaidControlDomain : ITelemetryDomain
 
         bool aiming = body?.Value<bool?>("aiming") ?? true;
         int? aimIndex = body?.Value<int?>("aim_index");
+        var pwa = player.ProceduralWeaponAnimation;
 
         if (player.HandsController is Player.FirearmController fc)
         {
             if (aimIndex.HasValue)
             {
-                int idx = Math.Max(0, aimIndex.Value);
-                if (aiming)
+                int idx = aimIndex.Value;
+                int availableCount = pwa?.ScopeAimTransforms?.Count ?? 0;
+                if (idx < 0 || pwa == null || pwa.ScopeAimTransforms == null || idx >= availableCount)
                 {
-                    fc.SetAim(idx);
+                    throw new ArgumentOutOfRangeException(
+                        nameof(aimIndex),
+                        idx,
+                        $"aim_index {idx} is out of range (available ScopeAimTransforms count: {availableCount}).");
                 }
-                else
-                {
-                    if (fc.Item?.AimIndex != null) fc.Item.AimIndex.Value = idx;
-                    fc.SetAim(false);
-                }
+                fc.ChangeAimingMode(idx);
             }
-            else
-            {
-                fc.SetAim(aiming);
-            }
+            fc.SetAim(aiming);
         }
         else if (player.HandsController is IFirearmHandsController ifc)
         {
@@ -454,7 +532,6 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             throw new InvalidOperationException($"MainPlayer HandsController ({player.HandsController?.GetType().Name ?? "null"}) is not a firearm controller.");
         }
 
-        var pwa = player.ProceduralWeaponAnimation;
         EventBus.Emit("ads_set", "raid", new { aiming, aim_index = aimIndex });
         return new
         {
@@ -530,13 +607,19 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             throw new InvalidOperationException("No active local raid to leave.");
         }
 
+        if (game.Status == GameStatus.Stopping || game.Status == GameStatus.Stopped)
+        {
+            throw new InvalidOperationException($"Cannot leave raid: raid is already {game.Status}.");
+        }
+
         string profileId = game.ProfileId;
         if (string.IsNullOrEmpty(profileId) && Singleton<GameWorld>.Instantiated)
         {
             var gw = Singleton<GameWorld>.Instance;
-            if (gw != null && gw.MainPlayer != null)
+            var player = gw != null ? gw.MainPlayer : null;
+            if (player != null && player.Profile != null)
             {
-                profileId = gw.MainPlayer.ProfileId;
+                profileId = player.ProfileId;
             }
         }
         if (string.IsNullOrEmpty(profileId))
@@ -545,11 +628,21 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         }
 
         string statusStr = body?.Value<string>("exit_status");
-        ExitStatus exitStatus = ExitStatus.Left;
+        ExitStatus exitStatus = ExitStatus.Survived;
         if (!string.IsNullOrWhiteSpace(statusStr) &&
             !Enum.TryParse<ExitStatus>(statusStr.Trim(), ignoreCase: true, out exitStatus))
         {
             throw new ArgumentException($"Invalid exit_status '{statusStr}'. Expected: {string.Join(", ", Enum.GetNames(typeof(ExitStatus)))}.");
+        }
+
+        bool isGearLossStatus = exitStatus == ExitStatus.Left ||
+            exitStatus == ExitStatus.Killed ||
+            exitStatus == ExitStatus.MissingInAction;
+        bool confirmGearLoss = body?.Value<bool?>("confirm_gear_loss") ?? false;
+        if (isGearLossStatus && !confirmGearLoss)
+        {
+            throw new InvalidOperationException(
+                $"Refusing exit_status '{exitStatus}' without confirm_gear_loss=true because it causes gear loss. Use 'Survived' (default) or pass '\"confirm_gear_loss\": true'.");
         }
 
         float delay = Math.Max(0f, body?.Value<float?>("delay") ?? 0f);
@@ -575,6 +668,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         return new
         {
             leaving = true,
+            lands_on_session_result = true,
             profile_id = profileId,
             exit_status = exitStatus.ToString(),
             delay,

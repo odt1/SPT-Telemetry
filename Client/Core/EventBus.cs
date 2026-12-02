@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Threading;
 using Newtonsoft.Json;
 
 namespace OdtTelemetry.Core;
@@ -21,7 +22,12 @@ internal static class EventBus
 {
     private const int RingSize = 4096;
     private static readonly object Sync = new();
-    private static readonly TelemetryEvent[] Ring = new TelemetryEvent[RingSize];
+    private static readonly (long QpcTicks, string JsonLine)[] Ring = new (long, string)[RingSize];
+    private static readonly JsonSerializerSettings SafeJsonSettings = new()
+    {
+        ReferenceLoopHandling = ReferenceLoopHandling.Ignore
+    };
+
     private static int _head;
     private static int _count;
     private static long _startQpc;
@@ -33,9 +39,10 @@ internal static class EventBus
     {
         lock (Sync)
         {
-            _startQpc = startQpc;
+            Interlocked.Exchange(ref _startQpc, startQpc);
             _head = 0;
             _count = 0;
+            Array.Clear(Ring, 0, RingSize);
         }
     }
 
@@ -44,29 +51,33 @@ internal static class EventBus
         long qpc = Stopwatch.GetTimestamp();
         if (frame < 0)
         {
-            try { frame = UnityEngine.Time.frameCount; } catch { frame = -1; }
+            frame = EtwEmitter.CachedFrame;
         }
 
+        long startQpc = Interlocked.Read(ref _startQpc);
         var ev = new TelemetryEvent
         {
             QpcTicks = qpc,
-            TimeSec = _startQpc > 0 ? (qpc - _startQpc) * InvFreq : 0.0,
+            TimeSec = startQpc > 0 ? (qpc - startQpc) * InvFreq : 0.0,
             Frame = frame,
             Kind = kind ?? "event",
             Domain = domain ?? "core",
             Data = data
         };
 
+        // Serialize once outside lock (Sync) so mutable Data objects are snapshotted immediately
+        // and the lock is never held across JSON serialization.
+        string jsonLine = SafeSerialize(ev);
+
         if (mirrorEtw)
         {
-            string summary = data is string s ? s : (data != null ? SafeSerialize(data) : string.Empty);
-            if (summary.Length > 220) summary = summary.Substring(0, 220);
-            EtwEmitter.Emit(ev.Kind, $"{ev.Domain}:{summary}");
+            string summary = ExtractEtwSummary(data, jsonLine);
+            EtwEmitter.Emit(ev.Kind, $"{ev.Domain}:{summary}", frame: ev.Frame);
         }
 
         lock (Sync)
         {
-            Ring[_head] = ev;
+            Ring[_head] = (qpc, jsonLine);
             _head = (_head + 1) % RingSize;
             if (_count < RingSize) _count++;
 
@@ -74,7 +85,7 @@ internal static class EventBus
             {
                 try
                 {
-                    _activeCaptureWriter.WriteLine(SafeSerialize(ev));
+                    _activeCaptureWriter.WriteLine(jsonLine);
                 }
                 catch
                 {
@@ -89,7 +100,8 @@ internal static class EventBus
         lock (Sync)
         {
             EndCaptureStreamLocked();
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             _activeCaptureWriter = new StreamWriter(path, append: false, new UTF8Encoding(false))
             {
                 AutoFlush = true
@@ -113,18 +125,18 @@ internal static class EventBus
         _activeCaptureWriter = null;
     }
 
-    internal static List<TelemetryEvent> SnapshotSince(long minQpcTicks)
+    internal static List<string> SnapshotLinesSince(long minQpcTicks)
     {
-        var list = new List<TelemetryEvent>();
+        var list = new List<string>();
         lock (Sync)
         {
             int start = (_head - _count + RingSize) % RingSize;
             for (int i = 0; i < _count; i++)
             {
-                var ev = Ring[(start + i) % RingSize];
-                if (ev != null && ev.QpcTicks >= minQpcTicks)
+                var entry = Ring[(start + i) % RingSize];
+                if (entry.JsonLine != null && entry.QpcTicks >= minQpcTicks)
                 {
-                    list.Add(ev);
+                    list.Add(entry.JsonLine);
                 }
             }
         }
@@ -133,13 +145,18 @@ internal static class EventBus
 
     internal static void WriteEventsJsonl(string path, long minQpcTicks)
     {
-        var events = SnapshotSince(minQpcTicks);
-        Directory.CreateDirectory(Path.GetDirectoryName(path));
-        using var sw = new StreamWriter(path, append: false, new UTF8Encoding(false));
-        for (int i = 0; i < events.Count; i++)
+        var lines = SnapshotLinesSince(minQpcTicks);
+        string dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmpPath = path + ".tmp";
+        using (var sw = new StreamWriter(tmpPath, append: false, new UTF8Encoding(false)))
         {
-            sw.WriteLine(SafeSerialize(events[i]));
+            for (int i = 0; i < lines.Count; i++)
+            {
+                sw.WriteLine(lines[i]);
+            }
         }
+        RingRecorder.ReplaceFileAtomic(tmpPath, path);
     }
 
     internal static void Shutdown()
@@ -147,11 +164,35 @@ internal static class EventBus
         EndCaptureStream();
     }
 
+    private static string ExtractEtwSummary(object data, string jsonLine)
+    {
+        if (data == null) return string.Empty;
+        if (data is string s)
+        {
+            return s.Length > 220 ? s.Substring(0, 220) : s;
+        }
+
+        const string dataMarker = "\"Data\":";
+        int idx = jsonLine.IndexOf(dataMarker, StringComparison.Ordinal);
+        if (idx >= 0 && jsonLine.EndsWith("}", StringComparison.Ordinal))
+        {
+            int start = idx + dataMarker.Length;
+            int len = jsonLine.Length - 1 - start;
+            if (len > 0)
+            {
+                return jsonLine.Substring(start, Math.Min(len, 220));
+            }
+            return string.Empty;
+        }
+
+        return jsonLine.Length > 220 ? jsonLine.Substring(0, 220) : jsonLine;
+    }
+
     private static string SafeSerialize(object obj)
     {
         try
         {
-            return JsonConvert.SerializeObject(obj, Formatting.None);
+            return JsonConvert.SerializeObject(obj, Formatting.None, SafeJsonSettings);
         }
         catch
         {

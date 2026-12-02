@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 import time
 from datetime import datetime
@@ -23,7 +24,7 @@ from . import (
     get_qpc_frequency,
 )
 from .bundle import build_bundle, run_duckdb_sql
-from .client import TelemetryClient, TelemetryClientError
+from .client import TelemetryClient, TelemetryClientError, _resolve_spec_body
 from .etw import cancel_wpr, process_etl, start_wpr, stop_wpr
 from .harvester import harvest_all
 from .presentmon import PresentMonSession, normalize_presentmon_csv
@@ -33,6 +34,46 @@ from .watch import run_coordinated_capture, run_watch_server
 
 def _print_json(obj: Any) -> None:
     print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+def _load_json_file_or_stdin(file_arg: str) -> dict[str, Any]:
+    """Read a JSON object from a filesystem path or '-' (stdin, quote-safe in Windows PS 5.1)."""
+    if file_arg.strip() == "-":
+        raw = sys.stdin.read()
+        if not raw.strip():
+            raise ValueError("No JSON received on stdin for `--file -`.")
+        parsed = json.loads(raw.lstrip("\ufeff"))
+    else:
+        path = Path(file_arg)
+        if not path.is_file():
+            raise FileNotFoundError(f"JSON file not found: {file_arg}")
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON payload must be a JSON object.")
+    return parsed
+
+
+def _resolve_cli_spec(
+    positional: str | None,
+    file_arg: str | None,
+    *,
+    kind: str,
+    append_json_ext: bool,
+) -> tuple[dict[str, Any], str]:
+    """Resolve CLI positional preset/path/inline-JSON or `--file <path|->` into a POST body + label."""
+    if file_arg:
+        body = _load_json_file_or_stdin(file_arg)
+        label = str(body.get("name") or ("stdin" if file_arg.strip() == "-" else Path(file_arg).name))
+        return (body, label)
+    if not positional:
+        raise ValueError(f"Provide a {kind} preset/path/JSON or `--file <path|->`.")
+    if positional.strip() == "-":
+        body = _load_json_file_or_stdin("-")
+        label = str(body.get("name") or "stdin")
+        return (body, label)
+    body = _resolve_spec_body(positional, kind=kind, append_json_ext=append_json_ext)
+    label = str(body.get("preset") or body.get("name") or positional)
+    return (body, label)
 
 
 def _parse_kv_params(pairs: list[str] | None) -> dict[str, str]:
@@ -90,9 +131,12 @@ def _cmd_snap(args: argparse.Namespace, client: TelemetryClient) -> int:
 def _cmd_action(args: argparse.Namespace, client: TelemetryClient) -> int:
     body: dict[str, Any] = {}
     if args.file:
-        body = json.loads(Path(args.file).read_text(encoding="utf-8-sig"))
+        body = _load_json_file_or_stdin(args.file)
     elif args.json:
-        body = json.loads(args.json)
+        parsed = json.loads(args.json)
+        if not isinstance(parsed, dict):
+            raise ValueError("--json body must be a JSON object.")
+        body = parsed
     data = client.post_action(args.domain, args.verb, body=body)
     _print_json(data)
     return 0
@@ -109,6 +153,7 @@ def _cmd_capture(args: argparse.Namespace, client: TelemetryClient) -> int:
         enable_presentmon=not args.no_presentmon,
         enable_harvest=not args.no_harvest,
         snapshots=snaps,
+        captures_dir=Path(args.captures_dir),
         spt_root=Path(args.spt_root),
     )
     if args.print_report:
@@ -117,139 +162,210 @@ def _cmd_capture(args: argparse.Namespace, client: TelemetryClient) -> int:
 
 
 def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
+    # Validate and load spec BEFORE starting WPR/PresentMon so bad paths fail immediately.
+    bench_body, bench_label = _resolve_cli_spec(
+        args.preset,
+        args.file,
+        kind="benchmark",
+        append_json_ext=True,
+    )
+
     qpc_freq = get_qpc_frequency()
+    status_data: dict[str, Any] = {}
     try:
         env = client.get_status_envelope()
+        status_data = env.get("data") or {}
         if isinstance(env.get("qpc_freq"), int) and env["qpc_freq"] > 0:
             qpc_freq = env["qpc_freq"]
     except TelemetryClientError:
         pass
 
-    start_res = client.bench_run(args.preset)
-    cap_dir = Path(start_res.get("capture_dir") or "")
-    if not str(cap_dir):
-        raise RuntimeError(f"bench/run did not return capture_dir: {start_res}")
-    cap_dir.mkdir(parents=True, exist_ok=True)
-    print(
-        f"[bench] Started '{args.preset}' ({start_res.get('total_phases', '?')} phases, "
-        f"~{start_res.get('estimated_sec', '?')}s) -> {cap_dir}",
-        flush=True,
-    )
+    status_pid = status_data.get("pid") if isinstance(status_data.get("pid"), int) else None
+    raw_caps = str(status_data.get("captures_dir") or "").strip()
+    captures_root = Path(raw_caps) if raw_caps else Path(args.captures_dir)
 
     warnings: list[str] = []
     pm_session = PresentMonSession()
-    pm_started = False
-    if args.presentmon:
-        pm_res = pm_session.start(cap_dir / "presentmon.csv")
-        pm_started = bool(pm_res.get("started"))
-        if pm_res.get("warning"):
-            warnings.append(pm_res["warning"])
-            print(f"[bench] WARN: {pm_res['warning']}", flush=True)
+    pm_active = False
+    wpr_active = False
+    bench_active = False
+    staging_dir: Path | None = None
+    staged_pm_csv: Path | None = None
 
-    wpr_started = False
-    if args.etw:
-        wpr_res = start_wpr()
-        wpr_started = bool(wpr_res.get("started"))
-        if wpr_res.get("warning"):
-            warnings.append(wpr_res["warning"])
-            print(f"[bench] WARN: {wpr_res['warning']}", flush=True)
-
-    last_phase_msg = ""
     try:
-        while True:
-            st = client.bench_status()
-            if not st.get("running"):
-                last_res = st.get("last_result") or {}
-                print(
-                    f"[bench] Completed ({last_res.get('status', 'done')}, "
-                    f"{last_res.get('frames', '?')} frames, "
-                    f"{last_res.get('phases_completed', '?')} phases).",
-                    flush=True,
-                )
-                break
-            msg = (
-                f"[bench] Phase {int(st.get('phase_index', 0)) + 1}/{st.get('total_phases', '?')}: "
-                f"{st.get('phase_name', '?')} ({'SETTLE' if st.get('in_settle') else 'MEAS'})"
-            )
-            if msg != last_phase_msg:
-                print(msg, flush=True)
-                last_phase_msg = msg
-            time.sleep(max(0.15, float(args.poll)))
-    except KeyboardInterrupt:
-        print("\n[bench] Interrupted; aborting benchmark cleanly...", flush=True)
+        # Start PresentMon and WPR BEFORE bench_run() so Phase 0 is captured from frame 0.
+        if args.presentmon or args.etw:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S_%f")
+            staging_dir = captures_root / f"_staging_{stamp}"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+
+        if args.presentmon and staging_dir is not None:
+            staged_pm_csv = staging_dir / "presentmon.csv"
+            pm_res = pm_session.start(staged_pm_csv)
+            pm_active = bool(pm_res.get("started"))
+            if pm_res.get("warning"):
+                warnings.append(pm_res["warning"])
+                print(f"[bench] WARN: {pm_res['warning']}", flush=True)
+
+        if args.etw:
+            wpr_res = start_wpr()
+            wpr_active = bool(wpr_res.get("started"))
+            if wpr_res.get("warning"):
+                warnings.append(wpr_res["warning"])
+                print(f"[bench] WARN: {wpr_res['warning']}", flush=True)
+
+        start_res = client.bench_run(bench_body)
+        bench_active = True
+        raw_dir = str(start_res.get("capture_dir") or "").strip()
+        if not raw_dir:
+            raise RuntimeError(f"bench/run did not return capture_dir: {start_res}")
+        cap_dir = Path(raw_dir)
+        cap_dir.mkdir(parents=True, exist_ok=True)
+        print(
+            f"[bench] Started '{bench_label}' ({start_res.get('total_phases', '?')} phases, "
+            f"~{start_res.get('estimated_sec', '?')}s) -> {cap_dir}",
+            flush=True,
+        )
+
+        last_phase_msg = ""
         try:
-            client.bench_abort("cli_interrupt")
-        except Exception:
-            pass
-        if wpr_started:
-            cancel_wpr()
-        if pm_started:
-            pm_session.stop()
-        return 130
-
-    # Optional post-bench snapshots.
-    snaps = [s.strip() for s in (args.snapshots or "").split(",") if s.strip()]
-    if snaps:
-        snaps_dir = cap_dir / "snapshots"
-        snaps_dir.mkdir(parents=True, exist_ok=True)
-        for dom in snaps:
+            while True:
+                st = client.bench_status()
+                if not st.get("running"):
+                    bench_active = False
+                    last_res = st.get("last_result") or {}
+                    print(
+                        f"[bench] Completed ({last_res.get('status', 'done')}, "
+                        f"{last_res.get('frames', '?')} frames, "
+                        f"{last_res.get('phases_completed', '?')} phases).",
+                        flush=True,
+                    )
+                    break
+                msg = (
+                    f"[bench] Phase {int(st.get('phase_index', 0)) + 1}/{st.get('total_phases', '?')}: "
+                    f"{st.get('phase_name', '?')} ({'SETTLE' if st.get('in_settle') else 'MEAS'})"
+                )
+                if msg != last_phase_msg:
+                    print(msg, flush=True)
+                    last_phase_msg = msg
+                time.sleep(max(0.15, float(args.poll)))
+        except KeyboardInterrupt:
+            print("\n[bench] Interrupted; aborting benchmark cleanly...", flush=True)
             try:
-                snap_data = client.get_snapshot(dom)
-                (snaps_dir / f"{dom}.json").write_text(json.dumps(snap_data, indent=2), encoding="utf-8")
-            except TelemetryClientError as exc:
-                warnings.append(f"Snapshot '{dom}' failed: {exc}")
+                client.bench_abort("cli_interrupt")
+                bench_active = False
+            except Exception:
+                pass
+            return 130
 
-    if pm_started:
-        pm_stop = pm_session.stop()
-        if pm_stop.get("warning"):
-            warnings.append(pm_stop["warning"])
-        pm_csv = cap_dir / "presentmon.csv"
-        if pm_csv.is_file() and pm_csv.stat().st_size > 0:
-            norm = normalize_presentmon_csv(pm_csv, cap_dir / "presentmon_norm.csv", qpc_freq=qpc_freq)
-            print(f"[bench] PresentMon normalized: {norm.get('rows', 0)} presents", flush=True)
+        if pm_active:
+            pm_stop = pm_session.stop()
+            pm_active = False
+            if pm_stop.get("warning"):
+                warnings.append(pm_stop["warning"])
+            if staged_pm_csv and staged_pm_csv.is_file():
+                dest_pm_csv = cap_dir / "presentmon.csv"
+                shutil.move(str(staged_pm_csv), str(dest_pm_csv))
+                if dest_pm_csv.stat().st_size > 0:
+                    norm = normalize_presentmon_csv(dest_pm_csv, cap_dir / "presentmon_norm.csv", qpc_freq=qpc_freq)
+                    print(f"[bench] PresentMon normalized: {norm.get('rows', 0)} presents", flush=True)
+        if pm_session.stderr_log_path and pm_session.stderr_log_path.is_file():
+            shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
 
-    phases_path = cap_dir / "phases.json"
-    phases_meta = json.loads(phases_path.read_text(encoding="utf-8-sig")) if phases_path.is_file() else None
+        etl_ready_path: Path | None = None
+        if wpr_active:
+            staged_etl = (staging_dir / "trace.etl") if staging_dir is not None else (cap_dir / "trace.etl")
+            wpr_stop = stop_wpr(staged_etl)
+            wpr_active = False
+            if wpr_stop.get("ok") and staged_etl.is_file():
+                dest_etl = cap_dir / "trace.etl"
+                if staged_etl != dest_etl:
+                    shutil.move(str(staged_etl), str(dest_etl))
+                etl_ready_path = dest_etl
+            elif wpr_stop.get("warning"):
+                warnings.append(wpr_stop["warning"])
+                print(f"[bench] WARN: {wpr_stop['warning']}", flush=True)
 
-    if wpr_started:
-        etl_path = cap_dir / "trace.etl"
-        wpr_stop = stop_wpr(etl_path)
-        if wpr_stop.get("ok"):
+        # Optional post-bench snapshots (collected after bench + PresentMon + WPR have stopped).
+        snaps = [s.strip() for s in (args.snapshots or "").split(",") if s.strip()]
+        if snaps:
+            snaps_dir = cap_dir / "snapshots"
+            snaps_dir.mkdir(parents=True, exist_ok=True)
+            for dom in snaps:
+                try:
+                    snap_data = client.get_snapshot(dom)
+                    (snaps_dir / f"{dom}.json").write_text(json.dumps(snap_data, indent=2), encoding="utf-8")
+                except TelemetryClientError as exc:
+                    warnings.append(f"Snapshot '{dom}' failed: {exc}")
+
+        phases_path = cap_dir / "phases.json"
+        phases_meta = json.loads(phases_path.read_text(encoding="utf-8-sig")) if phases_path.is_file() else None
+
+        if etl_ready_path is not None:
             print("[bench] Processing WPR trace + live JIT resolve...", flush=True)
-            etw_res = process_etl(etl_path, cap_dir, client=client, phases=phases_meta, qpc_freq=qpc_freq)
+            etw_res = process_etl(
+                etl_ready_path,
+                cap_dir,
+                client=client,
+                pid=status_pid,
+                phases=phases_meta,
+                qpc_freq=qpc_freq,
+            )
             jit = etw_res.get("jit") or {}
             print(
                 f"[bench] ETW processed: {etw_res.get('sample_rows', 0)} samples, "
                 f"JIT resolved {jit.get('found', 0)}/{jit.get('requested', 0)}",
                 flush=True,
             )
-        elif wpr_stop.get("warning"):
-            warnings.append(wpr_stop["warning"])
-            print(f"[bench] WARN: {wpr_stop['warning']}", flush=True)
+            for w in etw_res.get("warnings") or []:
+                warnings.append(w)
+            if jit.get("warning"):
+                warnings.append(str(jit["warning"]))
 
-    if not args.no_harvest:
-        try:
-            harvest_all(cap_dir, spt_root=Path(args.spt_root))
-        except Exception as exc:
-            warnings.append(f"Harvester warning: {exc}")
+        if not args.no_harvest:
+            try:
+                harvest_all(cap_dir, spt_root=Path(args.spt_root))
+            except Exception as exc:
+                warnings.append(f"Harvester warning: {exc}")
 
-    _wait_for_file_ready(cap_dir / "frames.csv", timeout_sec=10.0)
-    build_bundle(cap_dir, qpc_freq=qpc_freq, metadata={"warnings": warnings})
-    rep = generate_report(cap_dir, rebuild_bundle=False)
-    print(f"[bench] Report written: {rep['report_md']}\n", flush=True)
-    print(rep["markdown"])
-    return 0
+        _wait_for_file_ready(cap_dir / "frames.csv", timeout_sec=10.0)
+        build_bundle(cap_dir, qpc_freq=qpc_freq, metadata={"warnings": warnings})
+        rep = generate_report(cap_dir, rebuild_bundle=False)
+        print(f"[bench] Report written: {rep['report_md']}\n", flush=True)
+        print(rep["markdown"])
+        return 0
+    finally:
+        if bench_active:
+            try:
+                client.bench_abort("cli_cleanup")
+            except Exception:
+                pass
+        if wpr_active:
+            cancel_wpr()
+        if pm_active:
+            try:
+                pm_session.stop()
+            except Exception:
+                pass
+        if staging_dir is not None and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def _cmd_probe(args: argparse.Namespace, client: TelemetryClient) -> int:
-    start_res = client.probe_run(
+    probe_body, probe_label = _resolve_cli_spec(
         args.preset,
+        args.file,
+        kind="probe",
+        append_json_ext=False,
+    )
+    start_res = client.probe_run(
+        probe_body,
         duration_sec=args.duration,
         capture_callers=args.callers,
         save_dir=args.save_dir,
     )
     print(
-        f"[probe] Started '{start_res.get('name', args.preset)}' "
+        f"[probe] Started '{start_res.get('name', probe_label)}' "
         f"({start_res.get('patched', '?')} patched targets, {start_res.get('duration_sec', args.duration)}s)...",
         flush=True,
     )
@@ -294,10 +410,13 @@ def _cmd_probe(args: argparse.Namespace, client: TelemetryClient) -> int:
 
 def _cmd_flush(args: argparse.Namespace, client: TelemetryClient) -> int:
     cap = client.capture_flush(seconds=args.seconds, tag=args.tag)
-    cap_dir = Path(cap.get("directory") or "")
+    raw_dir = str(cap.get("directory") or "").strip()
+    if not raw_dir:
+        raise RuntimeError(f"capture_flush did not return a capture directory: {cap}")
+    cap_dir = Path(raw_dir)
     print(f"[flush] Flushed {cap.get('frame_count', '?')} frames -> {cap_dir}", flush=True)
 
-    if str(cap_dir) and _wait_for_file_ready(cap_dir / "frames.csv", timeout_sec=10.0):
+    if _wait_for_file_ready(cap_dir / "frames.csv", timeout_sec=10.0):
         if args.harvest:
             harvest_all(cap_dir, spt_root=Path(args.spt_root))
         if not args.no_bundle:
@@ -396,16 +515,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_caps.set_defaults(func=_cmd_caps)
 
     p_snap = sub.add_parser("snap", help="Fetch /snapshot/<domain>")
-    p_snap.add_argument("domain", help="Snapshot domain (e.g. core, mods, configs, shadows, scene, bots, harmony, leaks, errors, ui)")
+    p_snap.add_argument("domain", help="Snapshot domain (mods, configs, shadows, scene, bots, harmony, leaks, errors, ui)")
     p_snap.add_argument("--out", help="Write snapshot JSON to file")
     p_snap.add_argument("--param", action="append", help="Query parameter k=v (repeatable)")
     p_snap.set_defaults(func=_cmd_snap)
 
     p_act = sub.add_parser("action", help="Invoke POST /action/<domain>/<verb>")
-    p_act.add_argument("domain", help="Target domain (e.g. raid, weather, bots, core, menu)")
+    p_act.add_argument("domain", help="Target domain (e.g. raid, weather, bots, core, menu, ui, watchdogs)")
     p_act.add_argument("verb", help="Action verb (e.g. pose, freeze_cam, set, lock, clear, pause_ai, spawn)")
     p_act.add_argument("--json", help="Inline JSON request body")
-    p_act.add_argument("--file", help="Path to JSON file for request body")
+    p_act.add_argument("--file", help="Path to JSON file for request body, or '-' to read JSON from stdin")
     p_act.set_defaults(func=_cmd_action)
 
     p_cap = sub.add_parser("capture", help="Run a coordinated live capture (frames + WPR + PresentMon + JIT + DuckDB + report)")
@@ -420,7 +539,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.set_defaults(func=_cmd_capture)
 
     p_bench = sub.add_parser("bench", help="Run a bracketed interleaved A/B benchmark preset or JSON spec")
-    p_bench.add_argument("preset", help="Preset filename (e.g. sun_shadows.json) or path to ExperimentSpec JSON")
+    p_bench.add_argument("preset", nargs="?", default=None, help="Preset name (e.g. sun_shadows or sun_shadows.json), local JSON path, inline JSON, or '-' for stdin")
+    p_bench.add_argument("--file", default=None, help="Path to ExperimentSpec JSON file, or '-' to read JSON from stdin")
     p_bench.add_argument("--etw", action="store_true", help="Also record WPR ETW trace + live JIT resolve")
     p_bench.add_argument("--presentmon", action="store_true", help="Also record PresentMon GPU/Present metrics")
     p_bench.add_argument("--no-harvest", action="store_true", help="Skip forensic log/RaidReview harvesting")
@@ -429,9 +549,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.set_defaults(func=_cmd_bench)
 
     p_probe = sub.add_parser("probe", help="Run a time-boxed surgical Harmony probe preset or JSON spec")
-    p_probe.add_argument("preset", help="Probe preset name (e.g. bot_update, physics_casts, ui_rebuild) or JSON path")
+    p_probe.add_argument("preset", nargs="?", default=None, help="Probe preset name (bot_update, physics_casts, shadow_hooks), local JSON path, inline JSON, or '-' for stdin")
+    p_probe.add_argument("--file", default=None, help="Path to ProbeSpec JSON file, or '-' to read JSON from stdin")
     p_probe.add_argument("--duration", type=float, default=None, help="Probe duration override in seconds")
-    p_probe.add_argument("--callers", action="store_true", help="Capture sampled caller stacks")
+    p_probe.add_argument("--callers", dest="callers", action="store_true", default=None, help="Force-enable sampled caller stacks")
+    p_probe.add_argument("--no-callers", dest="callers", action="store_false", help="Force-disable sampled caller stacks")
     p_probe.add_argument("--save-dir", default=None, help="Optional capture directory to save probe JSON")
     p_probe.add_argument("--out", default=None, help="Optional output file path for probe JSON")
     p_probe.set_defaults(func=_cmd_probe)

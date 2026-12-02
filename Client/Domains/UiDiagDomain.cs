@@ -27,8 +27,6 @@ internal sealed class UiDiagDomain : ITelemetryDomain
     private static readonly Assembly OwnAssembly = typeof(UiDiagDomain).Assembly;
     private static readonly Assembly HarmonyAssembly = typeof(Harmony).Assembly;
 
-    private static UiDiagDomain _instance;
-
     private readonly struct CallKey : IEquatable<CallKey>
     {
         public readonly string Setter;
@@ -105,7 +103,6 @@ internal sealed class UiDiagDomain : ITelemetryDomain
 
     public void Register(TelemetryRegistry registry)
     {
-        _instance = this;
         registry.RegisterSnapshot("ui", SnapshotUi);
         registry.RegisterAction("ui", "capture", ActionCapture);
     }
@@ -118,19 +115,17 @@ internal sealed class UiDiagDomain : ITelemetryDomain
     {
         Detach();
         ClearScratch();
-        if (ReferenceEquals(_instance, this)) _instance = null;
-    }
-
-    internal static void TickActive()
-    {
-        _instance?.TickUpdate();
     }
 
     internal void TickUpdate()
     {
         if (!_active) return;
 
-        _frames++;
+        if (Time.frameCount > _startFrame)
+        {
+            _frames++;
+        }
+
         if (Time.realtimeSinceStartup >= _endAt)
         {
             StopAndSummarize();
@@ -197,13 +192,13 @@ internal sealed class UiDiagDomain : ITelemetryDomain
             PatchMethod(
                 harmony,
                 typeof(CanvasUpdateRegistry),
-                nameof(CanvasUpdateRegistry.RegisterCanvasElementForLayoutRebuild),
+                "InternalRegisterCanvasElementForLayoutRebuild",
                 new[] { typeof(ICanvasElement) },
                 nameof(RegisterLayoutRebuildPrefix));
             PatchMethod(
                 harmony,
                 typeof(CanvasUpdateRegistry),
-                nameof(CanvasUpdateRegistry.RegisterCanvasElementForGraphicRebuild),
+                "InternalRegisterCanvasElementForGraphicRebuild",
                 new[] { typeof(ICanvasElement) },
                 nameof(RegisterGraphicRebuildPrefix));
 

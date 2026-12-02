@@ -40,6 +40,9 @@ ETW_SAMPLES_COLUMNS = [
 ]
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_KERNEL_PERF_PROVIDER = "{ce1dbfb4-137e-4da6-87b0-3f59aa102cbc}"
+_RAWDATA_QPC_RE = re.compile(r"^#\s*\d+\s*#\s*(0[xX][0-9a-fA-F]+|\d+)\s*#")
+_GFX_MODULE_TOKENS = ("d3d11", "dxgi", "d3d12", "nvwgf2umx", "amdxc", "atidxx", "nvlddmkm", "nvd3dumx")
 _PROC_PID_RE = re.compile(r"^(.*?)\s*\(\s*(\d+)\s*\)$")
 _HEX_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]+$")
 _ODT_ETW_RE = re.compile(
@@ -269,7 +272,9 @@ def classify_thread_roles(
         elif tid_weights:
             main_tid = tid_weights.most_common(1)[0][0]
 
+    cswitch_render_tids = [t for t, r in tid_to_role.items() if r == "Render" and t != main_tid]
     render_candidates: list[tuple[int, int]] = []
+    explicit_render_tids: set[int] = set()
     for tid in all_tids:
         if tid == main_tid:
             refined[tid] = "Main"
@@ -280,17 +285,24 @@ def classify_thread_roles(
         gfx_hits = sum(
             w
             for m, w in mods.items()
-            if any(k in m.lower() for k in ("d3d11", "dxgi", "d3d12"))
+            if any(k in m.lower() for k in _GFX_MODULE_TOKENS)
         )
+        is_driver_start = any(k in start_low for k in ("nvwgf2umx", "nvgpucomp", "amdxc", "atidxx", "igd"))
         if "gfxdeviceworker" in start_low or "renderthread" in start_low:
             refined[tid] = "Render"
+            explicit_render_tids.add(tid)
             render_candidates.append((tid, tid_weights.get(tid, 0) + 10**9))
-        elif "unityplayer.dll" in start_low and gfx_hits / total_w >= 0.08:
-            render_candidates.append((tid, tid_weights.get(tid, 0)))
-        elif any(k in start_low for k in ("jobqueue", "jobworker", "workerthread")):
-            refined[tid] = "JobWorker"
-        elif any(k in start_low for k in ("nvwgf2umx", "nvgpucomp", "amdxc", "atidxx", "igd")):
+        elif is_driver_start:
             refined[tid] = "Other"
+        elif "unityplayer.dll" in start_low and gfx_hits / total_w >= 0.08:
+            refined[tid] = "JobWorker"
+            render_candidates.append((tid, tid_weights.get(tid, 0) + 10**6))
+        elif (not start_low or "ntdll.dll" in start_low or "kernel32.dll" in start_low) and gfx_hits / total_w >= 0.08:
+            if tid not in refined:
+                refined[tid] = "Other"
+            render_candidates.append((tid, tid_weights.get(tid, 0)))
+        elif any(k in start_low for k in ("jobqueue", "jobworker", "workerthread")) and "ntdll.dll" not in start_low:
+            refined[tid] = "JobWorker"
         elif "unityplayer.dll" in start_low:
             refined[tid] = "JobWorker"
         elif tid not in refined:
@@ -298,7 +310,13 @@ def classify_thread_roles(
 
     if render_candidates:
         best_render = max(render_candidates, key=lambda x: x[1])[0]
+        for t in cswitch_render_tids:
+            if t != best_render and t not in explicit_render_tids and refined.get(t) == "Render":
+                refined[t] = "JobWorker" if tid_weights.get(t, 0) > 0 else "Other"
         refined[best_render] = "Render"
+    elif cswitch_render_tids:
+        best_csw_render = max(cswitch_render_tids, key=lambda t: tid_weights.get(t, 0))
+        refined[best_csw_render] = "Render"
 
     return refined
 
@@ -326,29 +344,70 @@ def _is_unresolved_jit_candidate(module: str, symbol: str, raw_addr: str) -> boo
     return sym_low in _UNKNOWN_TOKENS or _HEX_ADDR_RE.match(sym_low) is not None
 
 
-def _split_mod_sym(token: str) -> tuple[str, str, str]:
-    """Split xperf `Module!Symbol` (or `!0xaddr` or raw `0xaddr`) into (module, symbol, raw_addr)."""
+def _split_depth0_comma(text: str) -> tuple[str, str]:
+    """Split `t_start, img_fn` on the comma at `<>/()/[]` nesting depth 0."""
+    angle = 0
+    paren = 0
+    bracket = 0
+    in_quote = False
+    prev = ""
+    for idx, ch in enumerate(text):
+        if ch == '"':
+            in_quote = not in_quote
+        elif not in_quote:
+            if ch == "<":
+                angle += 1
+            elif ch == ">":
+                if prev != "-" and angle > 0:
+                    angle -= 1
+            elif ch == "(":
+                paren += 1
+            elif ch == ")":
+                if paren > 0:
+                    paren -= 1
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                if bracket > 0:
+                    bracket -= 1
+            elif ch == "," and angle == 0 and paren == 0 and bracket == 0:
+                return (text[:idx].strip(), text[idx + 1 :].strip())
+        prev = ch
+    return ("", text.strip())
+
+
+def _split_mod_sym(token: str) -> tuple[str, str, str, int]:
+    """Split xperf `Module!Symbol` (or Mono rundown `!sym 0x0`, `!0xaddr`, or raw `0xaddr`).
+
+    Returns (module, symbol, raw_addr, is_jit).
+    """
     s = token.strip()
     if not s:
-        return ("Unknown", "Unknown", "")
+        return ("Unknown", "Unknown", "", 0)
 
     raw_addr = ""
     if "!" in s:
         mod, sym = s.split("!", 1)
         mod = mod.strip().strip('"')
         sym = sym.strip().strip('"')
+        is_jit = 0
         if _HEX_ADDR_RE.match(sym):
             raw_addr = sym
         if not mod:
-            mod = "Unknown"
+            if sym and sym.lower() not in _UNKNOWN_TOKENS and not _HEX_ADDR_RE.match(sym):
+                mod = "MonoJIT"
+                is_jit = 1
+                sym = re.sub(r"\s+0x0+$", "", sym).strip() or sym
+            else:
+                mod = "Unknown"
         if not sym:
             sym = "Unknown"
-        return (mod, sym, raw_addr)
+        return (mod, sym, raw_addr, is_jit)
 
     clean = s.strip('"')
     if _HEX_ADDR_RE.match(clean):
-        return ("Unknown", clean, clean)
-    return ("Unknown", clean, "")
+        return ("Unknown", clean, clean, 0)
+    return ("Unknown", clean, "", 0)
 
 
 def parse_etw_samples(
@@ -382,12 +441,27 @@ def parse_etw_samples(
     samples: list[dict[str, Any]] = []
     thread_starts: dict[int, str] = {}
     markers: list[dict[str, Any]] = []
+    pending_raw_qpc: int | None = None
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for raw_line in fh:
             line = raw_line.strip()
             if not line:
                 continue
+
+            # Capture hardware 64-bit QPC prefix emitted by `xperf -a dumper -add_rawdata`:
+            # `# <cpu> # 0x<64bit_qpc> # <rel_ns> # ...`
+            if line.startswith("#"):
+                m_raw = _RAWDATA_QPC_RE.match(line)
+                if m_raw:
+                    try:
+                        pending_raw_qpc = int(m_raw.group(1), 0)
+                    except ValueError:
+                        pending_raw_qpc = None
+                continue
+
+            raw_qpc = pending_raw_qpc
+            pending_raw_qpc = None
 
             # Capture embedded ODT_ETW calibration markers anywhere in dumper output.
             m_etw = _ODT_ETW_RE.search(line)
@@ -408,11 +482,20 @@ def parse_etw_samples(
                 continue
 
             # Format 1: xperf `-a dumper` SampledProfile lines.
+            # Fixed leading 6 fields + 2 trailing fields (Count, Type); mid holds `ThreadStart!Fn, Image!Fn`
+            # where C++ template symbols may contain commas inside `<...>` or `(...)`.
             if line.startswith("SampledProfile,"):
-                parts = [p.strip() for p in line.split(",")]
-                if len(parts) < 8 or not parts[1].lstrip("-").isdigit():
+                lead = line.split(",", 6)
+                if len(lead) < 7:
                     continue
-                m_proc = _PROC_PID_RE.match(parts[2])
+                ts_str = lead[1].strip()
+                proc_str = lead[2].strip()
+                tid_str = lead[3].strip()
+                prgrm_ctr = lead[4].strip()
+                rest = lead[6]
+                if not ts_str.lstrip("-").isdigit():
+                    continue
+                m_proc = _PROC_PID_RE.match(proc_str)
                 if not m_proc:
                     continue
                 pname = m_proc.group(1).strip().lower()
@@ -423,33 +506,39 @@ def parse_etw_samples(
                 elif proc_lower not in pname:
                     continue
 
-                ts_raw = int(parts[1])
-                tid = int(parts[3]) if parts[3].isdigit() else 0
-                prgrm_ctr = parts[4].strip()
-                t_start = parts[6].strip()
-                img_fn = parts[7].strip()
-                weight = int(parts[8]) if len(parts) > 8 and parts[8].isdigit() else 1
+                ts_raw = int(ts_str)
+                tid = int(tid_str) if tid_str.isdigit() else 0
+
+                tail = rest.rsplit(",", 2)
+                if len(tail) == 3:
+                    mid, count_str, _sample_type = tail[0], tail[1].strip(), tail[2].strip()
+                else:
+                    mid, count_str = rest, "1"
+
+                t_start, img_fn = _split_depth0_comma(mid)
+                weight = max(1, int(count_str)) if count_str.isdigit() else 1
 
                 if tid and t_start and tid not in thread_starts:
                     thread_starts[tid] = t_start
 
-                mod, sym, parsed_addr = _split_mod_sym(img_fn)
+                mod, sym, parsed_addr, is_jit = _split_mod_sym(img_fn)
                 raw_addr = prgrm_ctr if _HEX_ADDR_RE.match(prgrm_ctr) else parsed_addr
                 noise = 1 if is_noise_symbol(sym, mod) else 0
+                qpc_val = raw_qpc if (raw_qpc is not None and raw_qpc > 0) else (ts_raw if ts_raw >= 10**11 else 0)
 
                 samples.append(
                     {
                         "ts_raw": ts_raw,
-                        "qpc_ticks": ts_raw if ts_raw >= 10**11 else 0,
+                        "qpc_ticks": qpc_val,
                         "tid": tid,
                         "thread_role": role_map.get(tid, "Other"),
                         "phase_idx": -1,
                         "module": mod,
                         "symbol": sym,
                         "raw_addr": raw_addr,
-                        "is_jit": 0,
+                        "is_jit": is_jit,
                         "is_noise": noise,
-                        "weight": max(1, weight),
+                        "weight": weight,
                     }
                 )
                 continue
@@ -468,7 +557,7 @@ def parse_etw_samples(
                         continue
                     weight = max(1, int(parts[1]))
                     img_fn = ",".join(parts[3:]).strip()
-                    mod, sym, raw_addr = _split_mod_sym(img_fn)
+                    mod, sym, raw_addr, is_jit = _split_mod_sym(img_fn)
                     noise = 1 if is_noise_symbol(sym, mod) else 0
                     samples.append(
                         {
@@ -480,7 +569,7 @@ def parse_etw_samples(
                             "module": mod,
                             "symbol": sym,
                             "raw_addr": raw_addr,
-                            "is_jit": 0,
+                            "is_jit": is_jit,
                             "is_noise": noise,
                             "weight": weight,
                         }
@@ -491,7 +580,7 @@ def parse_etw_samples(
             if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
                 qpc_val = int(parts[0])
                 tid = int(parts[1])
-                mod, sym, parsed_addr = _split_mod_sym(parts[2])
+                mod, sym, parsed_addr, is_jit = _split_mod_sym(parts[2])
                 raw_addr = parts[3].strip() if len(parts) > 3 and _HEX_ADDR_RE.match(parts[3].strip()) else parsed_addr
                 noise = 1 if is_noise_symbol(sym, mod) else 0
                 samples.append(
@@ -504,7 +593,7 @@ def parse_etw_samples(
                         "module": mod,
                         "symbol": sym,
                         "raw_addr": raw_addr,
-                        "is_jit": 0,
+                        "is_jit": is_jit,
                         "is_noise": noise,
                         "weight": 1,
                     }
@@ -558,7 +647,7 @@ def resolve_jit_samples(
     seen: set[str] = set()
 
     for s in samples:
-        if _is_unresolved_jit_candidate(s["module"], s["symbol"], s["raw_addr"]):
+        if not s.get("is_jit") and _is_unresolved_jit_candidate(s["module"], s["symbol"], s["raw_addr"]):
             key = s["raw_addr"].lower()
             if key not in seen:
                 seen.add(key)
@@ -593,7 +682,7 @@ def resolve_jit_samples(
 
     patched = 0
     for s in samples:
-        if _is_unresolved_jit_candidate(s["module"], s["symbol"], s["raw_addr"]):
+        if not s.get("is_jit") and _is_unresolved_jit_candidate(s["module"], s["symbol"], s["raw_addr"]):
             name = resolved_lower.get(s["raw_addr"].strip().lower())
             if name:
                 s["module"] = "MonoJIT"
@@ -971,20 +1060,21 @@ def process_etl(
     main_tid = csw_info.get("main_tid")
     tid_to_role = csw_info.get("tid_to_role") or {}
 
-    # 2. Symbolized profile -detail (offline symbols only).
-    sym_prof_path = out_dir / "sym_prof.txt"
-    r_prof = _run_xperf(
-        ["-i", str(etl), "-symbols", "-o", str(sym_prof_path), "-a", "profile", "-detail"],
-        symbols=True,
-        symbols_path=symbols_path,
-    )
-    if r_prof.returncode != 0:
-        warnings.append(f"xperf profile -detail failed (rc={r_prof.returncode}): {r_prof.stderr.strip()[:200]}")
-
-    # 3. Per-sample timestamped dumper for exact QPC + TID + raw JIT hex IPs + ODT_ETW markers.
+    # 2. Per-sample timestamped dumper filtered to SampledProfile provider with hardware 64-bit QPC rawdata.
     dump_path = out_dir / "etw_dump.txt"
     r_dump = _run_xperf(
-        ["-i", str(etl), "-symbols", "-o", str(dump_path), "-a", "dumper"],
+        [
+            "-i",
+            str(etl),
+            "-symbols",
+            "-o",
+            str(dump_path),
+            "-a",
+            "dumper",
+            "-add_rawdata",
+            "-provider",
+            _KERNEL_PERF_PROVIDER,
+        ],
         symbols=True,
         symbols_path=symbols_path,
         timeout=300,
@@ -992,7 +1082,7 @@ def process_etl(
     if r_dump.returncode != 0:
         warnings.append(f"xperf dumper failed (rc={r_dump.returncode}): {r_dump.stderr.strip()[:200]}")
 
-    # 4. Main-thread butterfly HTML report (when PID and main TID are identified).
+    # 3. Main-thread butterfly HTML report (when PID and main TID are identified).
     butterfly_html = out_dir / "butterfly_main.html"
     if target_pid is not None and main_tid is not None:
         r_bf = _run_xperf(
@@ -1019,22 +1109,38 @@ def process_etl(
         if r_bf.returncode != 0:
             warnings.append(f"xperf butterfly failed (rc={r_bf.returncode}): {r_bf.stderr.strip()[:200]}")
 
-    # Prefer per-sample dump_path when present and non-empty; fall back to sym_prof.txt.
-    source_file = dump_path if (dump_path.is_file() and dump_path.stat().st_size > 0) else sym_prof_path
-    result = process_sym_prof(
-        source_file,
-        out_dir,
-        client=client,
-        pid=target_pid,
-        phases=phases,
-        tid_to_role=tid_to_role,
-        qpc_freq=qpc_freq,
-        qpc_origin=qpc_origin,
-        butterfly_html_path=butterfly_html if butterfly_html.is_file() else None,
-    )
+    # 4. Parse per-sample dump and delete the huge temporary etw_dump.txt immediately afterwards.
+    result: dict[str, Any] | None = None
+    try:
+        if r_dump.returncode == 0 and dump_path.is_file() and dump_path.stat().st_size > 0:
+            result = process_sym_prof(
+                dump_path,
+                out_dir,
+                client=client,
+                pid=target_pid,
+                phases=phases,
+                tid_to_role=tid_to_role,
+                qpc_freq=qpc_freq,
+                qpc_origin=qpc_origin,
+                butterfly_html_path=butterfly_html if butterfly_html.is_file() else None,
+            )
+    finally:
+        if dump_path.is_file():
+            try:
+                dump_path.unlink()
+            except OSError:
+                pass
 
-    # If dump yielded zero EFT rows (e.g., unusual trace format), fall back to sym_prof.txt.
-    if result["sample_rows"] == 0 and source_file != sym_prof_path and sym_prof_path.is_file():
+    # 5. Run `profile -detail` ONLY as a fallback when dumper fails or produces 0 EFT rows.
+    if result is None or result["sample_rows"] == 0:
+        sym_prof_path = out_dir / "sym_prof.txt"
+        r_prof = _run_xperf(
+            ["-i", str(etl), "-symbols", "-o", str(sym_prof_path), "-a", "profile", "-detail"],
+            symbols=True,
+            symbols_path=symbols_path,
+        )
+        if r_prof.returncode != 0:
+            warnings.append(f"xperf profile -detail failed (rc={r_prof.returncode}): {r_prof.stderr.strip()[:200]}")
         result = process_sym_prof(
             sym_prof_path,
             out_dir,

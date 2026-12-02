@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using BepInEx;
+using BepInEx.Configuration;
 using BepInEx.Logging;
 using Comfort.Common;
 using EFT;
@@ -30,6 +32,7 @@ public sealed class Plugin : BaseUnityPlugin
     private SurgicalProbeRunner _probes;
     private LoopbackServer _server;
     private UiDiagDomain _uiDiag;
+    private readonly Dictionary<string, float> _lastUpdateErrAt = new(StringComparer.Ordinal);
 
     private void Awake()
     {
@@ -47,6 +50,7 @@ public sealed class Plugin : BaseUnityPlugin
         _mainThread.BindMainThread();
 
         EtwEmitter.Initialize();
+        EtwEmitter.SetFrame(Time.frameCount);
         _recorder = new RingRecorder();
         _recorder.Initialize(
             TelemetryConfig.RingCapacityFrames.Value,
@@ -66,8 +70,8 @@ public sealed class Plugin : BaseUnityPlugin
         _uiDiag = new UiDiagDomain();
         _registry.RegisterDomain(_uiDiag);
 
-        _bench = new BenchRunner(_registry, _recorder);
         _probes = new SurgicalProbeRunner();
+        _bench = new BenchRunner(_registry, _recorder, _probes);
 
         _server = new LoopbackServer(
             TelemetryConfig.ListenPort.Value,
@@ -85,18 +89,38 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void Update()
     {
-        _mainThread.Drain();
+        EtwEmitter.SetFrame(Time.frameCount);
 
-        _recorder.TickUpdate(
-            _registry,
-            TelemetryConfig.EnableFlightRecorder.Value,
-            TelemetryConfig.AutoHitchDumpMs.Value);
+        try { _mainThread.Drain(); }
+        catch (Exception ex) { LogUpdateError("MainThreadDrain", ex); }
 
-        _bench.Tick();
-        _probes.Tick();
-        _uiDiag?.TickUpdate();
+        try { _recorder.CommitPendingFrame(TelemetryConfig.AutoHitchDumpMs.Value); }
+        catch (Exception ex) { LogUpdateError("CommitPendingFrame", ex); }
 
-        PollHotkeys();
+        try { _bench.Tick(); }
+        catch (Exception ex) { LogUpdateError("BenchTick", ex); }
+
+        try { _probes.Tick(); }
+        catch (Exception ex) { LogUpdateError("ProbesTick", ex); }
+
+        try { _uiDiag?.TickUpdate(); }
+        catch (Exception ex) { LogUpdateError("UiDiagTick", ex); }
+
+        try { PollHotkeys(); }
+        catch (Exception ex) { LogUpdateError("PollHotkeys", ex); }
+
+        try { _recorder.BeginNextFrame(_registry, TelemetryConfig.EnableFlightRecorder.Value); }
+        catch (Exception ex) { LogUpdateError("BeginNextFrame", ex); }
+    }
+
+    private void LogUpdateError(string stage, Exception ex)
+    {
+        float now = Time.realtimeSinceStartup;
+        if (!_lastUpdateErrAt.TryGetValue(stage, out float last) || now - last >= 5f)
+        {
+            _lastUpdateErrAt[stage] = now;
+            Log?.LogError($"[ODT-Telemetry] Update.{stage} error: {ex}");
+        }
     }
 
     private void OnGUI()
@@ -119,8 +143,9 @@ public sealed class Plugin : BaseUnityPlugin
     {
         try
         {
-            // Check modified shortcuts first so Shift+F9 / Ctrl+F9 take priority cleanly.
-            if (TelemetryConfig.HotkeyRunPresetBench.Value.IsDown())
+            // Check modified shortcuts first so Shift+F9 / Ctrl+F9 take priority cleanly,
+            // without letting held gameplay keys (WASD, Mouse1, etc.) block the shortcut.
+            if (IsShortcutTriggered(TelemetryConfig.HotkeyRunPresetBench.Value))
             {
                 if (_bench.IsRunning)
                 {
@@ -137,7 +162,7 @@ public sealed class Plugin : BaseUnityPlugin
                 return;
             }
 
-            if (TelemetryConfig.HotkeyHostDeepCapture.Value.IsDown())
+            if (IsShortcutTriggered(TelemetryConfig.HotkeyHostDeepCapture.Value))
             {
                 LoopbackServer.TriggerHostWatchAsync(
                     TelemetryConfig.HostWatchPort.Value,
@@ -146,7 +171,7 @@ public sealed class Plugin : BaseUnityPlugin
                 return;
             }
 
-            if (TelemetryConfig.HotkeyFlushReplay.Value.IsDown())
+            if (IsShortcutTriggered(TelemetryConfig.HotkeyFlushReplay.Value))
             {
                 _recorder.FlushReplay(CapturesDir, TelemetryConfig.ReplayFlushSeconds.Value, "replay");
             }
@@ -156,6 +181,38 @@ public sealed class Plugin : BaseUnityPlugin
             Log.LogError($"[ODT-Telemetry] Hotkey action failed: {ex.Message}");
             HudBanner.Flash($"Hotkey error: {ex.Message}", 4.0f);
         }
+    }
+
+    private static bool IsShortcutTriggered(KeyboardShortcut shortcut)
+    {
+        KeyCode main = shortcut.MainKey;
+        if (main == KeyCode.None || !Input.GetKeyDown(main)) return false;
+
+        bool needShift = false;
+        bool needCtrl = false;
+        bool needAlt = false;
+
+        foreach (KeyCode mod in shortcut.Modifiers)
+        {
+            if (mod == KeyCode.LeftShift || mod == KeyCode.RightShift) needShift = true;
+            else if (mod == KeyCode.LeftControl || mod == KeyCode.RightControl) needCtrl = true;
+            else if (mod == KeyCode.LeftAlt || mod == KeyCode.RightAlt) needAlt = true;
+            else if (!Input.GetKey(mod)) return false;
+        }
+
+        bool mainIsShift = main == KeyCode.LeftShift || main == KeyCode.RightShift;
+        bool mainIsCtrl = main == KeyCode.LeftControl || main == KeyCode.RightControl;
+        bool mainIsAlt = main == KeyCode.LeftAlt || main == KeyCode.RightAlt;
+
+        bool shiftHeld = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+        bool ctrlHeld = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+        bool altHeld = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
+
+        if (!mainIsShift && shiftHeld != needShift) return false;
+        if (!mainIsCtrl && ctrlHeld != needCtrl) return false;
+        if (!mainIsAlt && altHeld != needAlt) return false;
+
+        return true;
     }
 
     private object BuildStatus()

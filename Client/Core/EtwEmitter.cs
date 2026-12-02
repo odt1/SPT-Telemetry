@@ -2,7 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
-using UnityEngine;
+using System.Threading;
 
 namespace OdtTelemetry.Core;
 
@@ -14,8 +14,12 @@ internal static class EtwEmitter
     // Provider GUID matched in tools/eft_cpu.wprp: {6B7E4F12-9C3A-4D88-B21E-0D77E1E00001}
     internal static readonly Guid ProviderGuid = new("6B7E4F12-9C3A-4D88-B21E-0D77E1E00001");
 
+    private static readonly long WriteWarnIntervalTicks = Stopwatch.Frequency * 10;
+
     private static ulong _regHandle;
-    private static bool _registered;
+    private static volatile bool _registered;
+    private static volatile int _cachedFrame;
+    private static long _lastWriteWarnQpc;
 
     [DllImport("advapi32.dll", ExactSpelling = true)]
     private static extern uint EventRegister(
@@ -35,6 +39,8 @@ internal static class EtwEmitter
         string @string);
 
     internal static bool IsRegistered => _registered;
+    internal static int CachedFrame => _cachedFrame;
+    internal static void SetFrame(int frame) => _cachedFrame = frame;
 
     internal static void Initialize()
     {
@@ -58,23 +64,37 @@ internal static class EtwEmitter
         }
     }
 
-    internal static void Emit(string kind, string detail = "", int phaseIdx = -1, bool isSettle = false)
+    internal static void Emit(string kind, string detail = "", int phaseIdx = -1, bool isSettle = false, int frame = -1)
     {
         if (!_registered) return;
+        ulong handle = _regHandle;
+        if (handle == 0) return;
+
         try
         {
             long qpc = Stopwatch.GetTimestamp();
-            int frame = Time.frameCount;
+            int effectiveFrame = frame >= 0 ? frame : _cachedFrame;
+            string safeKind = SanitizeField(kind);
+            string safeDetail = SanitizeField(detail);
             string msg = string.Format(
                 CultureInfo.InvariantCulture,
                 "ODT_ETW|kind={0}|qpc={1}|frame={2}|phase={3}|settle={4}|detail={5}",
-                kind ?? string.Empty,
+                safeKind,
                 qpc,
-                frame,
+                effectiveFrame,
                 phaseIdx,
                 isSettle ? 1 : 0,
-                detail ?? string.Empty);
-            EventWriteString(_regHandle, 4, 1UL, msg);
+                safeDetail);
+            uint status = EventWriteString(handle, 4, 1UL, msg);
+            if (status != 0)
+            {
+                long lastWarn = Interlocked.Read(ref _lastWriteWarnQpc);
+                if ((lastWarn == 0 || qpc - lastWarn >= WriteWarnIntervalTicks) &&
+                    Interlocked.CompareExchange(ref _lastWriteWarnQpc, qpc, lastWarn) == lastWarn)
+                {
+                    Plugin.Log?.LogWarning($"[ODT-Telemetry] ETW EventWriteString returned status {status} (kind={safeKind}).");
+                }
+            }
         }
         catch
         {
@@ -86,14 +106,23 @@ internal static class EtwEmitter
     {
         if (!_registered) return;
         _registered = false;
+        ulong handle = _regHandle;
+        _regHandle = 0;
+        if (handle == 0) return;
         try
         {
-            EventUnregister(_regHandle);
+            EventUnregister(handle);
         }
         catch
         {
             // Ignore shutdown errors.
         }
-        _regHandle = 0;
+    }
+
+    private static string SanitizeField(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return string.Empty;
+        if (value.IndexOf('\r') < 0 && value.IndexOf('\n') < 0) return value;
+        return value.Replace('\r', ' ').Replace('\n', ' ');
     }
 }

@@ -1,13 +1,18 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
+using BepInEx;
 using BepInEx.Bootstrap;
+using BepInEx.Configuration;
 using BepInEx.Logging;
 using Comfort.Common;
 using EFT;
@@ -33,15 +38,30 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private const int MaxVisitedNodesGlobal = 250_000;
     private const int MaxVisitedNodesPerField = 40_000;
     private const float PostRaidDelaySec = 10.0f;
+    private const float PostRaidFallbackTimeoutSec = 25.0f;
 
     private static readonly Assembly OwnAssembly = typeof(LeakWatchdogDomain).Assembly;
     private static readonly Assembly HarmonyAssembly = typeof(Harmony).Assembly;
     private static readonly object MarkerSentinel = new();
+    private static readonly ConcurrentDictionary<Type, bool> CanContainRefCache = new();
+
+    private static readonly HashSet<string> GenericInteropTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Interop", "Compat", "Compatibility", "Integration", "Bridge", "Plugin", "Plugins",
+        "Mod", "Mods", "Helper", "Helpers", "Util", "Utils", "Utility", "Utilities",
+        "Internal", "External", "Common", "Core", "Shared", "Client", "Server",
+        "Patch", "Patches", "Hook", "Hooks", "System", "Unity", "EFT", "SPT", "Native", "Win32"
+    };
 
     private static LeakWatchdogDomain _instance;
     private static int _mainThreadId = -1;
     private static volatile int _lastFrameCount;
+    private static volatile bool _startupComplete;
+    private static volatile (string Namespace, string AssemblyName)[] _pluginNamespaceTable =
+        Array.Empty<(string Namespace, string AssemblyName)>();
+    private static int _pluginNamespaceTableCount = -1;
 
+    [ThreadStatic] private static bool _inLogHook;
     [ThreadStatic] private static bool _inGcHook;
     [ThreadStatic] private static bool _inLoopHook;
 
@@ -55,6 +75,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private Harmony _watchdogHarmony;
     private TelemetryLogListener _logListener;
     private bool _watchdogsInstalled;
+    private GarbageCollector.Mode _lastGcMode = GarbageCollector.Mode.Enabled;
 
     // Raid lifecycle & weak reference tracking
     private bool _wasInRaid;
@@ -92,6 +113,20 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     {
         _lastFrameCount = Time.frameCount;
 
+        if (!_startupComplete)
+        {
+            _startupComplete = true;
+            RefreshPluginNamespaceTable();
+        }
+        else
+        {
+            var infos = Chainloader.PluginInfos;
+            if (infos != null && infos.Count != _pluginNamespaceTableCount)
+            {
+                RefreshPluginNamespaceTable();
+            }
+        }
+
         bool inRaid = IsInRaid(out GameWorld gw);
 
         if (inRaid && !_wasInRaid)
@@ -102,12 +137,15 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             _postRaidScanDone = false;
             _trackedTargets.Clear();
             _trackedMarker = new ConditionalWeakTable<object, object>();
-            _currentRaidMap = !string.IsNullOrEmpty(scalars.MapId) ? scalars.MapId : (gw?.LocationId ?? "unknown");
-            _raidStartResources = CaptureResourceSnapshot();
+            string gwLocation = gw != null ? gw.LocationId : null;
+            _currentRaidMap = !string.IsNullOrEmpty(scalars.MapId) ? scalars.MapId : (gwLocation ?? "unknown");
+            // Do not run 5x Resources.FindObjectsOfTypeAll automatically on raid start;
+            // baselines are only captured on-demand (?resources=1 / ?now=1) or post-raid scan.
+            _raidStartResources = default;
         }
         else if (!inRaid && _wasInRaid)
         {
-            // Raid ended
+            // Raid ended: capture Gen0 GC count ONCE so scene-unload GC during the delay triggers the scan.
             _wasInRaid = false;
             _trackedMarker = new ConditionalWeakTable<object, object>();
             if (_trackedTargets.Count > 0)
@@ -131,11 +169,9 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
         if (!inRaid && _raidEndedAt >= 0f && !_postRaidScanDone)
         {
-            if (Time.unscaledTime - _raidEndedAt < PostRaidDelaySec)
-            {
-                _gc0AtRaidEnd = GC.CollectionCount(0);
-            }
-            else if (GC.CollectionCount(0) != _gc0AtRaidEnd)
+            float sinceEnd = Time.unscaledTime - _raidEndedAt;
+            if (sinceEnd >= PostRaidDelaySec &&
+                (GC.CollectionCount(0) != _gc0AtRaidEnd || sinceEnd >= PostRaidFallbackTimeoutSec))
             {
                 _postRaidScanDone = true;
                 _raidEndedAt = -1f;
@@ -144,7 +180,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 {
                     try
                     {
-                        var scan = RunLeakScan("post_raid_auto", clearAfterScan: true);
+                        var scan = RunLeakScan("post_raid_auto", clearAfterScan: true, out _);
                         _lastLeakScan = scan;
                         EventBus.Emit("post_raid_leak_scan", "watchdogs", scan, mirrorEtw: true);
                     }
@@ -197,17 +233,18 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
         try
         {
-            var h = new Harmony(WatchdogHarmonyId);
+            _lastGcMode = GarbageCollector.GCMode;
+            GarbageCollector.GCModeChanged += OnGcModeChanged;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed subscribing GarbageCollector.GCModeChanged: {ex.Message}");
+        }
 
-            var gcSetter = AccessTools.PropertySetter(typeof(GarbageCollector), nameof(GarbageCollector.GCMode));
-            if (gcSetter != null)
-            {
-                h.Patch(gcSetter, prefix: new HarmonyMethod(typeof(LeakWatchdogDomain), nameof(GcModeSetterPrefix)));
-            }
-            else
-            {
-                Plugin.Log?.LogWarning("[ODT-Telemetry] GarbageCollector.GCMode setter not found.");
-            }
+        try
+        {
+            var h = new Harmony(WatchdogHarmonyId);
+            _watchdogHarmony = h;
 
             var setLoop = AccessTools.Method(typeof(PlayerLoop), nameof(PlayerLoop.SetPlayerLoop), new[] { typeof(PlayerLoopSystem) });
             if (setLoop != null)
@@ -218,11 +255,15 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             {
                 Plugin.Log?.LogWarning("[ODT-Telemetry] PlayerLoop.SetPlayerLoop not found.");
             }
-
-            _watchdogHarmony = h;
         }
         catch (Exception ex)
         {
+            var h = _watchdogHarmony;
+            _watchdogHarmony = null;
+            if (h != null)
+            {
+                try { h.UnpatchSelf(); } catch { }
+            }
             Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed installing watchdog Harmony hooks: {ex.Message}");
         }
     }
@@ -233,6 +274,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         _watchdogsInstalled = false;
 
         try { Application.logMessageReceivedThreaded -= OnUnityLogMessage; } catch { }
+        try { GarbageCollector.GCModeChanged -= OnGcModeChanged; } catch { }
 
         var listener = _logListener;
         _logListener = null;
@@ -258,49 +300,67 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
     private void OnUnityLogMessage(string condition, string stackTrace, LogType type)
     {
+        if (_inLogHook) return;
         if (type != LogType.Error && type != LogType.Exception && type != LogType.Assert) return;
 
-        string source = "unity:" + type;
-        string msg = condition ?? string.Empty;
-        string stack = stackTrace ?? string.Empty;
+        _inLogHook = true;
+        try
+        {
+            string source = "unity:" + type;
+            string msg = condition ?? string.Empty;
+            string stack = stackTrace ?? string.Empty;
 
-        string typeOrPrefix = ExtractErrorSignature(msg);
-        string topModFrame = ExtractTopFrameFromText(stack, out string attributedAsm);
-        RecordError(source, typeOrPrefix, topModFrame, attributedAsm, msg, stack);
+            string typeOrPrefix = ExtractErrorSignature(msg);
+            string topModFrame = ExtractTopFrameFromText(stack);
+            RecordError(source, typeOrPrefix, topModFrame, fallbackAttributedAsm: null, msg, stack);
+        }
+        catch { }
+        finally
+        {
+            _inLogHook = false;
+        }
     }
 
     private void OnBepInExLogEvent(LogEventArgs args)
     {
+        if (_inLogHook) return;
         if (args == null) return;
         if ((args.Level & (LogLevel.Error | LogLevel.Fatal)) == 0) return;
 
-        string sourceName = args.Source?.SourceName ?? "BepInEx";
-        // Avoid double-counting Unity messages already captured via Application.logMessageReceivedThreaded.
-        if (string.Equals(sourceName, "Unity Log", StringComparison.OrdinalIgnoreCase)) return;
-
-        string source = "bepinex:" + sourceName;
-        string msg;
-        string stack = string.Empty;
-        string attributedAsm = sourceName;
-        string topFrame = "(bepinex-log)";
-
-        if (args.Data is Exception ex)
+        _inLogHook = true;
+        try
         {
-            msg = $"{ex.GetType().FullName}: {ex.Message}";
-            stack = ex.StackTrace ?? string.Empty;
-            topFrame = ExtractTopFrameFromText(stack, out string parsedAsm);
-            if (!string.IsNullOrEmpty(parsedAsm) && parsedAsm != "(unknown)") attributedAsm = parsedAsm;
-        }
-        else
-        {
-            msg = args.Data?.ToString() ?? string.Empty;
-        }
+            string sourceName = args.Source?.SourceName ?? "BepInEx";
+            // Avoid double-counting Unity messages already captured via Application.logMessageReceivedThreaded.
+            if (string.Equals(sourceName, "Unity Log", StringComparison.OrdinalIgnoreCase)) return;
 
-        string typeOrPrefix = ExtractErrorSignature(msg);
-        RecordError(source, typeOrPrefix, topFrame, attributedAsm, msg, stack);
+            string source = "bepinex:" + sourceName;
+            string msg;
+            string stack = string.Empty;
+            string topFrame = "(bepinex-log)";
+
+            if (args.Data is Exception ex)
+            {
+                msg = $"{ex.GetType().FullName}: {ex.Message}";
+                stack = ex.StackTrace ?? string.Empty;
+                topFrame = ExtractTopFrameFromText(stack);
+            }
+            else
+            {
+                msg = args.Data?.ToString() ?? string.Empty;
+            }
+
+            string typeOrPrefix = ExtractErrorSignature(msg);
+            RecordError(source, typeOrPrefix, topFrame, fallbackAttributedAsm: sourceName, msg, stack);
+        }
+        catch { }
+        finally
+        {
+            _inLogHook = false;
+        }
     }
 
-    private void RecordError(string source, string typeOrPrefix, string topModFrame, string attributedAsm, string message, string stack)
+    private void RecordError(string source, string typeOrPrefix, string topModFrame, string fallbackAttributedAsm, string message, string stack)
     {
         long qpc = Stopwatch.GetTimestamp();
         int frame = GetSafeFrameCount();
@@ -317,6 +377,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             }
             else if (_errors.Count < MaxErrorKeys)
             {
+                string attributedAsm = ComputeAttributedAssembly(topModFrame, fallbackAttributedAsm);
                 _errors[key] = new ErrorBucket
                 {
                     Count = 1,
@@ -326,7 +387,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     LastQpc = qpc,
                     SampleMessage = Truncate(message, 500),
                     SampleStack = Truncate(stack, 1200),
-                    AttributedAssembly = string.IsNullOrEmpty(attributedAsm) ? "(unknown)" : attributedAsm
+                    AttributedAssembly = attributedAsm
                 };
             }
             else
@@ -336,18 +397,17 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         }
     }
 
-    // --- Harmony Watchdog Prefixes ---
+    // --- GCMode Event & PlayerLoop Harmony Watchdog ---
 
-    private static void GcModeSetterPrefix(GarbageCollector.Mode value)
+    private void OnGcModeChanged(GarbageCollector.Mode newMode)
     {
-        var inst = _instance;
-        if (inst == null || _inGcHook) return;
+        if (_inGcHook) return;
 
         _inGcHook = true;
         try
         {
-            var prev = GarbageCollector.GCMode;
-            if (prev == value) return;
+            var prev = _lastGcMode;
+            _lastGcMode = newMode;
 
             long qpc = Stopwatch.GetTimestamp();
             int frame = GetSafeFrameCount();
@@ -358,16 +418,16 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 qpc,
                 frame,
                 from = prev.ToString(),
-                to = value.ToString(),
+                to = newMode.ToString(),
                 attributed_assembly = info.AttributedAssembly,
                 top_frame = info.TopFrame,
                 stack = info.CompactStack
             };
 
-            lock (inst._errorLock)
+            lock (_errorLock)
             {
-                if (inst._gcFlips.Count >= MaxGcFlips) inst._gcFlips.RemoveAt(0);
-                inst._gcFlips.Add(record);
+                if (_gcFlips.Count >= MaxGcFlips) _gcFlips.RemoveAt(0);
+                _gcFlips.Add(record);
             }
 
             EventBus.Emit("gc_mode_flip", "watchdogs", record, frame, mirrorEtw: true);
@@ -431,6 +491,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
     private void TrackRaidObjects(GameWorld gw)
     {
+        if (gw == null) return;
         TrackWeak(gw, "GameWorld");
 
         var alivePlayers = gw.AllAlivePlayersList;
@@ -443,14 +504,28 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             }
         }
 
+        // Also track _allPlayersEverExisted so bots dying between 1Hz tracking ticks are not missed.
+        var allEver = gw._allPlayersEverExisted;
+        if (allEver != null)
+        {
+            foreach (var p in allEver.Values)
+            {
+                if (p != null) TrackWeak(p, "Player");
+            }
+        }
+
         if (Singleton<IBotGame>.Instantiated)
         {
-            var bots = Singleton<IBotGame>.Instance?.BotsController?.Bots?._botOwners;
-            if (bots != null)
+            IBotGame botGame = Singleton<IBotGame>.Instance;
+            if (botGame != null && !(botGame is UnityEngine.Object botGameObj && botGameObj == null))
             {
-                foreach (var bot in bots)
+                var bots = botGame.BotsController?.Bots?._botOwners;
+                if (bots != null)
                 {
-                    if (bot != null) TrackWeak(bot, "BotOwner");
+                    foreach (var bot in bots)
+                    {
+                        if (bot != null) TrackWeak(bot, "BotOwner");
+                    }
                 }
             }
         }
@@ -499,9 +574,9 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         _trackedTargets.Add(new TrackedRef(new WeakReference(obj), kind));
     }
 
-    // --- All-Mod Static Leak Scanner ---
+    // --- All-Mod Static & Plugin-Instance Leak Scanner ---
 
-    private object RunLeakScan(string reason, bool clearAfterScan)
+    private object RunLeakScan(string reason, bool clearAfterScan, out ResourceSnapshot capturedResources)
     {
         var sw = Stopwatch.StartNew();
         int trackedTotal = _trackedTargets.Count;
@@ -546,23 +621,89 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 }
             }
 
-            var pluginAssemblies = new HashSet<Assembly>();
-            if (Chainloader.PluginInfos != null)
-            {
-                foreach (var info in Chainloader.PluginInfos.Values)
-                {
-                    var asm = info?.Instance?.GetType().Assembly;
-                    if (asm != null && asm != OwnAssembly)
-                    {
-                        pluginAssemblies.Add(asm);
-                    }
-                }
-            }
+            var loadedAsmNames = CollectLoadedAssemblyNames();
+            var pluginAssemblies = CollectPluginAssemblies();
 
             const BindingFlags allDeclared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
             var fieldSeen = new HashSet<object>(ReferenceComparer.Instance);
             var stack = new Stack<object>(256);
+            var sampleTypes = new HashSet<string>(StringComparer.Ordinal);
+            var eligibleStaticFields = new List<FieldInfo>(16);
 
+            // Phase 1: Walk already-live BaseUnityPlugin instance fields FIRST (zero .cctor risk).
+            if (Chainloader.PluginInfos != null)
+            {
+                foreach (var info in Chainloader.PluginInfos.Values)
+                {
+                    if (totalNodesVisited >= MaxVisitedNodesGlobal)
+                    {
+                        truncated = true;
+                        break;
+                    }
+
+                    var pluginInst = info?.Instance;
+                    if (pluginInst == null) continue;
+                    Type pluginType = pluginInst.GetType();
+                    Assembly pluginAsm = pluginType.Assembly;
+                    if (pluginAsm == null || pluginAsm == OwnAssembly) continue;
+
+                    string pluginAsmName = pluginAsm.GetName().Name;
+                    for (Type walk = pluginType;
+                         walk != null && walk != typeof(BaseUnityPlugin) && walk != typeof(MonoBehaviour) && walk != typeof(object);
+                         walk = walk.BaseType)
+                    {
+                        if (totalNodesVisited >= MaxVisitedNodesGlobal)
+                        {
+                            truncated = true;
+                            break;
+                        }
+
+                        FieldInfo[] instFields;
+                        try { instFields = walk.GetFields(allDeclared | BindingFlags.Instance); }
+                        catch { break; }
+
+                        for (int fi = 0; fi < instFields.Length; fi++)
+                        {
+                            if (totalNodesVisited >= MaxVisitedNodesGlobal)
+                            {
+                                truncated = true;
+                                break;
+                            }
+
+                            var field = instFields[fi];
+                            Type ft;
+                            try { ft = field.FieldType; }
+                            catch { continue; }
+                            if (ShouldSkipFieldType(ft)) continue;
+
+                            object root;
+                            try { root = field.GetValue(pluginInst); }
+                            catch { continue; }
+                            if (root == null) continue;
+
+                            int hits = WalkGraphForLeaks(
+                                root, wanted, kindByObj, pluginAssemblies,
+                                fieldSeen, stack, sampleTypes,
+                                ref totalNodesVisited, ref truncated);
+
+                            if (hits > 0)
+                            {
+                                leaks.Add(new
+                                {
+                                    plugin_assembly = pluginAsmName,
+                                    scope = "plugin_instance",
+                                    type = walk.FullName ?? walk.Name,
+                                    field = field.Name,
+                                    hit_count = hits,
+                                    sample_target_types = sampleTypes.OrderBy(s => s, StringComparer.Ordinal).ToArray()
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: Scan static fields across entry [BepInPlugin] DLLs + companion DLLs in BepInEx/plugins.
             foreach (var pluginAsm in pluginAssemblies)
             {
                 if (totalNodesVisited >= MaxVisitedNodesGlobal)
@@ -589,13 +730,35 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     }
 
                     var type = types[ti];
-                    if (type == null || type.ContainsGenericParameters) continue;
+                    if (type == null || type.ContainsGenericParameters || type.IsInterface) continue;
+
+                    // Never touch optional unreferenced interop types (Fika, Interop, Emf) whose dependency is not loaded.
+                    if (IsUnloadedOptionalInteropType(type, pluginAsmName, loadedAsmNames)) continue;
 
                     FieldInfo[] staticFields;
                     try { staticFields = type.GetFields(allDeclared | BindingFlags.Static); }
                     catch { continue; }
+                    if (staticFields == null || staticFields.Length == 0) continue;
 
+                    // Pre-filter field types BEFORE calling GetValue(null) so side-effectful .cctors on
+                    // config/logger/shader/primitive-only types are never triggered.
+                    eligibleStaticFields.Clear();
                     for (int fi = 0; fi < staticFields.Length; fi++)
+                    {
+                        var field = staticFields[fi];
+                        if (field.IsLiteral) continue;
+
+                        Type ft;
+                        try { ft = field.FieldType; }
+                        catch { continue; }
+                        if (ShouldSkipFieldType(ft)) continue;
+
+                        eligibleStaticFields.Add(field);
+                    }
+
+                    if (eligibleStaticFields.Count == 0) continue;
+
+                    for (int fi = 0; fi < eligibleStaticFields.Count; fi++)
                     {
                         if (totalNodesVisited >= MaxVisitedNodesGlobal)
                         {
@@ -603,109 +766,24 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                             break;
                         }
 
-                        var field = staticFields[fi];
-                        if (field.IsLiteral) continue;
+                        var field = eligibleStaticFields[fi];
 
                         object root;
                         try { root = field.GetValue(null); }
                         catch { continue; }
                         if (root == null) continue;
 
-                        fieldSeen.Clear();
-                        stack.Clear();
-                        stack.Push(root);
-
-                        int hits = 0;
-                        int fieldNodes = 0;
-                        var sampleTypes = new HashSet<string>(StringComparer.Ordinal);
-
-                        while (stack.Count > 0)
-                        {
-                            if (totalNodesVisited >= MaxVisitedNodesGlobal)
-                            {
-                                truncated = true;
-                                break;
-                            }
-                            if (fieldNodes >= MaxVisitedNodesPerField)
-                            {
-                                truncated = true;
-                                break;
-                            }
-
-                            object o = stack.Pop();
-                            if (!fieldSeen.Add(o)) continue;
-
-                            totalNodesVisited++;
-                            fieldNodes++;
-
-                            if (wanted.Contains(o))
-                            {
-                                hits++;
-                                if (sampleTypes.Count < 8 && kindByObj.TryGetValue(o, out string k))
-                                {
-                                    sampleTypes.Add(k);
-                                }
-                                continue;
-                            }
-
-                            Type t = o.GetType();
-                            if (t.IsPrimitive || o is string || o is MemberInfo || o is Type ||
-                                t.Name.StartsWith("ConditionalWeakTable", StringComparison.Ordinal))
-                            {
-                                continue;
-                            }
-
-                            if (o is Delegate d)
-                            {
-                                try
-                                {
-                                    var inv = d.GetInvocationList();
-                                    for (int di = 0; di < inv.Length; di++)
-                                    {
-                                        if (inv[di].Target != null) stack.Push(inv[di].Target);
-                                    }
-                                }
-                                catch
-                                {
-                                    if (d.Target != null) stack.Push(d.Target);
-                                }
-                            }
-                            else if (o is IEnumerable items &&
-                                     (t.IsArray || (t.Namespace != null && t.Namespace.StartsWith("System.Collections", StringComparison.Ordinal))))
-                            {
-                                try
-                                {
-                                    foreach (var item in items)
-                                    {
-                                        if (item != null) stack.Push(item);
-                                    }
-                                }
-                                catch { }
-                            }
-                            else if (t.Assembly == pluginAsm || t.IsValueType)
-                            {
-                                for (Type walk = t; walk != null && walk != typeof(object); walk = walk.BaseType)
-                                {
-                                    FieldInfo[] instFields;
-                                    try { instFields = walk.GetFields(allDeclared | BindingFlags.Instance); }
-                                    catch { break; }
-
-                                    for (int ifi = 0; ifi < instFields.Length; ifi++)
-                                    {
-                                        object val;
-                                        try { val = instFields[ifi].GetValue(o); }
-                                        catch { continue; }
-                                        if (val != null) stack.Push(val);
-                                    }
-                                }
-                            }
-                        }
+                        int hits = WalkGraphForLeaks(
+                            root, wanted, kindByObj, pluginAssemblies,
+                            fieldSeen, stack, sampleTypes,
+                            ref totalNodesVisited, ref truncated);
 
                         if (hits > 0)
                         {
                             leaks.Add(new
                             {
                                 plugin_assembly = pluginAsmName,
+                                scope = "static",
                                 type = type.FullName ?? type.Name,
                                 field = field.Name,
                                 hit_count = hits,
@@ -717,13 +795,13 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             }
         }
 
-        var currentResources = CaptureResourceSnapshot();
-        var deltas = ComputeResourceDeltas(_raidStartResources, currentResources);
+        capturedResources = CaptureResourceSnapshot();
+        var deltas = ComputeResourceDeltas(_raidStartResources, capturedResources);
         sw.Stop();
 
         Plugin.Log?.LogInfo(
             $"[ODT-Telemetry] LeakScan({reason}, map={_currentRaidMap}): {survivors.Count}/{trackedTotal} tracked objects surviving, " +
-            $"{leaks.Count} static holder(s) across {pluginsScanned} plugin(s), mono={currentResources.MonoUsedMb:0.0}MB ({sw.ElapsedMilliseconds}ms)");
+            $"{leaks.Count} holder(s) across {pluginsScanned} plugin assembly(ies), mono={capturedResources.MonoUsedMb:0.0}MB ({sw.ElapsedMilliseconds}ms)");
 
         return new
         {
@@ -739,9 +817,505 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             nodes_visited = totalNodesVisited,
             scan_truncated = truncated,
             leaks,
-            resource_counts = currentResources.ToDto(),
+            resource_counts = capturedResources.ToDto(),
             resource_deltas = deltas
         };
+    }
+
+    private static int WalkGraphForLeaks(
+        object root,
+        HashSet<object> wanted,
+        Dictionary<object, string> kindByObj,
+        HashSet<Assembly> scannedPluginAssemblies,
+        HashSet<object> fieldSeen,
+        Stack<object> stack,
+        HashSet<string> sampleTypes,
+        ref int totalNodesVisited,
+        ref bool truncated)
+    {
+        const BindingFlags allDeclared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+        fieldSeen.Clear();
+        stack.Clear();
+        sampleTypes.Clear();
+        stack.Push(root);
+
+        int hits = 0;
+        int fieldNodes = 0;
+
+        while (stack.Count > 0)
+        {
+            if (totalNodesVisited >= MaxVisitedNodesGlobal)
+            {
+                truncated = true;
+                break;
+            }
+            if (fieldNodes >= MaxVisitedNodesPerField)
+            {
+                truncated = true;
+                break;
+            }
+
+            object o = stack.Pop();
+            if (!fieldSeen.Add(o)) continue;
+
+            totalNodesVisited++;
+            fieldNodes++;
+
+            if (wanted.Contains(o))
+            {
+                hits++;
+                if (sampleTypes.Count < 8 && kindByObj.TryGetValue(o, out string k))
+                {
+                    sampleTypes.Add(k);
+                }
+                continue;
+            }
+
+            Type t = o.GetType();
+            if (ShouldSkipFieldType(t))
+            {
+                continue;
+            }
+
+            if (o is Delegate d)
+            {
+                try
+                {
+                    var inv = d.GetInvocationList();
+                    for (int di = 0; di < inv.Length; di++)
+                    {
+                        if (fieldNodes + stack.Count >= MaxVisitedNodesPerField ||
+                            totalNodesVisited + stack.Count >= MaxVisitedNodesGlobal)
+                        {
+                            truncated = true;
+                            break;
+                        }
+                        if (inv[di].Target != null) stack.Push(inv[di].Target);
+                    }
+                }
+                catch
+                {
+                    if (d.Target != null &&
+                        fieldNodes + stack.Count < MaxVisitedNodesPerField &&
+                        totalNodesVisited + stack.Count < MaxVisitedNodesGlobal)
+                    {
+                        stack.Push(d.Target);
+                    }
+                }
+            }
+            else if (o is IEnumerable items &&
+                     (t.IsArray || (t.Namespace != null && t.Namespace.StartsWith("System.Collections", StringComparison.Ordinal))))
+            {
+                bool skipCollection = false;
+                if (t.IsArray)
+                {
+                    skipCollection = !CanContainManagedRef(t.GetElementType());
+                }
+                else if (t.IsGenericType)
+                {
+                    var gArgs = t.GetGenericArguments();
+                    if (gArgs.Length > 0)
+                    {
+                        bool anyRef = false;
+                        for (int gi = 0; gi < gArgs.Length; gi++)
+                        {
+                            if (CanContainManagedRef(gArgs[gi]))
+                            {
+                                anyRef = true;
+                                break;
+                            }
+                        }
+                        skipCollection = !anyRef;
+                    }
+                }
+
+                if (!skipCollection)
+                {
+                    try
+                    {
+                        int maxIter = Math.Min(MaxVisitedNodesPerField - fieldNodes, MaxVisitedNodesGlobal - totalNodesVisited);
+                        int iter = 0;
+                        foreach (var item in items)
+                        {
+                            if (iter >= maxIter ||
+                                fieldNodes + stack.Count >= MaxVisitedNodesPerField ||
+                                totalNodesVisited + stack.Count >= MaxVisitedNodesGlobal)
+                            {
+                                truncated = true;
+                                break;
+                            }
+                            iter++;
+                            if (item != null)
+                            {
+                                Type it = item.GetType();
+                                if (wanted.Contains(item) || CanContainManagedRef(it))
+                                {
+                                    stack.Push(item);
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            else if (!t.IsEnum && CanContainManagedRef(t) &&
+                     (scannedPluginAssemblies.Contains(t.Assembly) || t.IsValueType || IsWrapperType(t)))
+            {
+                bool budgetHit = false;
+                for (Type walk = t; walk != null && walk != typeof(object) && walk != typeof(ValueType); walk = walk.BaseType)
+                {
+                    FieldInfo[] instFields;
+                    try { instFields = walk.GetFields(allDeclared | BindingFlags.Instance); }
+                    catch { break; }
+
+                    for (int ifi = 0; ifi < instFields.Length; ifi++)
+                    {
+                        if (fieldNodes + stack.Count >= MaxVisitedNodesPerField ||
+                            totalNodesVisited + stack.Count >= MaxVisitedNodesGlobal)
+                        {
+                            truncated = true;
+                            budgetHit = true;
+                            break;
+                        }
+
+                        var instField = instFields[ifi];
+                        Type ift;
+                        try { ift = instField.FieldType; }
+                        catch { continue; }
+                        if (ShouldSkipFieldType(ift)) continue;
+
+                        object val;
+                        try { val = instField.GetValue(o); }
+                        catch { continue; }
+                        if (val != null) stack.Push(val);
+                    }
+
+                    if (budgetHit) break;
+                }
+            }
+        }
+
+        return hits;
+    }
+
+    private static HashSet<Assembly> CollectPluginAssemblies()
+    {
+        var pluginAssemblies = new HashSet<Assembly>();
+        if (Chainloader.PluginInfos != null)
+        {
+            foreach (var info in Chainloader.PluginInfos.Values)
+            {
+                var inst = info?.Instance;
+                var asm = inst != null ? inst.GetType().Assembly : null;
+                if (asm != null && asm != OwnAssembly)
+                {
+                    pluginAssemblies.Add(asm);
+                }
+            }
+        }
+
+        // Also include companion DLLs residing under BepInEx/plugins.
+        string pluginRoot = null;
+        try
+        {
+            if (!string.IsNullOrEmpty(BepInEx.Paths.PluginPath))
+            {
+                pluginRoot = Path.GetFullPath(BepInEx.Paths.PluginPath)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                    + Path.DirectorySeparatorChar;
+            }
+        }
+        catch { }
+
+        if (!string.IsNullOrEmpty(pluginRoot))
+        {
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (asm == null || asm == OwnAssembly || asm.IsDynamic) continue;
+                string loc;
+                try { loc = asm.Location; }
+                catch { continue; }
+                if (string.IsNullOrEmpty(loc)) continue;
+                try
+                {
+                    string fullLoc = Path.GetFullPath(loc);
+                    if (fullLoc.StartsWith(pluginRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        pluginAssemblies.Add(asm);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        return pluginAssemblies;
+    }
+
+    private static HashSet<string> CollectLoadedAssemblyNames()
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                string n = asm?.GetName()?.Name;
+                if (!string.IsNullOrEmpty(n)) names.Add(n);
+            }
+        }
+        catch { }
+        return names;
+    }
+
+    private static bool CanContainManagedRef(Type t)
+    {
+        if (t == null) return false;
+        if (CanContainRefCache.TryGetValue(t, out bool cached)) return cached;
+        var visiting = new HashSet<Type>();
+        bool sawCycle = false;
+        bool result = CanContainManagedRefCore(t, visiting, ref sawCycle);
+        CanContainRefCache[t] = result;
+        return result;
+    }
+
+    private static bool CanContainManagedRefCore(Type t, HashSet<Type> visiting, ref bool sawCycle)
+    {
+        if (t == null) return false;
+        if (CanContainRefCache.TryGetValue(t, out bool cached)) return cached;
+
+        if (t.IsPrimitive ||
+            t.IsEnum ||
+            t.IsPointer ||
+            t == typeof(string) ||
+            t == typeof(Enum) ||
+            t == typeof(Type) ||
+            typeof(MemberInfo).IsAssignableFrom(t) ||
+            typeof(WeakReference).IsAssignableFrom(t) ||
+            (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(WeakReference<>)) ||
+            (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(ConditionalWeakTable<,>)) ||
+            t.Name.StartsWith("ConditionalWeakTable", StringComparison.Ordinal))
+        {
+            CanContainRefCache[t] = false;
+            return false;
+        }
+
+        if (!visiting.Add(t))
+        {
+            sawCycle = true;
+            return false;
+        }
+
+        bool localCycle = false;
+        bool result;
+        try
+        {
+            if (t.IsArray)
+            {
+                result = CanContainManagedRefCore(t.GetElementType(), visiting, ref localCycle);
+            }
+            else if (t.IsGenericType && t.Namespace != null && t.Namespace.StartsWith("System.Collections", StringComparison.Ordinal))
+            {
+                var gArgs = t.GetGenericArguments();
+                if (gArgs.Length == 0)
+                {
+                    result = true;
+                }
+                else
+                {
+                    result = false;
+                    for (int i = 0; i < gArgs.Length; i++)
+                    {
+                        if (CanContainManagedRefCore(gArgs[i], visiting, ref localCycle))
+                        {
+                            result = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            else if (t.IsValueType)
+            {
+                result = false;
+                FieldInfo[] fields;
+                try
+                {
+                    fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                }
+                catch
+                {
+                    return false;
+                }
+
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    Type ft;
+                    try { ft = fields[i].FieldType; }
+                    catch { continue; }
+                    if (CanContainManagedRefCore(ft, visiting, ref localCycle))
+                    {
+                        result = true;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                result = true;
+            }
+        }
+        finally
+        {
+            visiting.Remove(t);
+        }
+
+        if (localCycle) sawCycle = true;
+        if (!localCycle || result)
+        {
+            CanContainRefCache[t] = result;
+        }
+        return result;
+    }
+
+    private static bool ShouldSkipFieldType(Type ft)
+    {
+        if (ft == null) return true;
+        if (!CanContainManagedRef(ft)) return true;
+        if (typeof(ConfigEntryBase).IsAssignableFrom(ft)) return true;
+        if (typeof(ManualLogSource).IsAssignableFrom(ft)) return true;
+        if (typeof(Harmony).IsAssignableFrom(ft)) return true;
+        if (typeof(HttpClient).IsAssignableFrom(ft)) return true;
+        if (typeof(Shader).IsAssignableFrom(ft)) return true;
+        if (typeof(Material).IsAssignableFrom(ft)) return true;
+        if (typeof(Texture).IsAssignableFrom(ft)) return true;
+        if (typeof(WeakReference).IsAssignableFrom(ft)) return true;
+        if (ft.Name.StartsWith("ConditionalWeakTable", StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    private static bool IsWrapperType(Type t)
+    {
+        if (t == null) return false;
+        if (string.Equals(t.Namespace, "System", StringComparison.Ordinal))
+        {
+            string name = t.Name;
+            if (name.StartsWith("Tuple`", StringComparison.Ordinal) ||
+                name.StartsWith("ValueTuple`", StringComparison.Ordinal) ||
+                name.StartsWith("Lazy`", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return t.DeclaringType != null && IsWrapperType(t.DeclaringType);
+    }
+
+    private static bool IsUnloadedOptionalInteropType(Type type, string selfAsmName, HashSet<string> loadedAsmNames)
+    {
+        string fullName = type.FullName ?? type.Name;
+        if (string.IsNullOrEmpty(fullName)) return false;
+
+        if (fullName.IndexOf("Fika", StringComparison.OrdinalIgnoreCase) >= 0 &&
+            !HasLoadedAssemblyMatching(loadedAsmNames, "Fika", excludeAsm: null, excludeFramework: false))
+        {
+            return true;
+        }
+
+        bool hasEmf = ContainsIdentifierToken(fullName, "Emf") ||
+                      fullName.IndexOf("EFTEffectManager", StringComparison.OrdinalIgnoreCase) >= 0;
+        if (hasEmf &&
+            !HasLoadedAssemblyMatching(loadedAsmNames, "EFTEffectManager", excludeAsm: null, excludeFramework: false) &&
+            !HasLoadedAssemblyMatching(loadedAsmNames, "EffectManager", excludeAsm: null, excludeFramework: false) &&
+            !HasLoadedAssemblyMatching(loadedAsmNames, "Emf", excludeAsm: null, excludeFramework: false))
+        {
+            return true;
+        }
+
+        if (fullName.IndexOf("Interop", StringComparison.OrdinalIgnoreCase) >= 0 &&
+            !MatchesAnyLoadedDependencyToken(fullName, selfAsmName, loadedAsmNames))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool ContainsIdentifierToken(string text, string token)
+    {
+        int start = 0;
+        while (start <= text.Length - token.Length)
+        {
+            int idx = text.IndexOf(token, start, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return false;
+
+            bool leftOk = idx == 0 ||
+                          !char.IsLetter(text[idx - 1]) ||
+                          (char.IsUpper(text[idx]) && char.IsLower(text[idx - 1]));
+            int end = idx + token.Length;
+            bool rightOk = end == text.Length ||
+                           !char.IsLetter(text[end]) ||
+                           char.IsUpper(text[end]);
+            if (leftOk && rightOk) return true;
+
+            start = idx + 1;
+        }
+        return false;
+    }
+
+    private static bool MatchesAnyLoadedDependencyToken(string fullName, string selfAsmName, HashSet<string> loadedAsmNames)
+    {
+        string[] segments = fullName.Split(new[] { '.', '+', '_', '-' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < segments.Length; i++)
+        {
+            string seg = segments[i];
+            if (seg.Length < 3) continue;
+
+            string candidate = StripInteropSuffix(seg);
+            if (candidate.Length < 3) continue;
+            if (GenericInteropTokens.Contains(candidate)) continue;
+            if (!string.IsNullOrEmpty(selfAsmName) &&
+                (string.Equals(candidate, selfAsmName, StringComparison.OrdinalIgnoreCase) ||
+                 selfAsmName.IndexOf(candidate, StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                continue;
+            }
+
+            if (HasLoadedAssemblyMatching(loadedAsmNames, candidate, excludeAsm: selfAsmName, excludeFramework: true))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string StripInteropSuffix(string seg)
+    {
+        string[] suffixes = { "Interop", "Bridge", "Compat", "Integration", "Helper" };
+        string cur = seg;
+        for (int i = 0; i < suffixes.Length; i++)
+        {
+            int idx = cur.IndexOf(suffixes[i], StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                cur = (cur.Substring(0, idx) + cur.Substring(idx + suffixes[i].Length)).Trim();
+            }
+        }
+        return cur;
+    }
+
+    private static bool HasLoadedAssemblyMatching(HashSet<string> loadedAsmNames, string token, string excludeAsm, bool excludeFramework)
+    {
+        foreach (var asmName in loadedAsmNames)
+        {
+            if (excludeAsm != null && string.Equals(asmName, excludeAsm, StringComparison.OrdinalIgnoreCase)) continue;
+            if (excludeFramework && (IsFrameworkAssembly(asmName) || string.Equals(asmName, "Assembly-CSharp", StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+            if (asmName.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     // --- Snapshots & Actions ---
@@ -749,21 +1323,37 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private object SnapshotLeaks(Dictionary<string, string> query)
     {
         bool inRaid = IsInRaid(out _);
-        if (IsTruthy(query, "now"))
+        bool runNow = IsTruthy(query, "now");
+        bool includeResources = IsTruthy(query, "resources");
+
+        ResourceSnapshot currentResources = default;
+        if (runNow)
         {
-            _lastLeakScan = RunLeakScan("on_demand", clearAfterScan: !inRaid && _postRaidScanDone);
+            _lastLeakScan = RunLeakScan("on_demand", clearAfterScan: !inRaid && _postRaidScanDone, out currentResources);
+        }
+        else if (includeResources)
+        {
+            currentResources = CaptureResourceSnapshot();
         }
 
-        var currentResources = CaptureResourceSnapshot();
+        object deltas = currentResources.HasValue
+            ? ComputeResourceDeltas(_raidStartResources, currentResources)
+            : null;
+
+        if (inRaid && currentResources.HasValue && !_raidStartResources.HasValue)
+        {
+            _raidStartResources = currentResources;
+        }
+
         return new
         {
             in_raid = inRaid,
             map = _currentRaidMap,
             pending_post_raid_scan = !inRaid && _raidEndedAt >= 0f && !_postRaidScanDone,
             tracked_count = _trackedTargets.Count,
-            current_resources = currentResources.ToDto(),
+            current_resources = currentResources.HasValue ? currentResources.ToDto() : null,
             raid_start_resources = _raidStartResources.HasValue ? _raidStartResources.ToDto() : null,
-            resource_deltas = ComputeResourceDeltas(_raidStartResources, currentResources),
+            resource_deltas = deltas,
             last_scan = _lastLeakScan
         };
     }
@@ -972,9 +1562,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         return Truncate(firstLine, 96);
     }
 
-    private static string ExtractTopFrameFromText(string stackTrace, out string attributedAsm)
+    private static string ExtractTopFrameFromText(string stackTrace)
     {
-        attributedAsm = "(unknown)";
         if (string.IsNullOrWhiteSpace(stackTrace)) return "(no-stack)";
 
         string fallbackFrame = null;
@@ -1001,17 +1590,56 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 continue;
             }
 
-            attributedAsm = GuessAssemblyFromFrame(head);
             return Truncate(head, 160);
         }
 
         if (fallbackFrame != null)
         {
-            attributedAsm = GuessAssemblyFromFrame(fallbackFrame);
             return Truncate(fallbackFrame, 160);
         }
 
         return "(no-stack)";
+    }
+
+    private static string ComputeAttributedAssembly(string topModFrame, string fallbackAttributedAsm)
+    {
+        if (!string.IsNullOrEmpty(topModFrame) &&
+            topModFrame != "(no-stack)" &&
+            topModFrame != "(bepinex-log)")
+        {
+            string guessed = GuessAssemblyFromFrame(topModFrame);
+            if (!string.IsNullOrEmpty(guessed) && guessed != "(unknown)")
+            {
+                return guessed;
+            }
+        }
+        return string.IsNullOrEmpty(fallbackAttributedAsm) ? "(unknown)" : fallbackAttributedAsm;
+    }
+
+    private static void RefreshPluginNamespaceTable()
+    {
+        try
+        {
+            var infos = Chainloader.PluginInfos;
+            if (infos == null) return;
+            int count = infos.Count;
+            var entries = new List<(string Namespace, string AssemblyName)>(count);
+            foreach (var info in infos.Values)
+            {
+                var inst = info?.Instance;
+                var pt = inst != null ? inst.GetType() : null;
+                if (pt == null) continue;
+                string pNs = pt.Namespace;
+                if (string.IsNullOrEmpty(pNs)) continue;
+                string asmName = pt.Assembly?.GetName()?.Name;
+                if (string.IsNullOrEmpty(asmName)) continue;
+                entries.Add((pNs, asmName));
+            }
+            entries.Sort((a, b) => b.Namespace.Length.CompareTo(a.Namespace.Length));
+            _pluginNamespaceTable = entries.ToArray();
+            _pluginNamespaceTableCount = count;
+        }
+        catch { }
     }
 
     private static string GuessAssemblyFromFrame(string frameHead)
@@ -1025,19 +1653,20 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         int dot = typePart.IndexOf('.');
         string rootNs = dot > 0 ? typePart.Substring(0, dot) : typePart;
 
-        if (Chainloader.PluginInfos != null)
+        var table = _pluginNamespaceTable;
+        if (table.Length == 0 && _startupComplete && Thread.CurrentThread.ManagedThreadId == _mainThreadId)
         {
-            foreach (var info in Chainloader.PluginInfos.Values)
+            RefreshPluginNamespaceTable();
+            table = _pluginNamespaceTable;
+        }
+
+        for (int i = 0; i < table.Length; i++)
+        {
+            string pNs = table[i].Namespace;
+            if (string.Equals(pNs, rootNs, StringComparison.OrdinalIgnoreCase) ||
+                typePart.StartsWith(pNs + ".", StringComparison.OrdinalIgnoreCase))
             {
-                var pt = info?.Instance?.GetType();
-                if (pt == null) continue;
-                string pNs = pt.Namespace;
-                if (!string.IsNullOrEmpty(pNs) &&
-                    (string.Equals(pNs, rootNs, StringComparison.OrdinalIgnoreCase) ||
-                     typePart.StartsWith(pNs + ".", StringComparison.OrdinalIgnoreCase)))
-                {
-                    return pt.Assembly.GetName().Name;
-                }
+                return table[i].AssemblyName;
             }
         }
 

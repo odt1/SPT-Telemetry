@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Comfort.Common;
 using EFT;
 using EFT.Bots;
+using EFT.UI;
+using EFT.UI.Screens;
 using JsonType;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
@@ -12,6 +15,23 @@ namespace OdtTelemetry.Domains;
 
 internal sealed class MenuAutomationDomain : ITelemetryDomain
 {
+    private static readonly Dictionary<string, string> LocationAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["reserve"] = "rezervbase",
+        ["labs"] = "laboratory",
+        ["lab"] = "laboratory",
+        ["ground zero"] = "sandbox",
+        ["groundzero"] = "sandbox",
+        ["gz"] = "sandbox",
+        ["factory"] = "factory4_day",
+        ["streets"] = "tarkovstreets",
+        ["customs"] = "bigmap",
+        ["woods"] = "woods",
+        ["shoreline"] = "shoreline",
+        ["interchange"] = "interchange",
+        ["lighthouse"] = "lighthouse"
+    };
+
     public string Name => "menu";
 
     public void Register(TelemetryRegistry registry)
@@ -37,6 +57,22 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             {
                 throw new InvalidOperationException("Already in an active raid. Call menu/leave_raid first.");
             }
+        }
+
+        if (Singleton<AbstractGame>.Instantiated)
+        {
+            throw new InvalidOperationException("Cannot start raid: an AbstractGame instance is already active.");
+        }
+
+        var currentScreen = EftScreenManager.Instance?.CurrentScreenController?.ScreenType;
+        if (currentScreen != EEftScreenType.MainMenu)
+        {
+            throw new InvalidOperationException($"Cannot start raid from screen '{currentScreen?.ToString() ?? "None"}'; client must be on MainMenu.");
+        }
+
+        if (!MonoBehaviourSingleton<MenuUI>.Instantiated)
+        {
+            throw new InvalidOperationException("Cannot start raid: MenuUI is not instantiated.");
         }
 
         if (!TarkovApplication.Exist(out var app) || app == null)
@@ -65,6 +101,22 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             throw new InvalidOperationException($"MainMenuShowOperation is in failed state: {app._menuOperation.Error}");
         }
 
+        if (app._menuOperation.IsInSession)
+        {
+            throw new InvalidOperationException("Cannot start raid: MainMenuShowOperation is already in session.");
+        }
+
+        if (app._menuOperation._healthController == null)
+        {
+            throw new InvalidOperationException("Cannot start raid: MainMenuShowOperation._healthController is null (StoreProfile would throw NullReferenceException).");
+        }
+
+        var matchmaker = app._menuOperation.MatchmakerPlayersController;
+        if (matchmaker != null && matchmaker.IsSearchingForGame)
+        {
+            throw new InvalidOperationException("Cannot start raid: matchmaker is already searching for a game.");
+        }
+
         string locationQuery = body?.Value<string>("location");
         if (string.IsNullOrWhiteSpace(locationQuery))
         {
@@ -75,7 +127,7 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
         if (location == null)
         {
             var available = session.LocationSettings.locations.Values
-                .Where(l => l != null && !l.IsHideout && !string.IsNullOrEmpty(l.Id))
+                .Where(l => l != null && !l.IsHideout && l.Enabled && !l.Locked && !string.IsNullOrEmpty(l.Id))
                 .Select(l => l.Id)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
@@ -106,7 +158,9 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
         if (hourOfDay.HasValue) taw.HourOfDay = hourOfDay.Value;
         rs.TimeAndWeatherSettings = taw;
 
-        app._menuOperation.IsInSession = true;
+        // Do NOT set app._menuOperation.IsInSession = true here: IsInSession's setter nulls _healthController,
+        // which causes MainMenuShowOperation.StoreProfile() inside OnReadyToStartMatchingAsync() to throw NRE.
+        // TarkovApplication sets IsInSession = true internally after StoreProfile().
 
         EventBus.Emit("menu_start_raid", "menu", new
         {
@@ -128,6 +182,12 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             }
         }, TaskScheduler.Default);
 
+        var notes = new List<string>
+        {
+            "In SPT 4.1.6 PVE_OFFLINE mode, post-spawn weather/set controls exact hour and weather (pre-raid TimeAndWeatherSettings may be overridden by LocalGame/server).",
+            "In SPT 4.1.6 PVE_OFFLINE mode, non-NoBots bot_amount and bosses=false may be overridden by LocalGame/server settings."
+        };
+
         return new
         {
             started = true,
@@ -140,7 +200,8 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             difficulty = difficulty.ToString(),
             bosses,
             random_weather = taw.IsRandomWeather,
-            random_time = taw.IsRandomTime
+            random_time = taw.IsRandomTime,
+            notes
         };
     }
 
@@ -148,30 +209,39 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
     {
         var values = settings.locations.Values;
         string trimmed = query.Trim();
+        string lookup = LocationAliases.TryGetValue(trimmed, out string canonical) ? canonical : trimmed;
 
-        // 1. Exact Id match (case-insensitive)
+        // 1. Exact Id match (case-insensitive; prefer enabled/unlocked if multiple match)
+        LocationSettings.Location exactIdFallback = null;
         foreach (var loc in values)
         {
-            if (loc != null && !loc.IsHideout && string.Equals(loc.Id, trimmed, StringComparison.OrdinalIgnoreCase))
+            if (loc != null && !loc.IsHideout && string.Equals(loc.Id, lookup, StringComparison.OrdinalIgnoreCase))
+            {
+                if (loc.Enabled && !loc.Locked) return loc;
+                exactIdFallback ??= loc;
+            }
+        }
+        if (exactIdFallback != null)
+        {
+            return exactIdFallback;
+        }
+
+        // 2. Exact Name match (case-insensitive, playable maps only)
+        foreach (var loc in values)
+        {
+            if (loc != null && !loc.IsHideout && loc.Enabled && !loc.Locked &&
+                string.Equals(loc.Name, trimmed, StringComparison.OrdinalIgnoreCase))
             {
                 return loc;
             }
         }
 
-        // 2. Exact Name match (case-insensitive)
+        // 3. Fallback substring match on Id or Name (playable maps only: excludes develop, privatearea, suburbs, terminal, town)
         foreach (var loc in values)
         {
-            if (loc != null && !loc.IsHideout && string.Equals(loc.Name, trimmed, StringComparison.OrdinalIgnoreCase))
-            {
-                return loc;
-            }
-        }
-
-        // 3. Substring Id match
-        foreach (var loc in values)
-        {
-            if (loc != null && !loc.IsHideout && !string.IsNullOrEmpty(loc.Id) &&
-                loc.Id.IndexOf(trimmed, StringComparison.OrdinalIgnoreCase) >= 0)
+            if (loc != null && !loc.IsHideout && loc.Enabled && !loc.Locked &&
+                ((!string.IsNullOrEmpty(loc.Id) && loc.Id.IndexOf(lookup, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                 (!string.IsNullOrEmpty(loc.Name) && loc.Name.IndexOf(trimmed, StringComparison.OrdinalIgnoreCase) >= 0)))
             {
                 return loc;
             }

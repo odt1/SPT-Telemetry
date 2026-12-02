@@ -21,7 +21,9 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 {
     private const string SingleCascadeKeyword = "SHADOWS_SINGLE_CASCADE_EFT";
     private const string SplitSpheresDisabledKeyword = "SHADOWS_SPLIT_SPHERES_EFT_DISABLED";
+    private const string UseGaussDistributionKeyword = "USE_GAUSS_DISTRIBUTION";
     private const float TwoCascadeSplitValue = 0.33f;
+    private static readonly Vector3 DefaultFourCascadeSplit = new(0.05f, 0.14f, 0.33f);
 
     private static readonly UnityEngine.Rendering.CameraEvent[] AllCameraEvents =
         (UnityEngine.Rendering.CameraEvent[])Enum.GetValues(typeof(UnityEngine.Rendering.CameraEvent));
@@ -57,6 +59,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
     // Weather lock state (restored on unlock or shutdown)
     private bool _weatherLocked;
+    private bool _hourModifiedWhileLocked;
     private SavedWeatherState _savedWeatherLock;
 
     // Optional SunLight.intensity override guard against TOD_Sky.LateUpdate per-frame overwrite
@@ -85,19 +88,20 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         scalars.SunIntensity = 0f;
         scalars.SunShadowsMode = -1;
 
-        if (MonoBehaviourSingleton<TOD_Sky>.Instantiated)
+        ITODSky todSky = MonoBehaviourSingleton<TOD_Sky>.Instantiated
+            ? (ITODSky)MonoBehaviourSingleton<TOD_Sky>.Instance
+            : (TODSkyProvider.IsAvailable ? TODSkyProvider.Instance : null);
+        if (todSky != null)
         {
-            var sky = MonoBehaviourSingleton<TOD_Sky>.Instance;
-            if (sky != null)
+            float sinAlt = Mathf.Clamp(todSky.SunDirection.y, -1f, 1f);
+            scalars.SunAltDeg = Mathf.Asin(sinAlt) * Mathf.Rad2Deg;
+            Light light = todSky is TOD_Sky fullSky
+                ? (fullSky.Components != null ? fullSky.Components.LightSource : null)
+                : todSky.LightObject;
+            if (light != null)
             {
-                float sinAlt = Mathf.Clamp(sky.SunDirection.y, -1f, 1f);
-                scalars.SunAltDeg = Mathf.Asin(sinAlt) * Mathf.Rad2Deg;
-                var light = sky.Components != null ? sky.Components.LightSource : null;
-                if (light != null)
-                {
-                    scalars.SunIntensity = light.intensity;
-                    scalars.SunShadowsMode = (int)light.shadows;
-                }
+                scalars.SunIntensity = light.intensity;
+                scalars.SunShadowsMode = (int)light.shadows;
             }
         }
 
@@ -122,7 +126,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         {
             var gw = Singleton<GameWorld>.Instance;
             var player = gw != null ? gw.MainPlayer : null;
-            if (player != null && !string.IsNullOrEmpty(player.ProfileId))
+            if (player != null && player.Profile != null && !string.IsNullOrEmpty(player.ProfileId))
             {
                 EnvironmentType env = envMgr.GetPlayerCurrentEnvironmentType(player.ProfileId);
                 scalars.Indoor = env == EnvironmentType.Indoor ? 1 : 0;
@@ -199,6 +203,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
     {
         public int Cascades;
         public float Cascade2Split;
+        public Vector3 Cascade4Split;
         public bool SingleCascadeKw;
         public bool SplitSpheresDisabledKw;
     }
@@ -235,6 +240,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     {
                         Cascades = QualitySettings.shadowCascades,
                         Cascade2Split = QualitySettings.shadowCascade2Split,
+                        Cascade4Split = QualitySettings.shadowCascade4Split,
                         SingleCascadeKw = Shader.IsKeywordEnabled(SingleCascadeKeyword),
                         SplitSpheresDisabledKw = Shader.IsKeywordEnabled(SplitSpheresDisabledKeyword)
                     };
@@ -271,6 +277,10 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 case "shadowcascades":
                 {
                     int cascades = Convert.ToInt32(CoreDomain.ConvertTokenToType(value, typeof(int)), CultureInfo.InvariantCulture);
+                    if (cascades is not (0 or 1 or 2 or 4))
+                    {
+                        throw new ArgumentException($"Invalid shadowCascades value '{cascades}'. Unity only supports 0, 1, 2, or 4.");
+                    }
                     if (cascades == 2)
                     {
                         // EFT High/Ultra presets leave shadowCascade2Split == 0f; set Medium's 0.33f split.
@@ -278,14 +288,18 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                         Shader.DisableKeyword(SingleCascadeKeyword);
                         Shader.DisableKeyword(SplitSpheresDisabledKeyword);
                     }
-                    else if (cascades == 1)
+                    else if (cascades <= 1)
                     {
-                        // Match EFT QualityLevelPreset._low shader keywords for single cascade sampling.
+                        // Match EFT QualityLevelPreset._low shader keywords for single-cascade (0 or 1) sampling.
                         Shader.EnableKeyword(SplitSpheresDisabledKeyword);
                         Shader.EnableKeyword(SingleCascadeKeyword);
                     }
                     else if (cascades == 4)
                     {
+                        if (QualitySettings.shadowCascade4Split == Vector3.zero)
+                        {
+                            QualitySettings.shadowCascade4Split = DefaultFourCascadeSplit;
+                        }
                         Shader.DisableKeyword(SingleCascadeKeyword);
                         Shader.DisableKeyword(SplitSpheresDisabledKeyword);
                     }
@@ -337,6 +351,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     {
                         QualitySettings.shadowCascades = sc.Cascades;
                         QualitySettings.shadowCascade2Split = sc.Cascade2Split;
+                        QualitySettings.shadowCascade4Split = sc.Cascade4Split;
                         SetKeyword(SingleCascadeKeyword, sc.SingleCascadeKw);
                         SetKeyword(SplitSpheresDisabledKeyword, sc.SplitSpheresDisabledKw);
                     }
@@ -389,6 +404,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
     {
         public DistantShadow Instance;
         public bool WasEnabled;
+        public bool WasActiveAndEnabled;
     }
 
     private sealed class SavedWeatherState
@@ -403,6 +419,8 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         public bool HasTodDateTime;
         public DateTime PrevTodCycleDateTime;
         public DateTime PrevTodGameDateTime;
+        public bool HasLockCurrentTime;
+        public bool PrevLockCurrentTime;
     }
 
     private sealed class EftRenderMutator : IMutatorHandler
@@ -437,7 +455,8 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     return new SavedDistantShadowState
                     {
                         Instance = ds,
-                        WasEnabled = ds != null && ds.enabled
+                        WasEnabled = ds != null && ds.enabled,
+                        WasActiveAndEnabled = ds != null && ds.isActiveAndEnabled
                     };
                 }
                 case "eft:weather.clouddensity":
@@ -525,7 +544,11 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     EnsureWeatherDebugActive(wc);
                     float hour = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
                     wc.WeatherDebug.SetHour(hour);
-                    wc.SetDebugDate();
+                    ApplyDebugDateAndForceSunUpdate(wc);
+                    if (_owner._weatherLocked)
+                    {
+                        _owner._hourModifiedWhileLocked = true;
+                    }
                     break;
                 }
                 default:
@@ -560,7 +583,19 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 {
                     if (savedState is SavedDistantShadowState s && s.Instance != null)
                     {
-                        SetDistantShadowEnabledSafe(s.Instance, s.WasEnabled);
+                        if (!s.WasEnabled)
+                        {
+                            SetDistantShadowEnabledSafe(s.Instance, false);
+                        }
+                        else if (s.WasActiveAndEnabled && s.Instance.gameObject.activeInHierarchy)
+                        {
+                            SetDistantShadowEnabledSafe(s.Instance, true);
+                        }
+                        else
+                        {
+                            // GameObject was inactive (e.g. BSG DisableFeature()); restore component flag without enabling keywords.
+                            s.Instance.enabled = s.WasEnabled;
+                        }
                     }
                     break;
                 }
@@ -619,7 +654,10 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
     {
         var refPos = GetReferencePosition();
         var sky = MonoBehaviourSingleton<TOD_Sky>.Instantiated ? MonoBehaviourSingleton<TOD_Sky>.Instance : null;
-        var sunLight = sky != null && sky.Components != null ? sky.Components.LightSource : null;
+        ITODSky todFallback = sky == null && TODSkyProvider.IsAvailable ? TODSkyProvider.Instance : null;
+        var sunLight = sky != null && sky.Components != null
+            ? sky.Components.LightSource
+            : todFallback?.LightObject;
         var envMgr = EnvironmentManager.Instance;
         var ds = FindDistantShadow();
 
@@ -640,6 +678,41 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 sun_visibility = Math.Round(sky.SunVisibility, 4),
                 clear_sky = Math.Round(sky.ClearSky, 4),
                 update_interval = sky.UpdateInterval,
+                light = sunLight != null ? new
+                {
+                    name = sunLight.name,
+                    enabled = sunLight.enabled,
+                    active = sunLight.gameObject.activeInHierarchy,
+                    type = sunLight.type.ToString(),
+                    shadows = sunLight.shadows.ToString(),
+                    shadow_resolution = sunLight.shadowResolution.ToString(),
+                    shadow_strength = Math.Round(sunLight.shadowStrength, 4),
+                    shadow_bias = sunLight.shadowBias,
+                    shadow_normal_bias = sunLight.shadowNormalBias,
+                    shadow_near_plane = sunLight.shadowNearPlane,
+                    intensity = Math.Round(sunLight.intensity, 4),
+                    culling_mask = sunLight.cullingMask,
+                    culling_mask_layers = DecodeLayerMask(sunLight.cullingMask),
+                    command_buffer_count = sunLight.commandBufferCount,
+                    command_buffers = InspectLightCommandBuffers(sunLight)
+                } : null
+            };
+        }
+        else if (todFallback != null)
+        {
+            sunState = new
+            {
+                is_day = todFallback.IsDay,
+                is_night = todFallback.IsNight,
+                hour = todFallback.Cycle != null ? (float?)todFallback.Cycle.Hour : null,
+                sun_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(todFallback.SunDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
+                moon_alt_deg = (double?)null,
+                sun_direction = new { x = Math.Round(todFallback.SunDirection.x, 4), y = Math.Round(todFallback.SunDirection.y, 4), z = Math.Round(todFallback.SunDirection.z, 4) },
+                light_direction = (object)null,
+                lerp_value = (double?)null,
+                sun_visibility = Math.Round(todFallback.SunVisibility, 4),
+                clear_sky = Math.Round(todFallback.ClearSky, 4),
+                update_interval = todFallback.UpdateInterval,
                 light = sunLight != null ? new
                 {
                     name = sunLight.name,
@@ -1225,7 +1298,11 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         if (hour.HasValue)
         {
             wd.SetHour(hour.Value);
-            wc.SetDebugDate();
+            ApplyDebugDateAndForceSunUpdate(wc);
+            if (_weatherLocked)
+            {
+                _hourModifiedWhileLocked = true;
+            }
         }
 
         EventBus.Emit("weather_set", "render_shadows", new
@@ -1254,10 +1331,16 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         if (locked)
         {
             var wc = RequireWeatherController();
+            bool wasLocked = _weatherLocked;
             if (!_weatherLocked)
             {
                 _savedWeatherLock = SnapshotWeatherState(wc);
+                _hourModifiedWhileLocked = false;
                 EnsureWeatherDebugActive(wc);
+                if (TODSkyProvider.IsAvailable && TODSkyProvider.Instance?.CurrentTime != null)
+                {
+                    TODSkyProvider.Instance.CurrentTime.LockCurrentTime = true;
+                }
                 _weatherLocked = true;
                 EventBus.Emit("weather_lock", "render_shadows", new
                 {
@@ -1268,9 +1351,14 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     wind_magnitude = wc.WeatherDebug.WindMagnitude
                 });
             }
+            bool timeLocked = TODSkyProvider.IsAvailable &&
+                TODSkyProvider.Instance?.CurrentTime != null &&
+                TODSkyProvider.Instance.CurrentTime.LockCurrentTime;
             return new
             {
                 locked = true,
+                was_locked = wasLocked,
+                time_locked = timeLocked,
                 cloud_density = wc.WeatherDebug.CloudDensity,
                 fog = wc.WeatherDebug.Fog,
                 rain = wc.WeatherDebug.Rain,
@@ -1297,11 +1385,13 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
     private void UnlockWeatherInternal()
     {
         var saved = _savedWeatherLock;
+        bool restoreHour = _hourModifiedWhileLocked;
         _weatherLocked = false;
         _savedWeatherLock = null;
+        _hourModifiedWhileLocked = false;
         if (saved != null)
         {
-            RestoreWeatherState(saved, restoreHour: false);
+            RestoreWeatherState(saved, restoreHour: restoreHour, restoreLockCurrentTime: true);
         }
     }
 
@@ -1342,14 +1432,21 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
     private static Light GetSunLight()
     {
-        if (!MonoBehaviourSingleton<TOD_Sky>.Instantiated) return null;
-        var sky = MonoBehaviourSingleton<TOD_Sky>.Instance;
-        return sky != null && sky.Components != null ? sky.Components.LightSource : null;
+        if (MonoBehaviourSingleton<TOD_Sky>.Instantiated)
+        {
+            var sky = MonoBehaviourSingleton<TOD_Sky>.Instance;
+            if (sky != null && sky.Components != null) return sky.Components.LightSource;
+        }
+        if (TODSkyProvider.IsAvailable && TODSkyProvider.Instance != null)
+        {
+            return TODSkyProvider.Instance.LightObject;
+        }
+        return null;
     }
 
     private static Light RequireSunLight()
     {
-        return GetSunLight() ?? throw new InvalidOperationException("TOD_Sky.Instance.Components.LightSource is not available (not in raid/scene).");
+        return GetSunLight() ?? throw new InvalidOperationException("TOD_Sky / TODSkyProvider sun light is not available (not in raid/scene).");
     }
 
     private static WeatherController RequireWeatherController()
@@ -1382,16 +1479,61 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             ds._computeMaskCmdBuf?.Clear();
             ds._computeMaskOpticCmdBuf?.Clear();
             ds._afterShadowCmdBuf?.Clear();
-            if (ds._enableKeywordsCmdBuf != null) ds.DisableKeywords(ds._enableKeywordsCmdBuf);
-            if (ds._enableOpticKeywordsCmdBuf != null) ds.DisableKeywords(ds._enableOpticKeywordsCmdBuf);
+            if (ds._enableKeywordsCmdBuf != null)
+            {
+                ds._enableKeywordsCmdBuf.Clear();
+                ds.DisableKeywords(ds._enableKeywordsCmdBuf);
+                ds._enableKeywordsCmdBuf.DisableShaderKeyword(UseGaussDistributionKeyword);
+            }
+            if (ds._enableOpticKeywordsCmdBuf != null)
+            {
+                ds._enableOpticKeywordsCmdBuf.Clear();
+                ds.DisableKeywords(ds._enableOpticKeywordsCmdBuf);
+                ds._enableOpticKeywordsCmdBuf.DisableShaderKeyword(UseGaussDistributionKeyword);
+            }
         }
         else
         {
             ds.enabled = true;
-            if (ds.EnableDistantShadowKeyword)
+            if (ds.gameObject.activeInHierarchy && ds.EnableDistantShadowKeyword)
             {
-                if (ds._enableKeywordsCmdBuf != null) ds.SetupKeywords(ds._enableKeywordsCmdBuf, opticCamera: false);
-                if (ds._enableOpticKeywordsCmdBuf != null) ds.SetupKeywords(ds._enableOpticKeywordsCmdBuf, opticCamera: true);
+                if (ds._enableKeywordsCmdBuf != null)
+                {
+                    ds._enableKeywordsCmdBuf.Clear();
+                    ds.SetupKeywords(ds._enableKeywordsCmdBuf, opticCamera: false);
+                }
+                if (ds._enableOpticKeywordsCmdBuf != null)
+                {
+                    ds._enableOpticKeywordsCmdBuf.Clear();
+                    ds.SetupKeywords(ds._enableOpticKeywordsCmdBuf, opticCamera: true);
+                }
+            }
+        }
+    }
+
+    private static void ApplyDebugDateAndForceSunUpdate(WeatherController wc)
+    {
+        wc.SetDebugDate();
+        if (TODSkyProvider.IsAvailable && TODSkyProvider.Instance != null)
+        {
+            var curTime = TODSkyProvider.Instance.CurrentTime;
+            var gdt = curTime?.GameDateTime;
+            if (gdt != null && gdt.Locked && wc.WeatherDebug?.Date != null)
+            {
+                gdt.ResetForce(wc.WeatherDebug.Date.DateTime);
+            }
+        }
+        ForceSunRecalculateNextFrame();
+    }
+
+    private static void ForceSunRecalculateNextFrame()
+    {
+        if (MonoBehaviourSingleton<TOD_Sky>.Instantiated)
+        {
+            var sky = MonoBehaviourSingleton<TOD_Sky>.Instance;
+            if (sky != null)
+            {
+                sky.float_5 = float.MaxValue;
             }
         }
     }
@@ -1410,16 +1552,25 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             DebugDateTime = wd.Date != null ? wd.Date.DateTime : default
         };
 
-        if (TODSkyProvider.IsAvailable)
+        if (TODSkyProvider.IsAvailable && TODSkyProvider.Instance != null)
         {
             try
             {
                 s.HasTodDateTime = true;
                 s.PrevTodCycleDateTime = TODSkyProvider.Instance.Cycle.DateTime;
                 var curTime = TODSkyProvider.Instance.CurrentTime;
-                if (curTime != null && curTime.GameDateTime != null)
+                if (curTime != null)
                 {
-                    s.PrevTodGameDateTime = curTime.GameDateTime.Calculate();
+                    s.HasLockCurrentTime = true;
+                    s.PrevLockCurrentTime = curTime.LockCurrentTime;
+                    if (curTime.GameDateTime != null)
+                    {
+                        s.PrevTodGameDateTime = curTime.GameDateTime.Calculate();
+                    }
+                    else
+                    {
+                        s.PrevTodGameDateTime = s.PrevTodCycleDateTime;
+                    }
                 }
                 else
                 {
@@ -1445,7 +1596,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             wd.CopyParams(curCurve);
         }
 
-        if (wd.Date != null && TODSkyProvider.IsAvailable)
+        if (wd.Date != null && TODSkyProvider.IsAvailable && TODSkyProvider.Instance != null)
         {
             try
             {
@@ -1461,7 +1612,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         wd.Enabled = true;
     }
 
-    private static void RestoreWeatherState(SavedWeatherState s, bool restoreHour)
+    private static void RestoreWeatherState(SavedWeatherState s, bool restoreHour, bool restoreLockCurrentTime = false)
     {
         var wc = s.Controller != null ? s.Controller : WeatherController.Instance;
         if (wc == null || wc.WeatherDebug == null) return;
@@ -1477,13 +1628,18 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         }
         wd.Enabled = s.WasDebugEnabled;
 
+        if (restoreLockCurrentTime && s.HasLockCurrentTime && TODSkyProvider.IsAvailable && TODSkyProvider.Instance?.CurrentTime != null)
+        {
+            TODSkyProvider.Instance.CurrentTime.LockCurrentTime = s.PrevLockCurrentTime;
+        }
+
         if (restoreHour)
         {
             if (s.WasDebugEnabled)
             {
-                wc.SetDebugDate();
+                ApplyDebugDateAndForceSunUpdate(wc);
             }
-            else if (s.HasTodDateTime && TODSkyProvider.IsAvailable)
+            else if (s.HasTodDateTime && TODSkyProvider.IsAvailable && TODSkyProvider.Instance != null)
             {
                 try
                 {
@@ -1491,8 +1647,16 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     var curTime = TODSkyProvider.Instance.CurrentTime;
                     if (curTime != null && curTime.GameDateTime != null)
                     {
-                        curTime.GameDateTime.Reset(s.PrevTodGameDateTime);
+                        if (curTime.GameDateTime.Locked)
+                        {
+                            curTime.GameDateTime.ResetForce(s.PrevTodGameDateTime);
+                        }
+                        else
+                        {
+                            curTime.GameDateTime.Reset(s.PrevTodGameDateTime);
+                        }
                     }
+                    ForceSunRecalculateNextFrame();
                 }
                 catch { }
             }

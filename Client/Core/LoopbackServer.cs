@@ -16,6 +16,12 @@ namespace OdtTelemetry.Core;
 // symbols without ever Alt-Tabbing out of EFT.
 internal sealed class LoopbackServer
 {
+    private const int MaxRequestBodyBytes = 4 * 1024 * 1024; // 4 MB
+    private static readonly JsonSerializerSettings ResponseJsonSettings = new()
+    {
+        ReferenceLoopHandling = ReferenceLoopHandling.Ignore
+    };
+
     private readonly int _port;
     private readonly MainThreadQueue _mainThread;
     private readonly TelemetryRegistry _registry;
@@ -57,11 +63,14 @@ internal sealed class LoopbackServer
         if (IsRunning) return;
         try
         {
-            _cts = new CancellationTokenSource();
-            _listener = new HttpListener();
-            _listener.Prefixes.Add($"http://127.0.0.1:{_port}/");
-            _listener.Start();
-            _loopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+            var cts = new CancellationTokenSource();
+            var listener = new HttpListener();
+            listener.Prefixes.Add($"http://127.0.0.1:{_port}/");
+            listener.Start();
+            _cts = cts;
+            _listener = listener;
+            var token = cts.Token;
+            _loopTask = Task.Run(() => AcceptLoopAsync(listener, token));
             Plugin.Log?.LogInfo($"[ODT-Telemetry] Control plane listening on http://127.0.0.1:{_port}/");
         }
         catch (Exception ex)
@@ -73,12 +82,31 @@ internal sealed class LoopbackServer
 
     internal void Stop()
     {
-        try { _cts?.Cancel(); } catch { }
-        try { _listener?.Stop(); } catch { }
-        try { _listener?.Close(); } catch { }
-        _listener = null;
-        _cts?.Dispose();
-        _cts = null;
+        var listener = Interlocked.Exchange(ref _listener, null);
+        var cts = Interlocked.Exchange(ref _cts, null);
+        var loopTask = Interlocked.Exchange(ref _loopTask, null);
+
+        // Stop listener first so GetContextAsync() unblocks immediately.
+        if (listener != null)
+        {
+            try { listener.Stop(); } catch { }
+            try { listener.Close(); } catch { }
+        }
+
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+
+        if (loopTask != null)
+        {
+            try { loopTask.Wait(500); } catch { }
+        }
+
+        if (cts != null)
+        {
+            try { cts.Dispose(); } catch { }
+        }
     }
 
     internal static void TriggerHostWatchAsync(int hostWatchPort, string mapId, string tag = "hotkey")
@@ -110,14 +138,14 @@ internal sealed class LoopbackServer
         });
     }
 
-    private async Task AcceptLoopAsync(CancellationToken ct)
+    private async Task AcceptLoopAsync(HttpListener listener, CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested && _listener != null && _listener.IsListening)
+        while (!ct.IsCancellationRequested && listener.IsListening)
         {
             HttpListenerContext ctx;
             try
             {
-                ctx = await _listener.GetContextAsync().ConfigureAwait(false);
+                ctx = await listener.GetContextAsync().ConfigureAwait(false);
             }
             catch (ObjectDisposedException) { break; }
             catch (HttpListenerException) { break; }
@@ -127,7 +155,8 @@ internal sealed class LoopbackServer
                 continue;
             }
 
-            _ = Task.Run(() => HandleContextAsync(ctx), ct);
+            // Do not pass ct to Task.Run so disposing _cts in Stop() can never throw ObjectDisposedException.
+            _ = Task.Run(() => HandleContextAsync(ctx));
         }
     }
 
@@ -154,7 +183,7 @@ internal sealed class LoopbackServer
             }
             else if (method == "GET" && path.StartsWith("/snapshot/", StringComparison.OrdinalIgnoreCase))
             {
-                string domain = path.Substring("/snapshot/".Length);
+                string domain = Uri.UnescapeDataString(path.Substring("/snapshot/".Length));
                 if (!_registry.TryGetSnapshot(domain, out var handler))
                 {
                     statusCode = 404;
@@ -176,8 +205,8 @@ internal sealed class LoopbackServer
                 }
                 else
                 {
-                    string domain = rest.Substring(0, slash);
-                    string verb = rest.Substring(slash + 1);
+                    string domain = Uri.UnescapeDataString(rest.Substring(0, slash));
+                    string verb = Uri.UnescapeDataString(rest.Substring(slash + 1));
                     if (!_registry.TryGetAction(domain, verb, out var handler))
                     {
                         statusCode = 404;
@@ -197,13 +226,39 @@ internal sealed class LoopbackServer
             }
             else if (method == "POST" && path == "/capture/stop")
             {
-                payload = await _mainThread.RunAsync(() => _recorder.StopCapture()).ConfigureAwait(false);
+                var stopResult = await _mainThread.RunAsync(() =>
+                {
+                    if (_bench.IsRunning)
+                    {
+                        return (Conflict: true, Handle: (CaptureHandle)null, Snapshot: (FrameSample[])null);
+                    }
+                    var h = _recorder.StopCaptureSnapshot(out var snap);
+                    return (Conflict: false, Handle: h, Snapshot: snap);
+                }).ConfigureAwait(false);
+
+                if (stopResult.Conflict)
+                {
+                    statusCode = 409;
+                    payload = new { error = "Benchmark is active; use POST /bench/abort instead." };
+                }
+                else
+                {
+                    await Task.Run(() => RingRecorder.WriteFramesCsv(stopResult.Handle.FramesCsvPath, stopResult.Snapshot)).ConfigureAwait(false);
+                    payload = stopResult.Handle;
+                }
             }
             else if (method == "POST" && path == "/capture/flush")
             {
                 float seconds = body.Value<float?>("seconds") ?? 60f;
                 string tag = body.Value<string>("tag") ?? "replay";
-                payload = await _mainThread.RunAsync(() => _recorder.FlushReplay(_capturesRoot, seconds, tag)).ConfigureAwait(false);
+                var flushResult = await _mainThread.RunAsync(() =>
+                {
+                    var h = _recorder.FlushReplaySnapshot(_capturesRoot, seconds, tag, out var snap);
+                    return (Handle: h, Snapshot: snap);
+                }).ConfigureAwait(false);
+
+                await Task.Run(() => RingRecorder.WriteFramesCsv(flushResult.Handle.FramesCsvPath, flushResult.Snapshot)).ConfigureAwait(false);
+                payload = flushResult.Handle;
             }
             else if (method == "POST" && path == "/bench/run")
             {
@@ -224,7 +279,17 @@ internal sealed class LoopbackServer
             else if (method == "POST" && path == "/bench/abort")
             {
                 string reason = body.Value<string>("reason") ?? "http_abort";
-                payload = await _mainThread.RunAsync(() => _bench.Abort(reason)).ConfigureAwait(false);
+                var abortResult = await _mainThread.RunAsync(() =>
+                {
+                    object res = _bench.Abort(reason);
+                    return (Result: res, WriteTask: _bench.CurrentWriteTask);
+                }).ConfigureAwait(false);
+
+                if (abortResult.WriteTask != null)
+                {
+                    await abortResult.WriteTask.ConfigureAwait(false);
+                }
+                payload = abortResult.Result;
             }
             else if (method == "GET" && path == "/bench/status")
             {
@@ -233,9 +298,14 @@ internal sealed class LoopbackServer
             else if (method == "POST" && path == "/probe/run")
             {
                 string preset = body.Value<string>("preset");
-                string saveDir = body.Value<string>("save_dir") ?? _recorder.ActiveCapture?.Directory;
-                payload = await _mainThread.RunAsync(() =>
+                string explicitSaveDir = body.Value<string>("save_dir");
+                var probeResult = await _mainThread.RunAsync(() =>
                 {
+                    if (_bench.IsRunning)
+                    {
+                        return (Conflict: true, Data: (object)null);
+                    }
+
                     ProbeSpec spec;
                     if (!string.IsNullOrEmpty(preset))
                     {
@@ -245,13 +315,32 @@ internal sealed class LoopbackServer
                         if (dur.HasValue) spec.DurationSec = dur.Value;
                         bool? callers = body.Value<bool?>("capture_callers");
                         if (callers.HasValue) spec.CaptureCallers = callers.Value;
+                        int? maxWalks = body.Value<int?>("max_stack_walks");
+                        if (maxWalks.HasValue) spec.MaxStackWalks = maxWalks.Value;
                     }
                     else
                     {
                         spec = body.ToObject<ProbeSpec>();
                     }
-                    return _probes.Start(spec, saveDir);
+
+                    if (spec != null && spec.CaptureCallers && spec.MaxStackWalks <= 0)
+                    {
+                        spec.MaxStackWalks = 4000;
+                    }
+
+                    string saveDir = explicitSaveDir ?? _recorder.ActiveCapture?.Directory;
+                    return (Conflict: false, Data: _probes.Start(spec, saveDir));
                 }).ConfigureAwait(false);
+
+                if (probeResult.Conflict)
+                {
+                    statusCode = 409;
+                    payload = new { error = "Benchmark is active; wait for it to finish or abort before starting a probe." };
+                }
+                else
+                {
+                    payload = probeResult.Data;
+                }
             }
             else if (method == "GET" && path == "/probe/status")
             {
@@ -279,6 +368,16 @@ internal sealed class LoopbackServer
                 payload = new { error = $"Not found: {method} {path}" };
             }
         }
+        catch (JsonException ex)
+        {
+            statusCode = 400;
+            payload = new { error = ex.Message, exception = ex.GetType().FullName };
+        }
+        catch (ArgumentException ex)
+        {
+            statusCode = 400;
+            payload = new { error = ex.Message, exception = ex.GetType().FullName };
+        }
         catch (Exception ex)
         {
             statusCode = 500;
@@ -294,26 +393,81 @@ internal sealed class LoopbackServer
             error = statusCode >= 200 && statusCode < 300 ? null : payload
         };
 
+        bool writeOk = false;
         try
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(envelope, Formatting.None));
+            byte[] bytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(envelope, Formatting.None, ResponseJsonSettings));
             ctx.Response.StatusCode = statusCode;
             ctx.Response.ContentType = "application/json; charset=utf-8";
             ctx.Response.ContentLength64 = bytes.Length;
             await ctx.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
-            ctx.Response.OutputStream.Close();
+            writeOk = true;
         }
         catch
         {
-            // Client disconnected.
+            // Client disconnected or serialization/write failed.
         }
+        finally
+        {
+            if (writeOk)
+            {
+                try { ctx.Response.Close(); }
+                catch { try { ctx.Response.Abort(); } catch { } }
+            }
+            else
+            {
+                try { ctx.Response.Abort(); } catch { }
+            }
+        }
+    }
+
+    private static Encoding ResolveRequestEncoding(HttpListenerRequest req)
+    {
+        string contentType = req.ContentType;
+        if (!string.IsNullOrEmpty(contentType))
+        {
+            int idx = contentType.IndexOf("charset=", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                string charset = contentType.Substring(idx + "charset=".Length).Trim();
+                int semi = charset.IndexOf(';');
+                if (semi >= 0) charset = charset.Substring(0, semi).Trim();
+                charset = charset.Trim('"', '\'');
+                if (!string.IsNullOrEmpty(charset))
+                {
+                    try { return Encoding.GetEncoding(charset); }
+                    catch { /* fall back to UTF-8 */ }
+                }
+            }
+        }
+        return Encoding.UTF8;
     }
 
     private static JObject ReadBodyJson(HttpListenerRequest req)
     {
         if (!req.HasEntityBody) return new JObject();
-        using var sr = new StreamReader(req.InputStream, req.ContentEncoding ?? Encoding.UTF8);
-        string text = sr.ReadToEnd();
+        if (req.ContentLength64 > MaxRequestBodyBytes)
+        {
+            throw new ArgumentException($"Request body exceeds maximum allowed size of {MaxRequestBodyBytes} bytes.");
+        }
+
+        using var ms = new MemoryStream();
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = req.InputStream.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            total += read;
+            if (total > MaxRequestBodyBytes)
+            {
+                throw new ArgumentException($"Request body exceeds maximum allowed size of {MaxRequestBodyBytes} bytes.");
+            }
+            ms.Write(buffer, 0, read);
+        }
+
+        if (total == 0) return new JObject();
+        Encoding encoding = ResolveRequestEncoding(req);
+        string text = encoding.GetString(ms.GetBuffer(), 0, total);
         if (string.IsNullOrWhiteSpace(text)) return new JObject();
         return JObject.Parse(text);
     }

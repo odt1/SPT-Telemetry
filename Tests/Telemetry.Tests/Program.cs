@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -131,6 +132,25 @@ internal static class Program
         Assert(cols.Length == 56, $"Expected 56 CSV columns in RingRecorder.cs, found {cols.Length}");
         Assert(cols[0] == "qpc_ticks", "First column must be qpc_ticks");
         Assert(cols[cols.Length - 1] == "smoothie_lod_skipped", "Last column must be smoothie_lod_skipped");
+
+        // Also read tools/telem/bundle.py `_FRAMES_COLS` and verify all 56 columns match 1-to-1 in exact order.
+        string bundlePath = Path.Combine(modRoot, "tools", "telem", "bundle.py");
+        Assert(File.Exists(bundlePath), $"Missing {bundlePath}");
+        string bundleText = File.ReadAllText(bundlePath, Encoding.UTF8);
+        int pyStart = bundleText.IndexOf("_FRAMES_COLS = [", StringComparison.Ordinal);
+        Assert(pyStart >= 0, "_FRAMES_COLS definition not found in tools/telem/bundle.py");
+        int pyEnd = bundleText.IndexOf(']', pyStart);
+        Assert(pyEnd > pyStart, "Unterminated _FRAMES_COLS list in tools/telem/bundle.py");
+        string pyBlock = bundleText.Substring(pyStart, pyEnd - pyStart);
+        var pyMatches = Regex.Matches(pyBlock, @"\(\s*""([a-z0-9_]+)""\s*,\s*""[A-Z]+""\s*\)");
+        var pyCols = pyMatches.Cast<Match>().Select(m => m.Groups[1].Value).ToArray();
+        Assert(pyCols.Length == cols.Length,
+            $"bundle.py _FRAMES_COLS count ({pyCols.Length}) != RingRecorder.cs count ({cols.Length})");
+        for (int i = 0; i < cols.Length; i++)
+        {
+            Assert(pyCols[i] == cols[i],
+                $"CSV schema mismatch at column {i}: RingRecorder.cs='{cols[i]}' vs bundle.py='{pyCols[i]}'");
+        }
     }
 
     private static void TestEtwGuidMatch(string modRoot)

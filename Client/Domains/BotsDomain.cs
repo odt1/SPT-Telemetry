@@ -8,6 +8,8 @@ using EFT.CameraControl;
 using HarmonyLib;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
+using Unity.Collections;
+using Unity.Jobs;
 using UnityEngine;
 
 namespace OdtTelemetry.Domains;
@@ -15,6 +17,7 @@ namespace OdtTelemetry.Domains;
 internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
 {
     private const string PauseHarmonyId = "com.odt.telemetry.bots.pauseai";
+    private const int MinDynamicMethodIlBytes = 16;
 
     private static volatile bool _aiPaused;
     private static Harmony _pauseHarmony;
@@ -88,10 +91,12 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             GeometryUtility.CalculateFrustumPlanes(cam, _frustumPlanes);
         }
 
-        bool hasRefPos = hasCam || (gw?.MainPlayer != null);
+        Player mainPlayer = gw != null ? gw.MainPlayer : null;
+        bool hasMainPlayer = mainPlayer != null;
+        bool hasRefPos = hasCam || hasMainPlayer;
         Vector3 refPos = hasCam
             ? cam.transform.position
-            : (gw?.MainPlayer != null ? gw.MainPlayer.Position : Vector3.zero);
+            : (hasMainPlayer ? mainPlayer.Position : Vector3.zero);
 
         int alive = 0;
         int active = 0;
@@ -199,9 +204,32 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             return new { cleared = 0, failed = 0, active_remaining = 0, note = "No active BotsController" };
         }
 
-        var snapshot = botsController.Bots.BotOwners.Where(b => b != null).ToList();
+        var snapshot = new List<BotOwner>();
+        var seen = new HashSet<BotOwner>();
+        foreach (var b in botsController.Bots.BotOwners)
+        {
+            if (b != null && seen.Add(b)) snapshot.Add(b);
+        }
+
+        var queued = botsController.Bots._botsToAdd;
+        int queuedCount = 0;
+        if (queued != null && queued.Count > 0)
+        {
+            for (int i = 0; i < queued.Count; i++)
+            {
+                var b = queued[i];
+                if (b != null && seen.Add(b))
+                {
+                    snapshot.Add(b);
+                    queuedCount++;
+                }
+            }
+            queued.Clear();
+        }
+
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         IBotGame botGame = Singleton<IBotGame>.Instantiated ? Singleton<IBotGame>.Instance : null;
+        if (botGame is UnityEngine.Object botGameObj && botGameObj == null) botGame = null;
 
         int cleared = 0;
         int failed = 0;
@@ -212,7 +240,16 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             try
             {
                 Player player = bot.GetPlayer;
-                if (bot.LeaveData != null && bot.BotsGroup?.BotGame != null)
+                bool wasAlreadyDead = bot.IsDead;
+
+                // Unregister BEFORE RemoveFromMap / BotDespawn so ReturnToPool / DestroyImmediate
+                // cannot turn player into a Unity fake-null and leave a destroyed Player registered.
+                if (gw != null && player != null && gw.RegisteredPlayers != null && gw.RegisteredPlayers.Contains(player))
+                {
+                    gw.UnregisterPlayer(player);
+                }
+
+                if (bot.LeaveData != null && bot.BotsGroup != null && bot.BotsGroup.BotGame != null)
                 {
                     bot.LeaveData.RemoveFromMap();
                 }
@@ -231,9 +268,17 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                     }
                 }
 
-                if (gw != null && player != null && gw.RegisteredPlayers != null && gw.RegisteredPlayers.Contains(player))
+                // BotSpawner.BotDied skips Bots.Remove(bot) when bot.IsDead was already set.
+                if (wasAlreadyDead || (botsController.Bots._botOwners != null && botsController.Bots._botOwners.Contains(bot)))
                 {
-                    gw.UnregisterPlayer(player);
+                    if (bot.BotsGroup != null)
+                    {
+                        botsController.Bots.Remove(bot);
+                    }
+                    else
+                    {
+                        botsController.Bots._botOwners?.Remove(bot);
+                    }
                 }
 
                 cleared++;
@@ -245,9 +290,9 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             }
         }
 
-        int remaining = botsController.Bots.Count;
-        EventBus.Emit("bots_clear", "bots", new { cleared, failed, active_remaining = remaining });
-        return new { cleared, failed, active_remaining = remaining };
+        int remaining = botsController.Bots.Count + (botsController.Bots._botsToAdd?.Count ?? 0);
+        EventBus.Emit("bots_clear", "bots", new { cleared, queued_cleared = queuedCount, failed, active_remaining = remaining });
+        return new { cleared, queued_cleared = queuedCount, failed, active_remaining = remaining };
     }
 
     private object ActionSpawnBots(JObject body)
@@ -257,6 +302,15 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         if (spawner == null)
         {
             throw new InvalidOperationException("BotSpawner is unavailable (not in raid).");
+        }
+        if (spawner._botCreator == null || !spawner._botCreator.StartProfilesLoaded)
+        {
+            throw new InvalidOperationException("BotSpawner start profiles are not loaded yet (StartProfilesLoaded is false).");
+        }
+        var openZones = spawner._openedZones;
+        if (openZones == null || openZones.Length == 0 || !openZones.Any(z => z != null))
+        {
+            throw new InvalidOperationException("BotSpawner has no open spawn zones available.");
         }
 
         int count = Math.Clamp(body.Value<int?>("count") ?? 5, 1, 30);
@@ -272,6 +326,13 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             throw new ArgumentException($"Unknown BotDifficulty '{diffText}'.");
         }
 
+        string warning = null;
+        if (role == WildSpawnType.marksman || role == WildSpawnType.followerGluharSnipe || role == WildSpawnType.bossBoarSniper)
+        {
+            warning = $"Role '{role}' is sniper-oriented, but BotSpawner.SpawnBotByTypeForce selects zones with canBeSnipe: false; spawn may be delayed or rejected.";
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] {warning}");
+        }
+
         var spawnParams = new BotSpawnParams();
         var task = spawner.SpawnBotByTypeForce(count, role, difficulty, spawnParams);
         task.ContinueWith(t =>
@@ -282,13 +343,14 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             }
         });
 
-        EventBus.Emit("bots_spawn", "bots", new { count, role = role.ToString(), difficulty = difficulty.ToString() });
+        EventBus.Emit("bots_spawn", "bots", new { count, role = role.ToString(), difficulty = difficulty.ToString(), warning });
         return new
         {
             status = "spawning",
             requested = count,
             role = role.ToString(),
-            difficulty = difficulty.ToString()
+            difficulty = difficulty.ToString(),
+            warning
         };
     }
 
@@ -320,10 +382,12 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             GeometryUtility.CalculateFrustumPlanes(cam, _frustumPlanes);
         }
 
-        bool hasRefPos = hasCam || (gw?.MainPlayer != null);
+        Player mainPlayer = gw != null ? gw.MainPlayer : null;
+        bool hasMainPlayer = mainPlayer != null;
+        bool hasRefPos = hasCam || hasMainPlayer;
         Vector3 refPos = hasCam
             ? cam.transform.position
-            : (gw?.MainPlayer != null ? gw.MainPlayer.Position : Vector3.zero);
+            : (hasMainPlayer ? mainPlayer.Position : Vector3.zero);
 
         var rows = new List<object>();
         int aliveCount = 0;
@@ -338,7 +402,8 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             {
                 if (bot == null) continue;
                 Player player = bot.GetPlayer;
-                bool isAlive = !bot.IsDead && player != null && player.HealthController != null && player.HealthController.IsAlive;
+                bool hasPlayer = player != null;
+                bool isAlive = !bot.IsDead && hasPlayer && player.HealthController != null && player.HealthController.IsAlive;
                 if (isAlive) aliveCount++;
 
                 bool isActive = isAlive && bot.BotState == EBotState.Active &&
@@ -348,15 +413,15 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 bool hasEnemy = bot.Memory != null && bot.Memory.HaveEnemy;
                 if (isAlive && hasEnemy) combatCount++;
 
-                Vector3 pos = player != null ? player.Position : Vector3.zero;
-                float dist = hasRefPos && player != null ? Vector3.Distance(pos, refPos) : -1f;
+                Vector3 pos = hasPlayer ? player.Position : Vector3.zero;
+                float dist = hasRefPos && hasPlayer ? Vector3.Distance(pos, refPos) : -1f;
                 bool inFrustum = false;
                 bool rendererVisible = false;
-                bool isVisible = player != null && CheckBotVisible(player, pos, hasCam, out inFrustum, out rendererVisible);
+                bool isVisible = hasPlayer && CheckBotVisible(player, pos, hasCam, out inFrustum, out rendererVisible);
                 if (isAlive && isVisible) visibleCount++;
 
-                string profileId = bot.ProfileId ?? player?.ProfileId;
-                var profile = player?.Profile;
+                string profileId = bot.ProfileId ?? (hasPlayer ? player.ProfileId : null);
+                var profile = hasPlayer ? player.Profile : null;
                 var info = profile?.Info;
                 var settings = info?.Settings;
 
@@ -375,7 +440,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 }
                 catch { }
 
-                IAnimator bodyAnim = GetSafeBodyAnimator(player);
+                IAnimator bodyAnim = hasPlayer ? GetSafeBodyAnimator(player) : null;
                 bool? animEnabled = null;
                 string animCullMode = null;
                 if (bodyAnim != null)
@@ -406,7 +471,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                     distance_m = dist >= 0f ? Math.Round(dist, 2) : -1.0,
                     in_frustum = inFrustum,
                     renderer_visible = rendererVisible,
-                    update_queue = player?.UpdateQueue.ToString(),
+                    update_queue = hasPlayer ? player.UpdateQueue.ToString() : null,
                     animator_enabled = animEnabled,
                     animator_culling_mode = animCullMode,
                     sain = ReflectionBridge.GetSainBotInfo(profileId)
@@ -419,7 +484,9 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         {
             foreach (var kv in gw._allPlayersEverExisted)
             {
-                var corpse = kv.Value?.Corpse;
+                Player p = kv.Value;
+                if (p == null) continue;
+                var corpse = p.Corpse;
                 if (corpse != null && corpse.HasRagdoll && corpse.Ragdoll != null && !corpse.Ragdoll._isPhysicsDone)
                 {
                     ragdollsActive++;
@@ -488,25 +555,27 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             new() { Assembly = acAsm, Type = typeof(BotStandBy).FullName, Method = nameof(BotStandBy.Update), Label = "BotStandBy.Update" }
         };
 
+        // Verified against installed SAIN.dll, DrakiaXYZ-BigBrain.dll, and ORBIT.dll.
         var dynamicQueries = new (string Asm, string TypeSubstr, string Method)[]
         {
-            ("SAIN", "BotManager", "Update"),
-            ("SAIN", "SAINBotController", "Update"),
-            ("SAIN", "BotComponent", "Update"),
+            ("SAIN", "BotManagerComponent", "ManualUpdate"),
             ("SAIN", "BotComponent", "ManualUpdate"),
-            ("SAIN", "BotVision", "Update"),
-            ("SAIN", "EnemyController", "Update"),
-            ("BigBrain", "BrainManager", "Update"),
-            ("BigBrain", "CustomLayer", "Update"),
-            ("BigBrain", "CustomLogic", "Update"),
-            ("ORBIT", "", "Update"),
-            ("ORBIT", "", "ManualUpdate"),
-            ("ORBIT", "", "FixedUpdate")
+            ("SAIN", "SAINEnemyController", "ManualUpdate"),
+            ("SAIN", "SAINVisionClass", "ManualUpdate"),
+            ("SAIN", "SAINMoverClass", "ManualUpdate"),
+            ("SAIN", "SAINDecisionClass", "ManualUpdate"),
+            ("BigBrain", "CustomLogicWrapper", "UpdateNodeByBrain"),
+            ("BigBrain", "CustomLayer", "GetNextAction"),
+            ("ORBIT", "OrbitManager", "Update"),
+            ("ORBIT", "Orbit.Systems.", "Update"),
+            ("ORBIT", "Orbit.Systems.", "ManualUpdate"),
+            ("SAIN", "SAIN.Components.", "ManualUpdate"),
+            ("SAIN", "SAIN.Components.", "Update")
         };
 
         var seenDynamic = new HashSet<MethodBase>();
         int addedDynamic = 0;
-        const int MaxDynamicTargets = 24;
+        const int MaxDynamicTargets = 28;
 
         for (int q = 0; q < dynamicQueries.Length && addedDynamic < MaxDynamicTargets; q++)
         {
@@ -516,6 +585,12 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             {
                 var m = found[i];
                 if (m?.DeclaringType == null || !seenDynamic.Add(m)) continue;
+
+                int ilSize = 0;
+                try { ilSize = m.GetMethodBody()?.GetILAsByteArray()?.Length ?? 0; }
+                catch { ilSize = 0; }
+                if (ilSize < MinDynamicMethodIlBytes) continue;
+
                 string mAsm = m.DeclaringType.Assembly.GetName().Name;
                 string mType = m.DeclaringType.FullName;
                 if (string.IsNullOrEmpty(mType)) continue;
@@ -541,7 +616,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             Name = "bot_update",
             DurationSec = 5.0f,
             CaptureCallers = false,
-            MaxStackWalks = 0,
+            MaxStackWalks = 4000,
             Targets = targets
         };
     }
@@ -550,14 +625,21 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
     {
         string physAsm = typeof(Physics).Assembly.GetName().Name;
         string physType = typeof(Physics).FullName;
+        string cmdAsm = typeof(RaycastCommand).Assembly.GetName().Name;
+        string cmdType = typeof(RaycastCommand).FullName;
 
         Type v3 = typeof(Vector3);
+        Type quat = typeof(Quaternion);
         Type ray = typeof(Ray);
         Type f32 = typeof(float);
         Type i32 = typeof(int);
         Type qti = typeof(QueryTriggerInteraction);
         Type hitRef = typeof(RaycastHit).MakeByRefType();
+        Type hitArr = typeof(RaycastHit[]);
         Type colArr = typeof(Collider[]);
+        Type cmdNativeArr = typeof(NativeArray<RaycastCommand>);
+        Type hitNativeArr = typeof(NativeArray<RaycastHit>);
+        Type jobHandle = typeof(JobHandle);
 
         ProbeTargetSpec Spec(string method, string label, params Type[] paramTypes) => new()
         {
@@ -571,9 +653,11 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         // Verified against Unity 2022.3.43f1 UnityEngine.PhysicsModule.dll:
         // - 15 non-forwarding Physics.Raycast leaf overloads (excludes Raycast(Ray, out RaycastHit, float, int)
         //   which forwards to Raycast(Vector3, Vector3, out RaycastHit, float, int, QueryTriggerInteraction)).
+        // - 8 non-forwarding Physics.RaycastNonAlloc leaf overloads (each calls defaultPhysicsScene.Raycast directly).
         // - 2 terminal Linecast overloads (all shorter Linecast overloads forward into them).
-        // - 1 terminal SphereCast overload (all 11 other SphereCast overloads forward into it).
-        // - 1 terminal OverlapSphere overload & 1 terminal OverlapSphereNonAlloc overload.
+        // - 1 terminal SphereCast overload & 1 terminal SphereCastNonAlloc overload (all shorter/Ray overloads forward into them).
+        // - 1 terminal OverlapSphere overload, 1 terminal OverlapSphereNonAlloc overload, and 1 terminal OverlapBoxNonAlloc overload.
+        // - 1 terminal RaycastCommand.ScheduleBatch overload (the 4-arg overload forwards into the 5-arg overload).
         var targets = new List<ProbeTargetSpec>
         {
             Spec(nameof(Physics.Raycast), "Physics.Raycast(v3,dir,dist,mask,qti)", v3, v3, f32, i32, qti),
@@ -592,12 +676,39 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             Spec(nameof(Physics.Raycast), "Physics.Raycast(ray,hit,dist)", ray, hitRef, f32),
             Spec(nameof(Physics.Raycast), "Physics.Raycast(ray,hit)", ray, hitRef),
 
+            Spec(nameof(Physics.RaycastNonAlloc), "Physics.RaycastNonAlloc(ray,hits,dist,mask,qti)", ray, hitArr, f32, i32, qti),
+            Spec(nameof(Physics.RaycastNonAlloc), "Physics.RaycastNonAlloc(ray,hits,dist,mask)", ray, hitArr, f32, i32),
+            Spec(nameof(Physics.RaycastNonAlloc), "Physics.RaycastNonAlloc(ray,hits,dist)", ray, hitArr, f32),
+            Spec(nameof(Physics.RaycastNonAlloc), "Physics.RaycastNonAlloc(ray,hits)", ray, hitArr),
+            Spec(nameof(Physics.RaycastNonAlloc), "Physics.RaycastNonAlloc(v3,dir,hits,dist,mask,qti)", v3, v3, hitArr, f32, i32, qti),
+            Spec(nameof(Physics.RaycastNonAlloc), "Physics.RaycastNonAlloc(v3,dir,hits,dist,mask)", v3, v3, hitArr, f32, i32),
+            Spec(nameof(Physics.RaycastNonAlloc), "Physics.RaycastNonAlloc(v3,dir,hits,dist)", v3, v3, hitArr, f32),
+            Spec(nameof(Physics.RaycastNonAlloc), "Physics.RaycastNonAlloc(v3,dir,hits)", v3, v3, hitArr),
+
             Spec(nameof(Physics.Linecast), "Physics.Linecast(bool)", v3, v3, i32, qti),
             Spec(nameof(Physics.Linecast), "Physics.Linecast(hit)", v3, v3, hitRef, i32, qti),
 
             Spec(nameof(Physics.SphereCast), "Physics.SphereCast", v3, f32, v3, hitRef, f32, i32, qti),
+            Spec(nameof(Physics.SphereCastNonAlloc), "Physics.SphereCastNonAlloc", v3, f32, v3, hitArr, f32, i32, qti),
             Spec(nameof(Physics.OverlapSphere), "Physics.OverlapSphere", v3, f32, i32, qti),
-            Spec(nameof(Physics.OverlapSphereNonAlloc), "Physics.OverlapSphereNonAlloc", v3, f32, colArr, i32, qti)
+            Spec(nameof(Physics.OverlapSphereNonAlloc), "Physics.OverlapSphereNonAlloc", v3, f32, colArr, i32, qti),
+            Spec(nameof(Physics.OverlapBoxNonAlloc), "Physics.OverlapBoxNonAlloc", v3, v3, colArr, quat, i32, qti),
+
+            new()
+            {
+                Assembly = cmdAsm,
+                Type = cmdType,
+                Method = nameof(RaycastCommand.ScheduleBatch),
+                Label = "RaycastCommand.ScheduleBatch",
+                ParameterTypes = new[]
+                {
+                    cmdNativeArr.AssemblyQualifiedName,
+                    hitNativeArr.AssemblyQualifiedName,
+                    i32.AssemblyQualifiedName,
+                    i32.AssemblyQualifiedName,
+                    jobHandle.AssemblyQualifiedName
+                }
+            }
         };
 
         return new ProbeSpec
@@ -613,7 +724,12 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
     // --- Helpers ---
 
     private static BotsController GetBotsController()
-        => Singleton<IBotGame>.Instantiated ? Singleton<IBotGame>.Instance?.BotsController : null;
+    {
+        if (!Singleton<IBotGame>.Instantiated) return null;
+        IBotGame botGame = Singleton<IBotGame>.Instance;
+        if (botGame == null || (botGame is UnityEngine.Object uo && uo == null)) return null;
+        return botGame.BotsController;
+    }
 
     private bool CheckBotVisible(Player player, Vector3 pos, bool hasCam, out bool inFrustum, out bool rendererVisible)
     {
@@ -632,7 +748,9 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 var lods = skin._lods;
                 for (int i = 0; i < lods.Length; i++)
                 {
-                    var smr = lods[i]?.SkinnedMeshRenderer;
+                    var lod = lods[i];
+                    if (lod == null) continue;
+                    var smr = lod.SkinnedMeshRenderer;
                     if (smr == null) continue;
                     hasAnySkin = true;
                     if (smr.isVisible)
@@ -673,13 +791,25 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             if (_pauseHarmony == null)
             {
                 var h = new Harmony(PauseHarmonyId);
-                var prefix = new HarmonyMethod(typeof(BotsDomain), nameof(PauseAiPrefix));
-                var updateManual = AccessTools.Method(typeof(BotOwner), nameof(BotOwner.UpdateManual));
-                var coreUpdate = AccessTools.Method(typeof(AICoreController), nameof(AICoreController.Update));
-
-                if (updateManual != null) h.Patch(updateManual, prefix: prefix);
-                if (coreUpdate != null) h.Patch(coreUpdate, prefix: prefix);
                 _pauseHarmony = h;
+                try
+                {
+                    var prefix = new HarmonyMethod(typeof(BotsDomain), nameof(PauseAiPrefix));
+                    var updateManual = AccessTools.Method(typeof(BotOwner), nameof(BotOwner.UpdateManual));
+                    var fixedUpdate = AccessTools.Method(typeof(BotOwner), nameof(BotOwner.FixedUpdate));
+                    var coreUpdate = AccessTools.Method(typeof(AICoreController), nameof(AICoreController.Update));
+
+                    if (updateManual != null) h.Patch(updateManual, prefix: prefix);
+                    if (fixedUpdate != null) h.Patch(fixedUpdate, prefix: prefix);
+                    if (coreUpdate != null) h.Patch(coreUpdate, prefix: prefix);
+                }
+                catch (Exception ex)
+                {
+                    _pauseHarmony = null;
+                    try { h.UnpatchSelf(); } catch { }
+                    Plugin.Log?.LogWarning($"[ODT-Telemetry] PauseAI patch failed: {ex.Message}");
+                    throw;
+                }
             }
             _aiPaused = true;
         }

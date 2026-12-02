@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Sequence
@@ -37,11 +39,13 @@ def run_coordinated_capture(
     enable_presentmon: bool = True,
     enable_harvest: bool = True,
     snapshots: Sequence[str] = (),
+    captures_dir: Path = DEFAULT_CAPTURES_DIR,
     spt_root: Path = DEFAULT_SPT_ROOT,
     wprp_path: Path = WPRP_PATH,
+    stop_event: threading.Event | None = None,
     log: Any = None,
 ) -> dict[str, Any]:
-    """Run a full synchronized capture: in-game ring + WPR + PresentMon + snapshots + JIT + DuckDB + report."""
+    """Run a full synchronized capture: WPR + PresentMon -> in-game ring -> stop -> snapshots -> JIT + DuckDB + report."""
     emit = log or (lambda msg: print(msg, flush=True))
     warnings: list[str] = []
 
@@ -55,88 +59,125 @@ def run_coordinated_capture(
     except TelemetryClientError as exc:
         raise RuntimeError(f"ODT-Telemetry control plane unreachable: {exc}") from exc
 
-    cap = client.capture_start(tag=tag, enable_player_loop=enable_player_loop)
-    cap_dir = Path(cap.get("directory") or cap.get("Directory") or "")
-    if not str(cap_dir):
-        raise RuntimeError(f"capture_start did not return a capture directory: {cap}")
-    cap_dir.mkdir(parents=True, exist_ok=True)
-    emit(f"[telem] Capture started: {cap.get('id', cap_dir.name)} ({cap_dir})")
+    status_pid = status_data.get("pid") if isinstance(status_data.get("pid"), int) else None
+    raw_caps = str(status_data.get("captures_dir") or "").strip()
+    captures_root = Path(raw_caps) if raw_caps else Path(captures_dir)
 
     pm_session = PresentMonSession()
-    pm_started = False
-    if enable_presentmon:
-        pm_res = pm_session.start(cap_dir / "presentmon.csv")
-        pm_started = bool(pm_res.get("started"))
-        if pm_res.get("warning"):
-            warnings.append(pm_res["warning"])
-            emit(f"[telem] WARN: {pm_res['warning']}")
-
-    wpr_started = False
-    if enable_etw:
-        wpr_res = start_wpr(wprp_path=wprp_path)
-        wpr_started = bool(wpr_res.get("started"))
-        if wpr_res.get("warning"):
-            warnings.append(wpr_res["warning"])
-            emit(f"[telem] WARN: {wpr_res['warning']}")
-
-    # Capture requested domain snapshots inside snapshots/<domain>.json.
-    snap_list = [s.strip() for s in snapshots if s and s.strip()]
-    if snap_list:
-        snaps_dir = cap_dir / "snapshots"
-        snaps_dir.mkdir(parents=True, exist_ok=True)
-        for dom in snap_list:
-            try:
-                snap_data = client.get_snapshot(dom)
-                (snaps_dir / f"{dom}.json").write_text(json.dumps(snap_data, indent=2), encoding="utf-8")
-                emit(f"[telem] Snapshot saved: snapshots/{dom}.json")
-            except TelemetryClientError as exc:
-                msg = f"Snapshot '{dom}' failed: {exc}"
-                warnings.append(msg)
-                emit(f"[telem] WARN: {msg}")
-
-    # Wait for requested capture duration cleanly (Ctrl+C stops early without losing data).
-    wait_sec = max(0.5, float(duration))
-    emit(f"[telem] Recording for {wait_sec:.1f}s...")
-    deadline = time.monotonic() + wait_sec
-    try:
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                break
-            time.sleep(min(0.25, rem))
-    except KeyboardInterrupt:
-        emit("[telem] Interrupted early; stopping capture cleanly...")
+    pm_active = False
+    wpr_active = False
+    cap_active = False
+    staging_dir: Path | None = None
+    staged_pm_csv: Path | None = None
+    cap_dir: Path | None = None
 
     try:
+        # Start PresentMon and WPR BEFORE capture_start() into a staging dir so the first frames are never missed.
+        if enable_presentmon or enable_etw:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S_%f")
+            staging_dir = captures_root / f"_staging_{stamp}"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+
+        if enable_presentmon and staging_dir is not None:
+            staged_pm_csv = staging_dir / "presentmon.csv"
+            pm_res = pm_session.start(staged_pm_csv)
+            pm_active = bool(pm_res.get("started"))
+            if pm_res.get("warning"):
+                warnings.append(pm_res["warning"])
+                emit(f"[telem] WARN: {pm_res['warning']}")
+
+        if enable_etw:
+            wpr_res = start_wpr(wprp_path=wprp_path)
+            wpr_active = bool(wpr_res.get("started"))
+            if wpr_res.get("warning"):
+                warnings.append(wpr_res["warning"])
+                emit(f"[telem] WARN: {wpr_res['warning']}")
+
+        cap = client.capture_start(tag=tag, enable_player_loop=enable_player_loop)
+        cap_active = True
+        raw_dir = str(cap.get("directory") or cap.get("Directory") or "").strip()
+        if not raw_dir:
+            raise RuntimeError(f"capture_start did not return a capture directory: {cap}")
+        cap_dir = Path(raw_dir)
+        cap_dir.mkdir(parents=True, exist_ok=True)
+        emit(f"[telem] Capture started: {cap.get('id', cap_dir.name)} ({cap_dir})")
+
+        # Wait for requested capture duration cleanly (Ctrl+C or stop_event stops early without losing data).
+        wait_sec = max(0.5, float(duration))
+        emit(f"[telem] Recording for {wait_sec:.1f}s...")
+        deadline = time.monotonic() + wait_sec
+        try:
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    emit("[telem] Stop requested; stopping capture cleanly...")
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                if stop_event is not None:
+                    if stop_event.wait(timeout=min(0.25, rem)):
+                        emit("[telem] Stop requested; stopping capture cleanly...")
+                        break
+                else:
+                    time.sleep(min(0.25, rem))
+        except KeyboardInterrupt:
+            emit("[telem] Interrupted early; stopping capture cleanly...")
+
         stop_info = client.capture_stop()
+        cap_active = False
         emit(f"[telem] Capture stopped ({stop_info.get('frame_count', '?')} frames).")
-    except Exception as exc:
-        if wpr_started:
-            cancel_wpr()
-        if pm_started:
-            pm_session.stop()
-        raise RuntimeError(f"capture_stop failed: {exc}") from exc
 
-    if pm_started:
-        pm_stop = pm_session.stop()
-        if pm_stop.get("warning"):
-            warnings.append(pm_stop["warning"])
-            emit(f"[telem] WARN: {pm_stop['warning']}")
-        pm_csv = cap_dir / "presentmon.csv"
-        if pm_csv.is_file() and pm_csv.stat().st_size > 0:
-            norm = normalize_presentmon_csv(pm_csv, cap_dir / "presentmon_norm.csv", qpc_freq=qpc_freq)
-            emit(f"[telem] PresentMon normalized: {norm.get('rows', 0)} presents")
+        if pm_active:
+            pm_stop = pm_session.stop()
+            pm_active = False
+            if pm_stop.get("warning"):
+                warnings.append(pm_stop["warning"])
+                emit(f"[telem] WARN: {pm_stop['warning']}")
+            if staged_pm_csv and staged_pm_csv.is_file():
+                dest_pm_csv = cap_dir / "presentmon.csv"
+                shutil.move(str(staged_pm_csv), str(dest_pm_csv))
+                if dest_pm_csv.stat().st_size > 0:
+                    norm = normalize_presentmon_csv(dest_pm_csv, cap_dir / "presentmon_norm.csv", qpc_freq=qpc_freq)
+                    emit(f"[telem] PresentMon normalized: {norm.get('rows', 0)} presents")
+        if pm_session.stderr_log_path and pm_session.stderr_log_path.is_file():
+            shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
 
-    etw_info: dict[str, Any] | None = None
-    if wpr_started:
-        etl_path = cap_dir / "trace.etl"
-        wpr_stop = stop_wpr(etl_path)
-        if wpr_stop.get("ok"):
-            emit(f"[telem] WPR trace saved ({etl_path.name}); running xperf -quiet + live JIT resolve...")
+        etl_ready_path: Path | None = None
+        if wpr_active:
+            staged_etl = (staging_dir / "trace.etl") if staging_dir is not None else (cap_dir / "trace.etl")
+            wpr_stop = stop_wpr(staged_etl)
+            wpr_active = False
+            if wpr_stop.get("ok") and staged_etl.is_file():
+                dest_etl = cap_dir / "trace.etl"
+                if staged_etl != dest_etl:
+                    shutil.move(str(staged_etl), str(dest_etl))
+                etl_ready_path = dest_etl
+            elif wpr_stop.get("warning"):
+                warnings.append(wpr_stop["warning"])
+                emit(f"[telem] WARN: {wpr_stop['warning']}")
+
+        # Collect domain snapshots AFTER capture_stop + PresentMon/WPR stop to avoid mid-capture hitches.
+        snap_list = [s.strip() for s in snapshots if s and s.strip()]
+        if snap_list:
+            snaps_dir = cap_dir / "snapshots"
+            snaps_dir.mkdir(parents=True, exist_ok=True)
+            for dom in snap_list:
+                try:
+                    snap_data = client.get_snapshot(dom)
+                    (snaps_dir / f"{dom}.json").write_text(json.dumps(snap_data, indent=2), encoding="utf-8")
+                    emit(f"[telem] Snapshot saved: snapshots/{dom}.json")
+                except TelemetryClientError as exc:
+                    msg = f"Snapshot '{dom}' failed: {exc}"
+                    warnings.append(msg)
+                    emit(f"[telem] WARN: {msg}")
+
+        if etl_ready_path is not None:
+            emit(f"[telem] WPR trace saved ({etl_ready_path.name}); running xperf -quiet + live JIT resolve...")
             etw_info = process_etl(
-                etl_path,
+                etl_ready_path,
                 cap_dir,
                 client=client,
+                pid=status_pid,
                 qpc_freq=qpc_freq,
             )
             jit = etw_info.get("jit") or {}
@@ -146,39 +187,53 @@ def run_coordinated_capture(
             )
             for w in etw_info.get("warnings") or []:
                 warnings.append(w)
-        elif wpr_stop.get("warning"):
-            warnings.append(wpr_stop["warning"])
-            emit(f"[telem] WARN: {wpr_stop['warning']}")
+            if jit.get("warning"):
+                warnings.append(str(jit["warning"]))
 
-    if enable_harvest:
-        try:
-            harvest_all(cap_dir, spt_root=spt_root)
-            emit("[telem] Forensic logs/crashes/RaidReview harvested.")
-        except Exception as exc:
-            msg = f"Harvester warning: {exc}"
-            warnings.append(msg)
-            emit(f"[telem] WARN: {msg}")
+        if enable_harvest:
+            try:
+                harvest_all(cap_dir, spt_root=spt_root)
+                emit("[telem] Forensic logs/crashes/RaidReview harvested.")
+            except Exception as exc:
+                msg = f"Harvester warning: {exc}"
+                warnings.append(msg)
+                emit(f"[telem] WARN: {msg}")
 
-    manifest = build_bundle(
-        cap_dir,
-        qpc_freq=qpc_freq,
-        metadata={
-            "tag": tag,
-            "status_at_start": status_data,
+        manifest = build_bundle(
+            cap_dir,
+            qpc_freq=qpc_freq,
+            metadata={
+                "tag": tag,
+                "status_at_start": status_data,
+                "warnings": warnings,
+            },
+        )
+        rep = generate_report(cap_dir, rebuild_bundle=False)
+        emit(f"[telem] Report ready: {rep['report_md']}")
+
+        return {
+            "capture_dir": str(cap_dir),
+            "capture_id": manifest.get("capture_id"),
+            "report_md": rep["report_md"],
+            "report_json": rep["report_json"],
             "warnings": warnings,
-        },
-    )
-    rep = generate_report(cap_dir, rebuild_bundle=False)
-    emit(f"[telem] Report ready: {rep['report_md']}")
-
-    return {
-        "capture_dir": str(cap_dir),
-        "capture_id": manifest.get("capture_id"),
-        "report_md": rep["report_md"],
-        "report_json": rep["report_json"],
-        "warnings": warnings,
-        "manifest": manifest,
-    }
+            "manifest": manifest,
+        }
+    finally:
+        if cap_active:
+            try:
+                client.capture_stop()
+            except Exception:
+                pass
+        if wpr_active:
+            cancel_wpr()
+        if pm_active:
+            try:
+                pm_session.stop()
+            except Exception:
+                pass
+        if staging_dir is not None and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def create_watch_server(
@@ -196,7 +251,13 @@ def create_watch_server(
 ) -> ThreadingHTTPServer:
     """Create a ThreadingHTTPServer listening on 127.0.0.1:<port> for Shift+F9 POST /trigger."""
     busy_lock = threading.Lock()
-    state: dict[str, Any] = {"busy": False, "last_report": None, "last_error": None}
+    stop_event = threading.Event()
+    state: dict[str, Any] = {
+        "busy": False,
+        "last_report": None,
+        "last_error": None,
+        "active_worker": None,
+    }
     default_snaps = tuple(s.strip() for s in snapshots if s and s.strip())
 
     def _run_job(req_payload: dict[str, Any]) -> None:
@@ -214,7 +275,9 @@ def create_watch_server(
                 enable_presentmon=enable_presentmon,
                 enable_harvest=enable_harvest,
                 snapshots=snaps,
+                captures_dir=captures_dir,
                 spt_root=spt_root,
+                stop_event=stop_event,
             )
             state["last_report"] = res["report_md"]
             state["last_error"] = None
@@ -223,6 +286,7 @@ def create_watch_server(
             state["last_error"] = str(exc)
             print(f"[watch] ERROR: {exc}", file=sys.stderr, flush=True)
         finally:
+            state["active_worker"] = None
             state["busy"] = False
             busy_lock.release()
 
@@ -271,21 +335,35 @@ def create_watch_server(
                 self._send_json(409, {"ok": False, "error": "Capture already in progress"})
                 return
 
-            state["busy"] = True
-            print(
-                f"[watch] Trigger received (map={payload.get('map', '?')}, tag={payload.get('tag', 'hotkey')})",
-                flush=True,
-            )
-            t = threading.Thread(target=_run_job, args=(payload,), daemon=True)
-            t.start()
+            started_worker = False
+            try:
+                state["busy"] = True
+                print(
+                    f"[watch] Trigger received (map={payload.get('map', '?')}, tag={payload.get('tag', 'hotkey')})",
+                    flush=True,
+                )
+                t = threading.Thread(target=_run_job, args=(payload,), daemon=False)
+                state["active_worker"] = t
+                t.start()
+                started_worker = True
+            finally:
+                if not started_worker:
+                    state["active_worker"] = None
+                    state["busy"] = False
+                    busy_lock.release()
             self._send_json(202, {"ok": True, "status": "accepted"})
 
-    return ThreadingHTTPServer((host, int(port)), _WatchHandler)
+    srv = ThreadingHTTPServer((host, int(port)), _WatchHandler)
+    srv.stop_event = stop_event  # type: ignore[attr-defined]
+    srv.get_active_worker = lambda: state["active_worker"]  # type: ignore[attr-defined]
+    return srv
 
 
 def run_watch_server(**kwargs: Any) -> int:
-    """Start watch daemon and block until Ctrl+C."""
+    """Start watch daemon and block until Ctrl+C (gracefully stopping any active capture on exit)."""
     srv = create_watch_server(**kwargs)
+    stop_event: threading.Event = getattr(srv, "stop_event")
+    get_active_worker = getattr(srv, "get_active_worker")
     host, port = srv.server_address
     print(
         f"[watch] Listening on http://{host}:{port}/trigger "
@@ -297,6 +375,12 @@ def run_watch_server(**kwargs: Any) -> int:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\n[watch] Shutting down...", flush=True)
+        stop_event.set()
     finally:
+        stop_event.set()
         srv.server_close()
+        worker = get_active_worker()
+        if worker is not None and worker.is_alive():
+            print("[watch] Waiting for active capture to stop EFT/WPR/PresentMon cleanly...", flush=True)
+            worker.join(timeout=30.0)
     return 0

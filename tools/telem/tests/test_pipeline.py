@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
 import sqlite3
@@ -14,6 +15,7 @@ import unittest
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 
 # Ensure `telem` package is importable regardless of working directory.
 TOOLS_DIR = Path(__file__).resolve().parents[2]
@@ -23,12 +25,25 @@ if str(TOOLS_DIR) not in sys.path:
 
 from telem import ETW_PROVIDER_GUID, WPRP_PATH  # noqa: E402
 from telem.bundle import build_bundle, query_duckdb_json  # noqa: E402
-from telem.cli import main as cli_main  # noqa: E402
-from telem.etw import parse_butterfly_html, process_sym_prof  # noqa: E402
-from telem.harvester import harvest_raid_review  # noqa: E402
+from telem.cli import build_parser, main as cli_main  # noqa: E402
+from telem.client import _resolve_spec_body  # noqa: E402
+from telem.etw import (  # noqa: E402
+    classify_thread_roles,
+    parse_butterfly_html,
+    parse_etw_samples,
+    process_etl,
+    process_sym_prof,
+)
+from telem.harvester import _ERR_LINE_RE, _harvest_modprofiler, harvest_raid_review  # noqa: E402
 from telem.presentmon import normalize_presentmon_csv  # noqa: E402
-from telem.report import generate_report  # noqa: E402
-from telem.watch import create_watch_server  # noqa: E402
+from telem.report import (  # noqa: E402
+    _classify_verdict,
+    _summarize_bots,
+    _summarize_leaks,
+    _summarize_shadows,
+    generate_report,
+)
+from telem.watch import create_watch_server, run_coordinated_capture  # noqa: E402
 
 FRAMES_HEADER = [
     "qpc_ticks", "frame", "time_s", "phase_idx", "is_settle",
@@ -242,54 +257,83 @@ class TelemetryPipelineTests(unittest.TestCase):
             phases_obj = {"experiment": {"name": "sun_shadows"}, "aborted": False, "phases": executed_phases}
             (cap_dir / "phases.json").write_text(json.dumps(phases_obj, indent=2), encoding="utf-8")
 
-            # 2. Synthetic xperf dumper sym_prof.txt with ODT_ETW marker, JIT hex IPs, and ETW noise.
+            # 2. Realistic xperf `-a dumper -add_rawdata` output with 64-bit QPC prefix lines,
+            # C++ template commas, Mono rundown `!symbol 0x0`, GPU UMD Render thread, and ETW noise.
             p0_mid = (executed_phases[0]["MeasureStartQpc"] + executed_phases[0]["MeasureEndQpc"]) // 2
             p1_mid = (executed_phases[1]["MeasureStartQpc"] + executed_phases[1]["MeasureEndQpc"]) // 2
-            marker_trace_us = 1_000_000
-            p0_us = marker_trace_us + int((p0_mid - base_qpc) * 1_000_000 / qpc_freq)
-            p1_us = marker_trace_us + int((p1_mid - base_qpc) * 1_000_000 / qpc_freq)
 
             sym_lines = [
                 "BeginHeader",
                 "EndHeader",
-                f'UnknownEvent/Crimson, {marker_trace_us}, EscapeFromTarkov.exe (12345), 1001, 0, "ODT_ETW|kind=CaptureStart|qpc={base_qpc}|frame=100|phase=0|settle=1|detail=test"',
             ]
-            # Base_0: heavy shadows + JIT bot tick + noise lines
+            # Base_0: heavy shadows + C++ template comma symbol + JIT hex IP + Mono rundown + GPU UMD Render + noise
             for i in range(18):
+                q = p0_mid + i * 10
+                sym_lines.append(f"# 2 # 0x{q:016x} # {1000 + i} # 0")
                 sym_lines.append(
-                    f"SampledProfile, {p0_us + i}, EscapeFromTarkov.exe (12345), 1001, 0x00007ffe44201000, 2, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!CullShadowCasters, 1, Unbatched"
+                    f"SampledProfile, {1000 + i}, EscapeFromTarkov.exe (12345), 1001, 0x00007ffe44201000, 2, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!CullShadowCasters, 1, Unbatched"
+                )
+            # C++ template symbol with embedded `, 5, ` — must stay intact with weight=1 (not 5!)
+            sym_lines.append(f"# 2 # 0x{p0_mid + 500:016x} # 1050 # 0")
+            sym_lines.append(
+                "SampledProfile, 1050, EscapeFromTarkov.exe (12345), 1001, 0x00007ffe44205000, 2, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!core::hash_set<int, 5, core::hash<int>>::insert, 1, Unbatched"
+            )
+            # Mono rundown symbol `!::BotDoorsController.Update 0x0` -> MonoJIT, is_jit=1
+            for i in range(2):
+                q = p0_mid + 600 + i * 10
+                sym_lines.append(f"# 2 # 0x{q:016x} # {1060 + i} # 0")
+                sym_lines.append(
+                    f"SampledProfile, {1060 + i}, EscapeFromTarkov.exe (12345), 1001, 0x000001a2b3c90000, 2, EscapeFromTarkov.exe!WinMain, !::BotDoorsController.Update 0x0, 1, Unbatched"
                 )
             for i in range(10):
+                q = p0_mid + 1000 + i * 10
+                sym_lines.append(f"# 2 # 0x{q:016x} # {1100 + i} # 0")
                 sym_lines.append(
-                    f"SampledProfile, {p0_us + 100 + i}, EscapeFromTarkov.exe (12345), 1001, 0x000001a2b3c40010, 2, EscapeFromTarkov.exe!WinMain, !0x000001a2b3c40010, 1, Unbatched"
+                    f"SampledProfile, {1100 + i}, EscapeFromTarkov.exe (12345), 1001, 0x000001a2b3c40010, 2, EscapeFromTarkov.exe!WinMain, !0x000001a2b3c40010, 1, Unbatched"
                 )
+            # Render thread via GPU UMD nvwgf2umx.dll on UnityPlayer.dll!Thread::RunThreadWrapper
             for i in range(6):
+                q = p0_mid + 2000 + i * 10
+                sym_lines.append(f"# 4 # 0x{q:016x} # {1200 + i} # 0")
                 sym_lines.append(
-                    f"SampledProfile, {p0_us + 200 + i}, EscapeFromTarkov.exe (12345), 1002, 0x00007ffe90291000, 4, UnityPlayer.dll!GfxDeviceWorker::Run, d3d11.dll!DrawIndexed, 1, Unbatched"
+                    f"SampledProfile, {1200 + i}, EscapeFromTarkov.exe (12345), 1002, 0x00007ffe90291000, 4, UnityPlayer.dll!Thread::RunThreadWrapper, nvwgf2umx.dll!NVAPI_DrawIndexed, 1, Unbatched"
                 )
+            # Tiny 1-sample Other thread in Base_0 (must be filtered out of A/B ETW phase deltas!)
+            sym_lines.append(f"# 5 # 0x{p0_mid + 2500:016x} # 1250 # 0")
+            sym_lines.append(
+                "SampledProfile, 1250, EscapeFromTarkov.exe (12345), 1099, 0x00007ffe91000000, 5, ntdll.dll!TppWorkerThread, ntdll.dll!OneOffNoiseFunc, 1, Unbatched"
+            )
             # Noise samples (must be stripped from hotspots and counted in confounds!)
             for i in range(5):
+                q = p0_mid + 3000 + i * 10
+                sym_lines.append(f"# 2 # 0x{q:016x} # {1300 + i} # 0")
                 sym_lines.append(
-                    f"SampledProfile, {p0_us + 300 + i}, EscapeFromTarkov.exe (12345), 1001, 0xfffff80412340000, 2, EscapeFromTarkov.exe!WinMain, ntoskrnl.exe!EtwpTraceStackWalk, 1, Unbatched"
+                    f"SampledProfile, {1300 + i}, EscapeFromTarkov.exe (12345), 1001, 0xfffff80412340000, 2, EscapeFromTarkov.exe!WinMain, ntoskrnl.exe!EtwpTraceStackWalk, 1, Unbatched"
                 )
             for i in range(4):
+                q = p0_mid + 3500 + i * 10
+                sym_lines.append(f"# 2 # 0x{q:016x} # {1350 + i} # 0")
                 sym_lines.append(
-                    f"SampledProfile, {p0_us + 350 + i}, EscapeFromTarkov.exe (12345), 1001, 0x00007ffe44500000, 2, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!SendMessageToEveryone, 1, Unbatched"
+                    f"SampledProfile, {1350 + i}, EscapeFromTarkov.exe (12345), 1001, 0x00007ffe44500000, 2, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!SendMessageToEveryone, 1, Unbatched"
                 )
             # SunOff: CullShadowCasters drops sharply, JIT stays steady
             for i in range(3):
+                q = p1_mid + i * 10
+                sym_lines.append(f"# 2 # 0x{q:016x} # {2000 + i} # 0")
                 sym_lines.append(
-                    f"SampledProfile, {p1_us + i}, EscapeFromTarkov.exe (12345), 1001, 0x00007ffe44201000, 2, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!CullShadowCasters, 1, Unbatched"
+                    f"SampledProfile, {2000 + i}, EscapeFromTarkov.exe (12345), 1001, 0x00007ffe44201000, 2, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!CullShadowCasters, 1, Unbatched"
                 )
             for i in range(12):
+                q = p1_mid + 1000 + i * 10
+                sym_lines.append(f"# 2 # 0x{q:016x} # {2100 + i} # 0")
                 sym_lines.append(
-                    f"SampledProfile, {p1_us + 100 + i}, EscapeFromTarkov.exe (12345), 1001, 0x000001a2b3c40020, 2, EscapeFromTarkov.exe!WinMain, !0x000001a2b3c40020, 1, Unbatched"
+                    f"SampledProfile, {2100 + i}, EscapeFromTarkov.exe (12345), 1001, 0x000001a2b3c40020, 2, EscapeFromTarkov.exe!WinMain, !0x000001a2b3c40020, 1, Unbatched"
                 )
 
             sym_prof_path = cap_dir / "sym_prof.txt"
             sym_prof_path.write_text("\n".join(sym_lines) + "\n", encoding="utf-8")
 
-            # Synthetic butterfly HTML with xperf's real unclosed `<tr><tr class='fu'>` quirk.
+            # Synthetic butterfly HTML with xperf's real unclosed `<tr><tr class='fu'>` quirk + entry boilerplate.
             bf_html = cap_dir / "butterfly_main.html"
             bf_html.write_text(
                 """<html><body>
@@ -298,6 +342,9 @@ class TelemetryPipelineTests(unittest.TestCase):
                 <tr><td>ntoskrnl.exe</td><td>20</td><td>20.0%</td></tr>
                 </tbody></table>
                 <a id='TblSI'></a><table><tbody>
+                <tr><td>ntdll.dll!RtlUserThreadStart</td><td>95</td><td>95.0%</td><td>0x0100</td><td>0x0150</td><td>80</td></tr>
+                <tr><td>UnityPlayer.dll!UnityMain</td><td>90</td><td>90.0%</td><td>0x0200</td><td>0x0250</td><td>80</td></tr>
+                <tr><td>UnityPlayer.dll!MainMessageLoop</td><td>85</td><td>85.0%</td><td>0x0300</td><td>0x0350</td><td>80</td></tr>
                 <tr><td>UnityPlayer.dll!CullShadowCasters</td><td>45</td><td>45.0%</td><td>0x1000</td><td>0x1200</td><td>512</td></tr>
                 <tr><td>ntoskrnl.exe!EtwpTraceStackWalk</td><td>10</td><td>10.0%</td><td>0x2000</td><td>0x2100</td><td>256</td></tr>
                 </tbody></table>
@@ -328,6 +375,8 @@ class TelemetryPipelineTests(unittest.TestCase):
             )
             self.assertTrue(etw_res["ok"])
             self.assertEqual(etw_res["jit"]["found"], 2)
+            # Mono rundown address 0x000001a2b3c90000 must NOT be queried via /jit/resolve!
+            self.assertEqual(etw_res["jit"]["requested"], 2)
             self.assertTrue((cap_dir / "jit_symbols.json").is_file())
             self.assertTrue((cap_dir / "etw_butterfly.json").is_file())
 
@@ -335,19 +384,52 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertEqual(bf_parsed["total_hits"], 100)
             self.assertEqual(bf_parsed["noise_hits"], 10)
             self.assertEqual(bf_parsed["steady_hits"], 90)
-            self.assertEqual(
-                bf_parsed["top_inclusive"][0]["callers"][0]["name"],
-                "UnityPlayer.dll!Camera::Render",
-            )
+            cull_bf = next(f for f in bf_parsed["top_exclusive"] if f["name"] == "UnityPlayer.dll!CullShadowCasters")
+            self.assertEqual(cull_bf["callers"][0]["name"], "UnityPlayer.dll!Camera::Render")
 
-            # 3. Synthetic domain snapshots + events.jsonl.
+            # 3. Real C# domain snapshot shapes + events.jsonl.
             snaps = cap_dir / "snapshots"
             snaps.mkdir(parents=True, exist_ok=True)
             (snaps / "shadows.json").write_text(
                 json.dumps({
-                    "sun": {"shadows": "Soft", "intensity": 1.0},
-                    "quality_settings": {"shadowCascades": 4, "shadowDistance": 120.0},
-                    "caster_census": {"total_casters": 4012, "by_layer": {"Default": 2500, "Foliage": 900}},
+                    "sun": {
+                        "is_day": True,
+                        "light": {"name": "Sun", "shadows": "Soft", "intensity": 1.15},
+                    },
+                    "quality": {"shadow_cascades": 4, "shadow_distance": 120.0},
+                    "shadow_caster_census": {
+                        "total_shadow_casters": 4012,
+                        "by_layer": [
+                            {"layer": 0, "name": "Default", "count": 2500},
+                            {"layer": 15, "name": "Foliage", "count": 900},
+                            {"layer": 31, "name": "Empty", "count": 0},
+                        ],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (snaps / "bots.json").write_text(
+                json.dumps({
+                    "available": True,
+                    "spawner": {"max_bots": 24, "ai_paused": False},
+                    "counts": {"alive": 3, "combat": 1},
+                    "bots": [
+                        {"id": 1, "role": "pmcUSEC", "brain": "PMC", "has_enemy": True},
+                        {"id": 2, "role": "pmcBEAR", "brain": "PMC", "has_enemy": False},
+                        {"id": 3, "role": "assault", "brain": "Assault", "has_enemy": False},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            (snaps / "leaks.json").write_text(
+                json.dumps({
+                    "in_raid": False,
+                    "tracked_count": 0,
+                    "last_scan": {
+                        "tracked_total": 42,
+                        "surviving_total": 3,
+                        "leaks": [{"plugin_assembly": "LeakyMod", "field": "_cachedPlayer", "hit_count": 3}],
+                    },
                 }),
                 encoding="utf-8",
             )
@@ -389,12 +471,19 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertEqual(len(v_ps), 5)
             self.assertAlmostEqual(v_ps[1]["p50_dt"], 10.0, delta=0.2)
 
-            v_etw = query_duckdb_json(db, "SELECT module, symbol, is_jit, samples FROM v_etw_hotspots;")
-            syms = {r["symbol"] for r in v_etw}
-            self.assertIn("SAIN.Components.BotComponent:Update", syms)
-            self.assertIn("EFT.BotOwner:UpdateManual", syms)
-            self.assertNotIn("EtwpTraceStackWalk", syms)
-            self.assertNotIn("SendMessageToEveryone", syms)
+            v_etw = query_duckdb_json(db, "SELECT thread_role, module, symbol, is_jit, samples FROM v_etw_hotspots;")
+            by_sym = {r["symbol"]: r for r in v_etw}
+            self.assertIn("SAIN.Components.BotComponent:Update", by_sym)
+            self.assertIn("EFT.BotOwner:UpdateManual", by_sym)
+            self.assertIn("core::hash_set<int, 5, core::hash<int>>::insert", by_sym)
+            self.assertEqual(by_sym["core::hash_set<int, 5, core::hash<int>>::insert"]["samples"], 1)
+            self.assertIn("::BotDoorsController.Update", by_sym)
+            self.assertEqual(by_sym["::BotDoorsController.Update"]["module"], "MonoJIT")
+            self.assertEqual(by_sym["::BotDoorsController.Update"]["is_jit"], 1)
+            self.assertIn("NVAPI_DrawIndexed", by_sym)
+            self.assertEqual(by_sym["NVAPI_DrawIndexed"]["thread_role"], "Render")
+            self.assertNotIn("EtwpTraceStackWalk", by_sym)
+            self.assertNotIn("SendMessageToEveryone", by_sym)
 
             # 5. Run report.py and verify report.md + report.json numbers!
             rep = generate_report(cap_dir, rebuild_bundle=False)
@@ -420,6 +509,31 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertTrue(jit_bad["sawtooth_jitter_warn"])
             self.assertGreaterEqual(jit_bad["jitter_ratio"], 10.0)
 
+            # Verify domain summaries parsed REAL C# shapes properly!
+            self.assertEqual(data["domains"]["shadows"]["sun_shadows"], "Soft")
+            self.assertEqual(data["domains"]["shadows"]["sun_intensity"], 1.15)
+            self.assertEqual(data["domains"]["shadows"]["total_casters"], 4012)
+            self.assertEqual(len(data["domains"]["shadows"]["top_layers"]), 2)
+            self.assertEqual(data["domains"]["bots"]["top_brains"], {"PMC": 2, "Assault": 1})
+            self.assertEqual(data["domains"]["leaks"]["tracked_count"], 42)
+            self.assertEqual(data["domains"]["leaks"]["surviving_total"], 3)
+
+            # Verify ETW phase deltas filtered 1-sample Other noise and printed [Main] role tag!
+            delta_syms = {m["symbol"] for pd in data["etw_phase_deltas"] for m in pd["movers"]}
+            self.assertNotIn("OneOffNoiseFunc", delta_syms)
+            self.assertIn("CullShadowCasters", delta_syms)
+            deltas_section = md.split("### A/B ETW Phase Deltas", 1)[1].split("### Butterfly", 1)[0]
+            self.assertNotIn("OneOffNoiseFunc", deltas_section)
+            self.assertIn("[Main] `CullShadowCasters`", deltas_section)
+
+            # Verify butterfly summary skipped entry boilerplate and preferred top_exclusive!
+            bf_sum = data["etw_butterfly_summary"]
+            bf_names = [x["name"] for x in bf_sum["top_exclusive"]]
+            self.assertIn("UnityPlayer.dll!CullShadowCasters", bf_names)
+            self.assertNotIn("ntdll.dll!RtlUserThreadStart", md)
+            self.assertNotIn("UnityPlayer.dll!UnityMain", md)
+            self.assertNotIn("UnityPlayer.dll!MainMessageLoop", md)
+
             self.assertIn("SAWTOOTH_JITTER", md)
             self.assertIn("SAIN.Components.BotComponent:Update", md)
             self.assertIn("EFT.BotOwner:UpdateManual", md)
@@ -427,7 +541,7 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertIn("Harmony Audit", md)
             self.assertIn("Shadows", md)
 
-            # Verify CLI `sql` and `scripts/telem.ps1` wrapper end-to-end.
+            # Verify CLI `sql`, `scripts/telem.ps1`, and live `just telem` SQL & comma forwarding!
             self.assertEqual(cli_main(["report", str(cap_dir)]), 0)
             ps1 = REPO_ROOT / "scripts" / "telem.ps1"
             ps_res = subprocess.run(
@@ -445,6 +559,42 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertEqual(ps_res.returncode, 0, f"telem.ps1 failed:\n{ps_res.stdout}\n{ps_res.stderr}")
             parsed_ps = json.loads(ps_res.stdout)
             self.assertEqual(parsed_ps[0]["n"], 5)
+
+            just_res = subprocess.run(
+                [
+                    "just", "telem",
+                    "sql", str(cap_dir), "SELECT COUNT(*) AS n FROM v_phase_summary;", "--json",
+                ],
+                cwd=str(REPO_ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                timeout=25,
+                check=False,
+            )
+            self.assertEqual(just_res.returncode, 0, f"just telem sql failed:\n{just_res.stdout}\n{just_res.stderr}")
+            self.assertEqual(json.loads(just_res.stdout)[0]["n"], 5)
+
+            # Verify commas in arguments survive `just telem` intact (e.g. SQL with commas + semicolon).
+            just_comma = subprocess.run(
+                [
+                    "just", "telem",
+                    "sql", str(cap_dir), "SELECT phase_idx, n FROM v_phase_summary WHERE phase_idx IN (0, 1) ORDER BY phase_idx;", "--json",
+                ],
+                cwd=str(REPO_ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                timeout=25,
+                check=False,
+            )
+            self.assertEqual(just_comma.returncode, 0, f"just telem comma sql failed:\n{just_comma.stdout}\n{just_comma.stderr}")
+            rows_jc = json.loads(just_comma.stdout)
+            self.assertEqual(len(rows_jc), 2)
+            self.assertEqual(rows_jc[0]["phase_idx"], 0)
+            self.assertEqual(rows_jc[1]["phase_idx"], 1)
 
     def test_bot_scaling_ols_regression_and_no_optional_files(self) -> None:
         qpc_freq = 10_000_000
@@ -497,7 +647,7 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertIn("bots_visible", ols["dropped_collinear_or_constant"])
             self.assertIn("Bot-Scaling OLS Regression", rep["markdown"])
 
-    def test_raid_review_wal_safe_copy(self) -> None:
+    def test_raid_review_wal_safe_copy_and_modprofiler_v2(self) -> None:
         with tempfile.TemporaryDirectory(prefix="odt_telem_rr_") as tmp:
             spt_root = Path(tmp) / "SPT"
             rr_dir = spt_root / "SPT_Runtime" / "user" / "mods" / "RaidReview" / "data"
@@ -506,12 +656,21 @@ class TelemetryPipelineTests(unittest.TestCase):
 
             conn = sqlite3.connect(str(db_path))
             conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("CREATE TABLE raid (raidId TEXT, location TEXT, time INTEGER);")
-            conn.execute("CREATE TABLE kills (raidId TEXT, victim TEXT, time INTEGER);")
-            conn.execute("CREATE TABLE airdrop_flight (raidId TEXT, startTime INTEGER);")
-            conn.execute("INSERT INTO raid VALUES ('r1', 'tarkovstreets', 1700000100);")
-            conn.execute("INSERT INTO kills VALUES ('r1', 'Scav_01', 1700000120);")
-            conn.execute("INSERT INTO airdrop_flight VALUES ('r1', 1700000150);")
+            # Raid id=1 has longer duration `time=900`, raid id=2 is newer with `time=120`.
+            # Ordering by `id DESC` must pick raid id=2 (r2), NOT raid id=1!
+            conn.execute("CREATE TABLE raid (id INTEGER PRIMARY KEY, raidId TEXT, location TEXT, time INTEGER);")
+            conn.execute("CREATE TABLE kills (id INTEGER PRIMARY KEY, raidId TEXT, victim TEXT, time INTEGER);")
+            conn.execute("CREATE TABLE airdrop_flight (id INTEGER PRIMARY KEY, raidId TEXT, startTime INTEGER);")
+            conn.execute("CREATE TABLE orbit_bot_objective (id INTEGER PRIMARY KEY, raidId TEXT, bot TEXT, goal TEXT);")
+            conn.execute("CREATE TABLE player_status (id INTEGER PRIMARY KEY, raidId TEXT, health REAL);")
+            conn.execute("CREATE TABLE player (id INTEGER PRIMARY KEY, raidId TEXT, name TEXT);")
+            conn.execute("INSERT INTO raid VALUES (1, 'r1', 'bigmap', 900);")
+            conn.execute("INSERT INTO raid VALUES (2, 'r2', 'tarkovstreets', 120);")
+            conn.execute("INSERT INTO kills VALUES (1, 'r2', 'Scav_01', 15);")
+            conn.execute("INSERT INTO airdrop_flight VALUES (1, 'r2', 45);")
+            conn.execute("INSERT INTO orbit_bot_objective VALUES (1, 'r2', 'Bot_01', 'Patrol');")
+            conn.execute("INSERT INTO player_status VALUES (1, 'r2', 440.0);")
+            conn.execute("INSERT INTO player VALUES (1, 'r2', 'DEV1');")
             conn.commit()
 
             try:
@@ -522,10 +681,354 @@ class TelemetryPipelineTests(unittest.TestCase):
                 self.assertTrue(res["has_latest_raid"])
                 self.assertEqual(res["table_counts"].get("kills"), 1)
                 self.assertEqual(res["table_counts"].get("airdrop_flight"), 1)
+                self.assertEqual(res["table_counts"].get("orbit_bot_objective"), 1)
+                self.assertEqual(res["table_counts"].get("player_status"), 1)
+                self.assertEqual(res["table_counts"].get("player"), 1)
                 exported = json.loads((logs_dir / "raid_review.json").read_text(encoding="utf-8"))
+                self.assertEqual(exported["latest_raid"]["raidId"], "r2")
                 self.assertEqual(exported["latest_raid"]["location"], "tarkovstreets")
             finally:
                 conn.close()
+
+            # Verify ModProfiler v2 measurement.* + spikes extraction.
+            mp_dir = spt_root / "BepInEx" / "plugins" / "maschine-ModProfiler" / "exports"
+            mp_dir.mkdir(parents=True, exist_ok=True)
+            (mp_dir / "session.meta.json").write_text(
+                json.dumps({
+                    "measurement": {
+                        "avg_fps": 84.2,
+                        "frames": 600,
+                        "gc_collections_since_reset": 2,
+                        "alloc_mb_s": 14.5,
+                        "overhead_floor_us_per_call": 0.42,
+                    },
+                    "spikes": [{"frame": 10, "dt_ms": 48.0}, {"frame": 99, "dt_ms": 55.0}],
+                }),
+                encoding="utf-8",
+            )
+            mp_info = _harvest_modprofiler(spt_root, logs_dir)
+            self.assertTrue(mp_info["found"])
+            ms = mp_info["meta_summary"]
+            self.assertEqual(ms["avg_fps"], 84.2)
+            self.assertEqual(ms["frames"], 600)
+            self.assertEqual(ms["gc_collections_since_reset"], 2)
+            self.assertEqual(ms["alloc_mb_s"], 14.5)
+            self.assertEqual(ms["overhead_floor_us_per_call"], 0.42)
+            self.assertEqual(ms["spike_count"], 2)
+
+            # Verify benign startup Mono line is NOT matched as an error.
+            self.assertIsNone(_ERR_LINE_RE.search("[Info   :   BepInEx] Running under Unity 2022.3.43 (Mono)"))
+            self.assertIsNotNone(_ERR_LINE_RE.search("[Error  : FooMod] NullReferenceException"))
+
+    def test_zero_row_frames_csv_bundle_and_report(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_telem_empty_") as tmp:
+            cap_dir = Path(tmp) / "20261202-122000_menu_empty"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            with (cap_dir / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                csv.writer(fh, lineterminator="\n").writerow(FRAMES_HEADER)
+
+            manifest = build_bundle(cap_dir, qpc_freq=10_000_000)
+            self.assertEqual(manifest["measured_frames"], 0)
+            self.assertTrue((cap_dir / "frames.parquet").is_file())
+            self.assertTrue((cap_dir / "capture.duckdb").is_file())
+
+            rep = generate_report(cap_dir, rebuild_bundle=False)
+            self.assertTrue((cap_dir / "report.md").is_file())
+            self.assertEqual(rep["data"]["overall"]["n"], 0)
+
+    def test_etw_rawdata_dumper_cleanup_and_render_cswitch_fallback(self) -> None:
+        # 1. Verify cswitch "Render" role fallback is preserved when no thread crosses gfx_hits threshold.
+        roles = classify_thread_roles(
+            tid_to_role={1001: "Main", 1002: "Render", 1003: "JobWorker"},
+            thread_starts={
+                1001: "EscapeFromTarkov.exe!WinMain",
+                1002: "UnityPlayer.dll!Thread::RunThreadWrapper",
+                1003: "nvwgf2umx.dll!OpenAdapter12",
+            },
+            tid_modules={
+                1001: {"UnityPlayer.dll": 50},
+                1002: {"UnityPlayer.dll": 30},  # 0% gfx_hits -> must keep cswitch Render fallback!
+                1003: {"nvwgf2umx.dll": 20},    # Driver thread start -> stays Other!
+            },
+            tid_weights={1001: 50, 1002: 30, 1003: 20},
+        )
+        self.assertEqual(roles[1001], "Main")
+        self.assertEqual(roles[1002], "Render")
+        self.assertEqual(roles[1003], "Other")
+
+        # 2. Verify process_etl deletes etw_dump.txt and skips `profile -detail` when dumper succeeds.
+        with tempfile.TemporaryDirectory(prefix="odt_telem_etl_") as tmp:
+            out_dir = Path(tmp)
+            etl_path = out_dir / "trace.etl"
+            etl_path.write_bytes(b"fake-etl")
+            calls: list[list[str]] = []
+
+            def fake_run_xperf(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                calls.append(list(args))
+                out_idx = args.index("-o") + 1
+                out_file = Path(args[out_idx])
+                if "cswitch" in args:
+                    out_file.write_text(
+                        "100000, EscapeFromTarkov.exe (4242), 1001\n"
+                        "40000, EscapeFromTarkov.exe (4242), 1002\n",
+                        encoding="utf-8",
+                    )
+                elif "dumper" in args:
+                    self.assertIn("-add_rawdata", args)
+                    self.assertIn("-provider", args)
+                    self.assertIn("{ce1dbfb4-137e-4da6-87b0-3f59aa102cbc}", args)
+                    out_file.write_text(
+                        "# 2 # 0x000000746a528800 # 1000 # 0\n"
+                        "SampledProfile, 1000, EscapeFromTarkov.exe (4242), 1001, 0x00007ffe44201000, 2, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!core::hash_set<int, 5, foo>, 1, Unbatched\n",
+                        encoding="utf-8",
+                    )
+                elif "stack" in args:
+                    out_file.write_text("<html><body></body></html>", encoding="utf-8")
+                return subprocess.CompletedProcess(args=["xperf.exe", "-quiet", *args], returncode=0, stdout="", stderr="")
+
+            with mock.patch("telem.etw._run_xperf", side_effect=fake_run_xperf):
+                res = process_etl(etl_path, out_dir, pid=4242, qpc_freq=10_000_000)
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["sample_rows"], 1)
+            self.assertFalse((out_dir / "etw_dump.txt").exists(), "Temporary etw_dump.txt must be deleted after parsing")
+            self.assertFalse(any("profile" in c for c in calls), "profile -detail must NOT run when dumper succeeds")
+
+    def test_presentmon_ms_qpc_timeinqpc_verdict_and_jitter_partition(self) -> None:
+        qpc_freq = 10_000_000
+        with tempfile.TemporaryDirectory(prefix="odt_telem_pm_") as tmp:
+            tdir = Path(tmp)
+            # 1. CPUStartQPCTime is in milliseconds -> must multiply by freq/1000 (NOT freq).
+            raw_ms = tdir / "pm_ms.csv"
+            raw_ms.write_text(
+                "Application,CPUStartQPCTime,FrameTime,CPUBusy,CPUWait,GPUBusy,GPUWait,GPUTime,DisplayLatency,PresentMode,Dropped\n"
+                "EscapeFromTarkov.exe,50000.0,12.5,10.0,2.5,6.0,0.5,6.5,16.0,Hardware: Independent Flip,0\n",
+                encoding="utf-8",
+            )
+            norm_ms = tdir / "pm_ms_norm.csv"
+            res_ms = normalize_presentmon_csv(raw_ms, norm_ms, qpc_freq=qpc_freq)
+            self.assertTrue(res_ms["ok"])
+            with norm_ms.open("r", encoding="utf-8") as fh:
+                row = next(csv.DictReader(fh))
+                self.assertEqual(int(row["cpu_start_qpc"]), 500_000_000)
+
+            # 2. v1 TimeInQPC alias preserves raw QPC ticks directly.
+            raw_v1 = tdir / "pm_v1.csv"
+            raw_v1.write_text(
+                "Application,TimeInQPC,MsBetweenPresents,Dropped\n"
+                "EscapeFromTarkov.exe,500000015000,14.2,0\n",
+                encoding="utf-8",
+            )
+            norm_v1 = tdir / "pm_v1_norm.csv"
+            res_v1 = normalize_presentmon_csv(raw_v1, norm_v1, qpc_freq=qpc_freq)
+            self.assertTrue(res_v1["ok"])
+            with norm_v1.open("r", encoding="utf-8") as fh:
+                row = next(csv.DictReader(fh))
+                self.assertEqual(int(row["cpu_start_qpc"]), 500_000_015_000)
+
+            # 3. _classify_verdict: unmatched PresentMon message & untruncated etw_role_totals.
+            v_unmatched = _classify_verdict(
+                {"p50_dt": 14.0, "p99_dt": 16.0, "gc_frames": 0, "p50_gpu_busy": None, "p50_cpu_busy": None},
+                {},
+                {"has_presentmon": True, "presentmon_matched_frames": 0},
+            )
+            self.assertIn("0 matched GPU frames", " ".join(v_unmatched["reasons"]))
+            self.assertNotIn("PresentMon absent", " ".join(v_unmatched["reasons"]))
+
+            v_untrunc = _classify_verdict(
+                {"p50_dt": 14.0, "p99_dt": 16.0, "gc_frames": 0, "p50_gpu_busy": 6.0, "p50_cpu_busy": 13.0},
+                # Top-20 truncated hotspots alone would show Main(100) > Render(50),
+                # while true untruncated totals show Render(500) > Main(150)!
+                {"Main": [{"samples": 100}], "Render": [{"samples": 50}]},
+                {"has_presentmon": True},
+                etw_role_totals={"Main": 150, "Render": 500},
+            )
+            self.assertEqual(v_untrunc["classification"], "CPU-Render")
+
+            # 4. Overall mean_abs_jitter must partition by phase_idx (no cross-phase boundary jump!).
+            cap_dir = tdir / "cap_jitter"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            rows = []
+            q = 100_000_000_000
+            for i in range(10):
+                rows.append(_make_frame_row(qpc=q + i * 100_000, frame=i, time_s=i * 0.01, phase_idx=0, is_settle=0, dt_ms=10.0))
+            for i in range(10):
+                rows.append(_make_frame_row(qpc=q + (10 + i) * 100_000, frame=10 + i, time_s=(10 + i) * 0.01, phase_idx=1, is_settle=0, dt_ms=30.0))
+            with (cap_dir / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh, lineterminator="\n")
+                w.writerow(FRAMES_HEADER)
+                w.writerows(rows)
+            rep = generate_report(cap_dir, rebuild_bundle=True)
+            self.assertAlmostEqual(rep["data"]["overall"]["mean_abs_jitter"], 0.0, delta=1e-6)
+
+    def test_domain_snapshot_edge_cases(self) -> None:
+        # Shadows with 0 shadow casters preserves integer 0 (not None).
+        s = _summarize_shadows({
+            "sun": {"light": {"shadows": "None", "intensity": 0.0}},
+            "quality": {"shadow_cascades": 0, "shadow_distance": 0.0},
+            "shadow_caster_census": {"total_shadow_casters": 0, "by_layer": []},
+        })
+        self.assertEqual(s["sun_shadows"], "None")
+        self.assertEqual(s["total_casters"], 0)
+
+        # Bots when out of raid (no spawner dict) falls back to top-level ai_paused.
+        b = _summarize_bots({"available": False, "ai_paused": True, "bots": []})
+        self.assertTrue(b["ai_paused"])
+
+        # Leaks prefers last_scan.tracked_total over cleared top-level tracked_count=0.
+        lk = _summarize_leaks({"tracked_count": 0, "last_scan": {"tracked_total": 19, "surviving_total": 2, "leaks": []}})
+        self.assertEqual(lk["tracked_count"], 19)
+        self.assertEqual(lk["surviving_total"], 2)
+
+    def test_cli_probe_callers_stdin_paths_and_watch_start_order(self) -> None:
+        parser = build_parser()
+        # Probe --callers default must be None (preserving physics_casts CaptureCallers=true).
+        a_def = parser.parse_args(["probe", "physics_casts"])
+        self.assertIsNone(a_def.callers)
+        a_on = parser.parse_args(["probe", "bot_update", "--callers"])
+        self.assertIs(a_on.callers, True)
+        a_off = parser.parse_args(["probe", "physics_casts", "--no-callers"])
+        self.assertIs(a_off.callers, False)
+
+        # Missing local path must fail clearly instead of passing as preset name.
+        with self.assertRaises(FileNotFoundError):
+            _resolve_spec_body("./typo_missing.json", kind="benchmark", append_json_ext=True)
+        # Bare preset name appends .json for bench, inline JSON parses cleanly.
+        self.assertEqual(_resolve_spec_body("sun_shadows", kind="benchmark", append_json_ext=True), {"preset": "sun_shadows.json"})
+        self.assertEqual(_resolve_spec_body('{"name":"inline"}', kind="benchmark", append_json_ext=True), {"name": "inline"})
+
+        # Verify `--file -` stdin JSON works for action.
+        posted: list[tuple[str, str, dict[str, object]]] = []
+
+        class _StubClient:
+            def post_action(self, domain: str, verb: str, body: dict[str, object] | None = None) -> dict[str, object]:
+                posted.append((domain, verb, body or {}))
+                return {"ok": True}
+
+        with mock.patch("telem.cli.TelemetryClient", return_value=_StubClient()), mock.patch.object(
+            sys, "stdin", io.StringIO('{"save":"streets_sun"}')
+        ):
+            rc = cli_main(["action", "raid", "pose", "--file", "-"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(posted, [("raid", "pose", {"save": "streets_sun"})])
+
+        # Verify watch.run_coordinated_capture starts PresentMon & WPR BEFORE capture_start,
+        # collects snapshots AFTER capture_stop, passes status pid to process_etl, and cleans up on error!
+        with tempfile.TemporaryDirectory(prefix="odt_telem_order_") as tmp:
+            caps_root = Path(tmp) / "captures"
+            cap_dir = caps_root / "20261202_test"
+            order: list[str] = []
+            seen_pid: list[int | None] = []
+
+            class _FakeClient:
+                def get_status_envelope(self) -> dict[str, object]:
+                    return {"ok": True, "qpc_freq": 10_000_000, "data": {"pid": 7777, "captures_dir": str(caps_root)}}
+
+                def capture_start(self, tag: str = "capture", enable_player_loop: bool = True) -> dict[str, object]:
+                    order.append("capture_start")
+                    cap_dir.mkdir(parents=True, exist_ok=True)
+                    return {"id": cap_dir.name, "directory": str(cap_dir)}
+
+                def capture_stop(self) -> dict[str, object]:
+                    order.append("capture_stop")
+                    with (cap_dir / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                        w = csv.writer(fh, lineterminator="\n")
+                        w.writerow(FRAMES_HEADER)
+                        w.writerow(_make_frame_row(qpc=10_000_000_000, frame=1, time_s=0.0, phase_idx=-1, is_settle=0, dt_ms=10.0))
+                    return {"frame_count": 1}
+
+                def get_snapshot(self, domain: str) -> dict[str, object]:
+                    order.append(f"snapshot:{domain}")
+                    return {"sun": {"light": {"shadows": "Soft", "intensity": 1.0}}, "shadow_caster_census": {"total_shadow_casters": 0, "by_layer": []}}
+
+            class _FakePm:
+                def __init__(self) -> None:
+                    self.stderr_log_path: Path | None = None
+                    self._csv: Path | None = None
+
+                def start(self, output_csv: Path) -> dict[str, object]:
+                    order.append("pm_start")
+                    self._csv = output_csv
+                    self.stderr_log_path = output_csv.parent / "presentmon_stderr.log"
+                    self.stderr_log_path.write_text("", encoding="utf-8")
+                    output_csv.write_text("Application,CPUStartQPC,FrameTime,Dropped\nEscapeFromTarkov.exe,10000000000,10.0,0\n", encoding="utf-8")
+                    return {"ok": True, "started": True, "warning": None}
+
+                def stop(self) -> dict[str, object]:
+                    order.append("pm_stop")
+                    return {"ok": True, "stopped": True, "warning": None}
+
+            def _fake_start_wpr(**_kw: object) -> dict[str, object]:
+                order.append("wpr_start")
+                return {"ok": True, "started": True, "warning": None}
+
+            def _fake_stop_wpr(etl_path: Path, **_kw: object) -> dict[str, object]:
+                order.append("wpr_stop")
+                etl_path.write_bytes(b"etl")
+                return {"ok": True, "etl_path": str(etl_path), "warning": None}
+
+            def _fake_process_etl(etl_path: Path, out_dir: Path, **kw: object) -> dict[str, object]:
+                order.append("process_etl")
+                seen_pid.append(kw.get("pid"))  # type: ignore[arg-type]
+                return {"ok": True, "sample_rows": 0, "jit": {"found": 0, "requested": 0}, "warnings": []}
+
+            stop_ev = threading.Event()
+            stop_ev.set()  # Return immediately from recording wait loop
+            with (
+                mock.patch("telem.watch.PresentMonSession", _FakePm),
+                mock.patch("telem.watch.start_wpr", side_effect=_fake_start_wpr),
+                mock.patch("telem.watch.stop_wpr", side_effect=_fake_stop_wpr),
+                mock.patch("telem.watch.process_etl", side_effect=_fake_process_etl),
+            ):
+                run_coordinated_capture(
+                    _FakeClient(),  # type: ignore[arg-type]
+                    duration=1.0,
+                    enable_etw=True,
+                    enable_presentmon=True,
+                    enable_harvest=False,
+                    snapshots=("shadows",),
+                    stop_event=stop_ev,
+                    log=lambda _m: None,
+                )
+
+            self.assertEqual(
+                order,
+                ["pm_start", "wpr_start", "capture_start", "capture_stop", "pm_stop", "wpr_stop", "snapshot:shadows", "process_etl"],
+            )
+            self.assertEqual(seen_pid, [7777])
+            self.assertTrue((cap_dir / "presentmon.csv").is_file())
+            self.assertTrue((cap_dir / "trace.etl").is_file())
+            # Staging folder must be cleaned up after move.
+            self.assertEqual(list(caps_root.glob("_staging_*")), [])
+
+            # Verify cleanup runs if capture_start fails!
+            cleanup_events: list[str] = []
+
+            class _FailStartClient(_FakeClient):
+                def capture_start(self, tag: str = "capture", enable_player_loop: bool = True) -> dict[str, object]:
+                    raise RuntimeError("boom")
+
+            class _TrackPm(_FakePm):
+                def stop(self) -> dict[str, object]:
+                    cleanup_events.append("pm_stop")
+                    return {"ok": True, "stopped": True, "warning": None}
+
+            with (
+                mock.patch("telem.watch.PresentMonSession", _TrackPm),
+                mock.patch("telem.watch.start_wpr", return_value={"ok": True, "started": True, "warning": None}),
+                mock.patch("telem.watch.cancel_wpr", side_effect=lambda: cleanup_events.append("wpr_cancel")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    run_coordinated_capture(
+                        _FailStartClient(),  # type: ignore[arg-type]
+                        duration=1.0,
+                        enable_etw=True,
+                        enable_presentmon=True,
+                        enable_harvest=False,
+                        log=lambda _m: None,
+                    )
+            self.assertEqual(cleanup_events, ["wpr_cancel", "pm_stop"])
+            self.assertEqual(list(caps_root.glob("_staging_*")), [])
 
     def test_watch_server_health_endpoint(self) -> None:
         srv = create_watch_server(host="127.0.0.1", port=0, game_port=1)

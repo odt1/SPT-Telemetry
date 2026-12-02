@@ -168,14 +168,7 @@ class TelemetryClient:
         return _normalize_capture_handle(data)
 
     def bench_run(self, spec_or_preset: str | Path | dict[str, Any]) -> dict[str, Any]:
-        if isinstance(spec_or_preset, dict):
-            body = spec_or_preset
-        else:
-            p = Path(spec_or_preset)
-            if p.is_file():
-                body = json.loads(p.read_text(encoding="utf-8-sig"))
-            else:
-                body = {"preset": str(spec_or_preset)}
+        body = _resolve_spec_body(spec_or_preset, kind="benchmark", append_json_ext=True)
         data = self._request_data("POST", "/bench/run", body=body)
         return data if isinstance(data, dict) else {"value": data}
 
@@ -195,14 +188,7 @@ class TelemetryClient:
         capture_callers: bool | None = None,
         save_dir: str | Path | None = None,
     ) -> dict[str, Any]:
-        if isinstance(preset_or_spec, dict):
-            body = dict(preset_or_spec)
-        else:
-            p = Path(preset_or_spec)
-            if p.is_file():
-                body = json.loads(p.read_text(encoding="utf-8-sig"))
-            else:
-                body = {"preset": str(preset_or_spec)}
+        body = dict(_resolve_spec_body(preset_or_spec, kind="probe", append_json_ext=False))
 
         if duration_sec is not None:
             body["duration_sec"] = float(duration_sec)
@@ -283,6 +269,58 @@ class TelemetryClient:
             body["is_settle"] = bool(is_settle)
         data = self._request_data("POST", "/etw/marker", body=body)
         return data if isinstance(data, dict) else {"emitted": True}
+
+
+def _looks_like_local_path(value: str) -> bool:
+    s = value.strip()
+    if not s:
+        return False
+    if "/" in s or "\\" in s or s.startswith(".") or s.startswith("~"):
+        return True
+    if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
+        return True
+    return False
+
+
+def _resolve_spec_body(
+    spec_or_preset: str | Path | dict[str, Any],
+    *,
+    kind: str,
+    append_json_ext: bool,
+) -> dict[str, Any]:
+    """Resolve dict, inline JSON, local file path, or preset name cleanly without swallowing missing paths."""
+    if isinstance(spec_or_preset, dict):
+        return dict(spec_or_preset)
+    if isinstance(spec_or_preset, Path):
+        if not spec_or_preset.is_file():
+            raise FileNotFoundError(f"Local {kind} spec file not found: {spec_or_preset}")
+        parsed = json.loads(spec_or_preset.read_text(encoding="utf-8-sig"))
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{kind} spec file must contain a JSON object: {spec_or_preset}")
+        return parsed
+
+    raw = str(spec_or_preset).strip()
+    if not raw:
+        raise ValueError(f"{kind} preset or spec path cannot be empty.")
+    if raw.startswith("{"):
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Inline {kind} JSON must be an object.")
+        return parsed
+
+    p = Path(raw)
+    if p.is_file():
+        parsed = json.loads(p.read_text(encoding="utf-8-sig"))
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{kind} spec file must contain a JSON object: {raw}")
+        return parsed
+    if _looks_like_local_path(raw):
+        raise FileNotFoundError(f"Local {kind} spec file not found: {raw}")
+
+    preset_name = raw
+    if append_json_ext and not preset_name.lower().endswith(".json"):
+        preset_name = f"{preset_name}.json"
+    return {"preset": preset_name}
 
 
 def _try_json(raw: str) -> Any:

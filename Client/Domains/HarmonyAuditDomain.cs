@@ -36,8 +36,10 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
         var perOwnerCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         var collisions = new List<(int OwnerCount, string Target, object Entry)>();
         var inlineSuspects = new List<(int IlSize, string Target, object Entry)>();
-        var genericGroups = new Dictionary<string, List<(string Target, string[] Owners)>>(StringComparer.Ordinal);
+        var genericTypeGroups = new Dictionary<(string OpenTypeDef, string MethodName, string ParamSig), GenericTypeGroup>();
+        var genericMethodGroups = new Dictionary<(string OpenTypeDef, string MethodName, string ParamSig), GenericMethodGroup>();
         var allMethods = includeAll ? new List<object>(patchedMethods.Count) : null;
+        int processedCount = 0;
 
         for (int i = 0; i < patchedMethods.Count; i++)
         {
@@ -49,6 +51,7 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             catch { continue; }
             if (info == null) continue;
 
+            processedCount++;
             string target = FormatTarget(method);
             var owners = info.Owners != null
                 ? info.Owners.Where(o => !string.IsNullOrEmpty(o)).Distinct(StringComparer.Ordinal).OrderBy(o => o, StringComparer.Ordinal).ToArray()
@@ -60,30 +63,42 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                 perOwnerCounts[owners[o]] = prev + 1;
             }
 
-            // Detect Mono gshared trampoline collision hazard: closed generic types/methods sharing the same generic body
+            // Detect Mono gshared trampoline collision hazard:
+            // 1) Closed generic declaring types with reference-type generic args sharing an open method body.
+            // 2) Closed generic methods with reference-type generic args (checked independently of decl.IsGenericType).
             Type decl = method.DeclaringType;
-            if (decl != null && decl.IsGenericType)
+            string openParamSig = null;
+            if (decl != null && decl.IsGenericType && !decl.IsGenericTypeDefinition && HasReferenceGenericArg(decl.GetGenericArguments()))
             {
-                string gDef = decl.GetGenericTypeDefinition().FullName ?? decl.Name;
-                string gKey = $"{gDef}::{method.Name}";
-                if (!genericGroups.TryGetValue(gKey, out var gList))
+                string openTypeDef = decl.GetGenericTypeDefinition().FullName ?? decl.Name;
+                openParamSig = FormatOpenParamSig(method);
+                var gKey = (openTypeDef, method.Name, openParamSig);
+                if (!genericTypeGroups.TryGetValue(gKey, out var group))
                 {
-                    gList = new List<(string, string[])>();
-                    genericGroups[gKey] = gList;
+                    group = new GenericTypeGroup();
+                    genericTypeGroups[gKey] = group;
                 }
-                gList.Add((target, owners));
+                group.ClosedDeclaringTypes.Add(decl);
+                group.Targets.Add((target, owners));
             }
-            else if (method is MethodInfo mi && mi.IsGenericMethod)
+
+            if (method is MethodInfo mi && mi.IsGenericMethod && !mi.IsGenericMethodDefinition && HasReferenceGenericArg(mi.GetGenericArguments()))
             {
-                string gDef = decl?.FullName ?? decl?.Name ?? "(global)";
-                string gName = mi.GetGenericMethodDefinition().Name + "<>";
-                string gKey = $"{gDef}::{gName}";
-                if (!genericGroups.TryGetValue(gKey, out var gList))
+                MethodInfo openMi = mi.GetGenericMethodDefinition();
+                string openTypeDef = (decl != null && decl.IsGenericType)
+                    ? (decl.GetGenericTypeDefinition().FullName ?? decl.Name)
+                    : (decl?.FullName ?? decl?.Name ?? "(global)");
+                int arity = openMi.GetGenericArguments().Length;
+                string gMethodName = $"{openMi.Name}`{arity}";
+                openParamSig ??= FormatOpenParamSig(method);
+                var mKey = (openTypeDef, gMethodName, openParamSig);
+                if (!genericMethodGroups.TryGetValue(mKey, out var group))
                 {
-                    gList = new List<(string, string[])>();
-                    genericGroups[gKey] = gList;
+                    group = new GenericMethodGroup();
+                    genericMethodGroups[mKey] = group;
                 }
-                gList.Add((target, owners));
+                group.ClosedMethods.Add(mi);
+                group.Targets.Add((target, owners));
             }
 
             // Detect Mono JIT inlining risk on small non-virtual, non-abstract methods
@@ -112,6 +127,7 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                 var postfixes = FormatPatches(info.Postfixes);
                 var transpilers = FormatPatches(info.Transpilers);
                 var finalizers = FormatPatches(info.Finalizers);
+                var ilManipulators = FormatPatches(info.ILManipulators);
 
                 int boolPrefixCount = 0;
                 if (info.Prefixes != null)
@@ -127,7 +143,8 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
 
                 var riskFlags = new List<string>();
                 if (boolPrefixCount >= 2) riskFlags.Add("multi_bool_prefix");
-                if (info.Transpilers != null && info.Transpilers.Count >= 2) riskFlags.Add("multi_transpiler");
+                int ilTransformCount = (info.Transpilers?.Count ?? 0) + (info.ILManipulators?.Count ?? 0);
+                if (ilTransformCount >= 2) riskFlags.Add("multi_transpiler");
 
                 collisions.Add((owners.Length, target, new
                 {
@@ -137,6 +154,7 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                     postfixes,
                     transpilers,
                     finalizers,
+                    il_manipulators = ilManipulators,
                     risk_flags = riskFlags.ToArray()
                 }));
             }
@@ -152,24 +170,44 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                     prefixes = info.Prefixes?.Count ?? 0,
                     postfixes = info.Postfixes?.Count ?? 0,
                     transpilers = info.Transpilers?.Count ?? 0,
-                    finalizers = info.Finalizers?.Count ?? 0
+                    finalizers = info.Finalizers?.Count ?? 0,
+                    il_manipulators = info.ILManipulators?.Count ?? 0
                 });
             }
         }
 
         var gsharedHazards = new List<object>();
-        foreach (var kv in genericGroups)
+        var coveredTargetSets = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var kv in genericTypeGroups)
         {
-            if (kv.Value.Count < 2) continue;
-            int sep = kv.Key.IndexOf("::", StringComparison.Ordinal);
-            string gDef = sep >= 0 ? kv.Key.Substring(0, sep) : kv.Key;
-            string mName = sep >= 0 ? kv.Key.Substring(sep + 2) : string.Empty;
+            if (kv.Value.ClosedDeclaringTypes.Count < 2) continue;
+            string setSig = string.Join("|", kv.Value.Targets.Select(v => v.Target).OrderBy(s => s, StringComparer.Ordinal));
+            coveredTargetSets.Add(setSig);
             gsharedHazards.Add(new
             {
-                generic_type_definition = gDef,
-                method_name = mName,
-                count = kv.Value.Count,
-                closed_targets = kv.Value.Select(v => new { target = v.Target, owners = v.Owners }).ToArray()
+                generic_type_definition = kv.Key.OpenTypeDef,
+                method_name = kv.Key.MethodName,
+                parameter_signature = kv.Key.ParamSig,
+                distinct_closed_types = kv.Value.ClosedDeclaringTypes.Count,
+                count = kv.Value.Targets.Count,
+                closed_targets = kv.Value.Targets.Select(v => new { target = v.Target, owners = v.Owners }).ToArray()
+            });
+        }
+
+        foreach (var kv in genericMethodGroups)
+        {
+            if (kv.Value.ClosedMethods.Count < 2) continue;
+            string setSig = string.Join("|", kv.Value.Targets.Select(v => v.Target).OrderBy(s => s, StringComparer.Ordinal));
+            if (!coveredTargetSets.Add(setSig)) continue;
+            gsharedHazards.Add(new
+            {
+                generic_type_definition = kv.Key.OpenTypeDef,
+                method_name = kv.Key.MethodName,
+                parameter_signature = kv.Key.ParamSig,
+                distinct_closed_methods = kv.Value.ClosedMethods.Count,
+                count = kv.Value.Targets.Count,
+                closed_targets = kv.Value.Targets.Select(v => new { target = v.Target, owners = v.Owners }).ToArray()
             });
         }
 
@@ -198,7 +236,7 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
         {
             return new
             {
-                total_patched_methods = patchedMethods.Count,
+                total_patched_methods = processedCount,
                 total_collisions = orderedCollisions.Length,
                 gshared_hazards_count = gsharedHazards.Count,
                 inline_suspects_count = orderedInline.Length,
@@ -212,7 +250,7 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
         {
             return new
             {
-                total_patched_methods = patchedMethods.Count,
+                total_patched_methods = processedCount,
                 total_collisions = orderedCollisions.Length,
                 gshared_hazards_count = gsharedHazards.Count,
                 inline_suspects_count = orderedInline.Length,
@@ -227,7 +265,7 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
 
         return new
         {
-            total_patched_methods = patchedMethods.Count,
+            total_patched_methods = processedCount,
             total_collisions = orderedCollisions.Length,
             gshared_hazards_count = gsharedHazards.Count,
             inline_suspects_count = orderedInline.Length,
@@ -237,6 +275,58 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             gshared_hazards = gsharedHazards,
             inline_suspects = orderedInline
         };
+    }
+
+    private static bool HasReferenceGenericArg(Type[] args)
+    {
+        if (args == null || args.Length == 0) return false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (arg != null && !arg.IsValueType && !arg.IsGenericParameter)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string FormatOpenParamSig(MethodBase method)
+    {
+        MethodBase sigSource = method is MethodInfo mi && mi.IsGenericMethod && !mi.IsGenericMethodDefinition
+            ? mi.GetGenericMethodDefinition()
+            : method;
+        try
+        {
+            var resolved = method.Module?.ResolveMethod(method.MetadataToken);
+            if (resolved != null) sigSource = resolved;
+        }
+        catch { }
+
+        ParameterInfo[] ps;
+        try { ps = sigSource.GetParameters(); }
+        catch { ps = Array.Empty<ParameterInfo>(); }
+
+        if (ps.Length == 0) return "()";
+        return "(" + string.Join(", ", ps.Select(p => FormatParamTypeName(p.ParameterType))) + ")";
+    }
+
+    private static string FormatParamTypeName(Type t)
+    {
+        if (t == null) return "?";
+        if (t.IsGenericParameter)
+        {
+            return t.DeclaringMethod != null ? $"!!{t.GenericParameterPosition}" : $"!{t.GenericParameterPosition}";
+        }
+        if (t.IsByRef) return FormatParamTypeName(t.GetElementType()) + "&";
+        if (t.IsArray) return FormatParamTypeName(t.GetElementType()) + "[]";
+        if (t.IsGenericType)
+        {
+            string defName = t.GetGenericTypeDefinition().FullName ?? t.Name;
+            string args = string.Join(",", t.GetGenericArguments().Select(FormatParamTypeName));
+            return $"{defName}[{args}]";
+        }
+        return t.FullName ?? t.Name;
     }
 
     private static string FormatTarget(MethodBase method)
@@ -304,5 +394,17 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
         return string.Equals(val, "1", StringComparison.OrdinalIgnoreCase)
             || string.Equals(val, "true", StringComparison.OrdinalIgnoreCase)
             || string.Equals(val, "yes", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class GenericTypeGroup
+    {
+        public readonly HashSet<Type> ClosedDeclaringTypes = new();
+        public readonly List<(string Target, string[] Owners)> Targets = new();
+    }
+
+    private sealed class GenericMethodGroup
+    {
+        public readonly HashSet<MethodInfo> ClosedMethods = new();
+        public readonly List<(string Target, string[] Owners)> Targets = new();
     }
 }

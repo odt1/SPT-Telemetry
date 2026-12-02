@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace OdtTelemetry.Core;
 
@@ -92,7 +93,8 @@ internal static class JitResolver
             if (namePtr == IntPtr.Zero) return "?";
             try
             {
-                return Marshal.PtrToStringAnsi(namePtr) ?? "?";
+                string decoded = ReadUtf8CString(namePtr);
+                return string.IsNullOrEmpty(decoded) ? "?" : decoded;
             }
             finally
             {
@@ -104,5 +106,21 @@ internal static class JitResolver
         {
             return "?";
         }
+    }
+
+    private const int MaxMethodNameBytes = 4096;
+
+    private static string ReadUtf8CString(IntPtr ptr)
+    {
+        if (ptr == IntPtr.Zero) return null;
+        int len = 0;
+        while (len < MaxMethodNameBytes && Marshal.ReadByte(ptr, len) != 0)
+        {
+            len++;
+        }
+        if (len == 0) return string.Empty;
+        byte[] buf = new byte[len];
+        Marshal.Copy(ptr, buf, 0, len);
+        return Encoding.UTF8.GetString(buf);
     }
 }

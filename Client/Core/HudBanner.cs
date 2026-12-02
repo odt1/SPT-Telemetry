@@ -1,32 +1,115 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using UnityEngine;
 
 namespace OdtTelemetry.Core;
 
 internal static class HudBanner
 {
-    private static string _persistentStatus;
+    private static readonly object Sync = new();
+    private static readonly Dictionary<string, string> PersistentBySource = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly string[] SourcePriority = { "bench", "probe", "capture", "default" };
+    private static readonly GUIContent CachedContent = new();
+
     private static string _flashText;
-    private static float _flashUntil;
+    private static long _flashUntilQpc;
+    private static int _stateVersion;
+
+    private static int _cachedVersion = -1;
+    private static bool _cachedFlashActive;
+    private static string _cachedLine;
+
     private static GUIStyle _boxStyle;
     private static GUIStyle _labelStyle;
 
     internal static void SetPersistent(string text)
+        => SetPersistent("default", text);
+
+    internal static void SetPersistent(string source, string text)
     {
-        _persistentStatus = string.IsNullOrEmpty(text) ? null : text;
+        string key = string.IsNullOrWhiteSpace(source) ? "default" : source.Trim();
+        lock (Sync)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                if (PersistentBySource.Remove(key))
+                {
+                    _stateVersion++;
+                }
+            }
+            else if (!PersistentBySource.TryGetValue(key, out string existing) ||
+                     !string.Equals(existing, text, StringComparison.Ordinal))
+            {
+                PersistentBySource[key] = text;
+                _stateVersion++;
+            }
+        }
     }
 
     internal static void Flash(string text, float durationSec = 3.0f)
     {
-        _flashText = text;
-        _flashUntil = Time.realtimeSinceStartup + durationSec;
+        long now = Stopwatch.GetTimestamp();
+        float clampedSec = (float.IsNaN(durationSec) || float.IsInfinity(durationSec) || durationSec < 0f)
+            ? 0f
+            : durationSec;
+        long until = now + (long)(clampedSec * Stopwatch.Frequency);
+        lock (Sync)
+        {
+            _flashText = string.IsNullOrEmpty(text) ? null : text;
+            _flashUntilQpc = until;
+            _stateVersion++;
+        }
     }
 
     internal static void DrawIfActive(bool enabled)
     {
         if (!enabled) return;
-        bool hasFlash = !string.IsNullOrEmpty(_flashText) && Time.realtimeSinceStartup <= _flashUntil;
-        bool hasPersistent = !string.IsNullOrEmpty(_persistentStatus);
-        if (!hasFlash && !hasPersistent) return;
+
+        long now = Stopwatch.GetTimestamp();
+        string line;
+        bool contentUpdated = false;
+        lock (Sync)
+        {
+            bool hasFlash = !string.IsNullOrEmpty(_flashText) && now <= _flashUntilQpc;
+            if (!hasFlash && _flashText != null)
+            {
+                _flashText = null;
+            }
+
+            if (_cachedVersion != _stateVersion || _cachedFlashActive != hasFlash)
+            {
+                string persistent = ResolvePersistentLocked();
+                bool hasPersistent = !string.IsNullOrEmpty(persistent);
+                if (!hasPersistent && !hasFlash)
+                {
+                    _cachedLine = null;
+                }
+                else if (hasPersistent && hasFlash)
+                {
+                    _cachedLine = $"[ODT-Telem] {persistent}  |  {_flashText}";
+                }
+                else if (hasPersistent)
+                {
+                    _cachedLine = $"[ODT-Telem] {persistent}";
+                }
+                else
+                {
+                    _cachedLine = $"[ODT-Telem] {_flashText}";
+                }
+                _cachedVersion = _stateVersion;
+                _cachedFlashActive = hasFlash;
+                contentUpdated = true;
+            }
+
+            line = _cachedLine;
+        }
+
+        if (string.IsNullOrEmpty(line)) return;
+        if (contentUpdated)
+        {
+            CachedContent.text = line;
+        }
 
         if (_boxStyle == null)
         {
@@ -44,15 +127,27 @@ internal static class HudBanner
             _labelStyle.normal.textColor = new Color(0.92f, 0.98f, 0.72f, 1f);
         }
 
-        string line = hasPersistent && hasFlash
-            ? $"[ODT-Telem] {_persistentStatus}  |  {_flashText}"
-            : hasPersistent
-                ? $"[ODT-Telem] {_persistentStatus}"
-                : $"[ODT-Telem] {_flashText}";
-
-        float width = Mathf.Clamp(line.Length * 7.8f + 24f, 220f, Screen.width - 32f);
+        float maxWidth = Mathf.Max(220f, Screen.width - 32f);
+        float width = Mathf.Clamp(line.Length * 7.8f + 24f, 220f, maxWidth);
         var rect = new Rect(14f, 14f, width, 28f);
         GUI.Box(rect, GUIContent.none, _boxStyle);
-        GUI.Label(new Rect(rect.x + 8f, rect.y + 3f, rect.width - 16f, 22f), line, _labelStyle);
+        GUI.Label(new Rect(rect.x + 8f, rect.y + 3f, rect.width - 16f, 22f), CachedContent, _labelStyle);
+    }
+
+    private static string ResolvePersistentLocked()
+    {
+        for (int i = 0; i < SourcePriority.Length; i++)
+        {
+            if (PersistentBySource.TryGetValue(SourcePriority[i], out string val) &&
+                !string.IsNullOrEmpty(val))
+            {
+                return val;
+            }
+        }
+        foreach (var kv in PersistentBySource)
+        {
+            if (!string.IsNullOrEmpty(kv.Value)) return kv.Value;
+        }
+        return null;
     }
 }

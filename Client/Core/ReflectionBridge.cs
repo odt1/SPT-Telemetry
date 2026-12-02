@@ -3,7 +3,6 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using BepInEx.Bootstrap;
-using HarmonyLib;
 
 namespace OdtTelemetry.Core;
 
@@ -19,7 +18,8 @@ internal static class ReflectionBridge
 
     // DERP
     private static FieldInfo _derpIsScoped;
-    private static FieldInfo _derpMainClamped;
+    private static PropertyInfo _derpMainClampedProp;
+    private static FieldInfo _derpMainClampedField;
 
     // SAIN
     private static Type _sainBotControllerType;
@@ -29,8 +29,12 @@ internal static class ReflectionBridge
 
     // BigBrain
     private static Type _bigBrainManagerType;
+    private static PropertyInfo _bigBrainInstanceProp;
+    private static FieldInfo _bigBrainInstanceField;
     private static FieldInfo _bigBrainCustomLayersField;
-    private static FieldInfo _bigBrainActiveLayerField;
+    private static PropertyInfo _bigBrainCustomLayersProp;
+    private static FieldInfo _bigBrainActivatedBotsField;
+    private static PropertyInfo _bigBrainActivatedBotsProp;
 
     // ORBIT
     private static Assembly _orbitAssembly;
@@ -49,7 +53,8 @@ internal static class ReflectionBridge
                 if (string.Equals(name, "Smoothie", StringComparison.OrdinalIgnoreCase))
                 {
                     var lodType = asm.GetType("Smoothie.LodCulling");
-                    _smoothieLodSkipped = lodType?.GetField("SkippedLastFrame", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+                    _smoothieLodSkipped = lodType?.GetField("Forced", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+                        ?? lodType?.GetField("SkippedLastFrame", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
                         ?? lodType?.GetField("Skipped", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
                     var pbType = asm.GetType("Smoothie.ProfileBudget");
                     _smoothieProfilesWaiting = pbType?.GetField("Waiting", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
@@ -58,7 +63,9 @@ internal static class ReflectionBridge
                 {
                     var stateType = asm.GetType("DynamicExternalResolution.ScopedCpuState");
                     _derpIsScoped = stateType?.GetField("IsScoped", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                    _derpMainClamped = stateType?.GetField("IsMainCullDistanceClamped", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                    _derpMainClampedProp = stateType?.GetProperty("IsMainCullDistanceClamped", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                    _derpMainClampedField = stateType?.GetField("_savedCullDistancesValid", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+                        ?? stateType?.GetField("IsMainCullDistanceClamped", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
                 }
                 else if (string.Equals(name, "SAIN", StringComparison.OrdinalIgnoreCase))
                 {
@@ -76,8 +83,19 @@ internal static class ReflectionBridge
                     _bigBrainManagerType = asm.GetType("DrakiaXYZ.BigBrain.Brains.BrainManager");
                     if (_bigBrainManagerType != null)
                     {
-                        _bigBrainCustomLayersField = _bigBrainManagerType.GetField("CustomLayers", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                        _bigBrainActiveLayerField = _bigBrainManagerType.GetField("ActiveLayers", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                        const BindingFlags staticFlags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                        const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                        _bigBrainInstanceProp = _bigBrainManagerType.GetProperty("Instance", staticFlags);
+                        _bigBrainInstanceField = _bigBrainManagerType.GetField("Instance", staticFlags);
+                        _bigBrainCustomLayersField = _bigBrainManagerType.GetField("CustomLayers", instFlags)
+                            ?? _bigBrainManagerType.GetField("CustomLayers", staticFlags);
+                        _bigBrainCustomLayersProp = _bigBrainManagerType.GetProperty("CustomLayers", instFlags)
+                            ?? _bigBrainManagerType.GetProperty("CustomLayers", staticFlags);
+                        _bigBrainActivatedBotsField = _bigBrainManagerType.GetField("ActivatedBots", instFlags)
+                            ?? _bigBrainManagerType.GetField("ActivatedBots", staticFlags)
+                            ?? _bigBrainManagerType.GetField("ActiveLayers", staticFlags);
+                        _bigBrainActivatedBotsProp = _bigBrainManagerType.GetProperty("ActivatedBots", instFlags)
+                            ?? _bigBrainManagerType.GetProperty("ActivatedBots", staticFlags);
                     }
                 }
                 else if (string.Equals(name, "ORBIT", StringComparison.OrdinalIgnoreCase) ||
@@ -131,7 +149,8 @@ internal static class ReflectionBridge
         EnsureScanned();
         try
         {
-            if (_derpMainClamped?.GetValue(null) is bool b) return b;
+            if (_derpMainClampedProp?.GetValue(null) is bool bp) return bp;
+            if (_derpMainClampedField?.GetValue(null) is bool bf) return bf;
         }
         catch { }
         return null;
@@ -155,7 +174,8 @@ internal static class ReflectionBridge
             string goalEnemy = ReadNestedString(botComp, "GoalEnemy", "EnemyName")
                 ?? ReadNestedString(botComp, "Enemy", "EnemyName");
             bool? botActive = ReadMemberBool(botComp, "BotActive");
-            bool? isSleeping = ReadMemberBool(botComp, "Sleeping");
+            bool? isSleeping = ReadMemberBool(botComp, "BotInStandBy")
+                ?? ReadMemberBool(botComp, "Sleeping");
             return new
             {
                 personality,
@@ -177,14 +197,40 @@ internal static class ReflectionBridge
         if (_bigBrainManagerType == null) return null;
         try
         {
-            var custom = _bigBrainCustomLayersField?.GetValue(null) as ICollection;
-            var active = _bigBrainActiveLayerField?.GetValue(null) as ICollection;
-            return $"BigBrain loaded (customLayers={custom?.Count ?? -1}, active={active?.Count ?? -1})";
+            object inst = _bigBrainInstanceProp?.GetValue(null) ?? _bigBrainInstanceField?.GetValue(null);
+            object customObj = ReadStaticOrInstance(_bigBrainCustomLayersField, _bigBrainCustomLayersProp, inst);
+            object activatedObj = ReadStaticOrInstance(_bigBrainActivatedBotsField, _bigBrainActivatedBotsProp, inst);
+            int customCount = GetCollectionCount(customObj);
+            int activatedCount = GetCollectionCount(activatedObj);
+            return $"BigBrain loaded (customLayers={customCount}, activatedBots={activatedCount})";
         }
         catch
         {
             return "BigBrain loaded";
         }
+    }
+
+    private static object ReadStaticOrInstance(FieldInfo field, PropertyInfo prop, object instance)
+    {
+        if (field != null)
+        {
+            return field.IsStatic ? field.GetValue(null) : (instance != null ? field.GetValue(instance) : null);
+        }
+        if (prop != null && prop.GetIndexParameters().Length == 0)
+        {
+            bool isStatic = prop.GetGetMethod(true)?.IsStatic == true;
+            return isStatic ? prop.GetValue(null) : (instance != null ? prop.GetValue(instance) : null);
+        }
+        return null;
+    }
+
+    private static int GetCollectionCount(object obj)
+    {
+        if (obj == null) return -1;
+        if (obj is ICollection col) return col.Count;
+        var prop = obj.GetType().GetProperty("Count", BindingFlags.Instance | BindingFlags.Public);
+        if (prop != null && prop.GetIndexParameters().Length == 0 && prop.GetValue(obj) is int c) return c;
+        return -1;
     }
 
     internal static bool HasPlugin(string guidOrSubstring)
@@ -274,10 +320,17 @@ internal static class ReflectionBridge
                     continue;
                 }
 
-                var m = AccessTools.Method(t, methodName);
-                if (m != null && !m.IsAbstract && !m.ContainsGenericParameters)
+                const BindingFlags methodFlags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+                var methods = t.GetMethods(methodFlags);
+                for (int j = 0; j < methods.Length; j++)
                 {
-                    list.Add(m);
+                    var m = methods[j];
+                    if (string.Equals(m.Name, methodName, StringComparison.Ordinal) &&
+                        !m.IsAbstract &&
+                        !m.ContainsGenericParameters)
+                    {
+                        list.Add(m);
+                    }
                 }
             }
         }

@@ -13,6 +13,67 @@ from .presentmon import normalize_presentmon_csv
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+# Explicit 56-column schema matching Client/Core/RingRecorder.cs verbatim so 0-row
+# header-only frames.csv never fails DuckDB type inference with Binder Error.
+_FRAMES_COLS = [
+    ("qpc_ticks", "BIGINT"),
+    ("frame", "INTEGER"),
+    ("time_s", "DOUBLE"),
+    ("phase_idx", "INTEGER"),
+    ("is_settle", "INTEGER"),
+    ("dt_ms", "DOUBLE"),
+    ("main_thread_ms", "DOUBLE"),
+    ("draw_calls", "INTEGER"),
+    ("setpass", "INTEGER"),
+    ("shadow_casters", "INTEGER"),
+    ("batches", "INTEGER"),
+    ("skinned_meshes", "INTEGER"),
+    ("cam_count", "INTEGER"),
+    ("main_total_ms", "DOUBLE"),
+    ("main_cull_ms", "DOUBLE"),
+    ("main_draw_ms", "DOUBLE"),
+    ("optic_total_ms", "DOUBLE"),
+    ("optic_cull_ms", "DOUBLE"),
+    ("optic_draw_ms", "DOUBLE"),
+    ("other_cams_ms", "DOUBLE"),
+    ("stage_early_ms", "DOUBLE"),
+    ("stage_fixed_ms", "DOUBLE"),
+    ("stage_update_ms", "DOUBLE"),
+    ("stage_prelate_ms", "DOUBLE"),
+    ("stage_postlate_ms", "DOUBLE"),
+    ("gc_gen0_delta", "INTEGER"),
+    ("mono_heap_mb", "DOUBLE"),
+    ("gc_mode", "INTEGER"),
+    ("is_scoped", "INTEGER"),
+    ("cam_turn_deg", "DOUBLE"),
+    ("pos_x", "DOUBLE"),
+    ("pos_y", "DOUBLE"),
+    ("pos_z", "DOUBLE"),
+    ("yaw", "DOUBLE"),
+    ("pitch", "DOUBLE"),
+    ("sun_alt", "DOUBLE"),
+    ("clouds", "DOUBLE"),
+    ("fog", "DOUBLE"),
+    ("rain", "DOUBLE"),
+    ("sun_intensity", "DOUBLE"),
+    ("sun_shadows", "INTEGER"),
+    ("shadow_cascades", "INTEGER"),
+    ("shadow_dist", "DOUBLE"),
+    ("lod_bias", "DOUBLE"),
+    ("indoor", "INTEGER"),
+    ("bots_alive", "INTEGER"),
+    ("bots_active", "INTEGER"),
+    ("bots_combat", "INTEGER"),
+    ("bots_visible", "INTEGER"),
+    ("bots_30m", "INTEGER"),
+    ("bots_80m", "INTEGER"),
+    ("bots_loading", "INTEGER"),
+    ("bots_delayed", "INTEGER"),
+    ("ragdolls_active", "INTEGER"),
+    ("animators_active", "INTEGER"),
+    ("smoothie_lod_skipped", "INTEGER"),
+]
+
 _PM_COLS = [
     ("cpu_start_qpc", "BIGINT"),
     ("frame_time_ms", "DOUBLE"),
@@ -120,12 +181,18 @@ def build_bundle(
     etw_pq = capture_dir / "etw_samples.parquet"
     db_path = capture_dir / "capture.duckdb"
 
+    frames_col_types = ", ".join(f"'{name}': '{dtype}'" for name, dtype in _FRAMES_COLS)
     sql_parts: list[str] = [
         "SET preserve_insertion_order = false;",
-        # 1. Frames table + Parquet
+        # 1. Frames table + Parquet (explicit schema handles 0-row header-only frames.csv safely)
         f"""
         CREATE OR REPLACE TABLE frames AS
-        SELECT * FROM read_csv_auto('{_sql_path(frames_csv)}', header=true);
+        SELECT * FROM read_csv(
+            '{_sql_path(frames_csv)}',
+            header=true,
+            columns={{{frames_col_types}}},
+            nullstr=''
+        );
         COPY frames TO '{_sql_path(frames_pq)}' (FORMAT PARQUET, COMPRESSION ZSTD);
         """,
     ]

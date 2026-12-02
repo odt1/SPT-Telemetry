@@ -1,6 +1,6 @@
 {
   "name": "smoothie_odt",
-  "settle_sec": 0.8,
+  "settle_sec": 2.5,
   "measure_sec": 2.5,
   "interleave_baselines": true,
   "freeze_cam": true,

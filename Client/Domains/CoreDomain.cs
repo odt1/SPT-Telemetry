@@ -14,6 +14,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace OdtTelemetry.Domains;
 
@@ -54,13 +55,12 @@ internal sealed class CoreDomain : ITelemetryDomain
         public ConfigFile Config;
         public ConfigEntryBase Entry;
         public object OriginalValue;
-        public bool OriginalSaveOnConfigSet;
     }
 
     private sealed class BepInExConfigMutator : IMutatorHandler
     {
         public string Prefix => "bepinex:";
-        public string Description => "Live BepInEx ConfigEntry mutator (bepinex:<guid>:<section>:<key>) with SaveOnConfigSet=false and exact restore.";
+        public string Description => "Live BepInEx ConfigEntry mutator (bepinex:<guid>:<section>:<key>) with scoped SaveOnConfigSet=false and exact restore.";
 
         public bool CanHandle(string target)
             => !string.IsNullOrEmpty(target) && target.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase);
@@ -72,8 +72,7 @@ internal sealed class CoreDomain : ITelemetryDomain
             {
                 Config = config,
                 Entry = entry,
-                OriginalValue = entry.BoxedValue,
-                OriginalSaveOnConfigSet = config.SaveOnConfigSet
+                OriginalValue = entry.BoxedValue
             };
         }
 
@@ -81,14 +80,23 @@ internal sealed class CoreDomain : ITelemetryDomain
         {
             ResolveConfigTarget(target, out var config, out var entry);
             object converted = ConvertTokenToType(value, entry.SettingType);
+            bool prevSave = config.SaveOnConfigSet;
             config.SaveOnConfigSet = false;
-            entry.BoxedValue = converted;
+            try
+            {
+                entry.BoxedValue = converted;
+            }
+            finally
+            {
+                config.SaveOnConfigSet = prevSave;
+            }
         }
 
         public void Restore(string target, object savedState)
         {
             if (savedState is SavedConfigState s)
             {
+                bool prevSave = s.Config.SaveOnConfigSet;
                 s.Config.SaveOnConfigSet = false;
                 try
                 {
@@ -96,13 +104,13 @@ internal sealed class CoreDomain : ITelemetryDomain
                 }
                 finally
                 {
-                    s.Config.SaveOnConfigSet = s.OriginalSaveOnConfigSet;
+                    s.Config.SaveOnConfigSet = prevSave;
                 }
                 return;
             }
 
             ResolveConfigTarget(target, out var config, out var entry);
-            bool prevSave = config.SaveOnConfigSet;
+            bool prev = config.SaveOnConfigSet;
             config.SaveOnConfigSet = false;
             try
             {
@@ -110,7 +118,7 @@ internal sealed class CoreDomain : ITelemetryDomain
             }
             finally
             {
-                config.SaveOnConfigSet = prevSave;
+                config.SaveOnConfigSet = prev;
             }
         }
     }
@@ -613,24 +621,30 @@ internal sealed class CoreDomain : ITelemetryDomain
         string[] parts = memberPath.Split(new[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
         for (int i = 0; i < parts.Length; i++)
         {
-            if (!TryReadMember(current, currentType, parts[i], out object next, out Type nextType))
+            if (!TryReadMember(current, currentType, parts[i], out object next, out Type nextType, out _, out _))
             {
                 throw new MissingMemberException($"Member '{parts[i]}' not found on '{currentType.FullName}' (path '{memberPath}').");
             }
             current = next;
-            currentType = next?.GetType() ?? nextType;
-            if (current == null && i < parts.Length - 1)
+            if (IsUnityNull(current))
             {
-                return new
+                if (i < parts.Length - 1)
                 {
-                    op = "get_member",
-                    target = targetLabel,
-                    member = memberPath,
-                    stopped_at = parts[i],
-                    value_type = nextType?.FullName,
-                    value = (object)null
-                };
+                    return new
+                    {
+                        op = "get_member",
+                        target = targetLabel,
+                        member = memberPath,
+                        stopped_at = parts[i],
+                        value_type = nextType?.FullName,
+                        value = (object)null
+                    };
+                }
+                current = null;
+                currentType = nextType;
+                break;
             }
+            currentType = current.GetType();
         }
 
         return new
@@ -641,6 +655,15 @@ internal sealed class CoreDomain : ITelemetryDomain
             value_type = currentType?.FullName,
             value = ToJsonSafeValue(current, currentType)
         };
+    }
+
+    private struct MemberHop
+    {
+        public string Name;
+        public object Parent;
+        public PropertyInfo Property;
+        public FieldInfo Field;
+        public object Value;
     }
 
     private object InspectSetMember(JObject body)
@@ -664,22 +687,37 @@ internal sealed class CoreDomain : ITelemetryDomain
         string[] parts = memberPath.Split(new[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
         object current = rootInstance;
         Type currentType = rootType;
+        var chain = new List<MemberHop>(Math.Max(0, parts.Length - 1));
 
         for (int i = 0; i < parts.Length - 1; i++)
         {
-            if (!TryReadMember(current, currentType, parts[i], out object next, out Type nextType))
+            if (!TryReadMember(current, currentType, parts[i], out object next, out _, out PropertyInfo hopProp, out FieldInfo hopField))
             {
                 throw new MissingMemberException($"Member '{parts[i]}' not found on '{currentType.FullName}'.");
             }
-            if (next == null)
+            if (IsUnityNull(next))
             {
                 throw new NullReferenceException($"Intermediate member '{parts[i]}' in '{memberPath}' is null.");
             }
+            chain.Add(new MemberHop
+            {
+                Name = parts[i],
+                Parent = current,
+                Property = hopProp,
+                Field = hopField,
+                Value = next
+            });
             current = next;
             currentType = next.GetType();
         }
 
         string leaf = parts[parts.Length - 1];
+        bool isTargetValueType = current != null && currentType.IsValueType;
+        if (isTargetValueType)
+        {
+            ValidateValueTypeWriteBackChain(chain, currentType, leaf);
+        }
+
         BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic |
             (current == null ? BindingFlags.Static : BindingFlags.Instance | BindingFlags.Static);
 
@@ -689,6 +727,10 @@ internal sealed class CoreDomain : ITelemetryDomain
             object oldVal = prop.CanRead ? prop.GetValue(current) : null;
             object converted = ConvertTokenToType(valueToken, prop.PropertyType);
             prop.SetValue(current, converted);
+            if (isTargetValueType)
+            {
+                WriteBackValueTypeChain(chain, current);
+            }
             object newVal = prop.CanRead ? prop.GetValue(current) : converted;
             EventBus.Emit("inspect_set_member", "core", new { target = targetLabel, member = memberPath });
             return new
@@ -703,11 +745,15 @@ internal sealed class CoreDomain : ITelemetryDomain
         }
 
         var field = FindFieldInHierarchy(currentType, leaf, flags);
-        if (field != null)
+        if (field != null && !field.IsInitOnly && !field.IsLiteral)
         {
             object oldVal = field.GetValue(current);
             object converted = ConvertTokenToType(valueToken, field.FieldType);
             field.SetValue(current, converted);
+            if (isTargetValueType)
+            {
+                WriteBackValueTypeChain(chain, current);
+            }
             object newVal = field.GetValue(current);
             EventBus.Emit("inspect_set_member", "core", new { target = targetLabel, member = memberPath });
             return new
@@ -724,6 +770,55 @@ internal sealed class CoreDomain : ITelemetryDomain
         throw new MissingMemberException($"Writable field or property '{leaf}' not found on '{currentType.FullName}'.");
     }
 
+    private static void ValidateValueTypeWriteBackChain(List<MemberHop> chain, Type leafOwnerType, string leafName)
+    {
+        if (chain.Count == 0)
+        {
+            throw new InvalidOperationException($"Cannot set '{leafName}' on value type '{leafOwnerType.FullName}' without a writable parent container.");
+        }
+
+        for (int k = chain.Count - 1; k >= 0; k--)
+        {
+            var hop = chain[k];
+            bool canWrite = (hop.Property != null && hop.Property.CanWrite && hop.Property.GetIndexParameters().Length == 0)
+                || (hop.Field != null && !hop.Field.IsInitOnly && !hop.Field.IsLiteral);
+            if (!canWrite)
+            {
+                throw new InvalidOperationException(
+                    $"Cannot set '{leafName}' on nested value type '{leafOwnerType.FullName}' because parent member '{hop.Name}' is read-only. Set the parent struct member directly if writable.");
+            }
+            if (hop.Parent == null || !hop.Parent.GetType().IsValueType)
+            {
+                return;
+            }
+        }
+
+        throw new InvalidOperationException($"Cannot propagate value-type mutation for '{leafName}' because the root target is a value type.");
+    }
+
+    private static void WriteBackValueTypeChain(List<MemberHop> chain, object mutatedLeafOwner)
+    {
+        object valToWrite = mutatedLeafOwner;
+        for (int k = chain.Count - 1; k >= 0; k--)
+        {
+            var hop = chain[k];
+            if (hop.Property != null)
+            {
+                hop.Property.SetValue(hop.Parent, valToWrite);
+            }
+            else if (hop.Field != null)
+            {
+                hop.Field.SetValue(hop.Parent, valToWrite);
+            }
+
+            if (hop.Parent == null || !hop.Parent.GetType().IsValueType)
+            {
+                break;
+            }
+            valToWrite = hop.Parent;
+        }
+    }
+
     private object ActionScreenshot(JObject body)
     {
         string requestedPath = body?.Value<string>("path");
@@ -734,16 +829,22 @@ internal sealed class CoreDomain : ITelemetryDomain
         {
             string dir = Path.Combine(Plugin.PluginDir, "captures", "screenshots");
             Directory.CreateDirectory(dir);
-            fullPath = Path.Combine(dir, $"shot_{DateTime.Now:yyyyMMdd-HHmmss-fff}.png");
+            fullPath = Path.GetFullPath(Path.Combine(dir, $"shot_{DateTime.Now:yyyyMMdd-HHmmss-fff}.png"));
         }
         else
         {
-            fullPath = Path.IsPathRooted(requestedPath)
+            string combined = Path.IsPathRooted(requestedPath)
                 ? requestedPath
                 : Path.Combine(Plugin.PluginDir, "captures", requestedPath);
-            if (!Path.HasExtension(fullPath))
+            fullPath = Path.GetFullPath(combined);
+            string ext = Path.GetExtension(fullPath);
+            if (string.IsNullOrEmpty(ext))
             {
                 fullPath += ".png";
+            }
+            else if (!string.Equals(ext, ".png", StringComparison.OrdinalIgnoreCase))
+            {
+                fullPath = Path.ChangeExtension(fullPath, ".png");
             }
             string parent = Path.GetDirectoryName(fullPath);
             if (!string.IsNullOrEmpty(parent))
@@ -758,6 +859,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         return new
         {
             queued = true,
+            async = true,
             path = fullPath,
             super_size = superSize
         };
@@ -840,8 +942,11 @@ internal sealed class CoreDomain : ITelemetryDomain
             return;
         }
 
-        GameObject go = FindGameObjectByPath(path)
-            ?? throw new KeyNotFoundException($"GameObject at path '{path}' not found.");
+        GameObject go = FindGameObjectByPath(path);
+        if (go == null)
+        {
+            throw new KeyNotFoundException($"GameObject at path '{path}' not found.");
+        }
 
         if (resolvedType == null || resolvedType == typeof(GameObject))
         {
@@ -853,8 +958,11 @@ internal sealed class CoreDomain : ITelemetryDomain
 
         if (typeof(Component).IsAssignableFrom(resolvedType))
         {
-            var comp = go.GetComponent(resolvedType)
-                ?? throw new KeyNotFoundException($"Component '{resolvedType.FullName}' not found on GameObject '{path}'.");
+            var comp = go.GetComponent(resolvedType);
+            if (comp == null)
+            {
+                throw new KeyNotFoundException($"Component '{resolvedType.FullName}' not found on GameObject '{path}'.");
+            }
             instance = comp;
             type = comp.GetType();
             label = $"{GetTransformPath(go.transform)}::{type.Name}";
@@ -863,6 +971,8 @@ internal sealed class CoreDomain : ITelemetryDomain
 
         throw new ArgumentException($"Type '{resolvedType.FullName}' is not a Component or GameObject (cannot look up on path '{path}').");
     }
+
+    private static bool IsUnityNull(object o) => o == null || (o is UnityEngine.Object uo && uo == null);
 
     internal static Type ResolveType(string typeName)
     {
@@ -892,22 +1002,84 @@ internal sealed class CoreDomain : ITelemetryDomain
 
     private static GameObject FindGameObjectByPath(string path)
     {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+
         var direct = GameObject.Find(path);
         if (direct != null) return direct;
 
         string normalized = path.Trim('/');
-        var all = UnityEngine.Object.FindObjectsOfType<Transform>(true);
-        for (int i = 0; i < all.Length; i++)
+        if (normalized.Length == 0) return null;
+
+        int slashIdx = normalized.IndexOf('/');
+        string rootName = slashIdx >= 0 ? normalized.Substring(0, slashIdx) : normalized;
+        string childPath = slashIdx >= 0 ? normalized.Substring(slashIdx + 1) : null;
+
+        var roots = new List<GameObject>(64);
+        int sceneCount = SceneManager.sceneCount;
+        for (int i = 0; i < sceneCount; i++)
         {
-            var tr = all[i];
-            if (tr == null) continue;
-            string full = GetTransformPath(tr);
-            if (string.Equals(full, normalized, StringComparison.Ordinal) ||
-                string.Equals(full, normalized, StringComparison.OrdinalIgnoreCase))
-            {
-                return tr.gameObject;
-            }
+            Scene scene = SceneManager.GetSceneAt(i);
+            var hit = FindInSceneByPath(scene, rootName, childPath, roots);
+            if (hit != null) return hit;
         }
+
+        var mgr = Chainloader.ManagerObject;
+        if (mgr != null && mgr.scene.IsValid())
+        {
+            var ddolHit = FindInSceneByPath(mgr.scene, rootName, childPath, roots);
+            if (ddolHit != null) return ddolHit;
+        }
+
+        return null;
+    }
+
+    private static GameObject FindInSceneByPath(Scene scene, string rootName, string childPath, List<GameObject> rootsBuffer)
+    {
+        if (!scene.IsValid() || !scene.isLoaded) return null;
+
+        rootsBuffer.Clear();
+        scene.GetRootGameObjects(rootsBuffer);
+
+        // Pass 1: exact root name + Transform.Find (O(depth), works on inactive children)
+        for (int i = 0; i < rootsBuffer.Count; i++)
+        {
+            var root = rootsBuffer[i];
+            if (root == null || !string.Equals(root.name, rootName, StringComparison.Ordinal)) continue;
+            if (childPath == null) return root;
+            Transform child = root.transform.Find(childPath);
+            if (child != null) return child.gameObject;
+        }
+
+        // Pass 2: case-insensitive fallback
+        string[] segments = childPath != null ? childPath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries) : null;
+        for (int i = 0; i < rootsBuffer.Count; i++)
+        {
+            var root = rootsBuffer[i];
+            if (root == null || !string.Equals(root.name, rootName, StringComparison.OrdinalIgnoreCase)) continue;
+            if (segments == null || segments.Length == 0) return root;
+
+            Transform cur = root.transform;
+            for (int s = 0; s < segments.Length && cur != null; s++)
+            {
+                Transform next = cur.Find(segments[s]);
+                if (next == null)
+                {
+                    int childCount = cur.childCount;
+                    for (int c = 0; c < childCount; c++)
+                    {
+                        var candidate = cur.GetChild(c);
+                        if (string.Equals(candidate.name, segments[s], StringComparison.OrdinalIgnoreCase))
+                        {
+                            next = candidate;
+                            break;
+                        }
+                    }
+                }
+                cur = next;
+            }
+            if (cur != null) return cur.gameObject;
+        }
+
         return null;
     }
 
@@ -925,10 +1097,19 @@ internal sealed class CoreDomain : ITelemetryDomain
         return string.Join("/", stack);
     }
 
-    private static bool TryReadMember(object instance, Type type, string name, out object value, out Type valueType)
+    private static bool TryReadMember(
+        object instance,
+        Type type,
+        string name,
+        out object value,
+        out Type valueType,
+        out PropertyInfo matchedProperty,
+        out FieldInfo matchedField)
     {
         value = null;
         valueType = null;
+        matchedProperty = null;
+        matchedField = null;
         if (type == null || string.IsNullOrEmpty(name)) return false;
 
         BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic |
@@ -937,6 +1118,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         var prop = FindPropertyInHierarchy(type, name, flags);
         if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0)
         {
+            matchedProperty = prop;
             valueType = prop.PropertyType;
             value = prop.GetValue(instance);
             return true;
@@ -945,6 +1127,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         var field = FindFieldInHierarchy(type, name, flags);
         if (field != null)
         {
+            matchedField = field;
             valueType = field.FieldType;
             value = field.GetValue(instance);
             return true;
@@ -957,8 +1140,15 @@ internal sealed class CoreDomain : ITelemetryDomain
     {
         for (Type cur = type; cur != null; cur = cur.BaseType)
         {
-            var prop = cur.GetProperty(name, flags | BindingFlags.DeclaredOnly);
-            if (prop != null) return prop;
+            var props = cur.GetProperties(flags | BindingFlags.DeclaredOnly);
+            for (int i = 0; i < props.Length; i++)
+            {
+                var p = props[i];
+                if (p.Name == name && p.GetIndexParameters().Length == 0)
+                {
+                    return p;
+                }
+            }
         }
         return null;
     }

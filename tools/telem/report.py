@@ -26,6 +26,7 @@ def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[
     overall = _query_overall_metrics(db_path)
     phase_rows = query_duckdb_json(db_path, "SELECT * FROM v_phase_summary ORDER BY phase_idx;")
     etw_hotspots = _query_etw_hotspots(db_path)
+    etw_role_totals = _query_etw_role_totals(db_path)
     phases_meta = _load_json(capture_dir / "phases.json")
     butterfly = _load_json(capture_dir / "etw_butterfly.json")
 
@@ -33,7 +34,7 @@ def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[
     etw_phase_deltas = _compute_etw_phase_deltas(db_path, phases_meta) if (phases_meta and manifest.get("has_etw")) else []
     bot_ols = _compute_bot_scaling_ols(db_path)
     domain_highlights = _collect_domain_highlights(capture_dir)
-    verdict = _classify_verdict(overall, etw_hotspots, manifest)
+    verdict = _classify_verdict(overall, etw_hotspots, manifest, etw_role_totals=etw_role_totals)
 
     report_data: dict[str, Any] = {
         "capture_id": manifest.get("capture_id", capture_dir.name),
@@ -72,7 +73,7 @@ def _query_overall_metrics(db_path: Path) -> dict[str, Any]:
         WITH m AS (
             SELECT
                 *,
-                ABS(dt_ms - LAG(dt_ms) OVER (ORDER BY frame, qpc_ticks)) AS abs_dt_delta
+                ABS(dt_ms - LAG(dt_ms) OVER (PARTITION BY phase_idx ORDER BY frame, qpc_ticks)) AS abs_dt_delta
             FROM v_frames_gpu
             WHERE is_settle = 0
         )
@@ -127,6 +128,8 @@ def _classify_verdict(
     overall: dict[str, Any],
     etw_hotspots: dict[str, list[dict[str, Any]]],
     manifest: dict[str, Any],
+    *,
+    etw_role_totals: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     p50 = _f(overall.get("p50_dt")) or 0.0
     p99 = _f(overall.get("p99_dt")) or 0.0
@@ -145,9 +148,13 @@ def _classify_verdict(
             label = "GPU-Bound"
             reasons.append(f"p50 gpu_busy {gpu_busy:.2f} ms > cpu_busy {cpu_busy:.2f} ms (p50 dt {p50:.2f} ms)")
         else:
-            # Split CPU-Main vs CPU-Render using ETW thread totals or render-draw ratio.
-            main_samples = sum(int(r.get("samples") or 0) for r in etw_hotspots.get("Main", []))
-            render_samples = sum(int(r.get("samples") or 0) for r in etw_hotspots.get("Render", []))
+            # Split CPU-Main vs CPU-Render using untruncated ETW thread totals or render-draw ratio.
+            if etw_role_totals is not None:
+                main_samples = int(etw_role_totals.get("Main") or 0)
+                render_samples = int(etw_role_totals.get("Render") or 0)
+            else:
+                main_samples = sum(int(r.get("samples") or 0) for r in etw_hotspots.get("Main", []))
+                render_samples = sum(int(r.get("samples") or 0) for r in etw_hotspots.get("Render", []))
             if render_samples > 0 and render_samples > main_samples * 1.05:
                 label = "CPU-Render"
                 reasons.append(
@@ -167,20 +174,42 @@ def _classify_verdict(
                 )
     else:
         main_thread = _f(overall.get("mean_main_thread"))
+        has_pm = bool(manifest.get("has_presentmon"))
         if p50 > 0 and main_draw >= 0.55 * p50:
             label = "CPU-Render"
             reasons.append(f"Camera Draw submission ({main_draw:.2f} ms) dominates p50 dt ({p50:.2f} ms)")
+            if has_pm:
+                reasons.append("PresentMon had 0 matched GPU frames")
         elif main_thread is not None and p50 > 0 and main_thread >= 0.82 * p50:
             label = "CPU-Main"
             reasons.append(f"Main thread ({main_thread:.2f} ms) accounts for {100.0 * main_thread / p50:.0f}% of p50 dt")
+            if has_pm:
+                reasons.append("PresentMon had 0 matched GPU frames")
+        elif has_pm:
+            label = "Balanced/Mixed"
+            reasons.append(
+                "PresentMon had 0 matched GPU frames (matched frames had NULL GPU columns or QPC mismatch)"
+            )
         else:
-            label = "CPU-Main (No PresentMon)" if not manifest.get("has_presentmon") else "Balanced/Mixed"
+            label = "CPU-Main (No PresentMon)"
             reasons.append("PresentMon absent; run with PresentMon for definitive CPU vs GPU split")
 
     if gc_frames > 0 and label != "Stutter/GC-Bound":
         reasons.append(f"also observed {gc_frames} GC collection frame(s)")
 
     return {"classification": label, "reasons": reasons}
+
+
+def _query_etw_role_totals(db_path: Path) -> dict[str, int]:
+    rows = query_duckdb_json(
+        db_path,
+        """
+        SELECT thread_role, SUM(samples)::BIGINT AS total_samples
+        FROM v_etw_hotspots
+        GROUP BY thread_role;
+        """,
+    )
+    return {str(r.get("thread_role") or "Other"): int(r.get("total_samples") or 0) for r in rows}
 
 
 def _query_etw_hotspots(db_path: Path) -> dict[str, list[dict[str, Any]]]:
@@ -363,11 +392,15 @@ def _compute_etw_phase_deltas(db_path: Path, phases_meta: dict[str, Any]) -> lis
     if not rows:
         return []
 
-    by_phase: dict[int, dict[tuple[str, str, str], float]] = {}
+    by_phase: dict[int, dict[tuple[str, str, str], tuple[float, int]]] = {}
+    role_totals: dict[tuple[int, str], int] = {}
     for r in rows:
         pidx = int(r["phase_idx"])
-        key = (str(r["thread_role"]), str(r["module"]), str(r["symbol"]))
-        by_phase.setdefault(pidx, {})[key] = float(r.get("pct_role") or 0.0)
+        role = str(r["thread_role"])
+        samp = int(r.get("samples") or 0)
+        key = (role, str(r["module"]), str(r["symbol"]))
+        by_phase.setdefault(pidx, {})[key] = (float(r.get("pct_role") or 0.0), samp)
+        role_totals[(pidx, role)] = role_totals.get((pidx, role), 0) + samp
 
     phase_infos = [
         {
@@ -395,18 +428,28 @@ def _compute_etw_phase_deltas(db_path: Path, phases_meta: dict[str, Any]) -> lis
 
         movers: list[dict[str, Any]] = []
         for key in all_keys:
-            t_pct = t_map.get(key, 0.0)
-            b_pct = sum(by_phase[b["index"]].get(key, 0.0) for b in flanks) / len(flanks)
+            role = key[0]
+            t_pct, t_samples = t_map.get(key, (0.0, 0))
+            b_pct = sum(by_phase[b["index"]].get(key, (0.0, 0))[0] for b in flanks) / len(flanks)
+            b_samples = sum(by_phase[b["index"]].get(key, (0.0, 0))[1] for b in flanks) / len(flanks)
+            t_role_total = role_totals.get((info["index"], role), 0)
+            b_role_total = sum(role_totals.get((b["index"], role), 0) for b in flanks) / len(flanks)
+            sample_delta = t_samples - b_samples
+            if not ((t_role_total >= 20 and b_role_total >= 20) or abs(sample_delta) >= 5):
+                continue
             diff = t_pct - b_pct
             if abs(diff) >= 0.5:
                 movers.append(
                     {
-                        "thread_role": key[0],
+                        "thread_role": role,
                         "module": key[1],
                         "symbol": key[2],
                         "test_pct": round(t_pct, 2),
                         "base_pct": round(b_pct, 2),
                         "delta_pct": round(diff, 2),
+                        "test_samples": t_samples,
+                        "base_samples": round(b_samples, 1),
+                        "delta_samples": round(sample_delta, 1),
                     }
                 )
         movers.sort(key=lambda m: abs(m["delta_pct"]), reverse=True)
@@ -544,24 +587,46 @@ def _solve_normal_equations(cols: list[list[float]], y: list[float]) -> list[flo
     return beta
 
 
+_BUTTERFLY_BOILERPLATE = (
+    "RtlUserThreadStart",
+    "BaseThreadInitThunk",
+    "__scrt_common_main_seh",
+    "UnityMain",
+    "MainMessageLoop",
+)
+
+
+def _is_butterfly_boilerplate(name: str) -> bool:
+    return any(tok in name for tok in _BUTTERFLY_BOILERPLATE)
+
+
 def _summarize_butterfly(bf: dict[str, Any]) -> dict[str, Any]:
-    top = []
-    for f in (bf.get("top_inclusive") or [])[:8]:
-        callers = f.get("callers") or []
-        top_caller = callers[0]["name"] if callers else None
-        top.append(
-            {
-                "name": f.get("name"),
-                "uni_hits": f.get("uni_hits", 0),
-                "excl_hits": f.get("excl_hits", 0),
-                "top_caller": top_caller,
-            }
-        )
+    def _extract(entries: list[dict[str, Any]], limit: int = 8) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for f in entries:
+            name = str(f.get("name") or "")
+            if not name or _is_butterfly_boilerplate(name):
+                continue
+            callers = f.get("callers") or []
+            top_caller = callers[0]["name"] if callers else None
+            out.append(
+                {
+                    "name": name,
+                    "uni_hits": f.get("uni_hits", 0),
+                    "excl_hits": f.get("excl_hits", 0),
+                    "top_caller": top_caller,
+                }
+            )
+            if len(out) >= limit:
+                break
+        return out
+
     return {
         "total_hits": bf.get("total_hits", 0),
         "noise_hits": bf.get("noise_hits", 0),
         "steady_hits": bf.get("steady_hits", 0),
-        "top_inclusive": top,
+        "top_exclusive": _extract(bf.get("top_exclusive") or []),
+        "top_inclusive": _extract(bf.get("top_inclusive") or []),
     }
 
 
@@ -649,23 +714,44 @@ def _collect_domain_highlights(capture_dir: Path) -> dict[str, Any]:
 
 def _summarize_shadows(data: dict[str, Any]) -> dict[str, Any]:
     sun = data.get("sun") or data.get("sun_light") or data.get("directional_light") or {}
-    qs = data.get("quality_settings") or data.get("quality") or {}
-    census = data.get("caster_census") or data.get("shadow_casters") or data.get("census") or {}
-    total_casters = (
-        census.get("total_casters")
-        or census.get("total")
-        or data.get("total_shadow_casters")
-        or data.get("shadow_caster_count")
+    sun_light = (
+        sun.get("light")
+        if isinstance(sun, dict) and isinstance(sun.get("light"), dict)
+        else (sun if isinstance(sun, dict) else {})
     )
-    by_layer = census.get("by_layer") or data.get("by_layer") or []
+    qs = data.get("quality_settings") or data.get("quality") or {}
+    census = (
+        data.get("shadow_caster_census")
+        or data.get("caster_census")
+        or data.get("census")
+        or (data.get("shadow_casters") if isinstance(data.get("shadow_casters"), dict) else {})
+    )
+    total_casters = None
+    if isinstance(census, dict):
+        for k in ("total_shadow_casters", "total_casters", "total"):
+            if census.get(k) is not None:
+                total_casters = census[k]
+                break
+    if total_casters is None:
+        for k in ("total_shadow_casters", "shadow_caster_count"):
+            if data.get(k) is not None:
+                total_casters = data[k]
+                break
+
+    by_layer = (census.get("by_layer") if isinstance(census, dict) else None) or data.get("by_layer") or []
     top_layers = []
     if isinstance(by_layer, list):
-        top_layers = sorted(by_layer, key=lambda x: -(x.get("count", 0) if isinstance(x, dict) else 0))[:5]
+        valid = [x for x in by_layer if isinstance(x, dict) and int(x.get("count") or 0) > 0]
+        top_layers = sorted(valid, key=lambda x: -int(x.get("count") or 0))[:5]
     elif isinstance(by_layer, dict):
-        top_layers = [{"layer": k, "count": v} for k, v in sorted(by_layer.items(), key=lambda kv: -int(kv[1] or 0))[:5]]
+        top_layers = [
+            {"layer": k, "count": int(v or 0)}
+            for k, v in sorted(by_layer.items(), key=lambda kv: -int(kv[1] or 0))[:5]
+            if int(v or 0) > 0
+        ]
     return {
-        "sun_shadows": sun.get("shadows") if isinstance(sun, dict) else None,
-        "sun_intensity": sun.get("intensity") if isinstance(sun, dict) else None,
+        "sun_shadows": sun_light.get("shadows") if isinstance(sun_light, dict) else None,
+        "sun_intensity": sun_light.get("intensity") if isinstance(sun_light, dict) else None,
         "cascades": qs.get("shadowCascades", qs.get("shadow_cascades")) if isinstance(qs, dict) else None,
         "shadow_distance": qs.get("shadowDistance", qs.get("shadow_distance")) if isinstance(qs, dict) else None,
         "total_casters": total_casters,
@@ -675,8 +761,8 @@ def _summarize_shadows(data: dict[str, Any]) -> dict[str, Any]:
 
 def _summarize_bots(data: dict[str, Any]) -> dict[str, Any]:
     bots = data.get("bots") or []
-    spawner = data.get("spawner") or {}
-    counts = data.get("counts") or {}
+    spawner = data.get("spawner") if isinstance(data.get("spawner"), dict) else {}
+    counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
     brains: Counter[str] = Counter()
     combat = 0
     for b in bots if isinstance(bots, list) else []:
@@ -684,13 +770,14 @@ def _summarize_bots(data: dict[str, Any]) -> dict[str, Any]:
             continue
         if b.get("has_enemy"):
             combat += 1
-        bn = b.get("brain_name") or b.get("role") or "unknown"
+        bn = b.get("brain") or b.get("brain_name") or b.get("role") or "unknown"
         brains[str(bn)] += 1
+    ai_paused = spawner.get("ai_paused") if "ai_paused" in spawner else data.get("ai_paused")
     return {
-        "count": counts.get("alive") if isinstance(counts, dict) and counts.get("alive") is not None else (len(bots) if isinstance(bots, list) else data.get("alive", 0)),
-        "combat": counts.get("combat", combat) if isinstance(counts, dict) else combat,
-        "max_bots": spawner.get("max_bots", spawner.get("MaxBots")) if isinstance(spawner, dict) else None,
-        "ai_paused": spawner.get("ai_paused") if isinstance(spawner, dict) else None,
+        "count": counts.get("alive") if counts.get("alive") is not None else (len(bots) if isinstance(bots, list) else data.get("alive", 0)),
+        "combat": counts.get("combat") if counts.get("combat") is not None else combat,
+        "max_bots": spawner.get("max_bots", spawner.get("MaxBots")) if spawner else None,
+        "ai_paused": ai_paused,
         "top_brains": dict(brains.most_common(5)),
     }
 
@@ -713,9 +800,13 @@ def _summarize_harmony(data: dict[str, Any]) -> dict[str, Any]:
 def _summarize_leaks(data: dict[str, Any]) -> dict[str, Any]:
     last_scan = data.get("last_scan") if isinstance(data.get("last_scan"), dict) else {}
     leaks = last_scan.get("leaks") if "leaks" in last_scan else (data.get("leaks") or data.get("retained") or [])
+    if last_scan and last_scan.get("tracked_total") is not None:
+        tracked = last_scan.get("tracked_total")
+    else:
+        tracked = data.get("tracked_count")
     return {
         "leak_count": len(leaks) if isinstance(leaks, list) else int(leaks or 0),
-        "tracked_count": data.get("tracked_count", last_scan.get("tracked_total")),
+        "tracked_count": tracked,
         "surviving_total": last_scan.get("surviving_total"),
         "top_leaks": leaks[:5] if isinstance(leaks, list) else [],
     }
@@ -874,7 +965,7 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
             lines.append("### A/B ETW Phase Deltas")
             for pd in r["etw_phase_deltas"]:
                 top_str = ", ".join(
-                    f"`{m['symbol']}` ({m['delta_pct']:+.1f}%)" for m in pd["movers"][:5]
+                    f"[{m['thread_role']}] `{m['symbol']}` ({m['delta_pct']:+.1f}%)" for m in pd["movers"][:5]
                 )
                 lines.append(f"- **`{pd['phase']}`**: {top_str}")
 
@@ -885,9 +976,10 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
                 f"### Butterfly Caller Verification (total=`{bf['total_hits']}`, "
                 f"noise=`{bf['noise_hits']}`, steady=`{bf['steady_hits']}`)"
             )
-            for f in bf["top_inclusive"][:6]:
+            bf_rows = bf.get("top_exclusive") or bf.get("top_inclusive") or []
+            for f in bf_rows[:8]:
                 caller = f" <- `{f['top_caller']}`" if f.get("top_caller") else ""
-                lines.append(f"- `{f['name']}`: incl `{f['uni_hits']}`, excl `{f['excl_hits']}`{caller}")
+                lines.append(f"- `{f['name']}`: excl `{f['excl_hits']}`, incl `{f['uni_hits']}`{caller}")
 
     if r["domains"]:
         lines.append("")

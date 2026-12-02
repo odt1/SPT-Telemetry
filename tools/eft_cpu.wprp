@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<WindowsPerformanceRecorder Version="1.0" Author="ODT" Comments="Lean EFT/SPT CPU profiling with ODT-SPT-Telemetry ETW markers">
+  <Profiles>
+    <SystemCollector Id="SystemCollector_ODT_EFT" Name="NT Kernel Logger">
+      <BufferSize Value="1024"/>
+      <Buffers Value="256"/>
+    </SystemCollector>
+
+    <EventCollector Id="EventCollector_ODT_Telemetry" Name="ODT_Telemetry_EventCollector">
+      <BufferSize Value="256"/>
+      <Buffers Value="32"/>
+    </EventCollector>
+
+    <SystemProvider Id="SystemProvider_ODT_EFT_CPU">
+      <Keywords>
+        <Keyword Value="SampledProfile"/>
+        <Keyword Value="CSwitch"/>
+        <Keyword Value="ReadyThread"/>
+        <Keyword Value="Loader"/>
+        <Keyword Value="ProcessThread"/>
+      </Keywords>
+      <Stacks>
+        <Stack Value="SampledProfile"/>
+        <Stack Value="ReadyThread"/>
+      </Stacks>
+    </SystemProvider>
+
+    <EventProvider Id="EventProvider_ODT_Telemetry" Name="6B7E4F12-9C3A-4D88-B21E-0D77E1E00001" Level="5">
+      <Keywords>
+        <Keyword Value="0xFFFFFFFFFFFFFFFF"/>
+      </Keywords>
+    </EventProvider>
+
+    <Profile
+        Id="ODT_EFT_CPU.Light.File"
+        Name="ODT_EFT_CPU"
+        Description="Lean EFT CPU sampling (1 kHz), CSwitch, ReadyThread stacks, and ODT-SPT-Telemetry QPC markers"
+        DetailLevel="Light"
+        LoggingMode="File">
+      <ProblemCategories>
+        <ProblemCategory Value="First Level Triage"/>
+      </ProblemCategories>
+      <Collectors>
+        <SystemCollectorId Value="SystemCollector_ODT_EFT">
+          <SystemProviderId Value="SystemProvider_ODT_EFT_CPU"/>
+        </SystemCollectorId>
+        <EventCollectorId Value="EventCollector_ODT_Telemetry">
+          <EventProviders>
+            <EventProviderId Value="EventProvider_ODT_Telemetry"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

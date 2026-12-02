@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- References (game, BepInEx, SPT modules from the install), deploy and packaging come from build/Spt.Client.targets. -->
+  <PropertyGroup>
+    <SptModKind>Client</SptModKind>
+    <SptPublicize>true</SptPublicize>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>OdtTelemetry</RootNamespace>
+    <AssemblyName>ODT-Telemetry</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="presets\*.json" CopyToOutputDirectory="PreserveNewest" Link="presets\%(Filename)%(Extension)" Condition="Exists('presets')" />
+  </ItemGroup>
+</Project>

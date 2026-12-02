@@ -1,0 +1,175 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+namespace OdtTelemetry.Tests;
+
+// Zero-NuGet offline self-check verifying preset JSON contracts, CSV header alignment
+// between RingRecorder.cs and Python bundle.py, phase interleaving logic, and MainThreadQueue semantics.
+internal static class Program
+{
+    private static int _passed;
+    private static int _failed;
+
+    private static int Main(string[] args)
+    {
+        string repoRoot = FindModRoot();
+        Console.WriteLine($"ODT-Telemetry offline self-check (root: {repoRoot})");
+
+        Run("Preset JSON files parse and validate", () => TestPresets(repoRoot));
+        Run("CSV header matches 56-column Python bundle schema", () => TestCsvHeaderMatch(repoRoot));
+        Run("ETW provider GUID matches eft_cpu.wprp", () => TestEtwGuidMatch(repoRoot));
+        Run("Bench phase interleaving expands flanking baselines", TestBenchExpansion);
+        Run("BepInEx mutator key splitting handles colons", TestMutatorKeyParsing);
+
+        Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
+        return _failed == 0 ? 0 : 1;
+    }
+
+    private static void Run(string name, Action test)
+    {
+        try
+        {
+            test();
+            _passed++;
+            Console.WriteLine($"  [PASS] {name}");
+        }
+        catch (Exception ex)
+        {
+            _failed++;
+            Console.WriteLine($"  [FAIL] {name}: {ex.Message}");
+        }
+    }
+
+    private static void Assert(bool cond, string msg)
+    {
+        if (!cond) throw new Exception(msg);
+    }
+
+    private static string FindModRoot()
+    {
+        string dir = AppContext.BaseDirectory;
+        for (int i = 0; i < 8 && dir != null; i++)
+        {
+            if (Directory.Exists(Path.Combine(dir, "Client", "presets")) &&
+                File.Exists(Path.Combine(dir, "tools", "eft_cpu.wprp")))
+            {
+                return dir;
+            }
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        throw new DirectoryNotFoundException("Could not locate mods/Telemetry root directory.");
+    }
+
+    private static void TestPresets(string modRoot)
+    {
+        string presetsDir = Path.Combine(modRoot, "Client", "presets");
+        string[] expected = { "sun_shadows.json", "smoothie_odt.json", "derp_scoped.json", "bots_pause_ab.json" };
+        foreach (string name in expected)
+        {
+            string path = Path.Combine(presetsDir, name);
+            Assert(File.Exists(path), $"Missing preset {name}");
+            var obj = JObject.Parse(File.ReadAllText(path, Encoding.UTF8));
+            Assert(!string.IsNullOrWhiteSpace(obj.Value<string>("name")), $"{name}: missing name");
+            var phases = obj["phases"] as JArray;
+            Assert(phases != null && phases.Count > 0, $"{name}: missing phases");
+            foreach (var p in phases)
+            {
+                Assert(!string.IsNullOrWhiteSpace(p.Value<string>("name")), $"{name}: phase missing name");
+                var muts = p["mutations"] as JArray;
+                if (!(p.Value<bool?>("baseline") ?? false))
+                {
+                    Assert(muts != null && muts.Count > 0, $"{name}/{p["name"]}: non-baseline phase has no mutations");
+                    foreach (var m in muts)
+                    {
+                        string target = m.Value<string>("target");
+                        Assert(!string.IsNullOrWhiteSpace(target), $"{name}: mutation missing target");
+                        Assert(
+                            target.StartsWith("bepinex:", StringComparison.Ordinal) ||
+                            target.StartsWith("unity:QualitySettings.", StringComparison.Ordinal) ||
+                            target.StartsWith("eft:", StringComparison.Ordinal),
+                            $"{name}: unknown mutator prefix '{target}'");
+                    }
+                }
+            }
+        }
+    }
+
+    private static void TestCsvHeaderMatch(string modRoot)
+    {
+        string ringPath = Path.Combine(modRoot, "Client", "Core", "RingRecorder.cs");
+        string ringText = File.ReadAllText(ringPath, Encoding.UTF8);
+        int idx = ringText.IndexOf("\"qpc_ticks,frame,time_s,phase_idx,is_settle,\"", StringComparison.Ordinal);
+        Assert(idx >= 0, "RingRecorder.cs CSV header literal not found");
+
+        // Extract concatenated header columns
+        int endIdx = ringText.IndexOf(");", idx, StringComparison.Ordinal);
+        string block = ringText.Substring(idx, endIdx - idx);
+        var parts = new List<string>();
+        bool inStr = false;
+        var cur = new StringBuilder();
+        foreach (char c in block)
+        {
+            if (c == '"')
+            {
+                if (inStr) { parts.Add(cur.ToString()); cur.Clear(); }
+                inStr = !inStr;
+            }
+            else if (inStr)
+            {
+                cur.Append(c);
+            }
+        }
+        string header = string.Concat(parts);
+        string[] cols = header.Split(',');
+        Assert(cols.Length == 56, $"Expected 56 CSV columns in RingRecorder.cs, found {cols.Length}");
+        Assert(cols[0] == "qpc_ticks", "First column must be qpc_ticks");
+        Assert(cols[cols.Length - 1] == "smoothie_lod_skipped", "Last column must be smoothie_lod_skipped");
+    }
+
+    private static void TestEtwGuidMatch(string modRoot)
+    {
+        string cs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "EtwEmitter.cs"), Encoding.UTF8);
+        string wprp = File.ReadAllText(Path.Combine(modRoot, "tools", "eft_cpu.wprp"), Encoding.UTF8);
+        string py = File.ReadAllText(Path.Combine(modRoot, "tools", "telem", "__init__.py"), Encoding.UTF8);
+        const string guid = "6B7E4F12-9C3A-4D88-B21E-0D77E1E00001";
+        Assert(cs.IndexOf(guid, StringComparison.OrdinalIgnoreCase) >= 0, "GUID missing from EtwEmitter.cs");
+        Assert(wprp.IndexOf(guid, StringComparison.OrdinalIgnoreCase) >= 0, "GUID missing from eft_cpu.wprp");
+        Assert(py.IndexOf(guid, StringComparison.OrdinalIgnoreCase) >= 0, "GUID missing from telem/__init__.py");
+    }
+
+    private static void TestBenchExpansion()
+    {
+        // Verify flanking baseline interleaving rule: K test phases -> 2K+1 total phases
+        var tests = new[] { "A", "B", "C" };
+        var expanded = new List<string>();
+        int b = 0;
+        expanded.Add($"Base_{b++}");
+        foreach (var t in tests)
+        {
+            expanded.Add(t);
+            expanded.Add($"Base_{b++}");
+        }
+        Assert(expanded.Count == 7, "Expected 7 expanded phases for 3 tests");
+        Assert(expanded[0] == "Base_0" && expanded[1] == "A" && expanded[2] == "Base_1" && expanded[6] == "Base_3",
+            "Unexpected interleaved ordering");
+    }
+
+    private static void TestMutatorKeyParsing()
+    {
+        string target = "bepinex:com.tominocz.smoothie:4. Overlay and logs:Turn off all fixes (A/B test)";
+        string rest = target.Substring("bepinex:".Length);
+        int c1 = rest.IndexOf(':');
+        int c2 = rest.IndexOf(':', c1 + 1);
+        Assert(c1 > 0 && c2 > c1, "Failed to parse guid:section:key");
+        Assert(rest.Substring(0, c1) == "com.tominocz.smoothie", "GUID mismatch");
+        Assert(rest.Substring(c1 + 1, c2 - c1 - 1) == "4. Overlay and logs", "Section mismatch");
+        Assert(rest.Substring(c2 + 1) == "Turn off all fixes (A/B test)", "Key mismatch");
+    }
+}

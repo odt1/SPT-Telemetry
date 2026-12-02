@@ -1,0 +1,986 @@
+"""Compact, AI-first Markdown + JSON report generator backed by capture.duckdb."""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+import statistics
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from .bundle import build_bundle, query_duckdb_json
+
+
+def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[str, Any]:
+    """Generate compact AI-first report.md (~100-200 lines) and report.json for capture_dir."""
+    capture_dir = Path(capture_dir).resolve()
+    db_path = capture_dir / "capture.duckdb"
+    if rebuild_bundle or not db_path.is_file():
+        manifest = build_bundle(capture_dir)
+    else:
+        manifest_path = capture_dir / "manifest.json"
+        manifest = _load_json(manifest_path) if manifest_path.is_file() else build_bundle(capture_dir)
+
+    overall = _query_overall_metrics(db_path)
+    phase_rows = query_duckdb_json(db_path, "SELECT * FROM v_phase_summary ORDER BY phase_idx;")
+    etw_hotspots = _query_etw_hotspots(db_path)
+    phases_meta = _load_json(capture_dir / "phases.json")
+    butterfly = _load_json(capture_dir / "etw_butterfly.json")
+
+    ab_diffs = _compute_ab_diffs(db_path, phases_meta, phase_rows) if phases_meta else []
+    etw_phase_deltas = _compute_etw_phase_deltas(db_path, phases_meta) if (phases_meta and manifest.get("has_etw")) else []
+    bot_ols = _compute_bot_scaling_ols(db_path)
+    domain_highlights = _collect_domain_highlights(capture_dir)
+    verdict = _classify_verdict(overall, etw_hotspots, manifest)
+
+    report_data: dict[str, Any] = {
+        "capture_id": manifest.get("capture_id", capture_dir.name),
+        "capture_dir": str(capture_dir),
+        "qpc_freq": manifest.get("qpc_freq"),
+        "verdict": verdict,
+        "overall": overall,
+        "confounds": manifest.get("confounds", {}),
+        "phases_summary": phase_rows,
+        "ab_diffs": ab_diffs,
+        "etw_hotspots": etw_hotspots,
+        "etw_phase_deltas": etw_phase_deltas,
+        "etw_butterfly_summary": _summarize_butterfly(butterfly) if butterfly else None,
+        "bot_scaling_ols": bot_ols,
+        "domains": domain_highlights,
+    }
+
+    md = _render_markdown(report_data, manifest)
+    md_path = capture_dir / "report.md"
+    json_path = capture_dir / "report.json"
+    md_path.write_text(md, encoding="utf-8")
+    json_path.write_text(json.dumps(report_data, indent=2), encoding="utf-8")
+
+    return {
+        "report_md": str(md_path),
+        "report_json": str(json_path),
+        "data": report_data,
+        "markdown": md,
+    }
+
+
+def _query_overall_metrics(db_path: Path) -> dict[str, Any]:
+    rows = query_duckdb_json(
+        db_path,
+        """
+        WITH m AS (
+            SELECT
+                *,
+                ABS(dt_ms - LAG(dt_ms) OVER (ORDER BY frame, qpc_ticks)) AS abs_dt_delta
+            FROM v_frames_gpu
+            WHERE is_settle = 0
+        )
+        SELECT
+            COUNT(*)::BIGINT AS n,
+            AVG(dt_ms) AS mean_dt,
+            QUANTILE_CONT(dt_ms, 0.50) AS p50_dt,
+            QUANTILE_CONT(dt_ms, 0.95) AS p95_dt,
+            QUANTILE_CONT(dt_ms, 0.99) AS p99_dt,
+            AVG(abs_dt_delta) AS mean_abs_jitter,
+            AVG(CASE WHEN main_thread_ms >= 0 THEN main_thread_ms END) AS mean_main_thread,
+            AVG(main_total_ms) AS mean_main_total,
+            AVG(main_cull_ms) AS mean_main_cull,
+            AVG(main_draw_ms) AS mean_main_draw,
+            AVG(optic_total_ms) AS mean_optic_total,
+            AVG(optic_cull_ms) AS mean_optic_cull,
+            AVG(optic_draw_ms) AS mean_optic_draw,
+            AVG(other_cams_ms) AS mean_other_cams,
+            AVG(CASE WHEN stage_early_ms >= 0 THEN stage_early_ms END) AS stage_early_ms,
+            AVG(CASE WHEN stage_fixed_ms >= 0 THEN stage_fixed_ms END) AS stage_fixed_ms,
+            AVG(CASE WHEN stage_update_ms >= 0 THEN stage_update_ms END) AS stage_update_ms,
+            AVG(CASE WHEN stage_prelate_ms >= 0 THEN stage_prelate_ms END) AS stage_prelate_ms,
+            AVG(CASE WHEN stage_postlate_ms >= 0 THEN stage_postlate_ms END) AS stage_postlate_ms,
+            AVG(CASE WHEN draw_calls >= 0 THEN draw_calls END) AS mean_draw_calls,
+            AVG(CASE WHEN setpass >= 0 THEN setpass END) AS mean_setpass,
+            AVG(CASE WHEN shadow_casters >= 0 THEN shadow_casters END) AS mean_shadow_casters,
+            AVG(CASE WHEN batches >= 0 THEN batches END) AS mean_batches,
+            AVG(CASE WHEN skinned_meshes >= 0 THEN skinned_meshes END) AS mean_skinned_meshes,
+            SUM(CASE WHEN gc_gen0_delta > 0 THEN 1 ELSE 0 END)::BIGINT AS gc_frames,
+            AVG(mono_heap_mb) AS mono_heap_mb,
+            AVG(is_scoped) AS scoped_frac,
+            AVG(bots_alive) AS bots_alive_mean,
+            QUANTILE_CONT(cpu_busy_ms, 0.50) AS p50_cpu_busy,
+            QUANTILE_CONT(cpu_wait_ms, 0.50) AS p50_cpu_wait,
+            QUANTILE_CONT(gpu_busy_ms, 0.50) AS p50_gpu_busy,
+            QUANTILE_CONT(gpu_wait_ms, 0.50) AS p50_gpu_wait,
+            QUANTILE_CONT(gpu_time_ms, 0.50) AS p50_gpu_time,
+            QUANTILE_CONT(display_latency_ms, 0.50) AS p50_display_latency,
+            SUM(CASE WHEN dropped = 1 THEN 1 ELSE 0 END)::BIGINT AS dropped_frames
+        FROM m;
+        """,
+    )
+    ov = rows[0] if rows else {}
+    p50 = _f(ov.get("p50_dt"))
+    mean = _f(ov.get("mean_dt"))
+    ov["fps_p50"] = round(1000.0 / p50, 1) if p50 and p50 > 0.01 else 0.0
+    ov["fps_mean"] = round(1000.0 / mean, 1) if mean and mean > 0.01 else 0.0
+    return ov
+
+
+def _classify_verdict(
+    overall: dict[str, Any],
+    etw_hotspots: dict[str, list[dict[str, Any]]],
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    p50 = _f(overall.get("p50_dt")) or 0.0
+    p99 = _f(overall.get("p99_dt")) or 0.0
+    gc_frames = int(overall.get("gc_frames") or 0)
+    gpu_busy = _f(overall.get("p50_gpu_busy"))
+    cpu_busy = _f(overall.get("p50_cpu_busy"))
+    main_draw = (_f(overall.get("mean_main_draw")) or 0.0) + (_f(overall.get("mean_optic_draw")) or 0.0)
+    main_cull = (_f(overall.get("mean_main_cull")) or 0.0) + (_f(overall.get("mean_optic_cull")) or 0.0)
+
+    reasons: list[str] = []
+    if gc_frames > 0 and p50 > 0 and (p99 - p50) >= max(15.0, p50 * 0.8):
+        label = "Stutter/GC-Bound"
+        reasons.append(f"{gc_frames} GC frames with p99-p50 tail +{p99 - p50:.1f} ms")
+    elif gpu_busy is not None and cpu_busy is not None and p50 > 0:
+        if gpu_busy >= 0.85 * p50 and gpu_busy > cpu_busy * 1.08:
+            label = "GPU-Bound"
+            reasons.append(f"p50 gpu_busy {gpu_busy:.2f} ms > cpu_busy {cpu_busy:.2f} ms (p50 dt {p50:.2f} ms)")
+        else:
+            # Split CPU-Main vs CPU-Render using ETW thread totals or render-draw ratio.
+            main_samples = sum(int(r.get("samples") or 0) for r in etw_hotspots.get("Main", []))
+            render_samples = sum(int(r.get("samples") or 0) for r in etw_hotspots.get("Render", []))
+            if render_samples > 0 and render_samples > main_samples * 1.05:
+                label = "CPU-Render"
+                reasons.append(
+                    f"CPU-limited (cpu_busy {cpu_busy:.2f} ms vs gpu_busy {gpu_busy:.2f} ms); "
+                    f"Render thread samples ({render_samples}) > Main ({main_samples})"
+                )
+            elif p50 > 0 and main_draw >= 0.55 * p50 and main_draw > main_cull * 1.2:
+                label = "CPU-Render"
+                reasons.append(
+                    f"CPU-limited (cpu_busy {cpu_busy:.2f} ms vs gpu_busy {gpu_busy:.2f} ms); "
+                    f"camera Draw submission {main_draw:.2f} ms dominates frame"
+                )
+            else:
+                label = "CPU-Main"
+                reasons.append(
+                    f"p50 cpu_busy {cpu_busy:.2f} ms vs gpu_busy {gpu_busy:.2f} ms (p50 dt {p50:.2f} ms)"
+                )
+    else:
+        main_thread = _f(overall.get("mean_main_thread"))
+        if p50 > 0 and main_draw >= 0.55 * p50:
+            label = "CPU-Render"
+            reasons.append(f"Camera Draw submission ({main_draw:.2f} ms) dominates p50 dt ({p50:.2f} ms)")
+        elif main_thread is not None and p50 > 0 and main_thread >= 0.82 * p50:
+            label = "CPU-Main"
+            reasons.append(f"Main thread ({main_thread:.2f} ms) accounts for {100.0 * main_thread / p50:.0f}% of p50 dt")
+        else:
+            label = "CPU-Main (No PresentMon)" if not manifest.get("has_presentmon") else "Balanced/Mixed"
+            reasons.append("PresentMon absent; run with PresentMon for definitive CPU vs GPU split")
+
+    if gc_frames > 0 and label != "Stutter/GC-Bound":
+        reasons.append(f"also observed {gc_frames} GC collection frame(s)")
+
+    return {"classification": label, "reasons": reasons}
+
+
+def _query_etw_hotspots(db_path: Path) -> dict[str, list[dict[str, Any]]]:
+    rows = query_duckdb_json(
+        db_path,
+        """
+        WITH agg AS (
+            SELECT
+                thread_role,
+                module,
+                symbol,
+                MAX(is_jit)::INTEGER AS is_jit,
+                SUM(samples)::BIGINT AS samples
+            FROM v_etw_hotspots
+            GROUP BY thread_role, module, symbol
+        ),
+        ranked AS (
+            SELECT
+                thread_role,
+                module,
+                symbol,
+                is_jit,
+                samples,
+                ROUND(100.0 * samples / NULLIF(SUM(samples) OVER (PARTITION BY thread_role), 0), 2) AS pct_role,
+                ROW_NUMBER() OVER (PARTITION BY thread_role ORDER BY samples DESC, symbol ASC) AS rn
+            FROM agg
+        )
+        SELECT thread_role, module, symbol, is_jit, samples, pct_role
+        FROM ranked
+        WHERE rn <= 20
+        ORDER BY thread_role, rn;
+        """,
+    )
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        role = str(r.get("thread_role") or "Other")
+        grouped.setdefault(role, []).append(r)
+    return grouped
+
+
+def _compute_ab_diffs(
+    db_path: Path,
+    phases_meta: dict[str, Any],
+    phase_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    raw_phases = phases_meta.get("phases") or []
+    if not raw_phases:
+        return []
+
+    by_idx = {int(r["phase_idx"]): r for r in phase_rows if r.get("phase_idx") is not None}
+
+    # Pull raw dt_ms sequences per phase for pure-Python bootstrap 95% CI.
+    frame_rows = query_duckdb_json(
+        db_path,
+        """
+        SELECT phase_idx, dt_ms
+        FROM v_frames_gpu
+        WHERE is_settle = 0 AND phase_idx >= 0
+        ORDER BY phase_idx, frame, qpc_ticks;
+        """,
+    )
+    dt_by_phase: dict[int, list[float]] = {}
+    for fr in frame_rows:
+        idx = int(fr["phase_idx"])
+        dt_by_phase.setdefault(idx, []).append(float(fr["dt_ms"]))
+
+    phase_infos: list[dict[str, Any]] = []
+    for p in raw_phases:
+        idx = int(p.get("Index", p.get("index", -1)))
+        name = str(p.get("Name", p.get("name", f"Phase_{idx}")))
+        is_base = bool(p.get("IsBaseline", p.get("is_baseline", p.get("baseline", False))))
+        phase_infos.append({"index": idx, "name": name, "is_baseline": is_base})
+
+    rng = random.Random(42)
+    results: list[dict[str, Any]] = []
+
+    for pos, info in enumerate(phase_infos):
+        if info["is_baseline"]:
+            continue
+        t_idx = info["index"]
+        t_stats = by_idx.get(t_idx)
+        t_dts = dt_by_phase.get(t_idx, [])
+        if not t_stats or not t_dts:
+            continue
+
+        # Locate nearest preceding and following baseline phases.
+        prev_base = next((p for p in reversed(phase_infos[:pos]) if p["is_baseline"] and p["index"] in by_idx), None)
+        next_base = next((p for p in phase_infos[pos + 1 :] if p["is_baseline"] and p["index"] in by_idx), None)
+        flanks = [b for b in (prev_base, next_base) if b is not None]
+        if not flanks:
+            continue
+
+        flank_stats = [by_idx[b["index"]] for b in flanks]
+        flank_dts = [dt_by_phase.get(b["index"], []) for b in flanks if dt_by_phase.get(b["index"])]
+
+        def _base_avg(key: str) -> float | None:
+            vals = [_f(s.get(key)) for s in flank_stats]
+            vals_clean = [v for v in vals if v is not None]
+            return (sum(vals_clean) / len(vals_clean)) if vals_clean else None
+
+        base_p50 = _base_avg("p50_dt") or 0.0
+        base_p95 = _base_avg("p95_dt") or 0.0
+        base_jit = _base_avg("mean_abs_jitter") or 0.0
+        base_gpu = _base_avg("p50_gpu_busy")
+        base_sc = _base_avg("mean_shadow_casters")
+        base_dc = _base_avg("mean_draw_calls")
+
+        t_p50 = _f(t_stats.get("p50_dt")) or 0.0
+        t_p95 = _f(t_stats.get("p95_dt")) or 0.0
+        t_jit = _f(t_stats.get("mean_abs_jitter")) or 0.0
+        t_gpu = _f(t_stats.get("p50_gpu_busy"))
+        t_sc = _f(t_stats.get("mean_shadow_casters"))
+        t_dc = _f(t_stats.get("mean_draw_calls"))
+
+        ci_lo, ci_hi = _bootstrap_median_diff_ci(t_dts, flank_dts, rng=rng, n_boot=1000)
+        jitter_ratio = (t_jit / base_jit) if base_jit > 1e-6 else 1.0
+
+        results.append(
+            {
+                "phase_idx": t_idx,
+                "name": info["name"],
+                "flanking_baselines": [b["name"] for b in flanks],
+                "n_test": int(t_stats.get("n") or len(t_dts)),
+                "test_p50_ms": round(t_p50, 3),
+                "base_p50_ms": round(base_p50, 3),
+                "delta_median_ms": round(t_p50 - base_p50, 3),
+                "ci95_lo_ms": round(ci_lo, 3),
+                "ci95_hi_ms": round(ci_hi, 3),
+                "delta_p95_ms": round(t_p95 - base_p95, 3),
+                "test_jitter_ms": round(t_jit, 3),
+                "base_jitter_ms": round(base_jit, 3),
+                "delta_jitter_ms": round(t_jit - base_jit, 3),
+                "jitter_ratio": round(jitter_ratio, 2),
+                "sawtooth_jitter_warn": jitter_ratio >= 1.5,
+                "delta_gpu_ms": round(t_gpu - base_gpu, 3) if (t_gpu is not None and base_gpu is not None) else None,
+                "delta_shadow_casters": round(t_sc - base_sc, 1) if (t_sc is not None and base_sc is not None) else None,
+                "delta_draw_calls": round(t_dc - base_dc, 1) if (t_dc is not None and base_dc is not None) else None,
+            }
+        )
+
+    return results
+
+
+def _bootstrap_median_diff_ci(
+    test_vals: list[float],
+    flank_lists: list[list[float]],
+    *,
+    rng: random.Random,
+    n_boot: int = 1000,
+) -> tuple[float, float]:
+    """95% percentile bootstrap CI for median(Test) - mean(median(Flank_k)) using stdlib random."""
+    if not test_vals or not flank_lists:
+        return (0.0, 0.0)
+    nt = len(test_vals)
+    diffs: list[float] = []
+    for _ in range(n_boot):
+        t_med = statistics.median(rng.choices(test_vals, k=nt))
+        b_meds = [statistics.median(rng.choices(fl, k=len(fl))) for fl in flank_lists]
+        diffs.append(t_med - (sum(b_meds) / len(b_meds)))
+    diffs.sort()
+    lo_idx = max(0, int(0.025 * (n_boot - 1)))
+    hi_idx = min(n_boot - 1, int(0.975 * (n_boot - 1)))
+    return (diffs[lo_idx], diffs[hi_idx])
+
+
+def _compute_etw_phase_deltas(db_path: Path, phases_meta: dict[str, Any]) -> list[dict[str, Any]]:
+    """Compute top symbol percentage movers between each test phase and flanking baselines."""
+    raw_phases = phases_meta.get("phases") or []
+    if not raw_phases:
+        return []
+
+    rows = query_duckdb_json(
+        db_path,
+        """
+        SELECT phase_idx, thread_role, module, symbol, is_jit, samples, pct_role
+        FROM v_etw_hotspots
+        WHERE phase_idx >= 0;
+        """,
+    )
+    if not rows:
+        return []
+
+    by_phase: dict[int, dict[tuple[str, str, str], float]] = {}
+    for r in rows:
+        pidx = int(r["phase_idx"])
+        key = (str(r["thread_role"]), str(r["module"]), str(r["symbol"]))
+        by_phase.setdefault(pidx, {})[key] = float(r.get("pct_role") or 0.0)
+
+    phase_infos = [
+        {
+            "index": int(p.get("Index", p.get("index", -1))),
+            "name": str(p.get("Name", p.get("name", ""))),
+            "is_baseline": bool(p.get("IsBaseline", p.get("is_baseline", p.get("baseline", False)))),
+        }
+        for p in raw_phases
+    ]
+
+    deltas_out: list[dict[str, Any]] = []
+    for pos, info in enumerate(phase_infos):
+        if info["is_baseline"] or info["index"] not in by_phase:
+            continue
+        prev_b = next((p for p in reversed(phase_infos[:pos]) if p["is_baseline"] and p["index"] in by_phase), None)
+        next_b = next((p for p in phase_infos[pos + 1 :] if p["is_baseline"] and p["index"] in by_phase), None)
+        flanks = [b for b in (prev_b, next_b) if b is not None]
+        if not flanks:
+            continue
+
+        t_map = by_phase[info["index"]]
+        all_keys = set(t_map)
+        for b in flanks:
+            all_keys.update(by_phase[b["index"]])
+
+        movers: list[dict[str, Any]] = []
+        for key in all_keys:
+            t_pct = t_map.get(key, 0.0)
+            b_pct = sum(by_phase[b["index"]].get(key, 0.0) for b in flanks) / len(flanks)
+            diff = t_pct - b_pct
+            if abs(diff) >= 0.5:
+                movers.append(
+                    {
+                        "thread_role": key[0],
+                        "module": key[1],
+                        "symbol": key[2],
+                        "test_pct": round(t_pct, 2),
+                        "base_pct": round(b_pct, 2),
+                        "delta_pct": round(diff, 2),
+                    }
+                )
+        movers.sort(key=lambda m: abs(m["delta_pct"]), reverse=True)
+        if movers:
+            deltas_out.append({"phase": info["name"], "phase_idx": info["index"], "movers": movers[:8]})
+
+    return deltas_out
+
+
+def _compute_bot_scaling_ols(db_path: Path) -> dict[str, Any] | None:
+    """
+    Pure-Python OLS normal equations:
+    dt_ms ~ intercept + b_alive*bots_alive + b_combat*bots_combat + b_visible*bots_visible + b_shadow*shadow_casters
+    Triggered when N >= 60 non-settle frames and stdev(bots_alive) >= 0.5.
+    """
+    rows = query_duckdb_json(
+        db_path,
+        """
+        SELECT
+            dt_ms,
+            bots_alive,
+            bots_combat,
+            bots_visible,
+            CASE WHEN shadow_casters >= 0 THEN shadow_casters ELSE 0 END AS shadow_casters
+        FROM v_frames_gpu
+        WHERE is_settle = 0 AND dt_ms IS NOT NULL AND bots_alive IS NOT NULL;
+        """,
+    )
+    n = len(rows)
+    if n < 60:
+        return None
+
+    y = [float(r["dt_ms"]) for r in rows]
+    alive = [float(r["bots_alive"]) for r in rows]
+    alive_std = statistics.stdev(alive) if n > 1 else 0.0
+    if alive_std < 0.5:
+        return None
+
+    # Univariate slope dt_ms ~ a + b * bots_alive (robust reference even with correlated covariates).
+    y_mean = sum(y) / n
+    a_mean = sum(alive) / n
+    cov_ay = sum((ai - a_mean) * (yi - y_mean) for ai, yi in zip(alive, y))
+    var_a = sum((ai - a_mean) ** 2 for ai in alive)
+    uni_slope = cov_ay / var_a if var_a > 1e-12 else 0.0
+
+    candidates = [
+        ("bots_alive", alive),
+        ("bots_combat", [float(r["bots_combat"] or 0.0) for r in rows]),
+        ("bots_visible", [float(r["bots_visible"] or 0.0) for r in rows]),
+        ("shadow_casters", [float(r["shadow_casters"] or 0.0) for r in rows]),
+    ]
+
+    # Build design matrix dropping constant or nearly collinear columns cleanly.
+    selected_names = ["intercept"]
+    selected_cols: list[list[float]] = [[1.0] * n]
+    dropped: list[str] = []
+
+    for name, col in candidates:
+        if statistics.stdev(col) < 1e-6:
+            dropped.append(name)
+            continue
+        trial_cols = selected_cols + [col]
+        if _solve_normal_equations(trial_cols, y) is not None:
+            selected_names.append(name)
+            selected_cols = trial_cols
+        else:
+            dropped.append(name)
+
+    beta = _solve_normal_equations(selected_cols, y)
+    if beta is None:
+        return None
+
+    ss_tot = sum((yi - y_mean) ** 2 for yi in y)
+    ss_res = 0.0
+    for i in range(n):
+        pred = sum(beta[j] * selected_cols[j][i] for j in range(len(beta)))
+        err = y[i] - pred
+        ss_res += err * err
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-12 else 0.0
+    rmse = math.sqrt(ss_res / n)
+
+    coefs = {name: round(val, 5) for name, val in zip(selected_names, beta)}
+    return {
+        "n": n,
+        "bots_alive_min": int(min(alive)),
+        "bots_alive_max": int(max(alive)),
+        "bots_alive_std": round(alive_std, 3),
+        "r2": round(r2, 4),
+        "rmse_ms": round(rmse, 3),
+        "univariate_ms_per_bot": round(uni_slope, 4),
+        "coefficients": coefs,
+        "dropped_collinear_or_constant": dropped,
+    }
+
+
+def _solve_normal_equations(cols: list[list[float]], y: list[float]) -> list[float] | None:
+    """Solve (X^T X) beta = X^T y via Gaussian elimination with partial pivoting (pure Python)."""
+    p = len(cols)
+    n = len(y)
+    # Build augmented matrix [X^T X | X^T y].
+    aug = [[0.0] * (p + 1) for _ in range(p)]
+    for i in range(p):
+        ci = cols[i]
+        for j in range(i, p):
+            cj = cols[j]
+            s = sum(a * b for a, b in zip(ci, cj))
+            aug[i][j] = s
+            aug[j][i] = s
+        aug[i][p] = sum(a * b for a, b in zip(ci, y))
+
+    for col_idx in range(p):
+        pivot_row = max(range(col_idx, p), key=lambda r: abs(aug[r][col_idx]))
+        pivot_val = aug[pivot_row][col_idx]
+        if abs(pivot_val) < 1e-9:
+            return None
+        if pivot_row != col_idx:
+            aug[col_idx], aug[pivot_row] = aug[pivot_row], aug[col_idx]
+
+        # Reject severely ill-conditioned pivots relative to diagonal scale.
+        row_scale = max(abs(v) for v in aug[col_idx][:p]) or 1.0
+        if abs(pivot_val) / row_scale < 1e-10:
+            return None
+
+        for r in range(col_idx + 1, p):
+            factor = aug[r][col_idx] / pivot_val
+            if factor == 0.0:
+                continue
+            for c in range(col_idx, p + 1):
+                aug[r][c] -= factor * aug[col_idx][c]
+
+    beta = [0.0] * p
+    for i in range(p - 1, -1, -1):
+        rhs = aug[i][p] - sum(aug[i][j] * beta[j] for j in range(i + 1, p))
+        beta[i] = rhs / aug[i][i]
+    return beta
+
+
+def _summarize_butterfly(bf: dict[str, Any]) -> dict[str, Any]:
+    top = []
+    for f in (bf.get("top_inclusive") or [])[:8]:
+        callers = f.get("callers") or []
+        top_caller = callers[0]["name"] if callers else None
+        top.append(
+            {
+                "name": f.get("name"),
+                "uni_hits": f.get("uni_hits", 0),
+                "excl_hits": f.get("excl_hits", 0),
+                "top_caller": top_caller,
+            }
+        )
+    return {
+        "total_hits": bf.get("total_hits", 0),
+        "noise_hits": bf.get("noise_hits", 0),
+        "steady_hits": bf.get("steady_hits", 0),
+        "top_inclusive": top,
+    }
+
+
+def _collect_domain_highlights(capture_dir: Path) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    snaps_dir = capture_dir / "snapshots"
+
+    if snaps_dir.is_dir():
+        for snap_path in sorted(snaps_dir.glob("*.json")):
+            dom = snap_path.stem.lower()
+            data = _load_json(snap_path)
+            if not isinstance(data, dict):
+                continue
+            if dom == "shadows":
+                out["shadows"] = _summarize_shadows(data)
+            elif dom == "bots":
+                out["bots"] = _summarize_bots(data)
+            elif dom == "harmony":
+                out["harmony"] = _summarize_harmony(data)
+            elif dom == "leaks":
+                out["leaks"] = _summarize_leaks(data)
+            elif dom == "errors":
+                out["errors"] = _summarize_errors(data)
+            elif dom == "ui":
+                out["ui"] = _summarize_ui(data)
+            else:
+                out[dom] = {"keys": list(data.keys())[:10]}
+
+    probes_dir = capture_dir / "probes"
+    if probes_dir.is_dir():
+        probe_summaries = []
+        for pfile in sorted(probes_dir.glob("*.json")):
+            pdata = _load_json(pfile)
+            if not isinstance(pdata, dict):
+                continue
+            methods = pdata.get("methods") or []
+            probe_summaries.append(
+                {
+                    "name": pdata.get("name", pfile.stem),
+                    "frames": pdata.get("frames", 0),
+                    "top_methods": [
+                        {
+                            "label": m.get("label") or m.get("method"),
+                            "incl_ms_f": m.get("inclusive_ms_per_frame", 0),
+                            "self_ms_f": m.get("self_ms_per_frame", 0),
+                            "calls_f": m.get("calls_per_frame", 0),
+                        }
+                        for m in methods[:5]
+                    ],
+                }
+            )
+        if probe_summaries:
+            out["probes"] = probe_summaries
+
+    events_path = capture_dir / "events.jsonl"
+    if events_path.is_file():
+        counts: Counter[str] = Counter()
+        with events_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                    kind = ev.get("Kind") or ev.get("kind") or "event"
+                    counts[str(kind)] += 1
+                except Exception:
+                    continue
+        if counts:
+            out["events"] = dict(counts.most_common(12))
+
+    harvest_idx = _load_json(capture_dir / "logs_slice" / "harvest_index.json")
+    if isinstance(harvest_idx, dict):
+        out["harvest"] = {
+            "bepinex_errors": (harvest_idx.get("bepinex_log") or {}).get("error_lines", 0),
+            "app_gc_events": (harvest_idx.get("eft_application_log") or {}).get("gc_event_lines", 0),
+            "crash_dumps": (harvest_idx.get("crashes") or {}).get("dump_count", 0),
+            "event_1000": (harvest_idx.get("crashes") or {}).get("event_1000_count", 0),
+            "raid_review_found": (harvest_idx.get("raid_review") or {}).get("found", False),
+            "modprofiler_found": (harvest_idx.get("modprofiler") or {}).get("found", False),
+        }
+
+    return out
+
+
+def _summarize_shadows(data: dict[str, Any]) -> dict[str, Any]:
+    sun = data.get("sun") or data.get("sun_light") or data.get("directional_light") or {}
+    qs = data.get("quality_settings") or data.get("quality") or {}
+    census = data.get("caster_census") or data.get("shadow_casters") or data.get("census") or {}
+    total_casters = (
+        census.get("total_casters")
+        or census.get("total")
+        or data.get("total_shadow_casters")
+        or data.get("shadow_caster_count")
+    )
+    by_layer = census.get("by_layer") or data.get("by_layer") or []
+    top_layers = []
+    if isinstance(by_layer, list):
+        top_layers = sorted(by_layer, key=lambda x: -(x.get("count", 0) if isinstance(x, dict) else 0))[:5]
+    elif isinstance(by_layer, dict):
+        top_layers = [{"layer": k, "count": v} for k, v in sorted(by_layer.items(), key=lambda kv: -int(kv[1] or 0))[:5]]
+    return {
+        "sun_shadows": sun.get("shadows") if isinstance(sun, dict) else None,
+        "sun_intensity": sun.get("intensity") if isinstance(sun, dict) else None,
+        "cascades": qs.get("shadowCascades", qs.get("shadow_cascades")) if isinstance(qs, dict) else None,
+        "shadow_distance": qs.get("shadowDistance", qs.get("shadow_distance")) if isinstance(qs, dict) else None,
+        "total_casters": total_casters,
+        "top_layers": top_layers,
+    }
+
+
+def _summarize_bots(data: dict[str, Any]) -> dict[str, Any]:
+    bots = data.get("bots") or []
+    spawner = data.get("spawner") or {}
+    counts = data.get("counts") or {}
+    brains: Counter[str] = Counter()
+    combat = 0
+    for b in bots if isinstance(bots, list) else []:
+        if not isinstance(b, dict):
+            continue
+        if b.get("has_enemy"):
+            combat += 1
+        bn = b.get("brain_name") or b.get("role") or "unknown"
+        brains[str(bn)] += 1
+    return {
+        "count": counts.get("alive") if isinstance(counts, dict) and counts.get("alive") is not None else (len(bots) if isinstance(bots, list) else data.get("alive", 0)),
+        "combat": counts.get("combat", combat) if isinstance(counts, dict) else combat,
+        "max_bots": spawner.get("max_bots", spawner.get("MaxBots")) if isinstance(spawner, dict) else None,
+        "ai_paused": spawner.get("ai_paused") if isinstance(spawner, dict) else None,
+        "top_brains": dict(brains.most_common(5)),
+    }
+
+
+def _summarize_harmony(data: dict[str, Any]) -> dict[str, Any]:
+    collisions = data.get("collisions") or data.get("multi_mod_collisions") or []
+    gshared = data.get("gshared_hazards") or data.get("gshared") or []
+    inlines = data.get("inline_suspects") or data.get("jit_inline_suspects") or []
+    dep_errs = data.get("chainloader_dependency_errors") or []
+    return {
+        "total_patched_methods": data.get("total_patched_methods", data.get("patched_methods_count")),
+        "collisions_count": data.get("total_collisions", len(collisions) if isinstance(collisions, list) else int(collisions or 0)),
+        "gshared_count": data.get("gshared_hazards_count", len(gshared) if isinstance(gshared, list) else int(gshared or 0)),
+        "inline_suspects_count": data.get("inline_suspects_count", len(inlines) if isinstance(inlines, list) else int(inlines or 0)),
+        "dependency_errors_count": len(dep_errs) if isinstance(dep_errs, list) else 0,
+        "top_collisions": collisions[:5] if isinstance(collisions, list) else [],
+    }
+
+
+def _summarize_leaks(data: dict[str, Any]) -> dict[str, Any]:
+    last_scan = data.get("last_scan") if isinstance(data.get("last_scan"), dict) else {}
+    leaks = last_scan.get("leaks") if "leaks" in last_scan else (data.get("leaks") or data.get("retained") or [])
+    return {
+        "leak_count": len(leaks) if isinstance(leaks, list) else int(leaks or 0),
+        "tracked_count": data.get("tracked_count", last_scan.get("tracked_total")),
+        "surviving_total": last_scan.get("surviving_total"),
+        "top_leaks": leaks[:5] if isinstance(leaks, list) else [],
+    }
+
+
+def _summarize_errors(data: dict[str, Any]) -> dict[str, Any]:
+    errs = data.get("errors") or data.get("aggregated") or []
+    return {
+        "unique_errors": data.get("distinct_error_keys", len(errs) if isinstance(errs, list) else int(errs or 0)),
+        "total_count": data.get("total_errors", data.get("total_count")),
+        "gc_mode_flips": data.get("gc_mode_flip_count", 0),
+        "player_loop_replacements": data.get("player_loop_replacement_count", 0),
+        "top_errors": errs[:5] if isinstance(errs, list) else [],
+    }
+
+
+def _summarize_ui(data: dict[str, Any]) -> dict[str, Any]:
+    cap = data.get("last_capture") if isinstance(data.get("last_capture"), dict) else {}
+    rebuilds = cap.get("ui_rebuild_hooks") if isinstance(cap.get("ui_rebuild_hooks"), dict) else {}
+    setters = cap.get("rect_transform_setters") if isinstance(cap.get("rect_transform_setters"), dict) else {}
+    return {
+        "root_canvas_count": data.get("root_canvas_count"),
+        "rebuild_calls": rebuilds.get("mark_layout_for_rebuild", data.get("mark_layout_calls", data.get("rebuild_calls"))),
+        "redundant_rect_pct": setters.get("redundant_pct", data.get("redundant_pct", data.get("redundant_rect_pct"))),
+        "top_offenders": (cap.get("top_entries") or data.get("top_offenders") or data.get("setters") or [])[:5],
+    }
+
+
+def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
+    ov = r["overall"]
+    ver = r["verdict"]
+    cf = r["confounds"]
+    lines: list[str] = []
+
+    lines.append(f"# ODT-Telemetry Report: `{r['capture_id']}`")
+    lines.append("")
+    lines.append("## 1. Executive Verdict")
+    lines.append(f"- **Bottleneck**: **{ver['classification']}** — {'; '.join(ver['reasons'])}")
+    lines.append(
+        f"- **Frametime**: **{ov.get('fps_p50', 0):.1f} FPS** (p50 `{_fmt(ov.get('p50_dt'))} ms`, "
+        f"mean `{_fmt(ov.get('mean_dt'))} ms`, p95 `{_fmt(ov.get('p95_dt'))} ms`, "
+        f"p99 `{_fmt(ov.get('p99_dt'))} ms`, jitter `{_fmt(ov.get('mean_abs_jitter'))} ms`, N=`{ov.get('n', 0)}`)"
+    )
+
+    if ov.get("p50_cpu_busy") is not None or ov.get("p50_gpu_busy") is not None:
+        lines.append(
+            f"- **PresentMon (p50)**: cpu_busy `{_fmt(ov.get('p50_cpu_busy'))} ms`, "
+            f"cpu_wait `{_fmt(ov.get('p50_cpu_wait'))} ms`, gpu_busy `{_fmt(ov.get('p50_gpu_busy'))} ms`, "
+            f"gpu_wait `{_fmt(ov.get('p50_gpu_wait'))} ms`, display_lat `{_fmt(ov.get('p50_display_latency'))} ms`, "
+            f"dropped `{ov.get('dropped_frames', 0)}`"
+        )
+
+    if ov.get("stage_update_ms") is not None:
+        lines.append(
+            f"- **PlayerLoop Stages (mean ms)**: Early `{_fmt(ov.get('stage_early_ms'))}` | "
+            f"Fixed `{_fmt(ov.get('stage_fixed_ms'))}` | Update `{_fmt(ov.get('stage_update_ms'))}` | "
+            f"PreLate `{_fmt(ov.get('stage_prelate_ms'))}` | PostLate `{_fmt(ov.get('stage_postlate_ms'))}`"
+        )
+
+    lines.append(
+        f"- **Cameras (mean ms)**: Main `{_fmt(ov.get('mean_main_total'))}` "
+        f"(Cull `{_fmt(ov.get('mean_main_cull'))}` / Draw `{_fmt(ov.get('mean_main_draw'))}`) | "
+        f"Optic `{_fmt(ov.get('mean_optic_total'))}` "
+        f"(Cull `{_fmt(ov.get('mean_optic_cull'))}` / Draw `{_fmt(ov.get('mean_optic_draw'))}`) | "
+        f"Other `{_fmt(ov.get('mean_other_cams'))}`"
+    )
+    lines.append(
+        f"- **Render Counters (mean)**: DrawCalls `{_fmt(ov.get('mean_draw_calls'), 0)}` | "
+        f"SetPass `{_fmt(ov.get('mean_setpass'), 0)}` | ShadowCasters `{_fmt(ov.get('mean_shadow_casters'), 0)}` | "
+        f"Batches `{_fmt(ov.get('mean_batches'), 0)}` | SkinnedMeshes `{_fmt(ov.get('mean_skinned_meshes'), 0)}` | "
+        f"BotsAlive `{_fmt(ov.get('bots_alive_mean'), 1)}`"
+    )
+
+    lines.append("")
+    lines.append("## 2. Confound Checks")
+    checks = [
+        (
+            "Camera Turn (>2°)",
+            "WARN" if cf.get("camera_turn_warn") else "PASS",
+            f"max `{cf.get('max_cam_turn_deg', 0):.2f}°`",
+        ),
+        (
+            "Cloudiness (cross 0.4 or range >0.05)",
+            "WARN" if cf.get("clouds_range_warn") else "PASS",
+            f"`{cf.get('cloud_min', 0):.3f}..{cf.get('cloud_max', 0):.3f}` (Δ`{cf.get('cloud_range', 0):.3f}`, crossed_0.4=`{cf.get('clouds_crossed_0_4', False)}`)",
+        ),
+        (
+            "Mono GC Collections",
+            "WARN" if cf.get("gc_warn") else "PASS",
+            f"`{cf.get('gc_frames', 0)}` frames (`{cf.get('gc_gen0_total', 0)}` gen0)",
+        ),
+        (
+            "Bot Count Swing (>2)",
+            "WARN" if cf.get("bots_swing_warn") else "PASS",
+            f"`{cf.get('bots_min', 0)}..{cf.get('bots_max', 0)}` (Δ`{cf.get('bots_swing', 0)}`)",
+        ),
+        (
+            "ETW Noise Subtracted",
+            "WARN" if cf.get("etw_alttab_samples", 0) > 0 else "PASS",
+            f"total `{cf.get('etw_noise_samples', 0)}` (AltTab=`{cf.get('etw_alttab_samples', 0)}`, StackWalk=`{cf.get('etw_stackwalk_samples', 0)}`)",
+        ),
+    ]
+    for label, status, detail in checks:
+        lines.append(f"- [{status}] **{label}**: {detail}")
+
+    if r["ab_diffs"]:
+        lines.append("")
+        lines.append("## 3. Interleaved Bracketed A/B Diffs (vs Flanking Baselines)")
+        lines.append("| Phase | Flanks | Test p50 | Δmedian (95% CI) | Δp95 | Δjitter (ratio) | ΔGPU | ΔShadowC | ΔDrawC | Flag |")
+        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
+        for d in r["ab_diffs"]:
+            flanks_str = "+".join(d["flanking_baselines"])
+            flag = "SAWTOOTH_JITTER" if d["sawtooth_jitter_warn"] else "ok"
+            lines.append(
+                f"| `{d['name']}` | {flanks_str} | {d['test_p50_ms']:.2f} ms | "
+                f"{d['delta_median_ms']:+.2f} ms [{d['ci95_lo_ms']:+.2f}, {d['ci95_hi_ms']:+.2f}] | "
+                f"{d['delta_p95_ms']:+.2f} ms | {d['delta_jitter_ms']:+.2f} ms ({d['jitter_ratio']:.2f}x) | "
+                f"{_fmt_signed(d['delta_gpu_ms'])} | {_fmt_signed(d['delta_shadow_casters'], 0)} | "
+                f"{_fmt_signed(d['delta_draw_calls'], 0)} | {flag} |"
+            )
+
+    if r["bot_scaling_ols"]:
+        ols = r["bot_scaling_ols"]
+        lines.append("")
+        lines.append("## 4. Bot-Scaling OLS Regression")
+        lines.append(
+            f"- **Model**: `dt_ms ~ intercept + β_i * x_i` (N=`{ols['n']}`, bots `{ols['bots_alive_min']}..{ols['bots_alive_max']}`, "
+            f"**R²=`{ols['r2']:.4f}`**, RMSE=`{ols['rmse_ms']:.3f} ms`, univariate=`{ols['univariate_ms_per_bot']:+.4f} ms/bot`)"
+        )
+        coef_parts = [f"`{k}={v:+.4f}`" for k, v in ols["coefficients"].items()]
+        lines.append(f"- **Coefficients**: {', '.join(coef_parts)}")
+        if ols["dropped_collinear_or_constant"]:
+            lines.append(f"- **Dropped (constant/collinear)**: `{', '.join(ols['dropped_collinear_or_constant'])}`")
+
+    if r["etw_hotspots"] or r["etw_butterfly_summary"]:
+        lines.append("")
+        lines.append("## 5. Unified Native + Mono JIT CPU Hotspots (Noise Excluded)")
+        for role in ("Main", "Render", "JobWorker", "Other"):
+            rows = r["etw_hotspots"].get(role) or []
+            if not rows:
+                continue
+            lines.append(f"### {role} Thread (Top {len(rows)})")
+            lines.append("| # | Kind | Module | Symbol | Samples | % Role |")
+            lines.append("|---:|---|---|---|---:|---:|")
+            for idx, row in enumerate(rows[:20], start=1):
+                kind = "JIT" if int(row.get("is_jit") or 0) == 1 else "Native"
+                sym = str(row.get("symbol") or "").replace("|", "\\|")
+                if len(sym) > 78:
+                    sym = sym[:75] + "..."
+                lines.append(
+                    f"| {idx} | {kind} | `{row.get('module')}` | `{sym}` | {row.get('samples')} | {float(row.get('pct_role') or 0):.2f}% |"
+                )
+
+        if r["etw_phase_deltas"]:
+            lines.append("")
+            lines.append("### A/B ETW Phase Deltas")
+            for pd in r["etw_phase_deltas"]:
+                top_str = ", ".join(
+                    f"`{m['symbol']}` ({m['delta_pct']:+.1f}%)" for m in pd["movers"][:5]
+                )
+                lines.append(f"- **`{pd['phase']}`**: {top_str}")
+
+        if r["etw_butterfly_summary"]:
+            bf = r["etw_butterfly_summary"]
+            lines.append("")
+            lines.append(
+                f"### Butterfly Caller Verification (total=`{bf['total_hits']}`, "
+                f"noise=`{bf['noise_hits']}`, steady=`{bf['steady_hits']}`)"
+            )
+            for f in bf["top_inclusive"][:6]:
+                caller = f" <- `{f['top_caller']}`" if f.get("top_caller") else ""
+                lines.append(f"- `{f['name']}`: incl `{f['uni_hits']}`, excl `{f['excl_hits']}`{caller}")
+
+    if r["domains"]:
+        lines.append("")
+        lines.append("## 6. Domain & Forensic Highlights")
+        doms = r["domains"]
+        if "shadows" in doms:
+            s = doms["shadows"]
+            lines.append(
+                f"- **Shadows**: sun=`{s.get('sun_shadows')}`, cascades=`{s.get('cascades')}`, "
+                f"dist=`{s.get('shadow_distance')}`, casters=`{s.get('total_casters')}`"
+            )
+        if "bots" in doms:
+            b = doms["bots"]
+            lines.append(
+                f"- **Bots**: count=`{b.get('count')}`, combat=`{b.get('combat')}`, "
+                f"max=`{b.get('max_bots')}`, brains=`{b.get('top_brains')}`"
+            )
+        if "harmony" in doms:
+            h = doms["harmony"]
+            lines.append(
+                f"- **Harmony Audit**: patched=`{h.get('total_patched_methods')}`, "
+                f"collisions=`{h.get('collisions_count')}`, gshared=`{h.get('gshared_count')}`, "
+                f"inline_suspects=`{h.get('inline_suspects_count')}`"
+            )
+        if "leaks" in doms:
+            lk = doms["leaks"]
+            lines.append(
+                f"- **Post-Raid Leaks**: static_holders=`{lk.get('leak_count')}`, "
+                f"tracked=`{lk.get('tracked_count')}`, surviving=`{lk.get('surviving_total')}`"
+            )
+        if "errors" in doms:
+            er = doms["errors"]
+            lines.append(
+                f"- **Errors & Watchdogs**: unique=`{er.get('unique_errors')}`, total=`{er.get('total_count')}`, "
+                f"gc_flips=`{er.get('gc_mode_flips')}`, playerloop_replacements=`{er.get('player_loop_replacements')}`"
+            )
+        if "ui" in doms:
+            ui = doms["ui"]
+            lines.append(
+                f"- **UI Rebuilds**: canvases=`{ui.get('root_canvas_count')}`, "
+                f"mark_layout=`{ui.get('rebuild_calls')}`, redundant_rect_pct=`{ui.get('redundant_rect_pct')}`"
+            )
+        if "probes" in doms:
+            for pr in doms["probes"]:
+                top_m = ", ".join(
+                    f"`{m['label']}` ({m['incl_ms_f']} ms/f, {m['calls_f']} calls/f)"
+                    for m in pr["top_methods"][:4]
+                )
+                lines.append(f"- **Probe `{pr['name']}`** ({pr['frames']}f): {top_m}")
+        if "events" in doms:
+            ev_s = ", ".join(f"{k}={v}" for k, v in list(doms["events"].items())[:8])
+            lines.append(f"- **Events**: {ev_s}")
+        if "harvest" in doms:
+            hv = doms["harvest"]
+            lines.append(
+                f"- **Harvested Logs**: BepInEx_err=`{hv.get('bepinex_errors')}`, "
+                f"app_GC=`{hv.get('app_gc_events')}`, dumps=`{hv.get('crash_dumps')}`, "
+                f"ev1000=`{hv.get('event_1000')}`, RaidReview=`{hv.get('raid_review_found')}`, "
+                f"ModProfiler=`{hv.get('modprofiler_found')}`"
+            )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _load_json(path: Path) -> Any:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+
+
+def _f(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        v = float(val)
+        return None if math.isnan(v) else v
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt(val: Any, digits: int = 2) -> str:
+    v = _f(val)
+    if v is None:
+        return "n/a"
+    return f"{v:.{digits}f}"
+
+
+def _fmt_signed(val: Any, digits: int = 2) -> str:
+    v = _f(val)
+    if v is None:
+        return "n/a"
+    return f"{v:+.{digits}f}"

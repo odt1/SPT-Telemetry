@@ -1,0 +1,23 @@
+{
+  "name": "bots_pause_ab",
+  "settle_sec": 0.6,
+  "measure_sec": 2.5,
+  "interleave_baselines": true,
+  "freeze_cam": true,
+  "lock_weather": true,
+  "enable_player_loop": true,
+  "phases": [
+    {
+      "name": "Bots_Paused_1",
+      "mutations": [
+        { "target": "eft:Bots.PauseAI", "value": true }
+      ]
+    },
+    {
+      "name": "Bots_Paused_2",
+      "mutations": [
+        { "target": "eft:Bots.PauseAI", "value": true }
+      ]
+    }
+  ]
+}

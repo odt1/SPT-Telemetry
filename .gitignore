@@ -1,0 +1,11 @@
+bin/
+obj/
+.vs/
+*.user
+__pycache__/
+*.pyc
+.pytest_cache/
+captures/
+*.etl
+*.duckdb
+*.duckdb.wal

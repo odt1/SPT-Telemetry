@@ -1,0 +1,197 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Newtonsoft.Json.Linq;
+
+namespace OdtTelemetry.Core;
+
+internal struct WorldScalars
+{
+    // Player & pose
+    public bool InRaid;
+    public bool InHideout;
+    public string MapId;
+    public float PosX;
+    public float PosY;
+    public float PosZ;
+    public float Yaw;
+    public float Pitch;
+    public bool IsScoped;
+    public string OpticTpl;
+
+    // Weather & sun shadows
+    public float SunAltDeg;
+    public float Clouds;
+    public float Fog;
+    public float Rain;
+    public float SunIntensity;
+    public int SunShadowsMode; // (int)LightShadows: 0=None, 1=Hard, 2=Soft, -1=unknown
+    public int ShadowCascades;
+    public float ShadowDist;
+    public float LodBias;
+    public int Indoor; // 1=indoor, 0=outdoor, -1=unknown
+
+    // Bots
+    public int BotsAlive;
+    public int BotsActive;
+    public int BotsCombat;
+    public int BotsVisible;
+    public int BotsWithin30m;
+    public int BotsWithin80m;
+    public int BotsLoading;
+    public int BotsDelayed;
+    public int RagdollsActive;
+    public int AnimatorsActive;
+
+    // Optional external mod counters (Smoothie / DERP)
+    public int SmoothieLodSkipped;
+}
+
+internal interface ITelemetryDomain
+{
+    string Name { get; }
+    void Register(TelemetryRegistry registry);
+    void OnTick2Hz(ref WorldScalars scalars);
+    void OnShutdown();
+}
+
+internal interface IMutatorHandler
+{
+    string Prefix { get; }
+    string Description { get; }
+    bool CanHandle(string target);
+    object Get(string target);
+    void Set(string target, JToken value);
+    void Restore(string target, object savedState);
+}
+
+internal sealed class ProbeTargetSpec
+{
+    public string Assembly { get; set; }
+    public string Type { get; set; }
+    public string Method { get; set; }
+    public string Label { get; set; }
+    public string[] ParameterTypes { get; set; }
+}
+
+internal sealed class ProbeSpec
+{
+    public string Name { get; set; } = "custom";
+    public float DurationSec { get; set; } = 5.0f;
+    public bool CaptureCallers { get; set; }
+    public int MaxStackWalks { get; set; } = 4000;
+    public List<ProbeTargetSpec> Targets { get; set; } = new();
+}
+
+internal sealed class TelemetryRegistry
+{
+    private readonly List<ITelemetryDomain> _domains = new();
+    private readonly Dictionary<string, Func<Dictionary<string, string>, object>> _snapshots =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Func<JObject, object>> _actions =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<IMutatorHandler> _mutators = new();
+    private readonly Dictionary<string, Func<ProbeSpec>> _probePresets =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal IReadOnlyList<ITelemetryDomain> Domains => _domains;
+
+    internal void RegisterDomain(ITelemetryDomain domain)
+    {
+        if (domain == null) throw new ArgumentNullException(nameof(domain));
+        _domains.Add(domain);
+        domain.Register(this);
+    }
+
+    internal void RegisterSnapshot(string name, Func<Dictionary<string, string>, object> handler)
+    {
+        _snapshots[name] = handler ?? throw new ArgumentNullException(nameof(handler));
+    }
+
+    internal void RegisterAction(string domain, string verb, Func<JObject, object> handler)
+    {
+        string key = $"{domain}/{verb}";
+        _actions[key] = handler ?? throw new ArgumentNullException(nameof(handler));
+    }
+
+    internal void RegisterMutator(IMutatorHandler handler)
+    {
+        if (handler == null) throw new ArgumentNullException(nameof(handler));
+        _mutators.Add(handler);
+    }
+
+    internal void RegisterProbePreset(string name, Func<ProbeSpec> factory)
+    {
+        _probePresets[name] = factory ?? throw new ArgumentNullException(nameof(factory));
+    }
+
+    internal bool TryGetSnapshot(string name, out Func<Dictionary<string, string>, object> handler)
+        => _snapshots.TryGetValue(name, out handler);
+
+    internal bool TryGetAction(string domain, string verb, out Func<JObject, object> handler)
+        => _actions.TryGetValue($"{domain}/{verb}", out handler);
+
+    internal IMutatorHandler FindMutator(string target)
+    {
+        for (int i = 0; i < _mutators.Count; i++)
+        {
+            if (_mutators[i].CanHandle(target)) return _mutators[i];
+        }
+        return null;
+    }
+
+    internal bool TryCreateProbePreset(string name, out ProbeSpec spec)
+    {
+        if (_probePresets.TryGetValue(name, out var factory))
+        {
+            spec = factory();
+            return spec != null;
+        }
+        spec = null;
+        return false;
+    }
+
+    internal void Tick2Hz(ref WorldScalars scalars)
+    {
+        for (int i = 0; i < _domains.Count; i++)
+        {
+            try
+            {
+                _domains[i].OnTick2Hz(ref scalars);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] Domain '{_domains[i].Name}' OnTick2Hz error: {ex.Message}");
+            }
+        }
+    }
+
+    internal void ShutdownAll()
+    {
+        for (int i = _domains.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                _domains[i].OnShutdown();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] Domain '{_domains[i].Name}' OnShutdown error: {ex.Message}");
+            }
+        }
+    }
+
+    internal object GetCapabilities()
+    {
+        return new
+        {
+            version = ModInfo.Version,
+            guid = ModInfo.Guid,
+            domains = _domains.Select(d => d.Name).ToArray(),
+            snapshots = _snapshots.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),
+            actions = _actions.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),
+            mutators = _mutators.Select(m => new { prefix = m.Prefix, description = m.Description }).ToArray(),
+            probe_presets = _probePresets.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray()
+        };
+    }
+}

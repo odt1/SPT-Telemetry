@@ -1,0 +1,584 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using Comfort.Common;
+using EFT;
+using EFT.Animations;
+using EFT.InventoryLogic;
+using EFT.UI.Screens;
+using HarmonyLib;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using OdtTelemetry.Core;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace OdtTelemetry.Domains;
+
+internal sealed class RaidControlDomain : ITelemetryDomain
+{
+    private const string InputBlockHarmonyId = "com.odt.telemetry.inputblock";
+
+    private static volatile bool _freezeInput;
+    private Harmony _inputHarmony;
+    private bool _inputPatchAttempted;
+
+    public string Name => "raid";
+
+    public void Register(TelemetryRegistry registry)
+    {
+        registry.RegisterAction("raid", "pose", ActionPose);
+        registry.RegisterAction("raid", "freeze_cam", ActionFreezeCam);
+        registry.RegisterAction("raid", "ads", ActionAds);
+        registry.RegisterAction("menu", "state", ActionMenuState);
+        registry.RegisterAction("menu", "leave_raid", ActionLeaveRaid);
+    }
+
+    public void OnTick2Hz(ref WorldScalars scalars)
+    {
+        GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        bool inHideout = gw is HideoutGameWorld;
+        Player player = gw != null ? gw.MainPlayer : null;
+        bool inRaid = gw != null && !inHideout && player != null;
+
+        scalars.InRaid = inRaid;
+        scalars.InHideout = inHideout;
+
+        if (gw != null && !string.IsNullOrEmpty(gw.LocationId))
+        {
+            scalars.MapId = gw.LocationId;
+        }
+        else if (inHideout)
+        {
+            scalars.MapId = "hideout";
+        }
+        else
+        {
+            string sceneName = SceneManager.GetActiveScene().name;
+            scalars.MapId = string.IsNullOrEmpty(sceneName) ? "menu" : sceneName;
+        }
+
+        if (player == null)
+        {
+            scalars.PosX = 0f;
+            scalars.PosY = 0f;
+            scalars.PosZ = 0f;
+            scalars.Yaw = 0f;
+            scalars.Pitch = 0f;
+            scalars.IsScoped = false;
+            scalars.OpticTpl = null;
+            return;
+        }
+
+        Vector3 pos = player.Position;
+        Vector2 rot = player.Rotation;
+        scalars.PosX = pos.x;
+        scalars.PosY = pos.y;
+        scalars.PosZ = pos.z;
+        scalars.Yaw = rot.x;
+        scalars.Pitch = rot.y;
+
+        DetectOpticState(player, out bool isScoped, out string opticTpl);
+        scalars.IsScoped = isScoped;
+        scalars.OpticTpl = opticTpl;
+    }
+
+    public void OnShutdown()
+    {
+        _freezeInput = false;
+        if (_inputHarmony != null)
+        {
+            try
+            {
+                _inputHarmony.UnpatchSelf();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed unpatching input blocker: {ex.Message}");
+            }
+            _inputHarmony = null;
+        }
+        _inputPatchAttempted = false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Safe Optic Detection (never indexes empty ScopeAimTransforms or touches _Scales)
+    // -------------------------------------------------------------------------
+
+    private static void DetectOpticState(Player player, out bool isScoped, out string opticTpl)
+    {
+        isScoped = false;
+        opticTpl = null;
+
+        ProceduralWeaponAnimation pwa = player.ProceduralWeaponAnimation;
+        if (pwa == null || !pwa.IsAiming)
+        {
+            return;
+        }
+
+        var scopeTransforms = pwa.ScopeAimTransforms;
+        if (scopeTransforms == null || scopeTransforms.Count == 0)
+        {
+            return;
+        }
+
+        ProceduralWeaponAnimation.SightNBone scope = pwa.CurrentScope;
+        if (scope == null)
+        {
+            return;
+        }
+
+        var cache = scope.ScopePrefabCache;
+        if (cache == null || cache.ModesCount <= 0 || !cache.CurrentModHasOptics)
+        {
+            return;
+        }
+
+        bool relatesToOptics = scope.BoneRelatesToOptics;
+        if (!relatesToOptics)
+        {
+            // Check whether a sibling bone on the same ScopePrefabCache owns the optic bone
+            // (integrated hybrid sights like Elcan / NcSTAR ADO / G36 HKV have a 1x backup bone).
+            bool hasSiblingOpticBone = false;
+            for (int i = 0; i < scopeTransforms.Count; i++)
+            {
+                var other = scopeTransforms[i];
+                if (other != null &&
+                    !ReferenceEquals(other, scope) &&
+                    ReferenceEquals(other.ScopePrefabCache, cache) &&
+                    other.BoneRelatesToOptics)
+                {
+                    hasSiblingOpticBone = true;
+                    break;
+                }
+            }
+            if (hasSiblingOpticBone)
+            {
+                return;
+            }
+        }
+
+        isScoped = true;
+
+        // Read template ID from SightComponent/Item without touching LensRenderer or _Scales.
+        SightComponent mod = scope.Mod;
+        if (mod?.Item != null)
+        {
+            opticTpl = mod.Item.StringTemplateId;
+        }
+        if (string.IsNullOrEmpty(opticTpl) && cache.CurrentModOpticSight != null)
+        {
+            opticTpl = cache.CurrentModOpticSight.name;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Lazy Input Freeze Harmony Patch (verified ModProfiler GameInputBlocker pattern)
+    // -------------------------------------------------------------------------
+
+    private void EnsureInputBlockerInstalled()
+    {
+        if (_inputPatchAttempted) return;
+        _inputPatchAttempted = true;
+
+        try
+        {
+            Type type = AccessTools.TypeByName("EFT.InputSystem.InputManager")
+                ?? throw new TypeLoadException("EFT.InputSystem.InputManager not found.");
+            MethodInfo target = FindInputDeliverMethod(type);
+            var harmony = new Harmony(InputBlockHarmonyId);
+            harmony.Patch(
+                target,
+                prefix: new HarmonyMethod(AccessTools.Method(typeof(RaidControlDomain), nameof(InputDeliverPrefix))));
+            _inputHarmony = harmony;
+            Plugin.Log?.LogDebug($"[ODT-Telemetry] Input blocker installed on InputManager.{target.Name}");
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed installing InputManager freeze patch: {ex.Message}");
+        }
+    }
+
+    private static MethodInfo FindInputDeliverMethod(Type type)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        foreach (MethodInfo method in type.GetMethods(flags))
+        {
+            if (method.ReturnType != typeof(void)) continue;
+            ParameterInfo[] p = method.GetParameters();
+            if (p.Length == 2 &&
+                p[0].ParameterType.IsGenericType &&
+                p[0].ParameterType.GetGenericTypeDefinition() == typeof(List<>) &&
+                p[0].ParameterType.GetGenericArguments()[0].Name == "ECommand" &&
+                p[1].ParameterType == typeof(float[]))
+            {
+                return method;
+            }
+        }
+        throw new MissingMethodException("No delivery method with signature (List<ECommand>, float[]) found on EFT.InputSystem.InputManager.");
+    }
+
+    private static void InputDeliverPrefix(IList __0, float[] __1)
+    {
+        if (!_freezeInput) return;
+        __0?.Clear();
+        if (__1 != null) Array.Clear(__1, 0, __1.Length);
+    }
+
+    // -------------------------------------------------------------------------
+    // Actions: raid/pose, raid/freeze_cam, raid/ads, menu/state, menu/leave_raid
+    // -------------------------------------------------------------------------
+
+    private sealed class SavedPose
+    {
+        [JsonProperty("map")] public string Map { get; set; }
+        [JsonProperty("x")] public float X { get; set; }
+        [JsonProperty("y")] public float Y { get; set; }
+        [JsonProperty("z")] public float Z { get; set; }
+        [JsonProperty("yaw")] public float Yaw { get; set; }
+        [JsonProperty("pitch")] public float Pitch { get; set; }
+        [JsonProperty("saved_at")] public string SavedAt { get; set; }
+    }
+
+    private static string PosesFilePath => Path.Combine(Plugin.PluginDir, "presets", "poses.json");
+
+    private static Dictionary<string, SavedPose> LoadPoses()
+    {
+        string path = PosesFilePath;
+        if (!File.Exists(path))
+        {
+            return new Dictionary<string, SavedPose>(StringComparer.OrdinalIgnoreCase);
+        }
+        try
+        {
+            string json = File.ReadAllText(path, Encoding.UTF8);
+            var parsed = JsonConvert.DeserializeObject<Dictionary<string, SavedPose>>(json);
+            return parsed != null
+                ? new Dictionary<string, SavedPose>(parsed, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, SavedPose>(StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed reading poses.json: {ex.Message}");
+            return new Dictionary<string, SavedPose>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private static void SavePoses(Dictionary<string, SavedPose> poses)
+    {
+        string path = PosesFilePath;
+        string dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllText(path, JsonConvert.SerializeObject(poses, Formatting.Indented), new UTF8Encoding(false));
+    }
+
+    private object ActionPose(JObject body)
+    {
+        GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        Player player = gw != null ? gw.MainPlayer : null;
+        string currentMap = (gw != null && !string.IsNullOrEmpty(gw.LocationId))
+            ? gw.LocationId
+            : (gw is HideoutGameWorld ? "hideout" : SceneManager.GetActiveScene().name);
+
+        string saveName = body?.Value<string>("save");
+        string loadName = body?.Value<string>("load");
+        float? x = body?.Value<float?>("x");
+        float? y = body?.Value<float?>("y");
+        float? z = body?.Value<float?>("z");
+        float? yaw = body?.Value<float?>("yaw");
+        float? pitch = body?.Value<float?>("pitch");
+
+        if (!string.IsNullOrWhiteSpace(saveName))
+        {
+            if (player == null) throw new InvalidOperationException("Cannot save pose: MainPlayer is not active.");
+            Vector3 pos = player.Position;
+            Vector2 rot = player.Rotation;
+            var pose = new SavedPose
+            {
+                Map = currentMap,
+                X = pos.x,
+                Y = pos.y,
+                Z = pos.z,
+                Yaw = rot.x,
+                Pitch = rot.y,
+                SavedAt = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss")
+            };
+
+            var poses = LoadPoses();
+            poses[saveName.Trim()] = pose;
+            SavePoses(poses);
+
+            EventBus.Emit("pose_saved", "raid", new { name = saveName.Trim(), map = currentMap, x = pos.x, y = pos.y, z = pos.z });
+            return new
+            {
+                action = "saved",
+                name = saveName.Trim(),
+                pose,
+                total_saved = poses.Count
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(loadName))
+        {
+            if (player == null) throw new InvalidOperationException("Cannot load pose: MainPlayer is not active.");
+            var poses = LoadPoses();
+            if (!poses.TryGetValue(loadName.Trim(), out var pose))
+            {
+                throw new KeyNotFoundException($"Saved pose '{loadName}' not found in {PosesFilePath}.");
+            }
+
+            player.Teleport(new Vector3(pose.X, pose.Y, pose.Z), onServerToo: false);
+            if (player.MovementContext != null)
+            {
+                player.MovementContext.Rotation = new Vector2(pose.Yaw, pose.Pitch);
+            }
+
+            bool mapMismatch = !string.IsNullOrEmpty(pose.Map) &&
+                !string.Equals(pose.Map, currentMap, StringComparison.OrdinalIgnoreCase);
+
+            EventBus.Emit("pose_loaded", "raid", new { name = loadName.Trim(), map = currentMap, pose.X, pose.Y, pose.Z, map_mismatch = mapMismatch });
+            return new
+            {
+                action = "loaded",
+                name = loadName.Trim(),
+                pose,
+                current_map = currentMap,
+                map_mismatch = mapMismatch
+            };
+        }
+
+        if (x.HasValue && y.HasValue && z.HasValue)
+        {
+            if (player == null) throw new InvalidOperationException("Cannot teleport: MainPlayer is not active.");
+            player.Teleport(new Vector3(x.Value, y.Value, z.Value), onServerToo: false);
+
+            Vector2 curRot = player.Rotation;
+            float newYaw = yaw ?? curRot.x;
+            float newPitch = pitch ?? curRot.y;
+            if ((yaw.HasValue || pitch.HasValue) && player.MovementContext != null)
+            {
+                player.MovementContext.Rotation = new Vector2(newYaw, newPitch);
+            }
+
+            EventBus.Emit("pose_teleported", "raid", new { map = currentMap, x = x.Value, y = y.Value, z = z.Value, yaw = newYaw, pitch = newPitch });
+            return new
+            {
+                action = "teleported",
+                map = currentMap,
+                x = x.Value,
+                y = y.Value,
+                z = z.Value,
+                yaw = newYaw,
+                pitch = newPitch
+            };
+        }
+
+        // Empty body: return current pose + all saved poses
+        var savedPoses = LoadPoses();
+        object currentPose = player != null ? new
+        {
+            map = currentMap,
+            x = Math.Round(player.Position.x, 3),
+            y = Math.Round(player.Position.y, 3),
+            z = Math.Round(player.Position.z, 3),
+            yaw = Math.Round(player.Rotation.x, 2),
+            pitch = Math.Round(player.Rotation.y, 2)
+        } : null;
+
+        return new
+        {
+            current = currentPose,
+            poses_file = PosesFilePath,
+            saved_poses = savedPoses
+        };
+    }
+
+    private object ActionFreezeCam(JObject body)
+    {
+        bool enabled = body?.Value<bool?>("enabled") ?? !_freezeInput;
+        if (enabled)
+        {
+            EnsureInputBlockerInstalled();
+        }
+        _freezeInput = enabled;
+
+        EventBus.Emit("freeze_cam", "raid", new { enabled, patched = _inputHarmony != null });
+        return new
+        {
+            enabled = _freezeInput,
+            patched = _inputHarmony != null
+        };
+    }
+
+    private object ActionAds(JObject body)
+    {
+        GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        Player player = gw != null ? gw.MainPlayer : null;
+        if (player == null)
+        {
+            throw new InvalidOperationException("Cannot toggle ADS: MainPlayer is not active.");
+        }
+
+        bool aiming = body?.Value<bool?>("aiming") ?? true;
+        int? aimIndex = body?.Value<int?>("aim_index");
+
+        if (player.HandsController is Player.FirearmController fc)
+        {
+            if (aimIndex.HasValue)
+            {
+                int idx = Math.Max(0, aimIndex.Value);
+                if (aiming)
+                {
+                    fc.SetAim(idx);
+                }
+                else
+                {
+                    if (fc.Item?.AimIndex != null) fc.Item.AimIndex.Value = idx;
+                    fc.SetAim(false);
+                }
+            }
+            else
+            {
+                fc.SetAim(aiming);
+            }
+        }
+        else if (player.HandsController is IFirearmHandsController ifc)
+        {
+            ifc.SetAim(aiming);
+        }
+        else
+        {
+            throw new InvalidOperationException($"MainPlayer HandsController ({player.HandsController?.GetType().Name ?? "null"}) is not a firearm controller.");
+        }
+
+        var pwa = player.ProceduralWeaponAnimation;
+        EventBus.Emit("ads_set", "raid", new { aiming, aim_index = aimIndex });
+        return new
+        {
+            aiming,
+            aim_index = aimIndex,
+            is_aiming = pwa != null && pwa.IsAiming,
+            current_aim_index = pwa != null ? pwa.AimIndex : -1
+        };
+    }
+
+    private object ActionMenuState(JObject body)
+    {
+        var screenCtrl = EftScreenManager.Instance?.CurrentScreenController;
+        string screenType = screenCtrl != null ? screenCtrl.ScreenType.ToString() : "None";
+        string screenController = screenCtrl?.GetType().Name;
+
+        GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        bool inHideout = gw is HideoutGameWorld;
+        Player player = gw != null ? gw.MainPlayer : null;
+        bool inRaid = gw != null && !inHideout && player != null;
+
+        string map = (gw != null && !string.IsNullOrEmpty(gw.LocationId))
+            ? gw.LocationId
+            : (inHideout ? "hideout" : SceneManager.GetActiveScene().name);
+
+        string profileId = null;
+        string profileName = null;
+        if (player != null && player.Profile != null)
+        {
+            profileId = player.Profile.Id;
+            profileName = player.Profile.Nickname;
+        }
+        else if (TarkovApplication.Exist(out var app) && app != null && app.Session?.Profile != null)
+        {
+            profileId = app.Session.Profile.Id;
+            profileName = app.Session.Profile.Nickname;
+        }
+
+        AbstractGame game = Singleton<AbstractGame>.Instantiated ? Singleton<AbstractGame>.Instance : null;
+        float raidElapsedSec = 0f;
+        if (game != null)
+        {
+            try
+            {
+                raidElapsedSec = game.GameTimer != null ? game.GameTimer.PastTimeSeconds() : game.PastTime;
+            }
+            catch
+            {
+                raidElapsedSec = 0f;
+            }
+        }
+
+        return new
+        {
+            screen_type = screenType,
+            screen_controller = screenController,
+            in_raid = inRaid,
+            in_hideout = inHideout,
+            map,
+            profile_id = profileId,
+            profile_name = profileName,
+            raid_elapsed_s = Math.Round(raidElapsedSec, 2),
+            game_status = game != null ? game.Status.ToString() : null,
+            game_type = game?.GetType().Name
+        };
+    }
+
+    private object ActionLeaveRaid(JObject body)
+    {
+        AbstractGame game = Singleton<AbstractGame>.Instantiated ? Singleton<AbstractGame>.Instance : null;
+        if (game == null || !game.InRaid)
+        {
+            throw new InvalidOperationException("No active local raid to leave.");
+        }
+
+        string profileId = game.ProfileId;
+        if (string.IsNullOrEmpty(profileId) && Singleton<GameWorld>.Instantiated)
+        {
+            var gw = Singleton<GameWorld>.Instance;
+            if (gw != null && gw.MainPlayer != null)
+            {
+                profileId = gw.MainPlayer.ProfileId;
+            }
+        }
+        if (string.IsNullOrEmpty(profileId))
+        {
+            throw new InvalidOperationException("Could not resolve active ProfileId to stop raid.");
+        }
+
+        string statusStr = body?.Value<string>("exit_status");
+        ExitStatus exitStatus = ExitStatus.Left;
+        if (!string.IsNullOrWhiteSpace(statusStr) &&
+            !Enum.TryParse<ExitStatus>(statusStr.Trim(), ignoreCase: true, out exitStatus))
+        {
+            throw new ArgumentException($"Invalid exit_status '{statusStr}'. Expected: {string.Join(", ", Enum.GetNames(typeof(ExitStatus)))}.");
+        }
+
+        float delay = Math.Max(0f, body?.Value<float?>("delay") ?? 0f);
+
+        if (game is BaseLocalGame<EftGamePlayerOwner> localGame)
+        {
+            localGame.Stop(profileId, exitStatus, null, delay);
+        }
+        else
+        {
+            MethodInfo stopMethod = AccessTools.Method(
+                game.GetType(),
+                "Stop",
+                new[] { typeof(string), typeof(ExitStatus), typeof(string), typeof(float) });
+            if (stopMethod == null)
+            {
+                throw new InvalidOperationException($"Active game '{game.GetType().FullName}' does not expose Stop(string, ExitStatus, string, float).");
+            }
+            stopMethod.Invoke(game, new object[] { profileId, exitStatus, null, delay });
+        }
+
+        EventBus.Emit("leave_raid", "raid", new { profile_id = profileId, exit_status = exitStatus.ToString(), delay }, mirrorEtw: true);
+        return new
+        {
+            leaving = true,
+            profile_id = profileId,
+            exit_status = exitStatus.ToString(),
+            delay,
+            game_type = game.GetType().Name
+        };
+    }
+}

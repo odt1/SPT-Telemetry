@@ -1,0 +1,883 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+using EFT.CameraControl;
+using Unity.Profiling;
+using UnityEngine;
+using UnityEngine.LowLevel;
+using UnityEngine.Scripting;
+
+namespace OdtTelemetry.Core;
+
+internal struct FrameSample
+{
+    public long QpcTicks;
+    public int Frame;
+    public double TimeSec;
+    public int PhaseIdx;
+    public byte IsSettle;
+
+    public float DtMs;
+    public float MainThreadMs;
+
+    public int DrawCalls;
+    public int SetPass;
+    public int ShadowCasters;
+    public int Batches;
+    public int SkinnedMeshes;
+
+    public byte CamCount;
+    public float MainTotalMs;
+    public float MainCullMs;
+    public float MainDrawMs;
+    public float OpticTotalMs;
+    public float OpticCullMs;
+    public float OpticDrawMs;
+    public float OtherCamsMs;
+
+    public float StageEarlyMs;
+    public float StageFixedMs;
+    public float StageUpdateMs;
+    public float StagePreLateMs;
+    public float StagePostLateMs;
+
+    public int GcGen0Delta;
+    public float MonoHeapMb;
+    public byte GcModeEnabled;
+
+    public byte IsScoped;
+    public float CamTurnDeg;
+
+    public float PosX;
+    public float PosY;
+    public float PosZ;
+    public float Yaw;
+    public float Pitch;
+
+    public float SunAltDeg;
+    public float Clouds;
+    public float Fog;
+    public float Rain;
+    public float SunIntensity;
+    public sbyte SunShadowsMode;
+    public sbyte ShadowCascades;
+    public float ShadowDist;
+    public float LodBias;
+    public sbyte Indoor;
+
+    public short BotsAlive;
+    public short BotsActive;
+    public short BotsCombat;
+    public short BotsVisible;
+    public short BotsWithin30m;
+    public short BotsWithin80m;
+    public short BotsLoading;
+    public short BotsDelayed;
+    public short RagdollsActive;
+    public short AnimatorsActive;
+    public int SmoothieLodSkipped;
+}
+
+internal sealed class CaptureHandle
+{
+    public string Id { get; set; }
+    public string Directory { get; set; }
+    public string Tag { get; set; }
+    public long StartQpc { get; set; }
+    public long StopQpc { get; set; }
+    public int FrameCount { get; set; }
+    public string FramesCsvPath { get; set; }
+    public string EventsJsonlPath { get; set; }
+}
+
+// Zero-alloc per-frame flight recorder + explicit capture accumulator.
+// Aligns Unity ProfilerRecorder LastValue (1-frame lag) by committing the pending frame
+// at the start of the subsequent Update(), and uses a fixed depth-16 camera stack to survive
+// nested Camera.Render() calls (e.g., AreaLight.UpdateShadowmap inside MainCamera).
+internal sealed class RingRecorder
+{
+    internal static readonly double TicksToMs = 1000.0 / Stopwatch.Frequency;
+    internal static readonly double TicksToSec = 1.0 / Stopwatch.Frequency;
+
+    private readonly object _sync = new();
+    private FrameSample[] _ring;
+    private int _ringCapacity;
+    private int _ringHead;
+    private int _ringCount;
+    private long _originQpc;
+
+    private bool _recordersActive;
+    private ProfilerRecorder _recMainThread;
+    private ProfilerRecorder _recDrawCalls;
+    private ProfilerRecorder _recSetPass;
+    private ProfilerRecorder _recShadowCasters;
+    private ProfilerRecorder _recBatches;
+    private ProfilerRecorder _recSkinnedMeshes;
+
+    // Nested camera stack (depth 16, zero alloc)
+    private const int MaxCamDepth = 16;
+    private readonly Camera[] _camStack = new Camera[MaxCamDepth];
+    private readonly byte[] _camKindStack = new byte[MaxCamDepth]; // 1=Main, 2=Optic, 3=Other
+    private readonly long[] _camPreCullTicks = new long[MaxCamDepth];
+    private readonly long[] _camPreRenderTicks = new long[MaxCamDepth];
+    private int _camDepth;
+    private bool _camerasHooked;
+
+    private long _accMainTotalTicks;
+    private long _accMainCullTicks;
+    private long _accMainDrawTicks;
+    private long _accOpticTotalTicks;
+    private long _accOpticCullTicks;
+    private long _accOpticDrawTicks;
+    private long _accOtherCamsTicks;
+    private int _accCamCount;
+
+    private bool _hasPrevMainRot;
+    private Quaternion _prevMainRot = Quaternion.identity;
+    private float _frameCamTurnDeg;
+
+    // Pending frame commit (for 1-frame ProfilerRecorder lag alignment)
+    private bool _hasPending;
+    private long _pendingStartQpc;
+    private int _pendingFrame;
+    private int _pendingGcGen0;
+    private int _pendingPhaseIdx = -1;
+    private byte _pendingIsSettle;
+
+    // Active capture buffer (unbounded while capturing so long runs never ring-wrap)
+    private bool _capturing;
+    private CaptureHandle _activeCapture;
+    private List<FrameSample> _captureFrames;
+    private int _currentPhaseIdx = -1;
+    private byte _currentIsSettle;
+
+    // Optional PlayerLoop 5-phase timing
+    private PlayerLoopSystem? _savedLoop;
+    private bool _playerLoopActive;
+    private readonly long[] _phaseTicks = new long[5]; // Early, Fixed, Update, PreLate, PostLate
+    private int _activeLoopPhase = -1;
+    private long _loopPhaseStartQpc;
+    private int _loopSilentFrames;
+    private float _lastLoopRestoreAt = -100f;
+    private bool _alwaysTimeLoop;
+
+    // Cached 2 Hz scalars
+    private WorldScalars _scalars;
+    private float _next2HzAt;
+    private float _lastAutoHitchAt = -100f;
+
+    // Rolling quick stats (last 120 frames)
+    private readonly float[] _recentDt = new float[120];
+    private int _recentHead;
+    private int _recentCount;
+
+    internal long OriginQpc => _originQpc;
+    internal bool IsCapturing => _capturing;
+    internal CaptureHandle ActiveCapture => _activeCapture;
+    internal WorldScalars LatestScalars => _scalars;
+    internal int ActivePhaseIdx => _currentPhaseIdx;
+    internal bool ActiveIsSettle => _currentIsSettle != 0;
+
+    internal void Initialize(int ringCapacity, bool enableFlightRecorder, bool alwaysTimePlayerLoop)
+    {
+        _originQpc = Stopwatch.GetTimestamp();
+        _ringCapacity = Math.Max(1024, Math.Min(ringCapacity, 360000));
+        _ring = new FrameSample[_ringCapacity];
+        _ringHead = 0;
+        _ringCount = 0;
+        _alwaysTimeLoop = alwaysTimePlayerLoop;
+
+        if (enableFlightRecorder)
+        {
+            SetRecordersActive(true);
+        }
+
+        if (alwaysTimePlayerLoop)
+        {
+            EnablePlayerLoopTiming(true);
+        }
+    }
+
+    internal void SetPhase(int phaseIdx, bool isSettle)
+    {
+        _currentPhaseIdx = phaseIdx;
+        _currentIsSettle = isSettle ? (byte)1 : (byte)0;
+    }
+
+    internal void ClearPhase()
+    {
+        _currentPhaseIdx = -1;
+        _currentIsSettle = 0;
+    }
+
+    internal void TickUpdate(TelemetryRegistry registry, bool flightRecorderEnabled, float autoHitchMs)
+    {
+        long nowQpc = Stopwatch.GetTimestamp();
+        int frame = Time.frameCount;
+
+        if (!flightRecorderEnabled && !_capturing)
+        {
+            if (_recordersActive) SetRecordersActive(false);
+            _hasPending = false;
+            return;
+        }
+
+        if (!_recordersActive)
+        {
+            SetRecordersActive(true);
+        }
+
+        // Refresh 2 Hz world scalars
+        if (Time.realtimeSinceStartup >= _next2HzAt)
+        {
+            _next2HzAt = Time.realtimeSinceStartup + 0.5f;
+            registry.Tick2Hz(ref _scalars);
+        }
+
+        // Commit previous frame now that ProfilerRecorder.LastValue and camera callbacks have settled
+        if (_hasPending)
+        {
+            float dtMs = (float)((nowQpc - _pendingStartQpc) * TicksToMs);
+            int curGc0 = GC.CollectionCount(0);
+            int gcDelta = Math.Max(0, curGc0 - _pendingGcGen0);
+
+            var sample = new FrameSample
+            {
+                QpcTicks = _pendingStartQpc,
+                Frame = _pendingFrame,
+                TimeSec = (_pendingStartQpc - _originQpc) * TicksToSec,
+                PhaseIdx = _pendingPhaseIdx,
+                IsSettle = _pendingIsSettle,
+
+                DtMs = dtMs,
+                MainThreadMs = _recMainThread.Valid ? (float)(_recMainThread.LastValue * 1e-6) : -1f,
+
+                DrawCalls = _recDrawCalls.Valid ? (int)_recDrawCalls.LastValue : -1,
+                SetPass = _recSetPass.Valid ? (int)_recSetPass.LastValue : -1,
+                ShadowCasters = _recShadowCasters.Valid ? (int)_recShadowCasters.LastValue : -1,
+                Batches = _recBatches.Valid ? (int)_recBatches.LastValue : -1,
+                SkinnedMeshes = _recSkinnedMeshes.Valid ? (int)_recSkinnedMeshes.LastValue : -1,
+
+                CamCount = (byte)Math.Min(_accCamCount, 255),
+                MainTotalMs = (float)(_accMainTotalTicks * TicksToMs),
+                MainCullMs = (float)(_accMainCullTicks * TicksToMs),
+                MainDrawMs = (float)(_accMainDrawTicks * TicksToMs),
+                OpticTotalMs = (float)(_accOpticTotalTicks * TicksToMs),
+                OpticCullMs = (float)(_accOpticCullTicks * TicksToMs),
+                OpticDrawMs = (float)(_accOpticDrawTicks * TicksToMs),
+                OtherCamsMs = (float)(_accOtherCamsTicks * TicksToMs),
+
+                StageEarlyMs = _playerLoopActive ? (float)(_phaseTicks[0] * TicksToMs) : -1f,
+                StageFixedMs = _playerLoopActive ? (float)(_phaseTicks[1] * TicksToMs) : -1f,
+                StageUpdateMs = _playerLoopActive ? (float)(_phaseTicks[2] * TicksToMs) : -1f,
+                StagePreLateMs = _playerLoopActive ? (float)(_phaseTicks[3] * TicksToMs) : -1f,
+                StagePostLateMs = _playerLoopActive ? (float)(_phaseTicks[4] * TicksToMs) : -1f,
+
+                GcGen0Delta = gcDelta,
+                MonoHeapMb = (float)(UnityEngine.Profiling.Profiler.GetMonoUsedSizeLong() / (1024.0 * 1024.0)),
+                GcModeEnabled = GarbageCollector.GCMode == GarbageCollector.Mode.Enabled ? (byte)1 : (byte)0,
+
+                IsScoped = _scalars.IsScoped ? (byte)1 : (byte)0,
+                CamTurnDeg = _frameCamTurnDeg,
+
+                PosX = _scalars.PosX,
+                PosY = _scalars.PosY,
+                PosZ = _scalars.PosZ,
+                Yaw = _scalars.Yaw,
+                Pitch = _scalars.Pitch,
+
+                SunAltDeg = _scalars.SunAltDeg,
+                Clouds = _scalars.Clouds,
+                Fog = _scalars.Fog,
+                Rain = _scalars.Rain,
+                SunIntensity = _scalars.SunIntensity,
+                SunShadowsMode = (sbyte)_scalars.SunShadowsMode,
+                ShadowCascades = (sbyte)_scalars.ShadowCascades,
+                ShadowDist = _scalars.ShadowDist,
+                LodBias = _scalars.LodBias,
+                Indoor = (sbyte)_scalars.Indoor,
+
+                BotsAlive = (short)Math.Min(_scalars.BotsAlive, short.MaxValue),
+                BotsActive = (short)Math.Min(_scalars.BotsActive, short.MaxValue),
+                BotsCombat = (short)Math.Min(_scalars.BotsCombat, short.MaxValue),
+                BotsVisible = (short)Math.Min(_scalars.BotsVisible, short.MaxValue),
+                BotsWithin30m = (short)Math.Min(_scalars.BotsWithin30m, short.MaxValue),
+                BotsWithin80m = (short)Math.Min(_scalars.BotsWithin80m, short.MaxValue),
+                BotsLoading = (short)Math.Min(_scalars.BotsLoading, short.MaxValue),
+                BotsDelayed = (short)Math.Min(_scalars.BotsDelayed, short.MaxValue),
+                RagdollsActive = (short)Math.Min(_scalars.RagdollsActive, short.MaxValue),
+                AnimatorsActive = (short)Math.Min(_scalars.AnimatorsActive, short.MaxValue),
+                SmoothieLodSkipped = _scalars.SmoothieLodSkipped
+            };
+
+            lock (_sync)
+            {
+                _ring[_ringHead] = sample;
+                _ringHead = (_ringHead + 1) % _ringCapacity;
+                if (_ringCount < _ringCapacity) _ringCount++;
+
+                if (_capturing && _captureFrames != null)
+                {
+                    _captureFrames.Add(sample);
+                }
+            }
+
+            _recentDt[_recentHead] = dtMs;
+            _recentHead = (_recentHead + 1) % _recentDt.Length;
+            if (_recentCount < _recentDt.Length) _recentCount++;
+
+            if (autoHitchMs > 0f && dtMs >= autoHitchMs && Time.realtimeSinceStartup - _lastAutoHitchAt > 2f)
+            {
+                _lastAutoHitchAt = Time.realtimeSinceStartup;
+                EventBus.Emit("hitch", "recorder", new
+                {
+                    dt_ms = Math.Round(dtMs, 2),
+                    gc_gen0_delta = gcDelta,
+                    shadow_casters = sample.ShadowCasters,
+                    bots_alive = sample.BotsAlive,
+                    is_scoped = sample.IsScoped != 0
+                }, _pendingFrame, mirrorEtw: true);
+            }
+
+            if (_playerLoopActive)
+            {
+                CheckPlayerLoopAlive();
+            }
+        }
+
+        // Reset per-frame accumulators for the new frame
+        _accMainTotalTicks = 0;
+        _accMainCullTicks = 0;
+        _accMainDrawTicks = 0;
+        _accOpticTotalTicks = 0;
+        _accOpticCullTicks = 0;
+        _accOpticDrawTicks = 0;
+        _accOtherCamsTicks = 0;
+        _accCamCount = 0;
+        _camDepth = 0;
+        _frameCamTurnDeg = 0f;
+        for (int i = 0; i < 5; i++) _phaseTicks[i] = 0;
+
+        _pendingStartQpc = nowQpc;
+        _pendingFrame = frame;
+        _pendingGcGen0 = GC.CollectionCount(0);
+        _pendingPhaseIdx = _currentPhaseIdx;
+        _pendingIsSettle = _currentIsSettle;
+        _hasPending = true;
+    }
+
+    internal CaptureHandle StartCapture(string capturesRoot, string tag, bool enablePlayerLoop)
+    {
+        if (_capturing)
+        {
+            throw new InvalidOperationException($"Capture '{_activeCapture?.Id}' is already running.");
+        }
+
+        string safeTag = SanitizeToken(string.IsNullOrWhiteSpace(tag) ? "capture" : tag);
+        string map = SanitizeToken(string.IsNullOrEmpty(_scalars.MapId) ? "menu" : _scalars.MapId);
+        string id = $"{DateTime.Now:yyyyMMdd-HHmmss}_{map}_{safeTag}";
+        string dir = Path.Combine(capturesRoot, id);
+        Directory.CreateDirectory(dir);
+
+        var handle = new CaptureHandle
+        {
+            Id = id,
+            Directory = dir,
+            Tag = safeTag,
+            StartQpc = Stopwatch.GetTimestamp(),
+            FramesCsvPath = Path.Combine(dir, "frames.csv"),
+            EventsJsonlPath = Path.Combine(dir, "events.jsonl")
+        };
+
+        SetRecordersActive(true);
+        if (enablePlayerLoop && !_playerLoopActive)
+        {
+            EnablePlayerLoopTiming(true);
+        }
+
+        EventBus.BeginCaptureStream(handle.EventsJsonlPath);
+        EtwEmitter.Emit("CaptureStart", id);
+        EventBus.Emit("capture_start", "recorder", new { id, tag = safeTag, map });
+
+        lock (_sync)
+        {
+            _captureFrames = new List<FrameSample>(4096);
+            _activeCapture = handle;
+            _capturing = true;
+        }
+
+        HudBanner.SetPersistent($"CAPTURING {safeTag}");
+        return handle;
+    }
+
+    internal CaptureHandle StopCapture()
+    {
+        CaptureHandle handle;
+        FrameSample[] snapshot;
+        lock (_sync)
+        {
+            if (!_capturing || _activeCapture == null)
+            {
+                throw new InvalidOperationException("No active capture to stop.");
+            }
+            _capturing = false;
+            handle = _activeCapture;
+            _activeCapture = null;
+            snapshot = _captureFrames?.ToArray() ?? Array.Empty<FrameSample>();
+            _captureFrames = null;
+        }
+
+        handle.StopQpc = Stopwatch.GetTimestamp();
+        handle.FrameCount = snapshot.Length;
+
+        EtwEmitter.Emit("CaptureStop", handle.Id);
+        EventBus.Emit("capture_stop", "recorder", new { id = handle.Id, frames = snapshot.Length });
+        EventBus.EndCaptureStream();
+
+        if (!_alwaysTimeLoop && _playerLoopActive)
+        {
+            EnablePlayerLoopTiming(false);
+        }
+
+        ClearPhase();
+        HudBanner.SetPersistent(null);
+        HudBanner.Flash($"Saved {snapshot.Length} frames -> {handle.Id}", 3.0f);
+
+        WriteFramesCsv(handle.FramesCsvPath, snapshot);
+        return handle;
+    }
+
+    internal CaptureHandle FlushReplay(string capturesRoot, float seconds, string tag = "replay")
+    {
+        long nowQpc = Stopwatch.GetTimestamp();
+        long minQpc = seconds > 0f
+            ? nowQpc - (long)(seconds * Stopwatch.Frequency)
+            : 0L;
+
+        FrameSample[] snapshot = CopyRingSince(minQpc);
+        string safeTag = SanitizeToken(string.IsNullOrWhiteSpace(tag) ? "replay" : tag);
+        string map = SanitizeToken(string.IsNullOrEmpty(_scalars.MapId) ? "menu" : _scalars.MapId);
+        string id = $"{DateTime.Now:yyyyMMdd-HHmmss}_{map}_{safeTag}";
+        string dir = Path.Combine(capturesRoot, id);
+        Directory.CreateDirectory(dir);
+
+        var handle = new CaptureHandle
+        {
+            Id = id,
+            Directory = dir,
+            Tag = safeTag,
+            StartQpc = snapshot.Length > 0 ? snapshot[0].QpcTicks : nowQpc,
+            StopQpc = nowQpc,
+            FrameCount = snapshot.Length,
+            FramesCsvPath = Path.Combine(dir, "frames.csv"),
+            EventsJsonlPath = Path.Combine(dir, "events.jsonl")
+        };
+
+        EventBus.WriteEventsJsonl(handle.EventsJsonlPath, handle.StartQpc);
+        Task.Run(() => WriteFramesCsv(handle.FramesCsvPath, snapshot));
+        HudBanner.Flash($"Flushed {snapshot.Length} frames ({seconds:0}s) -> {id}", 3.0f);
+        return handle;
+    }
+
+    internal FrameSample[] CopyRingSince(long minQpcTicks)
+    {
+        lock (_sync)
+        {
+            if (_ringCount == 0) return Array.Empty<FrameSample>();
+            var list = new List<FrameSample>(_ringCount);
+            int start = (_ringHead - _ringCount + _ringCapacity) % _ringCapacity;
+            for (int i = 0; i < _ringCount; i++)
+            {
+                var s = _ring[(start + i) % _ringCapacity];
+                if (s.QpcTicks >= minQpcTicks) list.Add(s);
+            }
+            return list.ToArray();
+        }
+    }
+
+    internal object GetRollingStats()
+    {
+        int n = _recentCount;
+        if (n == 0)
+        {
+            return new { samples = 0, fps = 0.0, p50_ms = 0.0, p95_ms = 0.0, mean_ms = 0.0 };
+        }
+
+        var arr = new float[n];
+        for (int i = 0; i < n; i++) arr[i] = _recentDt[i];
+        Array.Sort(arr);
+
+        double sum = 0;
+        for (int i = 0; i < n; i++) sum += arr[i];
+        double mean = sum / n;
+        double p50 = arr[n / 2];
+        double p95 = arr[Math.Min(n - 1, (int)(n * 0.95))];
+        return new
+        {
+            samples = n,
+            fps = mean > 0.001 ? Math.Round(1000.0 / mean, 1) : 0.0,
+            mean_ms = Math.Round(mean, 3),
+            p50_ms = Math.Round(p50, 3),
+            p95_ms = Math.Round(p95, 3)
+        };
+    }
+
+    internal void Shutdown()
+    {
+        if (_capturing)
+        {
+            try { StopCapture(); } catch { }
+        }
+        EnablePlayerLoopTiming(false);
+        SetRecordersActive(false);
+    }
+
+    private void SetRecordersActive(bool active)
+    {
+        if (active == _recordersActive) return;
+        _recordersActive = active;
+        if (active)
+        {
+            _recMainThread = ProfilerRecorder.StartNew(ProfilerCategory.Internal, "Main Thread", 15);
+            _recDrawCalls = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Draw Calls Count", 15);
+            _recSetPass = ProfilerRecorder.StartNew(ProfilerCategory.Render, "SetPass Calls Count", 15);
+            _recShadowCasters = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Shadow Casters Count", 15);
+            _recBatches = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Batches Count", 15);
+            _recSkinnedMeshes = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Visible Skinned Meshes Count", 15);
+            HookCameras(true);
+        }
+        else
+        {
+            if (_recMainThread.Valid) _recMainThread.Dispose();
+            if (_recDrawCalls.Valid) _recDrawCalls.Dispose();
+            if (_recSetPass.Valid) _recSetPass.Dispose();
+            if (_recShadowCasters.Valid) _recShadowCasters.Dispose();
+            if (_recBatches.Valid) _recBatches.Dispose();
+            if (_recSkinnedMeshes.Valid) _recSkinnedMeshes.Dispose();
+            HookCameras(false);
+        }
+    }
+
+    private void HookCameras(bool on)
+    {
+        if (on == _camerasHooked) return;
+        _camerasHooked = on;
+        if (on)
+        {
+            Camera.onPreCull += OnCameraPreCull;
+            Camera.onPreRender += OnCameraPreRender;
+            Camera.onPostRender += OnCameraPostRender;
+        }
+        else
+        {
+            Camera.onPreCull -= OnCameraPreCull;
+            Camera.onPreRender -= OnCameraPreRender;
+            Camera.onPostRender -= OnCameraPostRender;
+            _camDepth = 0;
+        }
+    }
+
+    private static byte ClassifyCamera(Camera cam)
+    {
+        if (cam == null) return 3;
+        if (CameraManager.Exist && CameraManager.Instance != null)
+        {
+            var mgr = CameraManager.Instance;
+            if (ReferenceEquals(cam, mgr.Camera)) return 1;
+            if (mgr.OpticCameraManager != null && ReferenceEquals(cam, mgr.OpticCameraManager.Camera)) return 2;
+        }
+        string name = cam.name;
+        if (string.Equals(name, "FPS Camera", StringComparison.Ordinal)) return 1;
+        if (string.Equals(name, "BaseOpticCamera", StringComparison.Ordinal)) return 2;
+        return 3;
+    }
+
+    private void OnCameraPreCull(Camera cam)
+    {
+        if (cam == null) return;
+        long now = Stopwatch.GetTimestamp();
+        byte kind = ClassifyCamera(cam);
+        _accCamCount++;
+
+        if (kind == 1)
+        {
+            Quaternion rot = cam.transform.rotation;
+            if (_hasPrevMainRot)
+            {
+                _frameCamTurnDeg = Quaternion.Angle(_prevMainRot, rot);
+            }
+            _prevMainRot = rot;
+            _hasPrevMainRot = true;
+        }
+
+        if (_camDepth < MaxCamDepth)
+        {
+            _camStack[_camDepth] = cam;
+            _camKindStack[_camDepth] = kind;
+            _camPreCullTicks[_camDepth] = now;
+            _camPreRenderTicks[_camDepth] = 0;
+            _camDepth++;
+        }
+    }
+
+    private void OnCameraPreRender(Camera cam)
+    {
+        if (cam == null || _camDepth <= 0) return;
+        long now = Stopwatch.GetTimestamp();
+        for (int i = _camDepth - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(_camStack[i], cam))
+            {
+                _camPreRenderTicks[i] = now;
+                return;
+            }
+        }
+    }
+
+    private void OnCameraPostRender(Camera cam)
+    {
+        if (cam == null || _camDepth <= 0) return;
+        long now = Stopwatch.GetTimestamp();
+        int idx = -1;
+        for (int i = _camDepth - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(_camStack[i], cam))
+            {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) return;
+
+        byte kind = _camKindStack[idx];
+        long preCull = _camPreCullTicks[idx];
+        long preRender = _camPreRenderTicks[idx];
+        long total = Math.Max(0, now - preCull);
+        long cull = preRender > preCull ? (preRender - preCull) : 0;
+        long draw = preRender > preCull ? Math.Max(0, now - preRender) : total;
+
+        // Pop stack back to idx (handles nested ShadowmapCamera cleanly)
+        _camDepth = idx;
+
+        if (kind == 1)
+        {
+            _accMainTotalTicks += total;
+            _accMainCullTicks += cull;
+            _accMainDrawTicks += draw;
+        }
+        else if (kind == 2)
+        {
+            _accOpticTotalTicks += total;
+            _accOpticCullTicks += cull;
+            _accOpticDrawTicks += draw;
+        }
+        else
+        {
+            _accOtherCamsTicks += total;
+        }
+    }
+
+    internal void EnablePlayerLoopTiming(bool on)
+    {
+        if (on == _playerLoopActive) return;
+        if (!on)
+        {
+            if (_savedLoop is { } orig)
+            {
+                try { PlayerLoop.SetPlayerLoop(orig); } catch { }
+            }
+            _savedLoop = null;
+            _playerLoopActive = false;
+            _activeLoopPhase = -1;
+            return;
+        }
+
+        TryAttachPlayerLoop();
+    }
+
+    private void TryAttachPlayerLoop()
+    {
+        try
+        {
+            var loop = PlayerLoop.GetCurrentPlayerLoop();
+            if (_savedLoop == null) _savedLoop = loop;
+            var phases = loop.subSystemList ?? Array.Empty<PlayerLoopSystem>();
+            var wrapped = new PlayerLoopSystem[phases.Length];
+
+            for (int i = 0; i < phases.Length; i++)
+            {
+                var phase = phases[i];
+                int slot = MapPhaseSlot(phase.type?.Name);
+                var steps = phase.subSystemList ?? Array.Empty<PlayerLoopSystem>();
+                if (slot < 0)
+                {
+                    wrapped[i] = phase;
+                    continue;
+                }
+
+                var list = new List<PlayerLoopSystem>(steps.Length + 2);
+                list.Add(MakeLoopMarker(slot));
+                for (int s = 0; s < steps.Length; s++)
+                {
+                    if (steps[s].type == typeof(RingRecorder)) continue;
+                    list.Add(steps[s]);
+                }
+                list.Add(MakeLoopMarker(-1));
+                phase.subSystemList = list.ToArray();
+                wrapped[i] = phase;
+            }
+
+            loop.subSystemList = wrapped;
+            PlayerLoop.SetPlayerLoop(loop);
+            _playerLoopActive = true;
+            _activeLoopPhase = -1;
+            _loopSilentFrames = 0;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] PlayerLoop stage timing unavailable: {ex.Message}");
+            _playerLoopActive = false;
+        }
+    }
+
+    private static int MapPhaseSlot(string phaseName)
+    {
+        if (string.IsNullOrEmpty(phaseName)) return -1;
+        if (phaseName.IndexOf("EarlyUpdate", StringComparison.Ordinal) >= 0) return 0;
+        if (phaseName.IndexOf("FixedUpdate", StringComparison.Ordinal) >= 0) return 1;
+        if (string.Equals(phaseName, "Update", StringComparison.Ordinal)) return 2;
+        if (phaseName.IndexOf("PreLateUpdate", StringComparison.Ordinal) >= 0) return 3;
+        if (phaseName.IndexOf("PostLateUpdate", StringComparison.Ordinal) >= 0) return 4;
+        return -1;
+    }
+
+    private PlayerLoopSystem MakeLoopMarker(int slot) => new()
+    {
+        type = typeof(RingRecorder),
+        updateDelegate = () =>
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (_activeLoopPhase >= 0 && _activeLoopPhase < 5)
+            {
+                _phaseTicks[_activeLoopPhase] += now - _loopPhaseStartQpc;
+            }
+            _activeLoopPhase = slot;
+            _loopPhaseStartQpc = now;
+        }
+    };
+
+    private void CheckPlayerLoopAlive()
+    {
+        long sum = _phaseTicks[0] + _phaseTicks[1] + _phaseTicks[2] + _phaseTicks[3] + _phaseTicks[4];
+        if (sum > 0)
+        {
+            _loopSilentFrames = 0;
+            return;
+        }
+
+        _loopSilentFrames++;
+        if (_loopSilentFrames >= 30 && Time.realtimeSinceStartup - _lastLoopRestoreAt >= 5f)
+        {
+            _loopSilentFrames = 0;
+            _lastLoopRestoreAt = Time.realtimeSinceStartup;
+            EventBus.Emit("player_loop_markers_dropped", "recorder", null, mirrorEtw: true);
+            TryAttachPlayerLoop();
+        }
+    }
+
+    internal static void WriteFramesCsv(string path, IReadOnlyList<FrameSample> samples)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        using var sw = new StreamWriter(path, append: false, new UTF8Encoding(false), 65536);
+        sw.WriteLine(
+            "qpc_ticks,frame,time_s,phase_idx,is_settle," +
+            "dt_ms,main_thread_ms,draw_calls,setpass,shadow_casters,batches,skinned_meshes," +
+            "cam_count,main_total_ms,main_cull_ms,main_draw_ms,optic_total_ms,optic_cull_ms,optic_draw_ms,other_cams_ms," +
+            "stage_early_ms,stage_fixed_ms,stage_update_ms,stage_prelate_ms,stage_postlate_ms," +
+            "gc_gen0_delta,mono_heap_mb,gc_mode,is_scoped,cam_turn_deg," +
+            "pos_x,pos_y,pos_z,yaw,pitch," +
+            "sun_alt,clouds,fog,rain,sun_intensity,sun_shadows,shadow_cascades,shadow_dist,lod_bias,indoor," +
+            "bots_alive,bots_active,bots_combat,bots_visible,bots_30m,bots_80m,bots_loading,bots_delayed,ragdolls_active,animators_active,smoothie_lod_skipped");
+
+        var ic = CultureInfo.InvariantCulture;
+        var sb = new StringBuilder(512);
+        for (int i = 0; i < samples.Count; i++)
+        {
+            var s = samples[i];
+            sb.Clear();
+            sb.Append(s.QpcTicks).Append(',')
+              .Append(s.Frame).Append(',')
+              .Append(s.TimeSec.ToString("F6", ic)).Append(',')
+              .Append(s.PhaseIdx).Append(',')
+              .Append(s.IsSettle).Append(',')
+              .Append(s.DtMs.ToString("F4", ic)).Append(',')
+              .Append(s.MainThreadMs.ToString("F4", ic)).Append(',')
+              .Append(s.DrawCalls).Append(',')
+              .Append(s.SetPass).Append(',')
+              .Append(s.ShadowCasters).Append(',')
+              .Append(s.Batches).Append(',')
+              .Append(s.SkinnedMeshes).Append(',')
+              .Append(s.CamCount).Append(',')
+              .Append(s.MainTotalMs.ToString("F4", ic)).Append(',')
+              .Append(s.MainCullMs.ToString("F4", ic)).Append(',')
+              .Append(s.MainDrawMs.ToString("F4", ic)).Append(',')
+              .Append(s.OpticTotalMs.ToString("F4", ic)).Append(',')
+              .Append(s.OpticCullMs.ToString("F4", ic)).Append(',')
+              .Append(s.OpticDrawMs.ToString("F4", ic)).Append(',')
+              .Append(s.OtherCamsMs.ToString("F4", ic)).Append(',')
+              .Append(s.StageEarlyMs.ToString("F4", ic)).Append(',')
+              .Append(s.StageFixedMs.ToString("F4", ic)).Append(',')
+              .Append(s.StageUpdateMs.ToString("F4", ic)).Append(',')
+              .Append(s.StagePreLateMs.ToString("F4", ic)).Append(',')
+              .Append(s.StagePostLateMs.ToString("F4", ic)).Append(',')
+              .Append(s.GcGen0Delta).Append(',')
+              .Append(s.MonoHeapMb.ToString("F2", ic)).Append(',')
+              .Append(s.GcModeEnabled).Append(',')
+              .Append(s.IsScoped).Append(',')
+              .Append(s.CamTurnDeg.ToString("F4", ic)).Append(',')
+              .Append(s.PosX.ToString("F3", ic)).Append(',')
+              .Append(s.PosY.ToString("F3", ic)).Append(',')
+              .Append(s.PosZ.ToString("F3", ic)).Append(',')
+              .Append(s.Yaw.ToString("F2", ic)).Append(',')
+              .Append(s.Pitch.ToString("F2", ic)).Append(',')
+              .Append(s.SunAltDeg.ToString("F2", ic)).Append(',')
+              .Append(s.Clouds.ToString("F4", ic)).Append(',')
+              .Append(s.Fog.ToString("F4", ic)).Append(',')
+              .Append(s.Rain.ToString("F4", ic)).Append(',')
+              .Append(s.SunIntensity.ToString("F4", ic)).Append(',')
+              .Append(s.SunShadowsMode).Append(',')
+              .Append(s.ShadowCascades).Append(',')
+              .Append(s.ShadowDist.ToString("F1", ic)).Append(',')
+              .Append(s.LodBias.ToString("F3", ic)).Append(',')
+              .Append(s.Indoor).Append(',')
+              .Append(s.BotsAlive).Append(',')
+              .Append(s.BotsActive).Append(',')
+              .Append(s.BotsCombat).Append(',')
+              .Append(s.BotsVisible).Append(',')
+              .Append(s.BotsWithin30m).Append(',')
+              .Append(s.BotsWithin80m).Append(',')
+              .Append(s.BotsLoading).Append(',')
+              .Append(s.BotsDelayed).Append(',')
+              .Append(s.RagdollsActive).Append(',')
+              .Append(s.AnimatorsActive).Append(',')
+              .Append(s.SmoothieLodSkipped);
+            sw.WriteLine(sb.ToString());
+        }
+    }
+
+    internal static string SanitizeToken(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "default";
+        var sb = new StringBuilder(value.Length);
+        foreach (char c in value)
+        {
+            if (char.IsLetterOrDigit(c) || c == '-' || c == '_') sb.Append(c);
+            else if (c == ' ' || c == '.' || c == '/') sb.Append('_');
+        }
+        return sb.Length > 0 ? sb.ToString() : "default";
+    }
+}

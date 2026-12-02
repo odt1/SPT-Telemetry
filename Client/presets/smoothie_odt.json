@@ -1,0 +1,29 @@
+{
+  "name": "smoothie_odt",
+  "settle_sec": 0.8,
+  "measure_sec": 2.5,
+  "interleave_baselines": true,
+  "freeze_cam": true,
+  "lock_weather": true,
+  "enable_player_loop": true,
+  "phases": [
+    {
+      "name": "Smoothie_Paused_1",
+      "mutations": [
+        {
+          "target": "bepinex:com.tominocz.smoothie:4. Overlay and logs:Turn off all fixes (A/B test)",
+          "value": true
+        }
+      ]
+    },
+    {
+      "name": "Smoothie_Paused_2",
+      "mutations": [
+        {
+          "target": "bepinex:com.tominocz.smoothie:4. Overlay and logs:Turn off all fixes (A/B test)",
+          "value": true
+        }
+      ]
+    }
+  ]
+}

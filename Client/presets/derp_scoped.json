@@ -1,0 +1,95 @@
+{
+  "name": "derp_scoped",
+  "settle_sec": 0.6,
+  "measure_sec": 2.0,
+  "interleave_baselines": true,
+  "freeze_cam": true,
+  "lock_weather": true,
+  "enable_player_loop": true,
+  "phases": [
+    {
+      "name": "Prepass_Off",
+      "mutations": [
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:1. CPU Opt - Tier 1 (Lossless):Scope Depth Prepass Mode",
+          "value": "Off"
+        }
+      ]
+    },
+    {
+      "name": "ExtCascades_Default",
+      "mutations": [
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):External Shadow Cascades While Scoped",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "name": "ExtCascades_1",
+      "mutations": [
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):External Shadow Cascades While Scoped",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "ExtCullDist_Off",
+      "mutations": [
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):Clamp External Draw Distance",
+          "value": false
+        }
+      ]
+    },
+    {
+      "name": "ExtClutterCull_On",
+      "mutations": [
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):Clamp External Clutter Layers While Scoped",
+          "value": true
+        }
+      ]
+    },
+    {
+      "name": "ExtShadowProxy_Off",
+      "mutations": [
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):External Shadow Proxy Max Distance (m)",
+          "value": 0.0
+        }
+      ]
+    },
+    {
+      "name": "OpticCascades_2",
+      "mutations": [
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:3. CPU Opt - Tier 3 (Experimental):Optic Shadow Cascades",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "name": "AllTier2_Off",
+      "mutations": [
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):Clamp External Draw Distance",
+          "value": false
+        },
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):External Shadow Cascades While Scoped",
+          "value": 0
+        },
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):Clamp External Window Glass While Scoped",
+          "value": false
+        },
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):External Shadow Proxy Max Distance (m)",
+          "value": 0.0
+        }
+      ]
+    }
+  ]
+}

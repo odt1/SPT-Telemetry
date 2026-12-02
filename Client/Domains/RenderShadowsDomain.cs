@@ -1,0 +1,1583 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Reflection;
+using Comfort.Common;
+using EFT;
+using EFT.CameraControl;
+using EFT.EnvironmentEffect;
+using EFT.Weather;
+using Koenigz.PerfectCulling;
+using Koenigz.PerfectCulling.EFT;
+using Newtonsoft.Json.Linq;
+using OdtTelemetry.Core;
+using UnityEngine;
+using UnityEngine.Rendering.PostProcessing;
+
+namespace OdtTelemetry.Domains;
+
+internal sealed class RenderShadowsDomain : ITelemetryDomain
+{
+    private const string SingleCascadeKeyword = "SHADOWS_SINGLE_CASCADE_EFT";
+    private const string SplitSpheresDisabledKeyword = "SHADOWS_SPLIT_SPHERES_EFT_DISABLED";
+    private const float TwoCascadeSplitValue = 0.33f;
+
+    private static readonly UnityEngine.Rendering.CameraEvent[] AllCameraEvents =
+        (UnityEngine.Rendering.CameraEvent[])Enum.GetValues(typeof(UnityEngine.Rendering.CameraEvent));
+    private static readonly UnityEngine.Rendering.LightEvent[] AllLightEvents =
+        (UnityEngine.Rendering.LightEvent[])Enum.GetValues(typeof(UnityEngine.Rendering.LightEvent));
+
+    private static readonly Dictionary<Type, string[]> CameraScriptHookCache = new();
+
+    private static readonly HashSet<string> SupportedEftRenderTargets = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "eft:SunLight.shadows",
+        "eft:SunLight.shadowResolution",
+        "eft:SunLight.intensity",
+        "eft:DistantShadow.enabled",
+        "eft:Weather.CloudDensity",
+        "eft:Weather.Fog",
+        "eft:Weather.Rain",
+        "eft:Weather.WindMagnitude",
+        "eft:Weather.Hour"
+    };
+
+    private static readonly HashSet<string> SupportedUnityQualityProps = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "shadowCascades",
+        "shadowDistance",
+        "shadowResolution",
+        "shadows",
+        "lodBias",
+        "maximumLODLevel",
+        "pixelLightCount",
+        "vSyncCount"
+    };
+
+    // Weather lock state (restored on unlock or shutdown)
+    private bool _weatherLocked;
+    private SavedWeatherState _savedWeatherLock;
+
+    // Optional SunLight.intensity override guard against TOD_Sky.LateUpdate per-frame overwrite
+    private float? _sunIntensityOverride;
+    private bool _preCullHooked;
+
+    public string Name => "render_shadows";
+
+    public void Register(TelemetryRegistry registry)
+    {
+        registry.RegisterMutator(new UnityQualityMutator());
+        registry.RegisterMutator(new EftRenderMutator(this));
+
+        registry.RegisterSnapshot("shadows", SnapshotShadows);
+        registry.RegisterSnapshot("scene", SnapshotScene);
+
+        registry.RegisterAction("weather", "set", ActionWeatherSet);
+        registry.RegisterAction("weather", "lock", ActionWeatherLock);
+
+        registry.RegisterProbePreset("shadow_hooks", CreateShadowHooksProbe);
+    }
+
+    public void OnTick2Hz(ref WorldScalars scalars)
+    {
+        scalars.SunAltDeg = 0f;
+        scalars.SunIntensity = 0f;
+        scalars.SunShadowsMode = -1;
+
+        if (MonoBehaviourSingleton<TOD_Sky>.Instantiated)
+        {
+            var sky = MonoBehaviourSingleton<TOD_Sky>.Instance;
+            if (sky != null)
+            {
+                float sinAlt = Mathf.Clamp(sky.SunDirection.y, -1f, 1f);
+                scalars.SunAltDeg = Mathf.Asin(sinAlt) * Mathf.Rad2Deg;
+                var light = sky.Components != null ? sky.Components.LightSource : null;
+                if (light != null)
+                {
+                    scalars.SunIntensity = light.intensity;
+                    scalars.SunShadowsMode = (int)light.shadows;
+                }
+            }
+        }
+
+        scalars.Clouds = 0f;
+        scalars.Fog = 0f;
+        scalars.Rain = 0f;
+        var wc = WeatherController.Instance;
+        if (wc != null && wc.WeatherCurve != null)
+        {
+            scalars.Clouds = wc.WeatherCurve.Cloudiness;
+            scalars.Fog = wc.WeatherCurve.Fog;
+            scalars.Rain = wc.WeatherCurve.Rain;
+        }
+
+        scalars.ShadowCascades = QualitySettings.shadowCascades;
+        scalars.ShadowDist = QualitySettings.shadowDistance;
+        scalars.LodBias = QualitySettings.lodBias;
+
+        scalars.Indoor = -1;
+        var envMgr = EnvironmentManager.Instance;
+        if (envMgr != null && Singleton<GameWorld>.Instantiated)
+        {
+            var gw = Singleton<GameWorld>.Instance;
+            var player = gw != null ? gw.MainPlayer : null;
+            if (player != null && !string.IsNullOrEmpty(player.ProfileId))
+            {
+                EnvironmentType env = envMgr.GetPlayerCurrentEnvironmentType(player.ProfileId);
+                scalars.Indoor = env == EnvironmentType.Indoor ? 1 : 0;
+            }
+        }
+
+        scalars.SmoothieLodSkipped = ReflectionBridge.GetSmoothieLodSkipped();
+    }
+
+    public void OnShutdown()
+    {
+        ClearSunIntensityOverride();
+        if (_weatherLocked)
+        {
+            try
+            {
+                UnlockWeatherInternal();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed restoring weather lock on shutdown: {ex.Message}");
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Sun intensity pre-cull guard (TOD_Sky.LateUpdate overwrites LightSource.intensity)
+    // -------------------------------------------------------------------------
+
+    private void SetSunIntensityOverride(float? value)
+    {
+        _sunIntensityOverride = value;
+        if (value.HasValue)
+        {
+            if (!_preCullHooked)
+            {
+                Camera.onPreCull += OnPreCullApplySunIntensity;
+                _preCullHooked = true;
+            }
+            var sun = GetSunLight();
+            if (sun != null) sun.intensity = value.Value;
+        }
+        else
+        {
+            ClearSunIntensityOverride();
+        }
+    }
+
+    private void ClearSunIntensityOverride()
+    {
+        _sunIntensityOverride = null;
+        if (_preCullHooked)
+        {
+            Camera.onPreCull -= OnPreCullApplySunIntensity;
+            _preCullHooked = false;
+        }
+    }
+
+    private void OnPreCullApplySunIntensity(Camera cam)
+    {
+        if (!_sunIntensityOverride.HasValue) return;
+        var sun = GetSunLight();
+        if (sun != null)
+        {
+            sun.intensity = _sunIntensityOverride.Value;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Mutator 1: unity:QualitySettings.*
+    // -------------------------------------------------------------------------
+
+    private sealed class SavedShadowCascadesState
+    {
+        public int Cascades;
+        public float Cascade2Split;
+        public bool SingleCascadeKw;
+        public bool SplitSpheresDisabledKw;
+    }
+
+    private sealed class SavedShadowDistanceState
+    {
+        public float Distance;
+        public EnvironmentManager EnvMgr;
+        public bool PrevLongShadowsCorrection;
+    }
+
+    private sealed class UnityQualityMutator : IMutatorHandler
+    {
+        public string Prefix => "unity:QualitySettings.";
+        public string Description => "Unity QualitySettings mutator (shadowCascades with EFT split/keyword safety, shadowDistance with EnvironmentManager guard, shadowResolution, shadows, lodBias, maximumLODLevel, pixelLightCount, vSyncCount).";
+
+        public bool CanHandle(string target)
+        {
+            if (string.IsNullOrEmpty(target) || !target.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            string prop = target.Substring(Prefix.Length);
+            return SupportedUnityQualityProps.Contains(prop);
+        }
+
+        public object Get(string target)
+        {
+            string prop = target.Substring(Prefix.Length);
+            switch (prop.ToLowerInvariant())
+            {
+                case "shadowcascades":
+                    return new SavedShadowCascadesState
+                    {
+                        Cascades = QualitySettings.shadowCascades,
+                        Cascade2Split = QualitySettings.shadowCascade2Split,
+                        SingleCascadeKw = Shader.IsKeywordEnabled(SingleCascadeKeyword),
+                        SplitSpheresDisabledKw = Shader.IsKeywordEnabled(SplitSpheresDisabledKeyword)
+                    };
+                case "shadowdistance":
+                    var envMgr = EnvironmentManager.Instance;
+                    return new SavedShadowDistanceState
+                    {
+                        Distance = QualitySettings.shadowDistance,
+                        EnvMgr = envMgr,
+                        PrevLongShadowsCorrection = envMgr != null && envMgr.EnableLongShadowsCorrection
+                    };
+                case "shadowresolution":
+                    return QualitySettings.shadowResolution;
+                case "shadows":
+                    return QualitySettings.shadows;
+                case "lodbias":
+                    return QualitySettings.lodBias;
+                case "maximumlodlevel":
+                    return QualitySettings.maximumLODLevel;
+                case "pixellightcount":
+                    return QualitySettings.pixelLightCount;
+                case "vsynccount":
+                    return QualitySettings.vSyncCount;
+                default:
+                    throw new ArgumentException($"Unsupported Unity QualitySettings property '{prop}'.");
+            }
+        }
+
+        public void Set(string target, JToken value)
+        {
+            string prop = target.Substring(Prefix.Length);
+            switch (prop.ToLowerInvariant())
+            {
+                case "shadowcascades":
+                {
+                    int cascades = Convert.ToInt32(CoreDomain.ConvertTokenToType(value, typeof(int)), CultureInfo.InvariantCulture);
+                    if (cascades == 2)
+                    {
+                        // EFT High/Ultra presets leave shadowCascade2Split == 0f; set Medium's 0.33f split.
+                        QualitySettings.shadowCascade2Split = TwoCascadeSplitValue;
+                        Shader.DisableKeyword(SingleCascadeKeyword);
+                        Shader.DisableKeyword(SplitSpheresDisabledKeyword);
+                    }
+                    else if (cascades == 1)
+                    {
+                        // Match EFT QualityLevelPreset._low shader keywords for single cascade sampling.
+                        Shader.EnableKeyword(SplitSpheresDisabledKeyword);
+                        Shader.EnableKeyword(SingleCascadeKeyword);
+                    }
+                    else if (cascades == 4)
+                    {
+                        Shader.DisableKeyword(SingleCascadeKeyword);
+                        Shader.DisableKeyword(SplitSpheresDisabledKeyword);
+                    }
+                    QualitySettings.shadowCascades = cascades;
+                    break;
+                }
+                case "shadowdistance":
+                {
+                    float dist = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    // Prevent EnvironmentManager.Update() from overwriting QualitySettings.shadowDistance every frame.
+                    var envMgr = EnvironmentManager.Instance;
+                    if (envMgr != null)
+                    {
+                        envMgr.EnableLongShadowsCorrection = false;
+                    }
+                    QualitySettings.shadowDistance = Math.Max(0f, dist);
+                    break;
+                }
+                case "shadowresolution":
+                    QualitySettings.shadowResolution = (ShadowResolution)CoreDomain.ConvertTokenToType(value, typeof(ShadowResolution));
+                    break;
+                case "shadows":
+                    QualitySettings.shadows = (ShadowQuality)CoreDomain.ConvertTokenToType(value, typeof(ShadowQuality));
+                    break;
+                case "lodbias":
+                    QualitySettings.lodBias = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    break;
+                case "maximumlodlevel":
+                    QualitySettings.maximumLODLevel = Convert.ToInt32(CoreDomain.ConvertTokenToType(value, typeof(int)), CultureInfo.InvariantCulture);
+                    break;
+                case "pixellightcount":
+                    QualitySettings.pixelLightCount = Convert.ToInt32(CoreDomain.ConvertTokenToType(value, typeof(int)), CultureInfo.InvariantCulture);
+                    break;
+                case "vsynccount":
+                    QualitySettings.vSyncCount = Convert.ToInt32(CoreDomain.ConvertTokenToType(value, typeof(int)), CultureInfo.InvariantCulture);
+                    break;
+                default:
+                    throw new ArgumentException($"Unsupported Unity QualitySettings property '{prop}'.");
+            }
+        }
+
+        public void Restore(string target, object savedState)
+        {
+            string prop = target.Substring(Prefix.Length);
+            switch (prop.ToLowerInvariant())
+            {
+                case "shadowcascades":
+                    if (savedState is SavedShadowCascadesState sc)
+                    {
+                        QualitySettings.shadowCascades = sc.Cascades;
+                        QualitySettings.shadowCascade2Split = sc.Cascade2Split;
+                        SetKeyword(SingleCascadeKeyword, sc.SingleCascadeKw);
+                        SetKeyword(SplitSpheresDisabledKeyword, sc.SplitSpheresDisabledKw);
+                    }
+                    else if (savedState is int c)
+                    {
+                        QualitySettings.shadowCascades = c;
+                    }
+                    break;
+                case "shadowdistance":
+                    if (savedState is SavedShadowDistanceState sd)
+                    {
+                        QualitySettings.shadowDistance = sd.Distance;
+                        if (sd.EnvMgr != null)
+                        {
+                            sd.EnvMgr.EnableLongShadowsCorrection = sd.PrevLongShadowsCorrection;
+                        }
+                    }
+                    else if (savedState is float d)
+                    {
+                        QualitySettings.shadowDistance = d;
+                    }
+                    break;
+                case "shadowresolution":
+                    if (savedState is ShadowResolution sr) QualitySettings.shadowResolution = sr;
+                    break;
+                case "shadows":
+                    if (savedState is ShadowQuality sq) QualitySettings.shadows = sq;
+                    break;
+                case "lodbias":
+                    if (savedState is float lb) QualitySettings.lodBias = lb;
+                    break;
+                case "maximumlodlevel":
+                    if (savedState is int ml) QualitySettings.maximumLODLevel = ml;
+                    break;
+                case "pixellightcount":
+                    if (savedState is int plc) QualitySettings.pixelLightCount = plc;
+                    break;
+                case "vsynccount":
+                    if (savedState is int vs) QualitySettings.vSyncCount = vs;
+                    break;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Mutator 2: eft:* (render/shadows/weather targets only)
+    // -------------------------------------------------------------------------
+
+    private sealed class SavedDistantShadowState
+    {
+        public DistantShadow Instance;
+        public bool WasEnabled;
+    }
+
+    private sealed class SavedWeatherState
+    {
+        public WeatherController Controller;
+        public bool WasDebugEnabled;
+        public float CloudDensity;
+        public float Fog;
+        public float Rain;
+        public float WindMagnitude;
+        public DateTime DebugDateTime;
+        public bool HasTodDateTime;
+        public DateTime PrevTodCycleDateTime;
+        public DateTime PrevTodGameDateTime;
+    }
+
+    private sealed class EftRenderMutator : IMutatorHandler
+    {
+        private readonly RenderShadowsDomain _owner;
+
+        public EftRenderMutator(RenderShadowsDomain owner)
+        {
+            _owner = owner;
+        }
+
+        public string Prefix => "eft:";
+        public string Description => "EFT SunLight, DistantShadow, and WeatherDebug mutators (eft:SunLight.*, eft:DistantShadow.enabled, eft:Weather.*).";
+
+        // Strictly match only our own EFT render/weather keys so sibling domains (e.g. eft:Bots.PauseAI) are never swallowed.
+        public bool CanHandle(string target)
+            => !string.IsNullOrEmpty(target) && SupportedEftRenderTargets.Contains(target);
+
+        public object Get(string target)
+        {
+            switch (target.ToLowerInvariant())
+            {
+                case "eft:sunlight.shadows":
+                    return RequireSunLight().shadows;
+                case "eft:sunlight.shadowresolution":
+                    return RequireSunLight().shadowResolution;
+                case "eft:sunlight.intensity":
+                    return RequireSunLight().intensity;
+                case "eft:distantshadow.enabled":
+                {
+                    var ds = FindDistantShadow();
+                    return new SavedDistantShadowState
+                    {
+                        Instance = ds,
+                        WasEnabled = ds != null && ds.enabled
+                    };
+                }
+                case "eft:weather.clouddensity":
+                case "eft:weather.fog":
+                case "eft:weather.rain":
+                case "eft:weather.windmagnitude":
+                case "eft:weather.hour":
+                    return SnapshotWeatherState(RequireWeatherController());
+                default:
+                    throw new ArgumentException($"Unsupported EFT render target '{target}'.");
+            }
+        }
+
+        public void Set(string target, JToken value)
+        {
+            switch (target.ToLowerInvariant())
+            {
+                case "eft:sunlight.shadows":
+                {
+                    var sun = RequireSunLight();
+                    if (value != null && value.Type == JTokenType.Boolean)
+                    {
+                        sun.shadows = value.Value<bool>() ? LightShadows.Soft : LightShadows.None;
+                    }
+                    else
+                    {
+                        sun.shadows = (LightShadows)CoreDomain.ConvertTokenToType(value, typeof(LightShadows));
+                    }
+                    break;
+                }
+                case "eft:sunlight.shadowresolution":
+                {
+                    var sun = RequireSunLight();
+                    sun.shadowResolution = (UnityEngine.Rendering.LightShadowResolution)
+                        CoreDomain.ConvertTokenToType(value, typeof(UnityEngine.Rendering.LightShadowResolution));
+                    break;
+                }
+                case "eft:sunlight.intensity":
+                {
+                    float intensity = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    _owner.SetSunIntensityOverride(intensity);
+                    break;
+                }
+                case "eft:distantshadow.enabled":
+                {
+                    bool enable = Convert.ToBoolean(CoreDomain.ConvertTokenToType(value, typeof(bool)), CultureInfo.InvariantCulture);
+                    var ds = FindDistantShadow();
+                    if (ds != null)
+                    {
+                        SetDistantShadowEnabledSafe(ds, enable);
+                    }
+                    break;
+                }
+                case "eft:weather.clouddensity":
+                {
+                    var wc = RequireWeatherController();
+                    EnsureWeatherDebugActive(wc);
+                    wc.WeatherDebug.CloudDensity = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    break;
+                }
+                case "eft:weather.fog":
+                {
+                    var wc = RequireWeatherController();
+                    EnsureWeatherDebugActive(wc);
+                    wc.WeatherDebug.Fog = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    break;
+                }
+                case "eft:weather.rain":
+                {
+                    var wc = RequireWeatherController();
+                    EnsureWeatherDebugActive(wc);
+                    wc.WeatherDebug.Rain = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    break;
+                }
+                case "eft:weather.windmagnitude":
+                {
+                    var wc = RequireWeatherController();
+                    EnsureWeatherDebugActive(wc);
+                    wc.WeatherDebug.WindMagnitude = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    break;
+                }
+                case "eft:weather.hour":
+                {
+                    var wc = RequireWeatherController();
+                    EnsureWeatherDebugActive(wc);
+                    float hour = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    wc.WeatherDebug.SetHour(hour);
+                    wc.SetDebugDate();
+                    break;
+                }
+                default:
+                    throw new ArgumentException($"Unsupported EFT render target '{target}'.");
+            }
+        }
+
+        public void Restore(string target, object savedState)
+        {
+            switch (target.ToLowerInvariant())
+            {
+                case "eft:sunlight.shadows":
+                {
+                    var sun = GetSunLight();
+                    if (sun != null && savedState is LightShadows ls) sun.shadows = ls;
+                    break;
+                }
+                case "eft:sunlight.shadowresolution":
+                {
+                    var sun = GetSunLight();
+                    if (sun != null && savedState is UnityEngine.Rendering.LightShadowResolution lsr) sun.shadowResolution = lsr;
+                    break;
+                }
+                case "eft:sunlight.intensity":
+                {
+                    _owner.ClearSunIntensityOverride();
+                    var sun = GetSunLight();
+                    if (sun != null && savedState is float inten) sun.intensity = inten;
+                    break;
+                }
+                case "eft:distantshadow.enabled":
+                {
+                    if (savedState is SavedDistantShadowState s && s.Instance != null)
+                    {
+                        SetDistantShadowEnabledSafe(s.Instance, s.WasEnabled);
+                    }
+                    break;
+                }
+                case "eft:weather.clouddensity":
+                case "eft:weather.fog":
+                case "eft:weather.rain":
+                case "eft:weather.windmagnitude":
+                case "eft:weather.hour":
+                {
+                    if (savedState is SavedWeatherState sw)
+                    {
+                        RestoreWeatherState(sw, restoreHour: string.Equals(target, "eft:Weather.Hour", StringComparison.OrdinalIgnoreCase));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Snapshots: shadows, scene
+    // -------------------------------------------------------------------------
+
+    private sealed class LayerCensusBucket
+    {
+        public int Count;
+        public int ShadowsOnly;
+        public int InLodGroup;
+        public int InPerfectCulling;
+        public int VisibleNow;
+    }
+
+    private sealed class OffenderBucket
+    {
+        public string Name;
+        public int Layer;
+        public string Mode;
+        public string Shader;
+        public int Count;
+        public int InLodGroup;
+        public int InPerfectCulling;
+        public float SumBoundsMax;
+    }
+
+    private sealed class ShaderBucket
+    {
+        public string Shader;
+        public int Count;
+        public int ShadowsOnly;
+        public int VisibleNow;
+        public int MinRenderQueue = int.MaxValue;
+        public int MaxRenderQueue = int.MinValue;
+    }
+
+    private object SnapshotShadows(Dictionary<string, string> query)
+    {
+        var refPos = GetReferencePosition();
+        var sky = MonoBehaviourSingleton<TOD_Sky>.Instantiated ? MonoBehaviourSingleton<TOD_Sky>.Instance : null;
+        var sunLight = sky != null && sky.Components != null ? sky.Components.LightSource : null;
+        var envMgr = EnvironmentManager.Instance;
+        var ds = FindDistantShadow();
+
+        // 1. Directional sun/moon light state
+        object sunState = null;
+        if (sky != null)
+        {
+            sunState = new
+            {
+                is_day = sky.IsDay,
+                is_night = sky.IsNight,
+                hour = sky.Cycle != null ? (float?)sky.Cycle.Hour : null,
+                sun_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(sky.SunDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
+                moon_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(sky.MoonDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
+                sun_direction = new { x = Math.Round(sky.SunDirection.x, 4), y = Math.Round(sky.SunDirection.y, 4), z = Math.Round(sky.SunDirection.z, 4) },
+                light_direction = new { x = Math.Round(sky.LightDirection.x, 4), y = Math.Round(sky.LightDirection.y, 4), z = Math.Round(sky.LightDirection.z, 4) },
+                lerp_value = Math.Round(sky.LerpValue, 4),
+                sun_visibility = Math.Round(sky.SunVisibility, 4),
+                clear_sky = Math.Round(sky.ClearSky, 4),
+                update_interval = sky.UpdateInterval,
+                light = sunLight != null ? new
+                {
+                    name = sunLight.name,
+                    enabled = sunLight.enabled,
+                    active = sunLight.gameObject.activeInHierarchy,
+                    type = sunLight.type.ToString(),
+                    shadows = sunLight.shadows.ToString(),
+                    shadow_resolution = sunLight.shadowResolution.ToString(),
+                    shadow_strength = Math.Round(sunLight.shadowStrength, 4),
+                    shadow_bias = sunLight.shadowBias,
+                    shadow_normal_bias = sunLight.shadowNormalBias,
+                    shadow_near_plane = sunLight.shadowNearPlane,
+                    intensity = Math.Round(sunLight.intensity, 4),
+                    culling_mask = sunLight.cullingMask,
+                    culling_mask_layers = DecodeLayerMask(sunLight.cullingMask),
+                    command_buffer_count = sunLight.commandBufferCount,
+                    command_buffers = InspectLightCommandBuffers(sunLight)
+                } : null
+            };
+        }
+
+        // 2. QualitySettings shadow configuration
+        var qualityState = new
+        {
+            shadows = QualitySettings.shadows.ToString(),
+            shadow_resolution = QualitySettings.shadowResolution.ToString(),
+            shadow_cascades = QualitySettings.shadowCascades,
+            shadow_cascade_2_split = QualitySettings.shadowCascade2Split,
+            shadow_cascade_4_split = new
+            {
+                x = QualitySettings.shadowCascade4Split.x,
+                y = QualitySettings.shadowCascade4Split.y,
+                z = QualitySettings.shadowCascade4Split.z
+            },
+            shadow_distance = QualitySettings.shadowDistance,
+            shadow_projection = QualitySettings.shadowProjection.ToString(),
+            shadow_near_plane_offset = QualitySettings.shadowNearPlaneOffset,
+            shadowmask_mode = QualitySettings.shadowmaskMode.ToString(),
+            lod_bias = QualitySettings.lodBias,
+            maximum_lod_level = QualitySettings.maximumLODLevel,
+            pixel_light_count = QualitySettings.pixelLightCount,
+            v_sync_count = QualitySettings.vSyncCount,
+            kw_single_cascade_eft = Shader.IsKeywordEnabled(SingleCascadeKeyword),
+            kw_split_spheres_disabled = Shader.IsKeywordEnabled(SplitSpheresDisabledKeyword),
+            env_long_shadows_correction = envMgr != null ? (bool?)envMgr.EnableLongShadowsCorrection : null,
+            env_outdoor_shadow_distance = envMgr != null ? (float?)envMgr.OutdoorShadowDistance : null,
+            env_indoor = envMgr != null ? envMgr.Environment.ToString() : null
+        };
+
+        // 3. DistantShadow state
+        object distantShadowState = ds != null ? (object)new
+        {
+            present = true,
+            enabled = ds.enabled,
+            active = ds.gameObject.activeInHierarchy,
+            game_object = ds.gameObject.name,
+            shadow_pixels_size = ds.ShadowPixelsSize,
+            global_shadow_half_size = ds.GlobalShadowHalfSize,
+            objects_per_frame = ds.ObjectsPerFrame,
+            objects_to_render_info = DistantShadow.ObjectsToRenderInfo,
+            objects_to_render_per_frame_info = DistantShadow.ObjectsToRenderPerFrameInfo,
+            last_time_to_update_s = Math.Round(DistantShadow.LastTimeToUpdateInfo, 3),
+            current_mask_resolution = ds.CurrentMaskResolution.ToString(),
+            pre_compute_mask = ds.PreComputeMask,
+            enable_shadows_blend = ds.EnableShadowsBlend,
+            enable_distant_shadow_keyword = ds.EnableDistantShadowKeyword,
+            enable_distant_shadow_pcf = ds.EnableDistantShadowPCF,
+            blend_time = ds.BlendTime,
+            render_list_count = ds._renderList != null ? ds._renderList.Count : 0
+        } : new { present = false };
+
+        // 4. All active local shadow-casting Lights
+        var allLights = UnityEngine.Object.FindObjectsOfType<Light>(false);
+        var localShadowLights = new List<(float Dist, object Info)>();
+        int totalActiveLights = 0;
+        for (int i = 0; i < allLights.Length; i++)
+        {
+            var l = allLights[i];
+            if (l == null || !l.enabled || !l.gameObject.activeInHierarchy) continue;
+            totalActiveLights++;
+            if (ReferenceEquals(l, sunLight)) continue;
+            if (l.shadows == LightShadows.None) continue;
+
+            float dist = Vector3.Distance(refPos, l.transform.position);
+            localShadowLights.Add((dist, new
+            {
+                name = l.name,
+                path = CoreDomain.GetTransformPath(l.transform),
+                type = l.type.ToString(),
+                shadows = l.shadows.ToString(),
+                shadow_resolution = l.shadowResolution.ToString(),
+                intensity = Math.Round(l.intensity, 3),
+                range = Math.Round(l.range, 2),
+                spot_angle = Math.Round(l.spotAngle, 1),
+                culling_mask = l.cullingMask,
+                distance_m = Math.Round(dist, 2),
+                command_buffer_count = l.commandBufferCount,
+                command_buffers = InspectLightCommandBuffers(l)
+            }));
+        }
+        localShadowLights.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+
+        // 5. Shadow Caster Census across all active Renderers
+        var lodRenderers = new HashSet<Renderer>();
+        var lodGroups = UnityEngine.Object.FindObjectsOfType<LODGroup>(false);
+        for (int i = 0; i < lodGroups.Length; i++)
+        {
+            var lg = lodGroups[i];
+            if (lg == null) continue;
+            var lods = lg.GetLODs();
+            for (int j = 0; j < lods.Length; j++)
+            {
+                var arr = lods[j].renderers;
+                if (arr == null) continue;
+                for (int k = 0; k < arr.Length; k++)
+                {
+                    if (arr[k] != null) lodRenderers.Add(arr[k]);
+                }
+            }
+        }
+
+        var pcRenderers = new HashSet<Renderer>();
+        var crossGroups = PerfectCullingCrossSceneGroup.AllCrossGroups;
+        if (crossGroups != null)
+        {
+            for (int i = 0; i < crossGroups.Count; i++)
+            {
+                var grp = crossGroups[i];
+                if (grp == null || grp.bakeGroups == null) continue;
+                for (int j = 0; j < grp.bakeGroups.Length; j++)
+                {
+                    var bg = grp.bakeGroups[j];
+                    if (bg?.renderers == null) continue;
+                    for (int k = 0; k < bg.renderers.Length; k++)
+                    {
+                        if (bg.renderers[k] != null) pcRenderers.Add(bg.renderers[k]);
+                    }
+                }
+            }
+        }
+
+        var renderers = UnityEngine.Object.FindObjectsOfType<Renderer>(false);
+        var layerBuckets = new LayerCensusBucket[32];
+        for (int i = 0; i < 32; i++) layerBuckets[i] = new LayerCensusBucket();
+
+        int totalActiveRenderers = 0;
+        int totalShadowCasters = 0;
+        int visibleShadowCasters = 0;
+        int modeOn = 0, modeTwoSided = 0, modeShadowsOnly = 0;
+        int inLodCount = 0, inPcCount = 0, inBothCount = 0;
+
+        int distUnder15 = 0, dist15To30 = 0, dist30To60 = 0, dist60To120 = 0, distOver120 = 0;
+        int sizeUnder02 = 0, size02To05 = 0, size05To2 = 0, size2To10 = 0, sizeOver10 = 0;
+
+        var byRendererType = new Dictionary<string, int>(StringComparer.Ordinal);
+        var byOffender = new Dictionary<string, OffenderBucket>(StringComparer.Ordinal);
+        var byShader = new Dictionary<string, ShaderBucket>(StringComparer.Ordinal);
+
+        for (int i = 0; i < renderers.Length; i++)
+        {
+            var r = renderers[i];
+            if (r == null || !r.enabled || !r.gameObject.activeInHierarchy) continue;
+            totalActiveRenderers++;
+
+            var mode = r.shadowCastingMode;
+            if (mode == UnityEngine.Rendering.ShadowCastingMode.Off) continue;
+
+            totalShadowCasters++;
+            bool visible = r.isVisible;
+            if (visible) visibleShadowCasters++;
+
+            switch (mode)
+            {
+                case UnityEngine.Rendering.ShadowCastingMode.On: modeOn++; break;
+                case UnityEngine.Rendering.ShadowCastingMode.TwoSided: modeTwoSided++; break;
+                case UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly: modeShadowsOnly++; break;
+            }
+
+            string rType = r.GetType().Name;
+            byRendererType.TryGetValue(rType, out int rTypeCount);
+            byRendererType[rType] = rTypeCount + 1;
+
+            bool inLod = lodRenderers.Contains(r);
+            bool inPc = pcRenderers.Contains(r);
+            if (inLod) inLodCount++;
+            if (inPc) inPcCount++;
+            if (inLod && inPc) inBothCount++;
+
+            int layer = r.gameObject.layer;
+            if (layer >= 0 && layer < 32)
+            {
+                var lb = layerBuckets[layer];
+                lb.Count++;
+                if (mode == UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly) lb.ShadowsOnly++;
+                if (inLod) lb.InLodGroup++;
+                if (inPc) lb.InPerfectCulling++;
+                if (visible) lb.VisibleNow++;
+            }
+
+            Bounds b = r.bounds;
+            float dist = Vector3.Distance(refPos, b.center);
+            if (dist < 15f) distUnder15++;
+            else if (dist < 30f) dist15To30++;
+            else if (dist < 60f) dist30To60++;
+            else if (dist < 120f) dist60To120++;
+            else distOver120++;
+
+            Vector3 sz = b.size;
+            float maxSize = Mathf.Max(sz.x, Mathf.Max(sz.y, sz.z));
+            if (maxSize < 0.2f) sizeUnder02++;
+            else if (maxSize < 0.5f) size02To05++;
+            else if (maxSize < 2f) size05To2++;
+            else if (maxSize < 10f) size2To10++;
+            else sizeOver10++;
+
+            Material sharedMat = r.sharedMaterial;
+            string shaderName = (sharedMat != null && sharedMat.shader != null) ? sharedMat.shader.name : "(none)";
+            int rq = sharedMat != null ? sharedMat.renderQueue : (int)UnityEngine.Rendering.RenderQueue.Geometry;
+
+            if (!byShader.TryGetValue(shaderName, out var sb))
+            {
+                sb = new ShaderBucket { Shader = shaderName };
+                byShader[shaderName] = sb;
+            }
+            sb.Count++;
+            if (mode == UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly) sb.ShadowsOnly++;
+            if (visible) sb.VisibleNow++;
+            if (rq < sb.MinRenderQueue) sb.MinRenderQueue = rq;
+            if (rq > sb.MaxRenderQueue) sb.MaxRenderQueue = rq;
+
+            string objName = r.gameObject.name;
+            string modeStr = mode.ToString();
+            string offenderKey = $"{layer}|{modeStr}|{objName}";
+            if (!byOffender.TryGetValue(offenderKey, out var ob))
+            {
+                ob = new OffenderBucket
+                {
+                    Name = objName,
+                    Layer = layer,
+                    Mode = modeStr,
+                    Shader = shaderName
+                };
+                byOffender[offenderKey] = ob;
+            }
+            ob.Count++;
+            if (inLod) ob.InLodGroup++;
+            if (inPc) ob.InPerfectCulling++;
+            ob.SumBoundsMax += maxSize;
+        }
+
+        var layerSummary = new List<object>();
+        for (int i = 0; i < 32; i++)
+        {
+            var lb = layerBuckets[i];
+            if (lb.Count == 0 && i != 0 && i != 15 && i != 21 && i != 26 && i != 31) continue;
+            layerSummary.Add(new
+            {
+                layer = i,
+                name = LayerMask.LayerToName(i),
+                count = lb.Count,
+                shadows_only = lb.ShadowsOnly,
+                in_lod_group = lb.InLodGroup,
+                in_perfect_culling = lb.InPerfectCulling,
+                visible_now = lb.VisibleNow
+            });
+        }
+
+        var topOffenders = byOffender.Values
+            .OrderByDescending(o => o.Count)
+            .Take(35)
+            .Select(o => new
+            {
+                name = o.Name,
+                count = o.Count,
+                layer = o.Layer,
+                layer_name = LayerMask.LayerToName(o.Layer),
+                mode = o.Mode,
+                shader = o.Shader,
+                avg_bounds_max_m = Math.Round(o.SumBoundsMax / Math.Max(1, o.Count), 3),
+                in_lod_group = o.InLodGroup,
+                in_perfect_culling = o.InPerfectCulling
+            })
+            .ToArray();
+
+        var topShaders = byShader.Values
+            .OrderByDescending(s => s.Count)
+            .Take(25)
+            .Select(s => new
+            {
+                shader = s.Shader,
+                count = s.Count,
+                shadows_only = s.ShadowsOnly,
+                visible_now = s.VisibleNow,
+                min_render_queue = s.MinRenderQueue == int.MaxValue ? (int?)null : s.MinRenderQueue,
+                max_render_queue = s.MaxRenderQueue == int.MinValue ? (int?)null : s.MaxRenderQueue
+            })
+            .ToArray();
+
+        return new
+        {
+            sun = sunState,
+            quality = qualityState,
+            distant_shadow = distantShadowState,
+            lights = new
+            {
+                total_active_lights = totalActiveLights,
+                local_shadow_casting_count = localShadowLights.Count,
+                local_shadow_lights = localShadowLights.Select(x => x.Info).ToArray()
+            },
+            shadow_caster_census = new
+            {
+                reference_pos = new { x = Math.Round(refPos.x, 2), y = Math.Round(refPos.y, 2), z = Math.Round(refPos.z, 2) },
+                total_active_renderers = totalActiveRenderers,
+                total_shadow_casters = totalShadowCasters,
+                visible_shadow_casters = visibleShadowCasters,
+                by_mode = new { on = modeOn, two_sided = modeTwoSided, shadows_only = modeShadowsOnly },
+                by_renderer_type = byRendererType,
+                membership = new
+                {
+                    lod_group_count_in_scene = lodGroups.Length,
+                    perfect_culling_cross_groups = crossGroups?.Count ?? 0,
+                    in_lod_group = inLodCount,
+                    in_perfect_culling = inPcCount,
+                    in_both = inBothCount,
+                    in_neither = totalShadowCasters - inLodCount - inPcCount + inBothCount
+                },
+                by_distance = new
+                {
+                    lt_15m = distUnder15,
+                    m_15_30 = dist15To30,
+                    m_30_60 = dist30To60,
+                    m_60_120 = dist60To120,
+                    gte_120m = distOver120
+                },
+                by_bounds_max_size = new
+                {
+                    lt_0_2m = sizeUnder02,
+                    m_0_2_0_5 = size02To05,
+                    m_0_5_2 = size05To2,
+                    m_2_10 = size2To10,
+                    gte_10m = sizeOver10
+                },
+                by_layer = layerSummary,
+                top_offenders = topOffenders,
+                top_shaders = topShaders
+            }
+        };
+    }
+
+    private object SnapshotScene(Dictionary<string, string> query)
+    {
+        var refPos = GetReferencePosition();
+
+        // 1. Active cameras
+        var cams = Camera.allCameras;
+        var camList = new List<object>(cams.Length);
+        foreach (var cam in cams.OrderBy(c => c.depth))
+        {
+            if (cam == null) continue;
+
+            float[] cullDists = cam.layerCullDistances;
+            var nonZeroCulls = new List<object>();
+            if (cullDists != null)
+            {
+                for (int i = 0; i < cullDists.Length && i < 32; i++)
+                {
+                    if (cullDists[i] > 0f)
+                    {
+                        nonZeroCulls.Add(new
+                        {
+                            layer = i,
+                            name = LayerMask.LayerToName(i),
+                            distance = Math.Round(cullDists[i], 2)
+                        });
+                    }
+                }
+            }
+
+            var scripts = new List<object>();
+            var behaviours = cam.GetComponents<MonoBehaviour>();
+            for (int i = 0; i < behaviours.Length; i++)
+            {
+                var mb = behaviours[i];
+                if (mb == null) continue;
+                string[] hooks = GetCameraScriptHooks(mb.GetType());
+                if (hooks.Length == 0) continue;
+                scripts.Add(new
+                {
+                    type = mb.GetType().FullName,
+                    enabled = mb.enabled,
+                    hooks
+                });
+            }
+
+            var cmdBuffers = new List<object>();
+            for (int i = 0; i < AllCameraEvents.Length; i++)
+            {
+                var evt = AllCameraEvents[i];
+                UnityEngine.Rendering.CommandBuffer[] cbs = cam.GetCommandBuffers(evt);
+                if (cbs == null || cbs.Length == 0) continue;
+                for (int j = 0; j < cbs.Length; j++)
+                {
+                    var cb = cbs[j];
+                    if (cb == null) continue;
+                    cmdBuffers.Add(new
+                    {
+                        camera_event = evt.ToString(),
+                        name = cb.name,
+                        size_bytes = cb.sizeInBytes
+                    });
+                }
+            }
+
+            var rt = cam.targetTexture;
+            camList.Add(new
+            {
+                name = cam.name,
+                path = CoreDomain.GetTransformPath(cam.transform),
+                enabled = cam.enabled,
+                depth = cam.depth,
+                pixel_width = cam.pixelWidth,
+                pixel_height = cam.pixelHeight,
+                rendering_path = cam.renderingPath.ToString(),
+                actual_rendering_path = cam.actualRenderingPath.ToString(),
+                allow_hdr = cam.allowHDR,
+                allow_msaa = cam.allowMSAA,
+                depth_texture_mode = cam.depthTextureMode.ToString(),
+                near_clip = cam.nearClipPlane,
+                far_clip = cam.farClipPlane,
+                fov = Math.Round(cam.fieldOfView, 2),
+                clear_flags = cam.clearFlags.ToString(),
+                culling_mask = cam.cullingMask,
+                layer_cull_spherical = cam.layerCullSpherical,
+                layer_cull_distances = nonZeroCulls,
+                target_texture = rt != null ? $"{rt.name} ({rt.width}x{rt.height})" : null,
+                command_buffer_count = cam.commandBufferCount,
+                command_buffers = cmdBuffers,
+                render_hook_scripts = scripts
+            });
+        }
+
+        // 2. Active PostProcessLayers & PostProcessVolumes (never call vol.profile unless already instantiated!)
+        var ppLayers = UnityEngine.Object.FindObjectsOfType<PostProcessLayer>(false)
+            .Where(l => l != null)
+            .Select(l => new
+            {
+                game_object = l.gameObject.name,
+                enabled = l.enabled,
+                antialiasing_mode = l.antialiasingMode.ToString(),
+                volume_layer = l.volumeLayer.value,
+                stop_nan_propagation = l.stopNaNPropagation,
+                final_blit_to_camera_target = l.finalBlitToCameraTarget,
+                compute_auto_exposure = l.computeAutoExposure,
+                break_before_color_grading = l.breakBeforeColorGrading
+            })
+            .ToArray();
+
+        var ppVolumes = UnityEngine.Object.FindObjectsOfType<PostProcessVolume>(false)
+            .Where(v => v != null)
+            .Select(v =>
+            {
+                bool instantiated = v.HasInstantiatedProfile();
+                PostProcessProfile prof = instantiated ? v.profile : v.sharedProfile;
+                object[] effects = (prof != null && prof.settings != null)
+                    ? prof.settings
+                        .Where(s => s != null)
+                        .Select(s => (object)new
+                        {
+                            type = s.GetType().Name,
+                            active = s.active,
+                            enabled = s.enabled != null && s.enabled.value,
+                            override_state = s.enabled != null && s.enabled.overrideState
+                        })
+                        .ToArray()
+                    : Array.Empty<object>();
+
+                return new
+                {
+                    game_object = v.gameObject.name,
+                    enabled = v.enabled,
+                    layer = v.gameObject.layer,
+                    layer_name = LayerMask.LayerToName(v.gameObject.layer),
+                    is_global = v.isGlobal,
+                    weight = Math.Round(v.weight, 3),
+                    priority = v.priority,
+                    blend_distance = v.blendDistance,
+                    profile_name = prof != null ? prof.name : null,
+                    has_instantiated_profile = instantiated,
+                    effects
+                };
+            })
+            .ToArray();
+
+        // 3. ReflectionProbes
+        var probes = UnityEngine.Object.FindObjectsOfType<ReflectionProbe>(false)
+            .Where(p => p != null && p.enabled)
+            .Select(p => new
+            {
+                name = p.name,
+                mode = p.mode.ToString(),
+                refresh_mode = p.refreshMode.ToString(),
+                time_slicing_mode = p.timeSlicingMode.ToString(),
+                resolution = p.resolution,
+                importance = p.importance,
+                intensity = Math.Round(p.intensity, 3),
+                hdr = p.hdr,
+                culling_mask = p.cullingMask,
+                size = new { x = Math.Round(p.size.x, 1), y = Math.Round(p.size.y, 1), z = Math.Round(p.size.z, 1) },
+                distance_m = Math.Round(Vector3.Distance(refPos, p.transform.position), 2)
+            })
+            .OrderBy(p => p.distance_m)
+            .ToArray();
+
+        // 4. RenderTextures
+        var rts = Resources.FindObjectsOfTypeAll<RenderTexture>();
+        long totalRtBytes = 0;
+        int createdRtCount = 0;
+        var rtRows = new List<(long Bytes, object Info)>(rts.Length);
+        for (int i = 0; i < rts.Length; i++)
+        {
+            var rt = rts[i];
+            if (rt == null) continue;
+            bool created = rt.IsCreated();
+            if (created) createdRtCount++;
+            long bytes = UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(rt);
+            totalRtBytes += bytes;
+            rtRows.Add((bytes, new
+            {
+                name = string.IsNullOrEmpty(rt.name) ? "(unnamed)" : rt.name,
+                width = rt.width,
+                height = rt.height,
+                volume_depth = rt.volumeDepth,
+                format = rt.format.ToString(),
+                graphics_format = rt.graphicsFormat.ToString(),
+                depth_bits = rt.depth,
+                anti_aliasing = rt.antiAliasing,
+                mip_map = rt.useMipMap,
+                uav = rt.enableRandomWrite,
+                dimension = rt.dimension.ToString(),
+                created,
+                memory_mb = Math.Round(bytes / (1024.0 * 1024.0), 3)
+            }));
+        }
+        rtRows.Sort((a, b) => b.Bytes.CompareTo(a.Bytes));
+
+        return new
+        {
+            cameras = camList,
+            post_process_layers = ppLayers,
+            post_process_volumes = ppVolumes,
+            reflection_probes = probes,
+            render_textures = new
+            {
+                total_count = rts.Length,
+                created_count = createdRtCount,
+                total_mb = Math.Round(totalRtBytes / (1024.0 * 1024.0), 2),
+                top_20_largest = rtRows.Take(20).Select(x => x.Info).ToArray()
+            },
+            graphics_mods = ReflectionBridge.GetGraphicsModStates()
+        };
+    }
+
+    // -------------------------------------------------------------------------
+    // Actions: weather/set, weather/lock
+    // -------------------------------------------------------------------------
+
+    private object ActionWeatherSet(JObject body)
+    {
+        var wc = RequireWeatherController();
+        EnsureWeatherDebugActive(wc);
+        var wd = wc.WeatherDebug;
+
+        float? cloudDensity = body?.Value<float?>("cloud_density");
+        float? fog = body?.Value<float?>("fog");
+        float? rain = body?.Value<float?>("rain");
+        float? windMag = body?.Value<float?>("wind_magnitude");
+        float? hour = body?.Value<float?>("hour");
+
+        if (cloudDensity.HasValue) wd.CloudDensity = cloudDensity.Value;
+        if (fog.HasValue) wd.Fog = fog.Value;
+        if (rain.HasValue) wd.Rain = rain.Value;
+        if (windMag.HasValue) wd.WindMagnitude = windMag.Value;
+        if (hour.HasValue)
+        {
+            wd.SetHour(hour.Value);
+            wc.SetDebugDate();
+        }
+
+        EventBus.Emit("weather_set", "render_shadows", new
+        {
+            cloud_density = wd.CloudDensity,
+            fog = wd.Fog,
+            rain = wd.Rain,
+            wind_magnitude = wd.WindMagnitude,
+            hour = wd.GetHour()
+        });
+
+        return new
+        {
+            debug_enabled = wd.Enabled,
+            cloud_density = wd.CloudDensity,
+            fog = wd.Fog,
+            rain = wd.Rain,
+            wind_magnitude = wd.WindMagnitude,
+            hour = wd.GetHour()
+        };
+    }
+
+    private object ActionWeatherLock(JObject body)
+    {
+        bool locked = body?.Value<bool?>("locked") ?? true;
+        if (locked)
+        {
+            var wc = RequireWeatherController();
+            if (!_weatherLocked)
+            {
+                _savedWeatherLock = SnapshotWeatherState(wc);
+                EnsureWeatherDebugActive(wc);
+                _weatherLocked = true;
+                EventBus.Emit("weather_lock", "render_shadows", new
+                {
+                    locked = true,
+                    cloud_density = wc.WeatherDebug.CloudDensity,
+                    fog = wc.WeatherDebug.Fog,
+                    rain = wc.WeatherDebug.Rain,
+                    wind_magnitude = wc.WeatherDebug.WindMagnitude
+                });
+            }
+            return new
+            {
+                locked = true,
+                cloud_density = wc.WeatherDebug.CloudDensity,
+                fog = wc.WeatherDebug.Fog,
+                rain = wc.WeatherDebug.Rain,
+                wind_magnitude = wc.WeatherDebug.WindMagnitude,
+                hour = wc.WeatherDebug.GetHour()
+            };
+        }
+        else
+        {
+            bool wasLocked = _weatherLocked;
+            if (_weatherLocked)
+            {
+                UnlockWeatherInternal();
+                EventBus.Emit("weather_lock", "render_shadows", new { locked = false });
+            }
+            return new
+            {
+                locked = false,
+                was_locked = wasLocked
+            };
+        }
+    }
+
+    private void UnlockWeatherInternal()
+    {
+        var saved = _savedWeatherLock;
+        _weatherLocked = false;
+        _savedWeatherLock = null;
+        if (saved != null)
+        {
+            RestoreWeatherState(saved, restoreHour: false);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Probe Preset: shadow_hooks
+    // -------------------------------------------------------------------------
+
+    private static ProbeSpec CreateShadowHooksProbe()
+    {
+        // Verified against EFT 0.16.9.40743 Assembly-CSharp decomp:
+        // DistantShadow uses Update() + SetupComputeShadowMaskCommandBuffer(),
+        // TOD_Sky uses LateUpdate(), WeatherController uses LateUpdate(), ToDController uses Update().
+        return new ProbeSpec
+        {
+            Name = "shadow_hooks",
+            DurationSec = 5.0f,
+            CaptureCallers = false,
+            Targets = new List<ProbeTargetSpec>
+            {
+                new() { Assembly = "Assembly-CSharp", Type = "DistantShadow", Method = "Update", Label = "DistantShadow.Update" },
+                new() { Assembly = "Assembly-CSharp", Type = "DistantShadow", Method = "SetupComputeShadowMaskCommandBuffer", Label = "DistantShadow.SetupComputeShadowMaskCommandBuffer" },
+                new() { Assembly = "Assembly-CSharp", Type = "TOD_Sky", Method = "LateUpdate", Label = "TOD_Sky.LateUpdate" },
+                new() { Assembly = "Assembly-CSharp", Type = "EFT.Weather.WeatherController", Method = "LateUpdate", Label = "WeatherController.LateUpdate" },
+                new() { Assembly = "Assembly-CSharp", Type = "EFT.Weather.ToDController", Method = "Update", Label = "ToDController.Update" }
+            }
+        };
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    private static void SetKeyword(string keyword, bool enabled)
+    {
+        if (enabled) Shader.EnableKeyword(keyword);
+        else Shader.DisableKeyword(keyword);
+    }
+
+    private static Light GetSunLight()
+    {
+        if (!MonoBehaviourSingleton<TOD_Sky>.Instantiated) return null;
+        var sky = MonoBehaviourSingleton<TOD_Sky>.Instance;
+        return sky != null && sky.Components != null ? sky.Components.LightSource : null;
+    }
+
+    private static Light RequireSunLight()
+    {
+        return GetSunLight() ?? throw new InvalidOperationException("TOD_Sky.Instance.Components.LightSource is not available (not in raid/scene).");
+    }
+
+    private static WeatherController RequireWeatherController()
+    {
+        var wc = WeatherController.Instance;
+        if (wc == null || wc.WeatherDebug == null)
+        {
+            throw new InvalidOperationException("EFT.Weather.WeatherController.Instance is not available.");
+        }
+        return wc;
+    }
+
+    private static DistantShadow FindDistantShadow()
+    {
+        if (CameraManager.Exist && CameraManager.Instance != null && CameraManager.Instance.Camera != null)
+        {
+            var ds = CameraManager.Instance.Camera.GetComponentInChildren<DistantShadow>(true);
+            if (ds != null) return ds;
+        }
+        return UnityEngine.Object.FindObjectOfType<DistantShadow>(true);
+    }
+
+    private static void SetDistantShadowEnabledSafe(DistantShadow ds, bool enable)
+    {
+        if (ds == null) return;
+        if (!enable)
+        {
+            ds.enabled = false;
+            ds._renderObjectsCmdBuf?.Clear();
+            ds._computeMaskCmdBuf?.Clear();
+            ds._computeMaskOpticCmdBuf?.Clear();
+            ds._afterShadowCmdBuf?.Clear();
+            if (ds._enableKeywordsCmdBuf != null) ds.DisableKeywords(ds._enableKeywordsCmdBuf);
+            if (ds._enableOpticKeywordsCmdBuf != null) ds.DisableKeywords(ds._enableOpticKeywordsCmdBuf);
+        }
+        else
+        {
+            ds.enabled = true;
+            if (ds.EnableDistantShadowKeyword)
+            {
+                if (ds._enableKeywordsCmdBuf != null) ds.SetupKeywords(ds._enableKeywordsCmdBuf, opticCamera: false);
+                if (ds._enableOpticKeywordsCmdBuf != null) ds.SetupKeywords(ds._enableOpticKeywordsCmdBuf, opticCamera: true);
+            }
+        }
+    }
+
+    private static SavedWeatherState SnapshotWeatherState(WeatherController wc)
+    {
+        var wd = wc.WeatherDebug;
+        var s = new SavedWeatherState
+        {
+            Controller = wc,
+            WasDebugEnabled = wd.Enabled,
+            CloudDensity = wd.CloudDensity,
+            Fog = wd.Fog,
+            Rain = wd.Rain,
+            WindMagnitude = wd.WindMagnitude,
+            DebugDateTime = wd.Date != null ? wd.Date.DateTime : default
+        };
+
+        if (TODSkyProvider.IsAvailable)
+        {
+            try
+            {
+                s.HasTodDateTime = true;
+                s.PrevTodCycleDateTime = TODSkyProvider.Instance.Cycle.DateTime;
+                var curTime = TODSkyProvider.Instance.CurrentTime;
+                if (curTime != null && curTime.GameDateTime != null)
+                {
+                    s.PrevTodGameDateTime = curTime.GameDateTime.Calculate();
+                }
+                else
+                {
+                    s.PrevTodGameDateTime = s.PrevTodCycleDateTime;
+                }
+            }
+            catch
+            {
+                s.HasTodDateTime = false;
+            }
+        }
+        return s;
+    }
+
+    private static void EnsureWeatherDebugActive(WeatherController wc)
+    {
+        var wd = wc.WeatherDebug;
+        if (wd.Enabled) return;
+
+        var curCurve = wc.WeatherCurve;
+        if (curCurve != null && !ReferenceEquals(curCurve, wd))
+        {
+            wd.CopyParams(curCurve);
+        }
+
+        if (wd.Date != null && TODSkyProvider.IsAvailable)
+        {
+            try
+            {
+                var curTime = TODSkyProvider.Instance.CurrentTime;
+                DateTime nowDt = (curTime != null && curTime.GameDateTime != null)
+                    ? curTime.GameDateTime.Calculate()
+                    : TODSkyProvider.Instance.Cycle.DateTime;
+                wd.Date.DateTime = nowDt;
+            }
+            catch { }
+        }
+
+        wd.Enabled = true;
+    }
+
+    private static void RestoreWeatherState(SavedWeatherState s, bool restoreHour)
+    {
+        var wc = s.Controller != null ? s.Controller : WeatherController.Instance;
+        if (wc == null || wc.WeatherDebug == null) return;
+
+        var wd = wc.WeatherDebug;
+        wd.CloudDensity = s.CloudDensity;
+        wd.Fog = s.Fog;
+        wd.Rain = s.Rain;
+        wd.WindMagnitude = s.WindMagnitude;
+        if (wd.Date != null && s.DebugDateTime != default)
+        {
+            wd.Date.DateTime = s.DebugDateTime;
+        }
+        wd.Enabled = s.WasDebugEnabled;
+
+        if (restoreHour)
+        {
+            if (s.WasDebugEnabled)
+            {
+                wc.SetDebugDate();
+            }
+            else if (s.HasTodDateTime && TODSkyProvider.IsAvailable)
+            {
+                try
+                {
+                    TODSkyProvider.Instance.Cycle.DateTime = s.PrevTodCycleDateTime;
+                    var curTime = TODSkyProvider.Instance.CurrentTime;
+                    if (curTime != null && curTime.GameDateTime != null)
+                    {
+                        curTime.GameDateTime.Reset(s.PrevTodGameDateTime);
+                    }
+                }
+                catch { }
+            }
+        }
+    }
+
+    private static Vector3 GetReferencePosition()
+    {
+        if (CameraManager.Exist && CameraManager.Instance != null && CameraManager.Instance.Camera != null)
+        {
+            return CameraManager.Instance.Camera.transform.position;
+        }
+        if (Camera.main != null) return Camera.main.transform.position;
+        if (Singleton<GameWorld>.Instantiated)
+        {
+            var gw = Singleton<GameWorld>.Instance;
+            if (gw != null && gw.MainPlayer != null)
+            {
+                return gw.MainPlayer.Position;
+            }
+        }
+        return Vector3.zero;
+    }
+
+    private static string[] DecodeLayerMask(int mask)
+    {
+        var list = new List<string>();
+        for (int i = 0; i < 32; i++)
+        {
+            if ((mask & (1 << i)) == 0) continue;
+            string name = LayerMask.LayerToName(i);
+            list.Add(string.IsNullOrEmpty(name) ? $"{i}" : $"{i}:{name}");
+        }
+        return list.ToArray();
+    }
+
+    private static object[] InspectLightCommandBuffers(Light light)
+    {
+        if (light == null || light.commandBufferCount == 0) return Array.Empty<object>();
+        var list = new List<object>();
+        for (int i = 0; i < AllLightEvents.Length; i++)
+        {
+            var evt = AllLightEvents[i];
+            UnityEngine.Rendering.CommandBuffer[] cbs = light.GetCommandBuffers(evt);
+            if (cbs == null || cbs.Length == 0) continue;
+            for (int j = 0; j < cbs.Length; j++)
+            {
+                var cb = cbs[j];
+                if (cb == null) continue;
+                list.Add(new
+                {
+                    light_event = evt.ToString(),
+                    name = cb.name,
+                    size_bytes = cb.sizeInBytes
+                });
+            }
+        }
+        return list.ToArray();
+    }
+
+    private static string[] GetCameraScriptHooks(Type type)
+    {
+        if (CameraScriptHookCache.TryGetValue(type, out var cached)) return cached;
+
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var hooks = new List<string>(4);
+        if (HasMethodInHierarchy(type, "OnPreCull", flags)) hooks.Add("OnPreCull");
+        if (HasMethodInHierarchy(type, "OnPreRender", flags)) hooks.Add("OnPreRender");
+        if (HasMethodInHierarchy(type, "OnPostRender", flags)) hooks.Add("OnPostRender");
+        if (HasMethodInHierarchy(type, "OnRenderImage", flags)) hooks.Add("OnRenderImage");
+
+        var arr = hooks.ToArray();
+        CameraScriptHookCache[type] = arr;
+        return arr;
+    }
+
+    private static bool HasMethodInHierarchy(Type type, string methodName, BindingFlags flags)
+    {
+        for (Type cur = type; cur != null && cur != typeof(MonoBehaviour) && cur != typeof(Behaviour); cur = cur.BaseType)
+        {
+            if (cur.GetMethod(methodName, flags | BindingFlags.DeclaredOnly) != null)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+}

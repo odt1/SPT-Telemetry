@@ -1,0 +1,41 @@
+{
+  "name": "sun_shadows",
+  "settle_sec": 0.6,
+  "measure_sec": 2.0,
+  "interleave_baselines": true,
+  "freeze_cam": true,
+  "lock_weather": true,
+  "enable_player_loop": true,
+  "phases": [
+    {
+      "name": "Cascades_2",
+      "mutations": [
+        { "target": "unity:QualitySettings.shadowCascades", "value": 2 }
+      ]
+    },
+    {
+      "name": "Cascades_1",
+      "mutations": [
+        { "target": "unity:QualitySettings.shadowCascades", "value": 1 }
+      ]
+    },
+    {
+      "name": "ShadowDist_40",
+      "mutations": [
+        { "target": "unity:QualitySettings.shadowDistance", "value": 40.0 }
+      ]
+    },
+    {
+      "name": "DistantShadow_Off",
+      "mutations": [
+        { "target": "eft:DistantShadow.enabled", "value": false }
+      ]
+    },
+    {
+      "name": "SunShadows_Off",
+      "mutations": [
+        { "target": "eft:SunLight.shadows", "value": "None" }
+      ]
+    }
+  ]
+}

@@ -80,19 +80,19 @@ internal static class TelemetryConfig
         HotkeyFlushReplay = config.Bind(
             SectionHotkeys,
             "Flush Instant Replay",
-            new KeyboardShortcut(KeyCode.F9),
+            new KeyboardShortcut(KeyCode.F10),
             "Flush trailing ring buffer + live state snapshot to the captures folder.");
 
         HotkeyHostDeepCapture = config.Bind(
             SectionHotkeys,
             "Trigger Host Deep Capture",
-            new KeyboardShortcut(KeyCode.F9, KeyCode.LeftShift),
+            new KeyboardShortcut(KeyCode.F10, KeyCode.LeftShift),
             "Signal `just telem watch` to start a coordinated WPR + PresentMon + JIT capture without Alt-Tab.");
 
         HotkeyRunPresetBench = config.Bind(
             SectionHotkeys,
             "Run Preset A/B Benchmark",
-            new KeyboardShortcut(KeyCode.F9, KeyCode.LeftControl),
+            new KeyboardShortcut(KeyCode.F10, KeyCode.LeftControl),
             "Run the configured JSON bracketed interleaved A/B preset from presets/.");
 
         DefaultBenchPreset = config.Bind(

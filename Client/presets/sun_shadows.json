@@ -1,6 +1,6 @@
 {
   "name": "sun_shadows",
-  "settle_sec": 0.6,
+  "settle_sec": 1.3,
   "measure_sec": 2.0,
   "interleave_baselines": true,
   "freeze_cam": true,
@@ -8,21 +8,21 @@
   "enable_player_loop": true,
   "phases": [
     {
-      "name": "Cascades_2",
+      "name": "Overcast_Clouds07",
       "mutations": [
-        { "target": "unity:QualitySettings.shadowCascades", "value": 2 }
+        { "target": "eft:Weather.CloudDensity", "value": 0.7 }
       ]
     },
     {
-      "name": "Cascades_1",
+      "name": "SunIntensity_0",
       "mutations": [
-        { "target": "unity:QualitySettings.shadowCascades", "value": 1 }
+        { "target": "eft:SunLight.intensity", "value": 0.0 }
       ]
     },
     {
-      "name": "ShadowDist_40",
+      "name": "SunShadows_Off",
       "mutations": [
-        { "target": "unity:QualitySettings.shadowDistance", "value": 40.0 }
+        { "target": "eft:SunLight.shadows", "value": "None" }
       ]
     },
     {
@@ -32,9 +32,33 @@
       ]
     },
     {
-      "name": "SunShadows_Off",
+      "name": "ShadowDist_15",
       "mutations": [
-        { "target": "eft:SunLight.shadows", "value": "None" }
+        { "target": "unity:QualitySettings.shadowDistance", "value": 15.0 }
+      ]
+    },
+    {
+      "name": "ShadowDist_65",
+      "mutations": [
+        { "target": "unity:QualitySettings.shadowDistance", "value": 65.0 }
+      ]
+    },
+    {
+      "name": "Cascades_1",
+      "mutations": [
+        { "target": "unity:QualitySettings.shadowCascades", "value": 1 }
+      ]
+    },
+    {
+      "name": "Cascades_2",
+      "mutations": [
+        { "target": "unity:QualitySettings.shadowCascades", "value": 2 }
+      ]
+    },
+    {
+      "name": "Cascades_4",
+      "mutations": [
+        { "target": "unity:QualitySettings.shadowCascades", "value": 4 }
       ]
     }
   ]

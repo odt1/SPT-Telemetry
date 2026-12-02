@@ -1,4 +1,4 @@
-"""Coordinated capture runner and lightweight 127.0.0.1:7778 watch daemon for Shift+F9 triggers."""
+"""Coordinated capture runner and lightweight 127.0.0.1:7778 watch daemon for Shift+F10 triggers."""
 
 from __future__ import annotations
 
@@ -249,7 +249,7 @@ def create_watch_server(
     captures_dir: Path = DEFAULT_CAPTURES_DIR,
     spt_root: Path = DEFAULT_SPT_ROOT,
 ) -> ThreadingHTTPServer:
-    """Create a ThreadingHTTPServer listening on 127.0.0.1:<port> for Shift+F9 POST /trigger."""
+    """Create a ThreadingHTTPServer listening on 127.0.0.1:<port> for Shift+F10 POST /trigger."""
     busy_lock = threading.Lock()
     stop_event = threading.Event()
     state: dict[str, Any] = {
@@ -370,7 +370,7 @@ def run_watch_server(**kwargs: Any) -> int:
         f"(duration={kwargs.get('duration', 15.0)}s, snapshots={kwargs.get('snapshots', ('shadows', 'bots'))})",
         flush=True,
     )
-    print("[watch] Press Shift+F9 in EFT to trigger a zero-Alt-Tab deep capture. Ctrl+C to stop.", flush=True)
+    print("[watch] Press Shift+F10 in EFT to trigger a zero-Alt-Tab deep capture. Ctrl+C to stop.", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

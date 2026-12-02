@@ -85,6 +85,7 @@ def _query_overall_metrics(db_path: Path) -> dict[str, Any]:
             QUANTILE_CONT(dt_ms, 0.99) AS p99_dt,
             AVG(abs_dt_delta) AS mean_abs_jitter,
             AVG(CASE WHEN main_thread_ms >= 0 THEN main_thread_ms END) AS mean_main_thread,
+            QUANTILE_CONT(CASE WHEN main_thread_ms >= 0 THEN main_thread_ms END, 0.50) AS p50_main_thread,
             AVG(main_total_ms) AS mean_main_total,
             AVG(main_cull_ms) AS mean_main_cull,
             AVG(main_draw_ms) AS mean_main_draw,
@@ -173,18 +174,24 @@ def _classify_verdict(
                     f"p50 cpu_busy {cpu_busy:.2f} ms vs gpu_busy {gpu_busy:.2f} ms (p50 dt {p50:.2f} ms)"
                 )
     else:
-        main_thread = _f(overall.get("mean_main_thread"))
+        main_thread_p50 = _f(overall.get("p50_main_thread"))
+        main_thread = main_thread_p50 if main_thread_p50 is not None else _f(overall.get("mean_main_thread"))
         has_pm = bool(manifest.get("has_presentmon"))
         if p50 > 0 and main_draw >= 0.55 * p50:
-            label = "CPU-Render"
+            label = "CPU-Render (No PresentMon)" if not has_pm else "CPU-Render"
             reasons.append(f"Camera Draw submission ({main_draw:.2f} ms) dominates p50 dt ({p50:.2f} ms)")
             if has_pm:
                 reasons.append("PresentMon had 0 matched GPU frames")
+            else:
+                reasons.append("PresentMon absent; run elevated with --presentmon for definitive CPU vs GPU split")
         elif main_thread is not None and p50 > 0 and main_thread >= 0.82 * p50:
-            label = "CPU-Main"
-            reasons.append(f"Main thread ({main_thread:.2f} ms) accounts for {100.0 * main_thread / p50:.0f}% of p50 dt")
+            label = "CPU-Main (No PresentMon)" if not has_pm else "CPU-Main"
+            pct = min(100.0, 100.0 * main_thread / p50) if main_thread_p50 is not None else 100.0 * main_thread / p50
+            reasons.append(f"p50 main thread ({main_thread:.2f} ms) is {pct:.0f}% of p50 dt ({p50:.2f} ms)")
             if has_pm:
                 reasons.append("PresentMon had 0 matched GPU frames")
+            else:
+                reasons.append("PresentMon absent (Unity Main Thread includes present wait); run elevated with --presentmon for CPU vs GPU split")
         elif has_pm:
             label = "Balanced/Mixed"
             reasons.append(

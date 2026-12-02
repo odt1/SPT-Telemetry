@@ -143,7 +143,7 @@ public sealed class Plugin : BaseUnityPlugin
     {
         try
         {
-            // Check modified shortcuts first so Shift+F9 / Ctrl+F9 take priority cleanly,
+            // Check modified shortcuts first so Shift+F10 / Ctrl+F10 take priority cleanly,
             // without letting held gameplay keys (WASD, Mouse1, etc.) block the shortcut.
             if (IsShortcutTriggered(TelemetryConfig.HotkeyRunPresetBench.Value))
             {

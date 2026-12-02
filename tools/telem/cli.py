@@ -585,7 +585,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sql.add_argument("--json", action="store_true", help="Emit JSON output")
     p_sql.set_defaults(func=_cmd_sql)
 
-    p_watch = sub.add_parser("watch", help="Run host watch daemon (127.0.0.1:7778) for Shift+F9 zero-Alt-Tab captures")
+    p_watch = sub.add_parser("watch", help="Run host watch daemon (127.0.0.1:7778) for Shift+F10 zero-Alt-Tab captures")
     p_watch.add_argument("--port", dest="watch_port", type=int, default=DEFAULT_WATCH_PORT, help="Watch listener port (default: 7778)")
     p_watch.add_argument("--duration", type=float, default=15.0, help="Capture duration in seconds (default: 15)")
     p_watch.add_argument("--snapshots", default="shadows,bots", help="Comma-separated snapshot domains (default: shadows,bots)")

@@ -310,7 +310,7 @@ internal sealed class RingRecorder
             MonoHeapMb = (float)(UnityEngine.Profiling.Profiler.GetMonoUsedSizeLong() / (1024.0 * 1024.0)),
             GcModeEnabled = GarbageCollector.GCMode == GarbageCollector.Mode.Enabled ? (byte)1 : (byte)0,
 
-            IsScoped = _scalars.IsScoped ? (byte)1 : (byte)0,
+            IsScoped = (_scalars.IsScoped || _accOpticTotalTicks > 0) ? (byte)1 : (byte)0,
             CamTurnDeg = _frameCamTurnDeg,
 
             PosX = _scalars.PosX,

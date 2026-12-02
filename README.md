@@ -13,9 +13,9 @@ Standalone SPT 4.1 client telemetry, bracketed A/B benchmarking, surgical profil
 
 ## In-Game Hotkeys (Configurable in F12)
 
-- `F9`: Flush trailing instant-replay ring buffer (`60 s` default) + events into `BepInEx/plugins/ODT-Telemetry/captures/`.
-- `Shift+F9`: Signal `just telem watch` on `127.0.0.1:7778` to run a coordinated WPR + PresentMon + live JIT capture without Alt-Tab.
-- `Ctrl+F9`: Run the configured JSON A/B benchmark preset from `presets/` (`sun_shadows.json` by default).
+- `F10`: Flush trailing instant-replay ring buffer (`60 s` default) + events into `BepInEx/plugins/ODT-Telemetry/captures/`.
+- `Shift+F10`: Signal `just telem watch` on `127.0.0.1:7778` to run a coordinated WPR + PresentMon + live JIT capture without Alt-Tab.
+- `Ctrl+F10`: Run the configured JSON A/B benchmark preset from `presets/` (`sun_shadows.json` by default).
 
 ## Common Host Commands
 

@@ -35,6 +35,7 @@ def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[
     bot_ols = _compute_bot_scaling_ols(db_path)
     domain_highlights = _collect_domain_highlights(capture_dir)
     verdict = _classify_verdict(overall, etw_hotspots, manifest, etw_role_totals=etw_role_totals)
+    confounds = _refine_confounds_for_phases(dict(manifest.get("confounds", {})), phases_meta, phase_rows)
 
     report_data: dict[str, Any] = {
         "capture_id": manifest.get("capture_id", capture_dir.name),
@@ -42,7 +43,7 @@ def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[
         "qpc_freq": manifest.get("qpc_freq"),
         "verdict": verdict,
         "overall": overall,
-        "confounds": manifest.get("confounds", {}),
+        "confounds": confounds,
         "phases_summary": phase_rows,
         "ab_diffs": ab_diffs,
         "etw_hotspots": etw_hotspots,
@@ -321,15 +322,19 @@ def _compute_ab_diffs(
         base_p95 = _base_avg("p95_dt") or 0.0
         base_jit = _base_avg("mean_abs_jitter") or 0.0
         base_gpu = _base_avg("p50_gpu_busy")
+        base_draw = _base_avg("mean_main_draw")
         base_sc = _base_avg("mean_shadow_casters")
         base_dc = _base_avg("mean_draw_calls")
+        base_sp = _base_avg("mean_setpass")
 
         t_p50 = _f(t_stats.get("p50_dt")) or 0.0
         t_p95 = _f(t_stats.get("p95_dt")) or 0.0
         t_jit = _f(t_stats.get("mean_abs_jitter")) or 0.0
         t_gpu = _f(t_stats.get("p50_gpu_busy"))
+        t_draw = _f(t_stats.get("mean_main_draw"))
         t_sc = _f(t_stats.get("mean_shadow_casters"))
         t_dc = _f(t_stats.get("mean_draw_calls"))
+        t_sp = _f(t_stats.get("mean_setpass"))
 
         ci_lo, ci_hi = _bootstrap_median_diff_ci(t_dts, flank_dts, rng=rng, n_boot=1000)
         jitter_ratio = (t_jit / base_jit) if base_jit > 1e-6 else 1.0
@@ -352,8 +357,10 @@ def _compute_ab_diffs(
                 "jitter_ratio": round(jitter_ratio, 2),
                 "sawtooth_jitter_warn": jitter_ratio >= 1.5,
                 "delta_gpu_ms": round(t_gpu - base_gpu, 3) if (t_gpu is not None and base_gpu is not None) else None,
+                "delta_main_draw_ms": round(t_draw - base_draw, 3) if (t_draw is not None and base_draw is not None) else None,
                 "delta_shadow_casters": round(t_sc - base_sc, 1) if (t_sc is not None and base_sc is not None) else None,
                 "delta_draw_calls": round(t_dc - base_dc, 1) if (t_dc is not None and base_dc is not None) else None,
+                "delta_setpass": round(t_sp - base_sp, 1) if (t_sp is not None and base_sp is not None) else None,
             }
         )
 
@@ -444,8 +451,11 @@ def _compute_etw_phase_deltas(db_path: Path, phases_meta: dict[str, Any]) -> lis
             sample_delta = t_samples - b_samples
             if not ((t_role_total >= 20 and b_role_total >= 20) or abs(sample_delta) >= 5):
                 continue
-            diff = t_pct - b_pct
-            if abs(diff) >= 0.5:
+            # Normalize by baseline role total so removing a huge bottleneck does not inflate
+            # unrelated symbols via denominator shrinkage.
+            denom = b_role_total if b_role_total > 0 else max(t_role_total, 1)
+            diff = 100.0 * sample_delta / denom
+            if abs(diff) >= 0.8 and abs(sample_delta) >= 5:
                 movers.append(
                     {
                         "thread_role": role,
@@ -459,7 +469,7 @@ def _compute_etw_phase_deltas(db_path: Path, phases_meta: dict[str, Any]) -> lis
                         "delta_samples": round(sample_delta, 1),
                     }
                 )
-        movers.sort(key=lambda m: abs(m["delta_pct"]), reverse=True)
+        movers.sort(key=lambda m: (abs(m["delta_samples"]), abs(m["delta_pct"])), reverse=True)
         if movers:
             deltas_out.append({"phase": info["name"], "phase_idx": info["index"], "movers": movers[:8]})
 
@@ -600,7 +610,54 @@ _BUTTERFLY_BOILERPLATE = (
     "__scrt_common_main_seh",
     "UnityMain",
     "MainMessageLoop",
+    "***unknown***",
 )
+
+
+def _refine_confounds_for_phases(
+    confounds: dict[str, Any],
+    phases_meta: dict[str, Any] | None,
+    phase_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """If a test phase intentionally mutates CloudDensity, evaluate cloud drift on baselines only."""
+    if not phases_meta or not phase_rows:
+        return confounds
+    raw_phases = phases_meta.get("phases") or []
+    mutates_clouds = False
+    base_indices: set[int] = set()
+    for p in raw_phases:
+        if not isinstance(p, dict):
+            continue
+        idx = int(p.get("Index", p.get("index", -1)))
+        is_base = bool(p.get("IsBaseline", p.get("is_baseline", p.get("baseline", False))))
+        if is_base:
+            base_indices.add(idx)
+        else:
+            for m in p.get("Mutations") or p.get("mutations") or []:
+                if isinstance(m, dict) and "clouddensity" in str(m.get("Target") or m.get("target") or "").lower():
+                    mutates_clouds = True
+    if not mutates_clouds or not base_indices:
+        return confounds
+
+    base_rows = [r for r in phase_rows if r.get("phase_idx") is not None and int(r["phase_idx"]) in base_indices]
+    c_mins = [_f(r.get("cloud_min")) for r in base_rows]
+    c_maxs = [_f(r.get("cloud_max")) for r in base_rows]
+    c_mins_clean = [v for v in c_mins if v is not None]
+    c_maxs_clean = [v for v in c_maxs if v is not None]
+    if not c_mins_clean or not c_maxs_clean:
+        return confounds
+
+    cmin = min(c_mins_clean)
+    cmax = max(c_maxs_clean)
+    crng = cmax - cmin
+    crossed = cmin < 0.4 < cmax
+    confounds["clouds_intentional_mutation"] = True
+    confounds["cloud_min"] = round(cmin, 4)
+    confounds["cloud_max"] = round(cmax, 4)
+    confounds["cloud_range"] = round(crng, 4)
+    confounds["clouds_crossed_0_4"] = crossed
+    confounds["clouds_range_warn"] = crng > 0.05 or crossed
+    return confounds
 
 
 def _is_butterfly_boilerplate(name: str) -> bool:
@@ -898,7 +955,8 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
         (
             "Cloudiness (cross 0.4 or range >0.05)",
             "WARN" if cf.get("clouds_range_warn") else "PASS",
-            f"`{cf.get('cloud_min', 0):.3f}..{cf.get('cloud_max', 0):.3f}` (Δ`{cf.get('cloud_range', 0):.3f}`, crossed_0.4=`{cf.get('clouds_crossed_0_4', False)}`)",
+            f"`{cf.get('cloud_min', 0):.3f}..{cf.get('cloud_max', 0):.3f}` (Δ`{cf.get('cloud_range', 0):.3f}`, crossed_0.4=`{cf.get('clouds_crossed_0_4', False)}`)"
+            + (" [baselines only; CloudDensity mutated in test]" if cf.get("clouds_intentional_mutation") else ""),
         ),
         (
             "Mono GC Collections",
@@ -922,8 +980,8 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
     if r["ab_diffs"]:
         lines.append("")
         lines.append("## 3. Interleaved Bracketed A/B Diffs (vs Flanking Baselines)")
-        lines.append("| Phase | Flanks | Test p50 | Δmedian (95% CI) | Δp95 | Δjitter (ratio) | ΔGPU | ΔShadowC | ΔDrawC | Flag |")
-        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
+        lines.append("| Phase | Flanks | Test p50 | Δmedian (95% CI) | Δp95 | Δjitter (ratio) | ΔDraw | ΔGPU | ΔShadowC | ΔDrawC | ΔSetPass | Flag |")
+        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
         for d in r["ab_diffs"]:
             flanks_str = "+".join(d["flanking_baselines"])
             flag = "SAWTOOTH_JITTER" if d["sawtooth_jitter_warn"] else "ok"
@@ -931,8 +989,9 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
                 f"| `{d['name']}` | {flanks_str} | {d['test_p50_ms']:.2f} ms | "
                 f"{d['delta_median_ms']:+.2f} ms [{d['ci95_lo_ms']:+.2f}, {d['ci95_hi_ms']:+.2f}] | "
                 f"{d['delta_p95_ms']:+.2f} ms | {d['delta_jitter_ms']:+.2f} ms ({d['jitter_ratio']:.2f}x) | "
-                f"{_fmt_signed(d['delta_gpu_ms'])} | {_fmt_signed(d['delta_shadow_casters'], 0)} | "
-                f"{_fmt_signed(d['delta_draw_calls'], 0)} | {flag} |"
+                f"{_fmt_signed(d.get('delta_main_draw_ms'))} | {_fmt_signed(d['delta_gpu_ms'])} | "
+                f"{_fmt_signed(d['delta_shadow_casters'], 0)} | {_fmt_signed(d['delta_draw_calls'], 0)} | "
+                f"{_fmt_signed(d.get('delta_setpass'), 0)} | {flag} |"
             )
 
     if r["bot_scaling_ols"]:
@@ -972,7 +1031,8 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
             lines.append("### A/B ETW Phase Deltas")
             for pd in r["etw_phase_deltas"]:
                 top_str = ", ".join(
-                    f"[{m['thread_role']}] `{m['symbol']}` ({m['delta_pct']:+.1f}%)" for m in pd["movers"][:5]
+                    f"[{m['thread_role']}] `{m['symbol']}` ({m['delta_samples']:+.0f}s, {m['delta_pct']:+.1f}%)"
+                    for m in pd["movers"][:5]
                 )
                 lines.append(f"- **`{pd['phase']}`**: {top_str}")
 

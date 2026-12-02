@@ -172,6 +172,11 @@ def run_coordinated_capture(
                     emit(f"[telem] WARN: {msg}")
 
         if etl_ready_path is not None:
+            # Wait briefly for async frames.csv write so QPC auto-alignment never races the plugin.
+            deadline = time.monotonic() + 5.0
+            frames_csv = cap_dir / "frames.csv"
+            while time.monotonic() < deadline and (not frames_csv.is_file() or frames_csv.stat().st_size == 0):
+                time.sleep(0.05)
             emit(f"[telem] WPR trace saved ({etl_ready_path.name}); running xperf -quiet + live JIT resolve...")
             etw_info = process_etl(
                 etl_ready_path,

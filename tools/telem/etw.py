@@ -691,6 +691,10 @@ def resolve_jit_samples(
                 s["is_jit"] = 1
                 s["is_noise"] = 1 if is_noise_symbol(name, "MonoJIT") else 0
                 patched += 1
+            else:
+                # Unresolved user-mode IP outside any PE module (Mono trampoline / Harmony DMD stub).
+                s["module"] = "MonoJIT"
+                s["is_jit"] = 1
 
     jit_info["requested"] = int(res.get("requested", res.get("Requested", len(unique_addrs))))
     jit_info["found"] = int(res.get("found", res.get("Found", len(resolved_lower))))

@@ -502,7 +502,10 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             throw new InvalidOperationException("Cannot toggle ADS: MainPlayer is not active.");
         }
 
-        bool aiming = body?.Value<bool?>("aiming") ?? true;
+        bool aiming = body?.Value<bool?>("aiming")
+            ?? body?.Value<bool?>("aim")
+            ?? body?.Value<bool?>("enabled")
+            ?? true;
         int? aimIndex = body?.Value<int?>("aim_index");
         var pwa = player.ProceduralWeaponAnimation;
 

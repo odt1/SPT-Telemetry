@@ -298,6 +298,7 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
                 except TelemetryClientError as exc:
                     warnings.append(f"Snapshot '{dom}' failed: {exc}")
 
+        _wait_for_file_ready(cap_dir / "frames.csv", timeout_sec=10.0)
         phases_path = cap_dir / "phases.json"
         phases_meta = json.loads(phases_path.read_text(encoding="utf-8-sig")) if phases_path.is_file() else None
 
@@ -328,7 +329,6 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
             except Exception as exc:
                 warnings.append(f"Harvester warning: {exc}")
 
-        _wait_for_file_ready(cap_dir / "frames.csv", timeout_sec=10.0)
         build_bundle(cap_dir, qpc_freq=qpc_freq, metadata={"warnings": warnings})
         rep = generate_report(cap_dir, rebuild_bundle=False)
         print(f"[bench] Report written: {rep['report_md']}\n", flush=True)

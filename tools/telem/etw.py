@@ -41,6 +41,7 @@ ETW_SAMPLES_COLUMNS = [
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _KERNEL_PERF_PROVIDER = "{ce1dbfb4-137e-4da6-87b0-3f59aa102cbc}"
+_ODT_ETW_PROVIDER = "{6B7E4F12-9C3A-4D88-B21E-0D77E1E00001}"
 _RAWDATA_QPC_RE = re.compile(r"^#\s*\d+\s*#\s*(0[xX][0-9a-fA-F]+|\d+)\s*#")
 _GFX_MODULE_TOKENS = ("d3d11", "dxgi", "d3d12", "nvwgf2umx", "amdxc", "atidxx", "nvlddmkm", "nvd3dumx")
 _PROC_PID_RE = re.compile(r"^(.*?)\s*\(\s*(\d+)\s*\)$")
@@ -1024,6 +1025,151 @@ def process_sym_prof(
     }
 
 
+def _extract_first_odt_etw_qpc(etl: Path) -> int | None:
+    """Return the raw 64-bit hardware QPC of the first ODT-SPT-Telemetry marker in etl, or None."""
+    r = _run_xperf(
+        [
+            "-i",
+            str(etl),
+            "-a",
+            "dumper",
+            "-add_rawdata",
+            "-provider",
+            _ODT_ETW_PROVIDER,
+        ],
+        symbols=False,
+        timeout=60,
+    )
+    if r.returncode != 0:
+        return None
+    last_rawdata_qpc: int | None = None
+    for line in (r.stdout or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = _RAWDATA_QPC_RE.match(s)
+        if m:
+            try:
+                last_rawdata_qpc = int(m.group(1), 0)
+            except ValueError:
+                last_rawdata_qpc = None
+            continue
+        low = s.lower()
+        if "6b7e4f12-9c3a-4d88-b21e-0d77e1e00001" in low and "unknownevent/crimson" in low:
+            if last_rawdata_qpc is not None:
+                return last_rawdata_qpc
+    return None
+
+
+def align_mono_qpc_if_needed(
+    cap_dir: Path,
+    etl_path: Path,
+    *,
+    phases: list[dict[str, Any]] | dict[str, Any] | None = None,
+    qpc_freq: int | None = None,
+) -> int:
+    """
+    If a capture was recorded by an older plugin build using Mono's process-relative
+    Stopwatch.GetTimestamp() instead of raw hardware QPC, detect the exact offset via the
+    first ODT-SPT-Telemetry ETW marker and shift frames.csv / phases.json / events.jsonl.
+    Returns the applied QPC offset (0 when already hardware-aligned).
+    """
+    freq = qpc_freq or get_qpc_frequency()
+    events_path = cap_dir / "events.jsonl"
+    if not events_path.is_file():
+        return 0
+
+    ev_start_qpc: int | None = None
+    try:
+        for line in events_path.read_text(encoding="utf-8-sig").splitlines():
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            if obj.get("Kind") in ("capture_start", "bench_phase_start"):
+                q = obj.get("QpcTicks")
+                if isinstance(q, int) and q > 0:
+                    ev_start_qpc = q
+                    break
+    except Exception:
+        return 0
+
+    if ev_start_qpc is None:
+        return 0
+
+    etl_qpc = _extract_first_odt_etw_qpc(etl_path)
+    if etl_qpc is None:
+        return 0
+
+    offset = etl_qpc - ev_start_qpc
+    # Hardware QPC and QpcClock.Now() agree within < 1 ms; only shift when clocks differ by > 60 s.
+    if abs(offset) <= 60 * freq:
+        return 0
+
+    threshold = etl_qpc - 30 * freq
+
+    # Shift frames.csv
+    frames_path = cap_dir / "frames.csv"
+    if frames_path.is_file() and frames_path.stat().st_size > 0:
+        tmp = cap_dir / "frames.csv.qpc_tmp"
+        with frames_path.open("r", encoding="utf-8-sig", newline="") as fin, tmp.open(
+            "w", encoding="utf-8", newline=""
+        ) as fout:
+            reader = csv.reader(fin)
+            writer = csv.writer(fout, lineterminator="\n")
+            hdr = next(reader, None)
+            if hdr:
+                writer.writerow(hdr)
+                for row in reader:
+                    if row:
+                        try:
+                            v = int(row[0])
+                            if v < threshold:
+                                row[0] = str(v + offset)
+                        except ValueError:
+                            pass
+                        writer.writerow(row)
+        tmp.replace(frames_path)
+
+    # Shift phases.json and in-memory phases object
+    def _shift_phase_list(obj: Any) -> None:
+        plist = obj.get("phases") if isinstance(obj, dict) else obj
+        if not isinstance(plist, list):
+            return
+        for p in plist:
+            if not isinstance(p, dict):
+                continue
+            for k in list(p.keys()):
+                if "qpc" in k.lower() and isinstance(p[k], int) and 0 < p[k] < threshold:
+                    p[k] += offset
+
+    phases_path = cap_dir / "phases.json"
+    if phases_path.is_file():
+        try:
+            raw_p = json.loads(phases_path.read_text(encoding="utf-8-sig"))
+            _shift_phase_list(raw_p)
+            phases_path.write_text(json.dumps(raw_p, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    if phases is not None:
+        _shift_phase_list(phases)
+
+    # Shift events.jsonl
+    try:
+        out_lines = []
+        for line in events_path.read_text(encoding="utf-8-sig").splitlines():
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            if isinstance(obj.get("QpcTicks"), int) and 0 < obj["QpcTicks"] < threshold:
+                obj["QpcTicks"] += offset
+            out_lines.append(json.dumps(obj, separators=(",", ":")))
+        events_path.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
+    except Exception:
+        pass
+
+    return offset
+
+
 def process_etl(
     etl_path: Path,
     out_dir: Path,
@@ -1048,6 +1194,11 @@ def process_etl(
         return {"ok": False, "warning": f"ETL trace not found: {etl}"}
 
     warnings: list[str] = []
+
+    # 0. Auto-align legacy Mono process-relative Stopwatch ticks to hardware QPC if needed.
+    aligned_offset = align_mono_qpc_if_needed(out_dir, etl, phases=phases, qpc_freq=qpc_freq)
+    if aligned_offset:
+        warnings.append(f"Auto-aligned Mono Stopwatch ticks to hardware QPC (offset={aligned_offset:+d} ticks).")
 
     # 1. Per-thread context-switch CPU totals -> locate EFT PID and main thread.
     csw_path = out_dir / "csw_t.txt"

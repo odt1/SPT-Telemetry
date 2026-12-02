@@ -79,8 +79,8 @@ internal sealed class SurgicalProbeRunner
 
     private static readonly Assembly OwnAssembly = typeof(SurgicalProbeRunner).Assembly;
     private static readonly Assembly HarmonyAssembly = typeof(Harmony).Assembly;
-    private static readonly double TicksToMs = 1000.0 / Stopwatch.Frequency;
-    private static readonly double TicksToUs = 1_000_000.0 / Stopwatch.Frequency;
+    private static readonly double TicksToMs = 1000.0 / QpcClock.Frequency;
+    private static readonly double TicksToUs = 1_000_000.0 / QpcClock.Frequency;
 
     [ThreadStatic] private static StackFrameSlot[] _tlsStack;
     [ThreadStatic] private static int _tlsDepth;
@@ -630,7 +630,7 @@ internal sealed class SurgicalProbeRunner
             Generation = session.Generation,
             BucketIndex = bucket.Index,
             Method = __originalMethod,
-            StartQpc = Stopwatch.GetTimestamp(),
+            StartQpc = QpcClock.Now(),
             ChildTicks = 0
         };
         __state = true;
@@ -639,7 +639,7 @@ internal sealed class SurgicalProbeRunner
     private static void ProbeFinalizer(MethodBase __originalMethod, bool __state)
     {
         if (!__state || _inProbe || _tlsDepth <= 0) return;
-        long endQpc = Stopwatch.GetTimestamp();
+        long endQpc = QpcClock.Now();
         var stack = _tlsStack;
         int topIdx = _tlsDepth - 1;
         if (!ReferenceEquals(stack[topIdx].Method, __originalMethod) &&

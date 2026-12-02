@@ -101,8 +101,8 @@ internal sealed class CaptureHandle
 // nested Camera.Render() calls (e.g., AreaLight.UpdateShadowmap inside MainCamera).
 internal sealed class RingRecorder
 {
-    internal static readonly double TicksToMs = 1000.0 / Stopwatch.Frequency;
-    internal static readonly double TicksToSec = 1.0 / Stopwatch.Frequency;
+    internal static readonly double TicksToMs = 1000.0 / QpcClock.Frequency;
+    internal static readonly double TicksToSec = 1.0 / QpcClock.Frequency;
 
     private readonly object _sync = new();
     private FrameSample[] _ring;
@@ -194,7 +194,7 @@ internal sealed class RingRecorder
 
     internal void Initialize(int ringCapacity, bool enableFlightRecorder, bool alwaysTimePlayerLoop)
     {
-        _originQpc = Stopwatch.GetTimestamp();
+        _originQpc = QpcClock.Now();
         _ringCapacity = Math.Max(1024, Math.Min(ringCapacity, 360000));
         _ring = new FrameSample[_ringCapacity];
         _ringHead = 0;
@@ -241,7 +241,7 @@ internal sealed class RingRecorder
     // stashing the just-finished Frame N Early/Fixed ticks for BeginNextFrame().
     internal void CommitPendingFrame(float autoHitchMs)
     {
-        long nowQpc = Stopwatch.GetTimestamp();
+        long nowQpc = QpcClock.Now();
 
         if (_playerLoopActive)
         {
@@ -437,7 +437,7 @@ internal sealed class RingRecorder
         _nextStageFixedTicks = 0;
         for (int i = 0; i < 5; i++) _phaseTicks[i] = 0;
 
-        _pendingStartQpc = Stopwatch.GetTimestamp();
+        _pendingStartQpc = QpcClock.Now();
         _pendingFrame = Time.frameCount;
         _pendingGcGen0 = GC.CollectionCount(0);
         _pendingPhaseIdx = _currentPhaseIdx;
@@ -462,7 +462,7 @@ internal sealed class RingRecorder
             Id = id,
             Directory = dir,
             Tag = safeTag,
-            StartQpc = Stopwatch.GetTimestamp(),
+            StartQpc = QpcClock.Now(),
             FramesCsvPath = Path.Combine(dir, "frames.csv"),
             EventsJsonlPath = Path.Combine(dir, "events.jsonl")
         };
@@ -510,7 +510,7 @@ internal sealed class RingRecorder
         }
 
         snapshot = FlattenCaptureChunks(chunks, totalCount);
-        handle.StopQpc = Stopwatch.GetTimestamp();
+        handle.StopQpc = QpcClock.Now();
         handle.FrameCount = snapshot.Length;
 
         EtwEmitter.Emit("CaptureStop", handle.Id);
@@ -537,9 +537,9 @@ internal sealed class RingRecorder
 
     internal CaptureHandle FlushReplaySnapshot(string capturesRoot, float seconds, string tag, out FrameSample[] snapshot)
     {
-        long nowQpc = Stopwatch.GetTimestamp();
+        long nowQpc = QpcClock.Now();
         long minQpc = seconds > 0f
-            ? nowQpc - (long)(seconds * Stopwatch.Frequency)
+            ? nowQpc - (long)(seconds * QpcClock.Frequency)
             : 0L;
 
         snapshot = CopyRingSince(minQpc);
@@ -749,7 +749,7 @@ internal sealed class RingRecorder
     private void OnCameraPreCull(Camera cam)
     {
         if (cam == null) return;
-        long now = Stopwatch.GetTimestamp();
+        long now = QpcClock.Now();
         byte kind = ClassifyCamera(cam);
         _accCamCount++;
 
@@ -778,7 +778,7 @@ internal sealed class RingRecorder
     private void OnCameraPreRender(Camera cam)
     {
         if (cam == null || _camDepth <= 0) return;
-        long now = Stopwatch.GetTimestamp();
+        long now = QpcClock.Now();
         for (int i = _camDepth - 1; i >= 0; i--)
         {
             if (ReferenceEquals(_camStack[i], cam))
@@ -792,7 +792,7 @@ internal sealed class RingRecorder
     private void OnCameraPostRender(Camera cam)
     {
         if (cam == null || _camDepth <= 0) return;
-        long now = Stopwatch.GetTimestamp();
+        long now = QpcClock.Now();
         int idx = -1;
         for (int i = _camDepth - 1; i >= 0; i--)
         {
@@ -977,7 +977,7 @@ internal sealed class RingRecorder
         type = typeof(RingRecorder),
         updateDelegate = () =>
         {
-            long now = Stopwatch.GetTimestamp();
+            long now = QpcClock.Now();
             if (_activeLoopPhase >= 0 && _activeLoopPhase < 5)
             {
                 _phaseTicks[_activeLoopPhase] += now - _loopPhaseStartQpc;

@@ -123,7 +123,7 @@ internal sealed class LoopbackServer
                 {
                     map = mapId ?? "unknown",
                     tag,
-                    qpc_ticks = Stopwatch.GetTimestamp()
+                    qpc_ticks = QpcClock.Now()
                 });
                 byte[] bytes = Encoding.UTF8.GetBytes(payload);
                 using (var s = req.GetRequestStream()) s.Write(bytes, 0, bytes.Length);
@@ -387,8 +387,8 @@ internal sealed class LoopbackServer
         var envelope = new
         {
             ok = statusCode >= 200 && statusCode < 300,
-            qpc_ticks = Stopwatch.GetTimestamp(),
-            qpc_freq = Stopwatch.Frequency,
+            qpc_ticks = QpcClock.Now(),
+            qpc_freq = QpcClock.Frequency,
             data = statusCode >= 200 && statusCode < 300 ? payload : null,
             error = statusCode >= 200 && statusCode < 300 ? null : payload
         };

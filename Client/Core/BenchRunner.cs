@@ -253,7 +253,7 @@ internal sealed class BenchRunner
             // Transition settle -> measure
             _inSettle = false;
             var rec = _executed[_phaseCursor];
-            rec.MeasureStartQpc = Stopwatch.GetTimestamp();
+            rec.MeasureStartQpc = QpcClock.Now();
             _recorder.SetPhase(_phaseCursor, isSettle: false);
             EtwEmitter.Emit("PhaseMeasureStart", rec.Name, _phaseCursor, isSettle: false);
             EventBus.Emit("bench_phase_measure", "bench", new { index = _phaseCursor, name = rec.Name });
@@ -263,7 +263,7 @@ internal sealed class BenchRunner
         else
         {
             // Finish current phase and move to next
-            _executed[_phaseCursor].MeasureEndQpc = Stopwatch.GetTimestamp();
+            _executed[_phaseCursor].MeasureEndQpc = QpcClock.Now();
             EtwEmitter.Emit("PhaseEnd", _executed[_phaseCursor].Name, _phaseCursor, isSettle: false);
             RestoreActiveMutations();
 
@@ -286,7 +286,7 @@ internal sealed class BenchRunner
         }
         if (!_inSettle && _phaseCursor >= 0 && _phaseCursor < _executed.Count && _executed[_phaseCursor].MeasureEndQpc == 0)
         {
-            _executed[_phaseCursor].MeasureEndQpc = Stopwatch.GetTimestamp();
+            _executed[_phaseCursor].MeasureEndQpc = QpcClock.Now();
         }
         return Finish(aborted: true, reason: reason);
     }
@@ -337,7 +337,7 @@ internal sealed class BenchRunner
         {
             if (!_inSettle && _phaseCursor >= 0 && _phaseCursor < _executed.Count && _executed[_phaseCursor].MeasureEndQpc == 0)
             {
-                _executed[_phaseCursor].MeasureEndQpc = Stopwatch.GetTimestamp();
+                _executed[_phaseCursor].MeasureEndQpc = QpcClock.Now();
             }
             try { Finish(aborted: true, reason: "shutdown", synchronousWrite: true); } catch { }
         }
@@ -363,7 +363,7 @@ internal sealed class BenchRunner
             return;
         }
 
-        long qpc = Stopwatch.GetTimestamp();
+        long qpc = QpcClock.Now();
         _executed.Add(new ExecutedPhaseRecord
         {
             Index = _phaseCursor,

@@ -362,7 +362,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
     private void RecordError(string source, string typeOrPrefix, string topModFrame, string fallbackAttributedAsm, string message, string stack)
     {
-        long qpc = Stopwatch.GetTimestamp();
+        long qpc = QpcClock.Now();
         int frame = GetSafeFrameCount();
 
         var key = new ErrorKey(source, typeOrPrefix, topModFrame);
@@ -409,7 +409,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             var prev = _lastGcMode;
             _lastGcMode = newMode;
 
-            long qpc = Stopwatch.GetTimestamp();
+            long qpc = QpcClock.Now();
             int frame = GetSafeFrameCount();
             var info = CaptureManagedCaller(skipOwnCheck: false, out _);
 
@@ -450,7 +450,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             var info = CaptureManagedCaller(skipOwnCheck: true, out bool isOwnCall);
             if (isOwnCall) return;
 
-            long qpc = Stopwatch.GetTimestamp();
+            long qpc = QpcClock.Now();
             int frame = GetSafeFrameCount();
 
             var record = new

@@ -31,7 +31,7 @@ internal static class EventBus
     private static int _head;
     private static int _count;
     private static long _startQpc;
-    private static readonly double InvFreq = 1.0 / Stopwatch.Frequency;
+    private static readonly double InvFreq = 1.0 / QpcClock.Frequency;
 
     private static StreamWriter _activeCaptureWriter;
 
@@ -48,7 +48,7 @@ internal static class EventBus
 
     internal static void Emit(string kind, string domain, object data = null, int frame = -1, bool mirrorEtw = false)
     {
-        long qpc = Stopwatch.GetTimestamp();
+        long qpc = QpcClock.Now();
         if (frame < 0)
         {
             frame = EtwEmitter.CachedFrame;

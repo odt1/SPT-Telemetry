@@ -14,7 +14,7 @@ internal static class EtwEmitter
     // Provider GUID matched in tools/eft_cpu.wprp: {6B7E4F12-9C3A-4D88-B21E-0D77E1E00001}
     internal static readonly Guid ProviderGuid = new("6B7E4F12-9C3A-4D88-B21E-0D77E1E00001");
 
-    private static readonly long WriteWarnIntervalTicks = Stopwatch.Frequency * 10;
+    private static readonly long WriteWarnIntervalTicks = QpcClock.Frequency * 10;
 
     private static ulong _regHandle;
     private static volatile bool _registered;
@@ -72,7 +72,7 @@ internal static class EtwEmitter
 
         try
         {
-            long qpc = Stopwatch.GetTimestamp();
+            long qpc = QpcClock.Now();
             int effectiveFrame = frame >= 0 ? frame : _cachedFrame;
             string safeKind = SanitizeField(kind);
             string safeDetail = SanitizeField(detail);

@@ -49,11 +49,11 @@ internal static class HudBanner
 
     internal static void Flash(string text, float durationSec = 3.0f)
     {
-        long now = Stopwatch.GetTimestamp();
+        long now = QpcClock.Now();
         float clampedSec = (float.IsNaN(durationSec) || float.IsInfinity(durationSec) || durationSec < 0f)
             ? 0f
             : durationSec;
-        long until = now + (long)(clampedSec * Stopwatch.Frequency);
+        long until = now + (long)(clampedSec * QpcClock.Frequency);
         lock (Sync)
         {
             _flashText = string.IsNullOrEmpty(text) ? null : text;
@@ -66,7 +66,7 @@ internal static class HudBanner
     {
         if (!enabled) return;
 
-        long now = Stopwatch.GetTimestamp();
+        long now = QpcClock.Now();
         string line;
         bool contentUpdated = false;
         lock (Sync)

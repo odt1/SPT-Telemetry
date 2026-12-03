@@ -157,7 +157,7 @@ def _run_xperf(
     *,
     symbols: bool = False,
     symbols_path: str = DEFAULT_SYMBOLS_PATH,
-    timeout: int = 240,
+    timeout: int = 360,
 ) -> subprocess.CompletedProcess[str]:
     """Run xperf.exe with mandatory -quiet flag and strictly offline _NT_SYMBOL_PATH."""
     env = os.environ.copy()

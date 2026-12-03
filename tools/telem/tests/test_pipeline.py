@@ -26,7 +26,7 @@ if str(TOOLS_DIR) not in sys.path:
 from telem import ETW_PROVIDER_GUID, WPRP_PATH  # noqa: E402
 from telem.bundle import build_bundle, query_duckdb_json  # noqa: E402
 from telem.cli import _resolve_capture_dir, build_parser, main as cli_main  # noqa: E402
-from telem.client import _resolve_spec_body  # noqa: E402
+from telem.client import TelemetryClientError, _resolve_spec_body  # noqa: E402
 from telem.compare import compare_captures  # noqa: E402
 from telem.etw import (  # noqa: E402
     classify_thread_roles,
@@ -44,6 +44,7 @@ from telem.report import (  # noqa: E402
     _summarize_shadows,
     generate_report,
 )
+from telem.smoke import compute_heap_slope_mb_per_sec, run_smoke_suite  # noqa: E402
 from telem.watch import check_target_foreground, create_watch_server, run_coordinated_capture  # noqa: E402
 
 FRAMES_HEADER_LEGACY_56 = [
@@ -1351,6 +1352,203 @@ class TelemetryPipelineTests(unittest.TestCase):
                 fg_msg = check_target_foreground(4242, label="bench", log=lambda _m: None)
             self.assertIsNotNone(fg_msg)
             self.assertIn("NOT the foreground window", fg_msg or "")
+
+            # 4. Verify `smoke` CLI defaults and heap slope math!
+            p = build_parser()
+            a_smk = p.parse_args(["smoke"])
+            self.assertEqual(a_smk.location, "tarkovstreets")
+            self.assertEqual(a_smk.duration, 600.0)
+            self.assertEqual(a_smk.delay, 3.0)
+            self.assertTrue(a_smk.beep)
+            slope = compute_heap_slope_mb_per_sec([
+                {"in_raid": True, "elapsed_s": 0.0, "mono_heap_mb": 2000.0},
+                {"in_raid": True, "elapsed_s": 100.0, "mono_heap_mb": 2460.0},
+                {"in_raid": True, "elapsed_s": 200.0, "mono_heap_mb": 2920.0},
+            ])
+            self.assertIsNotNone(slope)
+            assert slope is not None
+            self.assertAlmostEqual(slope["slope_mb_per_sec"], 4.6, delta=0.01)
+
+    def test_smoke_suite_stages_stall_survival_and_leak_preservation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_telem_smoke_") as tmp:
+            caps_root = Path(tmp) / "captures"
+            spt_root = Path(tmp) / "SPT"
+            caps_root.mkdir(parents=True, exist_ok=True)
+            spt_root.mkdir(parents=True, exist_ok=True)
+
+            events_log: list[str] = []
+            leak_calls: list[dict[str, str] | None] = []
+
+            class _FakeSmokeClient:
+                def __init__(self) -> None:
+                    self.in_raid = False
+                    self.screen = "MainMenu"
+                    self.load_polls = 0
+                    self.cap_seq = 0
+                    self.last_cap_dir: Path | None = None
+                    self.heap_mb = 2000.0
+                    self.gen0 = 100
+
+                def _write_minimal_frames(self, cap_dir: Path) -> None:
+                    cap_dir.mkdir(parents=True, exist_ok=True)
+                    with (cap_dir / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                        w = csv.writer(fh, lineterminator="\n")
+                        w.writerow(FRAMES_HEADER)
+                        w.writerow(_make_frame_row(qpc=10_000_000_000, frame=1, time_s=0.0, phase_idx=-1, is_settle=0, dt_ms=10.0))
+
+                def get_status_envelope(self) -> dict[str, object]:
+                    return {
+                        "ok": True,
+                        "qpc_freq": 10_000_000,
+                        "data": {"pid": 4242, "in_raid": self.in_raid, "screen": self.screen, "captures_dir": str(caps_root)},
+                    }
+
+                def get_status(self) -> dict[str, object]:
+                    if self.screen == "Loading":
+                        self.load_polls += 1
+                        if self.load_polls == 1:
+                            raise TelemetryClientError("MainThreadQueue timeout during scene load")
+                        self.in_raid = True
+                        self.screen = "BattleUi"
+                    self.heap_mb += 5.0
+                    self.gen0 += 1
+                    return {
+                        "pid": 4242,
+                        "in_raid": self.in_raid,
+                        "screen": self.screen,
+                        "map": "tarkovstreets" if self.in_raid else "CommonUIScene",
+                        "frame": 1000 + self.gen0,
+                        "perf": {"fps": 90.0, "p50_ms": 11.1, "p95_ms": 14.0},
+                        "gc": {"mode": "Enabled", "gen0_count": self.gen0, "mono_heap_mb": self.heap_mb},
+                        "bots": {"alive": 12 if self.in_raid else 0, "active": 8, "combat": 2, "visible": 1, "loading": 0, "ragdolls": 1, "animators": 12},
+                        "environment": {"clouds": -0.5, "sun_shadows_mode": 2},
+                    }
+
+                def capture_start(self, tag: str = "capture", enable_player_loop: bool = True) -> dict[str, object]:
+                    self.cap_seq += 1
+                    d = caps_root / f"20261203-12000{self.cap_seq}_{tag}"
+                    d.mkdir(parents=True, exist_ok=True)
+                    self.last_cap_dir = d
+                    events_log.append(f"capture_start:{tag}")
+                    return {"id": d.name, "directory": str(d)}
+
+                def capture_stop(self) -> dict[str, object]:
+                    assert self.last_cap_dir is not None
+                    self._write_minimal_frames(self.last_cap_dir)
+                    events_log.append(f"capture_stop:{self.last_cap_dir.name}")
+                    return {"frame_count": 1}
+
+                def post_action(self, domain: str, verb: str, body: dict[str, object] | None = None) -> dict[str, object]:
+                    events_log.append(f"action:{domain}/{verb}")
+                    if domain == "menu" and verb == "start_raid":
+                        self.screen = "Loading"
+                        return {"started": True}
+                    if domain == "menu" and verb == "leave_raid":
+                        self.in_raid = False
+                        self.screen = "SessionResult"
+                        return {"leaving": True}
+                    return {"ok": True}
+
+                def get_snapshot(self, domain: str, params: dict[str, str] | None = None) -> dict[str, object]:
+                    if domain == "leaks":
+                        leak_calls.append(dict(params) if params else None)
+                        if self.in_raid:
+                            return {"in_raid": True, "tracked_count": 14, "pending_post_raid_scan": False, "last_scan": None}
+                        return {
+                            "in_raid": False,
+                            "tracked_count": 0,
+                            "pending_post_raid_scan": False,
+                            "last_scan": {
+                                "reason": "post_raid_auto",
+                                "tracked_total": 42,
+                                "surviving_total": 1,
+                                "plugins_scanned": 120,
+                                "leaks": [{"plugin_assembly": "LeakMod", "type": "LeakMod.Cache", "field": "_last", "hit_count": 1}],
+                                "resource_deltas": {"render_textures": 0, "textures_2d": 2, "materials": 1, "meshes": 0, "audio_clips": 0},
+                            },
+                        }
+                    if domain == "ui":
+                        return {
+                            "last_capture": {
+                                "rect_transform_setters": {"per_frame": 12.5, "redundant_pct": 80.0},
+                                "ui_rebuild_hooks": {"per_frame": 2.0, "mark_layout_for_rebuild": 10},
+                            }
+                        }
+                    if domain == "errors":
+                        return {"distinct_error_keys": 0, "total_errors": 0, "gc_mode_flip_count": 0}
+                    if domain == "harmony":
+                        return {"collisions": [], "gshared_hazards": []}
+                    return {}
+
+                def bench_run(self, preset: str) -> dict[str, object]:
+                    self.cap_seq += 1
+                    d = caps_root / f"20261203-12000{self.cap_seq}_bench_{preset}"
+                    self._write_minimal_frames(d)
+                    events_log.append(f"bench_run:{preset}")
+                    return {"capture_dir": str(d), "total_phases": 1, "estimated_sec": 1.0}
+
+                def bench_status(self) -> dict[str, object]:
+                    return {"running": False}
+
+                def probe_run(self, preset: str, **_kw: object) -> dict[str, object]:
+                    events_log.append(f"probe_run:{preset}")
+                    return {"name": preset}
+
+                def probe_status(self) -> dict[str, object]:
+                    return {
+                        "running": False,
+                        "last_result": {"frames": 60, "methods": [{"label": "BotOwner.UpdateManual", "inclusive_ms_per_frame": 1.25, "calls_per_frame": 12.0}]},
+                    }
+
+            def _fake_coord(client_obj: object, *, tag: str = "capture", **_kw: object) -> dict[str, object]:
+                events_log.append(f"coord:{tag}")
+                d = caps_root / f"20261203-120099_{tag}"
+                d.mkdir(parents=True, exist_ok=True)
+                return {"capture_dir": str(d), "report_md": str(d / "report.md")}
+
+            fake_clock = [0.0]
+
+            def _fake_sleep(sec: float) -> None:
+                fake_clock[0] += max(0.5, float(sec))
+
+            def _fake_monotonic() -> float:
+                fake_clock[0] += 0.25
+                return fake_clock[0]
+
+            client = _FakeSmokeClient()
+            with (
+                mock.patch("telem.smoke.run_coordinated_capture", side_effect=_fake_coord),
+                mock.patch("telem.smoke.time.sleep", side_effect=_fake_sleep),
+                mock.patch("telem.smoke.time.monotonic", side_effect=_fake_monotonic),
+                mock.patch("telem.smoke.harvest_all", return_value={"ok": True}),
+            ):
+                # Use short duration_sec=0.05 so Stage 3 warmup & Stage 4 loop complete immediately.
+                res = run_smoke_suite(
+                    client,  # type: ignore[arg-type]
+                    location="tarkovstreets",
+                    duration_sec=10.0,
+                    pre_start_delay=0.0,
+                    enable_etw=False,
+                    enable_presentmon=False,
+                    captures_dir=caps_root,
+                    spt_root=spt_root,
+                    log=lambda _m: None,
+                )
+
+            # Stage 1 ETW capture must finish BEFORE ui/capture attaches Harmony hooks.
+            self.assertLess(events_log.index("coord:smoke10m_01_menu_ui"), events_log.index("action:ui/capture"))
+            # Stage 2 survived the simulated main-thread load stall!
+            self.assertTrue(res["stages"]["raid_load"]["completed"])
+            # Stage 5 preserved post_raid_auto WITHOUT calling ?now=true!
+            self.assertEqual(res["post_raid"]["leaks"]["reason"], "post_raid_auto")
+            self.assertEqual(res["post_raid"]["leaks"]["tracked_total"], 42)
+            self.assertFalse(any(p and p.get("now") == "true" for p in leak_calls))
+            self.assertTrue(any(p and p.get("resources") == "true" for p in leak_calls))
+
+            md = (Path(res["smoke_dir"]) / "smoke_summary.md").read_text(encoding="utf-8")
+            self.assertIn("post_raid_auto", md)
+            self.assertIn("LeakMod:LeakMod.Cache._last", md)
+            self.assertIn("Tex2D `+2`", md)
 
     def test_watch_server_health_endpoint(self) -> None:
         srv = create_watch_server(host="127.0.0.1", port=0, game_port=1)

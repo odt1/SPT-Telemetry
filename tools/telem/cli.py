@@ -32,6 +32,7 @@ from .etw import cancel_wpr, process_etl, start_wpr, stop_wpr
 from .harvester import harvest_all
 from .presentmon import PresentMonSession, normalize_presentmon_csv
 from .report import generate_report
+from .smoke import run_smoke_suite
 from .watch import check_target_foreground, run_coordinated_capture, run_watch_server, wait_pre_start_delay
 
 DEFAULT_PRE_START_DELAY_SEC = 3.0
@@ -568,6 +569,35 @@ def _cmd_compare(args: argparse.Namespace, _client: TelemetryClient) -> int:
     return 0
 
 
+def _cmd_smoke(args: argparse.Namespace, client: TelemetryClient) -> int:
+    res = run_smoke_suite(
+        client,
+        location=args.location,
+        duration_sec=args.duration,
+        bot_amount=args.bot_amount,
+        difficulty=args.difficulty,
+        menu_ui_sec=args.menu_ui_sec,
+        etw_window_sec=args.etw_window_sec,
+        raid_load_max_sec=args.raid_load_max_sec,
+        pre_start_delay=args.delay,
+        enable_etw=not args.no_etw,
+        enable_presentmon=not args.no_presentmon,
+        skip_menu_ui=args.skip_menu_ui,
+        skip_leave=args.skip_leave,
+        tag=args.tag,
+        captures_dir=Path(args.captures_dir),
+        spt_root=Path(args.spt_root),
+    )
+    summary_md = Path(res["smoke_dir"]) / "smoke_summary.md"
+    if summary_md.is_file():
+        print("\n" + summary_md.read_text(encoding="utf-8"))
+    if args.beep:
+        _maybe_beep(True, freq_hz=880, duration_ms=150)
+        time.sleep(0.1)
+        _maybe_beep(True, freq_hz=1100, duration_ms=200)
+    return 0
+
+
 def _cmd_watch(args: argparse.Namespace, _client: TelemetryClient) -> int:
     snaps = tuple(s.strip() for s in (args.snapshots or "").split(",") if s.strip())
     return run_watch_server(
@@ -724,6 +754,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--top", type=int, default=12, help="Top ETW movers per thread role (default: 12)")
     p_cmp.add_argument("--json", action="store_true", help="Emit JSON output")
     p_cmp.set_defaults(func=_cmd_compare)
+
+    p_smk = sub.add_parser("smoke", help="Run staged 10-minute systems smoke test (Menu UI + Raid Load + Bots + Endurance + Post-Raid Leaks)")
+    p_smk.add_argument("--location", default="tarkovstreets", help="Raid location (default: tarkovstreets)")
+    p_smk.add_argument("--duration", type=float, default=600.0, help="In-raid endurance budget in seconds (default: 600)")
+    p_smk.add_argument("--bot-amount", default="AsOnline", help="Bot amount (default: AsOnline)")
+    p_smk.add_argument("--difficulty", default="AsOnline", help="Bot difficulty (default: AsOnline)")
+    p_smk.add_argument("--menu-ui-sec", type=float, default=12.0, help="Stage 1 menu UI capture duration in seconds (default: 12)")
+    p_smk.add_argument("--etw-window-sec", type=float, default=30.0, help="Mid/late-raid ETW+PresentMon window duration in seconds (default: 30)")
+    p_smk.add_argument("--raid-load-max-sec", type=float, default=210.0, help="Safety cap on raid-loading ETW capture in seconds (default: 210)")
+    p_smk.add_argument("--delay", type=_non_negative_float, default=DEFAULT_PRE_START_DELAY_SEC, help="Pre-start Alt-Tab delay in seconds (default: 3)")
+    p_smk.add_argument("--beep", action=argparse.BooleanOptionalAction, default=True, help="Play completion chime when done (default: on)")
+    p_smk.add_argument("--no-etw", action="store_true", help="Skip WPR/xperf ETW captures")
+    p_smk.add_argument("--no-presentmon", action="store_true", help="Skip PresentMon GPU/Present captures")
+    p_smk.add_argument("--skip-menu-ui", action="store_true", help="Skip Stage 1 Main Menu UI capture")
+    p_smk.add_argument("--skip-leave", action="store_true", help="Do not call menu/leave_raid at end of smoke test")
+    p_smk.add_argument("--tag", default="smoke10m", help="Master run tag (default: smoke10m)")
+    p_smk.set_defaults(func=_cmd_smoke)
 
     p_watch = sub.add_parser("watch", help="Run host watch daemon (127.0.0.1:7778) for Shift+F10 zero-Alt-Tab captures")
     p_watch.add_argument("--port", dest="watch_port", type=int, default=DEFAULT_WATCH_PORT, help="Watch listener port (default: 7778)")

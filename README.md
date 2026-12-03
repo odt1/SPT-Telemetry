@@ -40,6 +40,7 @@ just telem probe physics_casts --duration 5 --callers
 just telem report latest --rebuild --print
 just telem compare latest~1 latest --phases-a 0,2,4 --phases-b 0,2,4
 just telem sql latest "SELECT phase_name, p50_dt, p95_dt FROM v_phase_summary"
+just telem smoke --location tarkovstreets --duration 600
 just telem watch
 ```
 

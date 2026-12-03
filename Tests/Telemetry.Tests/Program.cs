@@ -85,7 +85,7 @@ internal static class Program
     private static void TestPresets(string modRoot)
     {
         string presetsDir = Path.Combine(modRoot, "Client", "presets");
-        string[] expected = { "sun_shadows.json", "smoothie_odt.json", "derp_scoped.json", "bots_pause_ab.json" };
+        string[] expected = { "sun_shadows.json", "smoothie_odt.json", "enginefixes_ab.json", "derp_scoped.json", "bots_pause_ab.json" };
         foreach (string name in expected)
         {
             string path = Path.Combine(presetsDir, name);

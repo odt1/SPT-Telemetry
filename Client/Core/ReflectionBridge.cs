@@ -7,10 +7,14 @@ using BepInEx.Bootstrap;
 namespace OdtTelemetry.Core;
 
 // Safe, cached, zero-hard-reference reflection bridges to optional installed mods
-// (Smoothie, DERP, SAIN, BigBrain, ORBIT, ModProfiler). Never throws if a mod is absent.
+// (EngineFixes, Smoothie, DERP, SAIN, BigBrain, ORBIT, ModProfiler). Never throws if a mod is absent.
 internal static class ReflectionBridge
 {
     private static bool _scanned;
+
+    // EngineFixes
+    private static PropertyInfo _engineFixesLodSkippedProp;
+    private static FieldInfo _engineFixesLodSkippedField;
 
     // Smoothie
     private static FieldInfo _smoothieLodSkipped;
@@ -50,7 +54,13 @@ internal static class ReflectionBridge
             foreach (var asm in assemblies)
             {
                 string name = asm.GetName().Name;
-                if (string.Equals(name, "Smoothie", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(name, "ODT-EngineFixes", StringComparison.OrdinalIgnoreCase))
+                {
+                    var lodType = asm.GetType("EngineFixes.Systems.StaticLodCuller");
+                    _engineFixesLodSkippedProp = lodType?.GetProperty("ForcedGroups", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                    _engineFixesLodSkippedField = lodType?.GetField("_forcedCount", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                }
+                else if (string.Equals(name, "Smoothie", StringComparison.OrdinalIgnoreCase))
                 {
                     var lodType = asm.GetType("Smoothie.LodCulling");
                     _smoothieLodSkipped = lodType?.GetField("Forced", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
@@ -111,6 +121,18 @@ internal static class ReflectionBridge
         }
     }
 
+    internal static int GetEngineFixesLodSkipped()
+    {
+        EnsureScanned();
+        try
+        {
+            if (_engineFixesLodSkippedProp?.GetValue(null) is int pv) return pv;
+            if (_engineFixesLodSkippedField?.GetValue(null) is int fv) return fv;
+        }
+        catch { }
+        return -1;
+    }
+
     internal static int GetSmoothieLodSkipped()
     {
         EnsureScanned();
@@ -119,7 +141,7 @@ internal static class ReflectionBridge
             if (_smoothieLodSkipped?.GetValue(null) is int v) return v;
         }
         catch { }
-        return -1;
+        return GetEngineFixesLodSkipped();
     }
 
     internal static int GetSmoothieProfilesWaiting()
@@ -252,7 +274,7 @@ internal static class ReflectionBridge
         var result = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         string[] watchPrefixes =
         {
-            "Smoothie", "DynamicExternalResolution", "FogSix", "CloudSix", "AOSix",
+            "EngineFixes", "Smoothie", "DynamicExternalResolution", "FogSix", "CloudSix", "AOSix",
             "POMSix", "ShadowFlickerFix", "HollywoodGraphics", "HollywoodFX", "SAIN", "BigBrain", "ORBIT"
         };
 
@@ -283,6 +305,8 @@ internal static class ReflectionBridge
         if (derpScoped.HasValue) result["_derp_is_scoped"] = derpScoped.Value;
         var derpClamped = GetDerpMainClamped();
         if (derpClamped.HasValue) result["_derp_main_clamped"] = derpClamped.Value;
+        int efLodSkipped = GetEngineFixesLodSkipped();
+        if (efLodSkipped >= 0) result["_enginefixes_lod_skipped"] = efLodSkipped;
         int lodSkipped = GetSmoothieLodSkipped();
         if (lodSkipped >= 0) result["_smoothie_lod_skipped"] = lodSkipped;
         int profWait = GetSmoothieProfilesWaiting();

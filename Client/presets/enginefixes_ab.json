@@ -1,0 +1,34 @@
+{
+  "name": "enginefixes_ab",
+  "settle_sec": 9.5,
+  "measure_sec": 4.0,
+  "interleave_baselines": true,
+  "freeze_cam": true,
+  "lock_weather": true,
+  "weather": {
+    "cloud_density": -1.0,
+    "fog": 0.0,
+    "rain": 0.0
+  },
+  "enable_player_loop": true,
+  "phases": [
+    {
+      "name": "EngineFixes_Disabled_1",
+      "mutations": [
+        {
+          "target": "bepinex:com.odt.enginefixes:7. Diagnostics and A/B:Disable all fixes (A/B test)",
+          "value": true
+        }
+      ]
+    },
+    {
+      "name": "EngineFixes_Disabled_2",
+      "mutations": [
+        {
+          "target": "bepinex:com.odt.enginefixes:7. Diagnostics and A/B:Disable all fixes (A/B test)",
+          "value": true
+        }
+      ]
+    }
+  ]
+}

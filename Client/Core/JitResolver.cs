@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
@@ -7,9 +8,9 @@ using System.Text;
 
 namespace OdtTelemetry.Core;
 
-// Resolves raw Mono JIT instruction pointers and known native code caves (e.g. Smoothie
-// EnginePatch / MonoPatch VirtualAlloc pages) extracted from WPR/xperf traces into exact
-// symbol names on the live process. Works in both Debug and Release builds.
+// Resolves raw Mono JIT instruction pointers and known native code caves (e.g. EngineFixes
+// NativePatchEngine and Smoothie EnginePatch / MonoPatch VirtualAlloc pages) extracted from
+// WPR/xperf traces into exact symbol names on the live process. Works in Debug and Release builds.
 internal static class JitResolver
 {
     private const string MonoDll = "mono-2.0-bdwgc.dll";
@@ -85,7 +86,7 @@ internal static class JitResolver
 
         if (domain == IntPtr.Zero) return result;
 
-        var caves = CollectSmoothieCodeCaves();
+        var caves = CollectCodeCaves();
         int sigFlag = includeSignature ? 1 : 0;
         foreach (string raw in hexAddresses)
         {
@@ -140,9 +141,80 @@ internal static class JitResolver
         return null;
     }
 
-    private static List<CodeCaveRange> CollectSmoothieCodeCaves()
+    private static List<CodeCaveRange> CollectCodeCaves()
     {
         var ranges = new List<CodeCaveRange>();
+        CollectEngineFixesCodeCaves(ranges);
+        CollectSmoothieCodeCaves(ranges);
+        return ranges;
+    }
+
+    private static void CollectEngineFixesCodeCaves(List<CodeCaveRange> ranges)
+    {
+        try
+        {
+            Assembly efAsm = null;
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (string.Equals(asm.GetName().Name, "ODT-EngineFixes", StringComparison.OrdinalIgnoreCase))
+                {
+                    efAsm = asm;
+                    break;
+                }
+            }
+            if (efAsm == null) return;
+
+            Type engineType = efAsm.GetType("EngineFixes.Core.NativePatchEngine", false);
+            MethodInfo getCaves = engineType?.GetMethod("GetActiveCaves", BindingFlags.Public | BindingFlags.Static);
+            if (getCaves == null) return;
+
+            object raw = getCaves.Invoke(null, null);
+            if (raw == null) return;
+
+            if (raw is IEnumerable<(string Name, ulong Start, ulong End)> typed)
+            {
+                foreach (var item in typed)
+                {
+                    AddEngineFixesCave(ranges, item.Name, item.Start, item.End);
+                }
+                return;
+            }
+
+            if (raw is IEnumerable seq)
+            {
+                const BindingFlags InstFlags = BindingFlags.Instance | BindingFlags.Public;
+                foreach (object elem in seq)
+                {
+                    if (elem == null) continue;
+                    Type et = elem.GetType();
+                    string name = et.GetField("Item1", InstFlags)?.GetValue(elem) as string;
+                    object startObj = et.GetField("Item2", InstFlags)?.GetValue(elem);
+                    object endObj = et.GetField("Item3", InstFlags)?.GetValue(elem);
+                    ulong start = startObj is ulong su ? su : 0UL;
+                    ulong end = endObj is ulong eu ? eu : 0UL;
+                    AddEngineFixesCave(ranges, name, start, end);
+                }
+            }
+        }
+        catch
+        {
+            // Never break /jit/resolve if EngineFixes internals change.
+        }
+    }
+
+    private static void AddEngineFixesCave(List<CodeCaveRange> ranges, string name, ulong start, ulong end)
+    {
+        if (start == 0UL) return;
+        if (end <= start)
+        {
+            end = start + QueryRegionSizeOrDefault(start, 4096UL);
+        }
+        string label = !string.IsNullOrEmpty(name) ? name : $"0x{start:X}";
+        ranges.Add(new CodeCaveRange(start, end, $"NativeCave!EngineFixes:{label}"));
+    }
+
+    private static void CollectSmoothieCodeCaves(List<CodeCaveRange> ranges)
+    {
         try
         {
             Assembly smoothieAsm = null;
@@ -154,7 +226,7 @@ internal static class JitResolver
                     break;
                 }
             }
-            if (smoothieAsm == null) return ranges;
+            if (smoothieAsm == null) return;
 
             CollectPatchTypeCaves(smoothieAsm.GetType("Smoothie.EnginePatch", false), "EnginePatch", "_memory", ranges);
             CollectPatchTypeCaves(smoothieAsm.GetType("Smoothie.MonoPatch", false), "MonoPatch", "_slowMemory", ranges);
@@ -165,7 +237,6 @@ internal static class JitResolver
         {
             // Never break /jit/resolve if Smoothie internals change.
         }
-        return ranges;
     }
 
     private static void CollectPatchTypeCaves(Type patchType, string shortTypeName, string ptrFieldName, List<CodeCaveRange> outRanges)

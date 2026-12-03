@@ -32,6 +32,7 @@ just telem capture --duration 15 --tag streets_sun --snapshots shadows,bots
 just telem bench sun_shadows.json --etw --presentmon
 just telem probe bot_update --duration 5
 just telem probe physics_casts --duration 5 --callers
+# `capture`, `bench`, and `probe` wait 3 s by default (`--delay 3`) so you can Alt-Tab into EFT before WPR/PresentMon starts; pass `--delay 0` to skip.
 just telem report C:\Games\SPT\BepInEx\plugins\ODT-Telemetry\captures\<id>
 just telem sql C:\Games\SPT\BepInEx\plugins\ODT-Telemetry\captures\<id> "SELECT * FROM v_phase_summary"
 just telem watch

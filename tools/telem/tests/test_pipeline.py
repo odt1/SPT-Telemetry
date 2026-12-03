@@ -1030,6 +1030,149 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertEqual(cleanup_events, ["wpr_cancel", "pm_stop"])
             self.assertEqual(list(caps_root.glob("_staging_*")), [])
 
+    def test_cli_pre_start_delay_defaults_validation_and_ordering(self) -> None:
+        parser = build_parser()
+        # capture, bench, and probe all default to 3.0s pre-start Alt-Tab delay and accept 0 / custom values.
+        self.assertEqual(parser.parse_args(["capture"]).delay, 3.0)
+        self.assertEqual(parser.parse_args(["bench", "sun_shadows"]).delay, 3.0)
+        self.assertEqual(parser.parse_args(["probe", "physics_casts"]).delay, 3.0)
+        self.assertEqual(parser.parse_args(["capture", "--delay", "0"]).delay, 0.0)
+        self.assertEqual(parser.parse_args(["bench", "sun_shadows", "--delay", "5.5"]).delay, 5.5)
+        self.assertEqual(parser.parse_args(["probe", "physics_casts", "--delay", "0"]).delay, 0.0)
+
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["bench", "sun_shadows", "--delay", "-1"])
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["capture", "--delay", "nan"])
+
+        # Bad bench preset path must fail immediately WITHOUT sleeping.
+        with mock.patch("telem.cli.wait_pre_start_delay") as mock_wait:
+            rc = cli_main(["bench", "./does_not_exist_preset.json", "--delay", "3"])
+        self.assertEqual(rc, 1)
+        mock_wait.assert_not_called()
+
+        # Verify bench delay runs AFTER get_status_envelope and BEFORE PresentMon / WPR / bench_run.
+        with tempfile.TemporaryDirectory(prefix="odt_telem_delay_") as tmp:
+            caps_root = Path(tmp) / "captures"
+            cap_dir = caps_root / "20261203_bench_delay"
+            order: list[str] = []
+
+            class _FakeBenchClient:
+                def get_status_envelope(self) -> dict[str, object]:
+                    order.append("get_status_envelope")
+                    return {"ok": True, "qpc_freq": 10_000_000, "data": {"pid": 4242, "captures_dir": str(caps_root)}}
+
+                def bench_run(self, spec: dict[str, object]) -> dict[str, object]:
+                    order.append("bench_run")
+                    cap_dir.mkdir(parents=True, exist_ok=True)
+                    with (cap_dir / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                        w = csv.writer(fh, lineterminator="\n")
+                        w.writerow(FRAMES_HEADER)
+                        w.writerow(_make_frame_row(qpc=10_000_000_000, frame=1, time_s=0.0, phase_idx=0, is_settle=0, dt_ms=10.0))
+                    return {"capture_dir": str(cap_dir), "total_phases": 1, "estimated_sec": 1.0}
+
+                def bench_status(self) -> dict[str, object]:
+                    return {"running": False, "last_result": {"status": "completed", "frames": 1, "phases_completed": 1}}
+
+            class _FakePm:
+                def __init__(self) -> None:
+                    self.stderr_log_path = None
+
+                def start(self, output_csv: Path) -> dict[str, object]:
+                    order.append("pm_start")
+                    output_csv.write_text("Application,CPUStartQPC,FrameTime,Dropped\n", encoding="utf-8")
+                    return {"ok": True, "started": True, "warning": None}
+
+                def stop(self) -> dict[str, object]:
+                    return {"ok": True, "stopped": True, "warning": None}
+
+            def _fake_delay(delay_sec: float, *, label: str = "telem", **_kw: object) -> bool:
+                order.append(f"delay:{label}:{delay_sec:g}")
+                return True
+
+            with (
+                mock.patch("telem.cli.TelemetryClient", return_value=_FakeBenchClient()),
+                mock.patch("telem.cli.PresentMonSession", _FakePm),
+                mock.patch("telem.cli.start_wpr", side_effect=lambda **_kw: (order.append("wpr_start"), {"ok": True, "started": True, "warning": None})[1]),
+                mock.patch("telem.cli.stop_wpr", return_value={"ok": False, "warning": None}),
+                mock.patch("telem.cli.wait_pre_start_delay", side_effect=_fake_delay),
+            ):
+                rc = cli_main(["bench", "sun_shadows", "--etw", "--presentmon", "--no-harvest", "--delay", "3"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(order, ["get_status_envelope", "delay:bench:3", "pm_start", "wpr_start", "bench_run"])
+
+        # Verify probe delay runs AFTER get_status and BEFORE probe_run, and --delay 0 skips both get_status and wait.
+        probe_order: list[str] = []
+
+        class _FakeProbeClient:
+            def get_status(self) -> dict[str, object]:
+                probe_order.append("get_status")
+                return {"ok": True}
+
+            def probe_run(self, *_a: object, **_kw: object) -> dict[str, object]:
+                probe_order.append("probe_run")
+                return {"name": "physics_casts", "patched": 1, "duration_sec": 1.0, "warnings": []}
+
+            def probe_status(self) -> dict[str, object]:
+                return {"running": False, "last_result": {"name": "physics_casts", "frames": 10, "elapsed_sec": 1.0, "methods": []}}
+
+        with (
+            mock.patch("telem.cli.TelemetryClient", return_value=_FakeProbeClient()),
+            mock.patch("telem.cli.wait_pre_start_delay", side_effect=lambda d, *, label="probe", **_kw: (probe_order.append(f"delay:{label}:{d:g}"), True)[1]),
+        ):
+            self.assertEqual(cli_main(["probe", "physics_casts", "--delay", "3"]), 0)
+        self.assertEqual(probe_order, ["get_status", "delay:probe:3", "probe_run"])
+
+        probe_order.clear()
+        with (
+            mock.patch("telem.cli.TelemetryClient", return_value=_FakeProbeClient()),
+            mock.patch("telem.cli.wait_pre_start_delay") as mock_wait_zero,
+        ):
+            self.assertEqual(cli_main(["probe", "physics_casts", "--delay", "0"]), 0)
+        mock_wait_zero.assert_not_called()
+        self.assertEqual(probe_order, ["probe_run"])
+
+        # Verify capture forwards pre_start_delay AFTER get_status_envelope and BEFORE pm_start/wpr_start/capture_start.
+        with tempfile.TemporaryDirectory(prefix="odt_telem_cap_delay_") as tmp:
+            caps_root = Path(tmp) / "captures"
+            cap_dir = caps_root / "20261203_cap_delay"
+            cap_order: list[str] = []
+
+            class _FakeCapClient:
+                def get_status_envelope(self) -> dict[str, object]:
+                    cap_order.append("get_status_envelope")
+                    return {"ok": True, "qpc_freq": 10_000_000, "data": {"pid": 7777, "captures_dir": str(caps_root)}}
+
+                def capture_start(self, **_kw: object) -> dict[str, object]:
+                    cap_order.append("capture_start")
+                    cap_dir.mkdir(parents=True, exist_ok=True)
+                    return {"id": cap_dir.name, "directory": str(cap_dir)}
+
+                def capture_stop(self) -> dict[str, object]:
+                    with (cap_dir / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                        w = csv.writer(fh, lineterminator="\n")
+                        w.writerow(FRAMES_HEADER)
+                        w.writerow(_make_frame_row(qpc=10_000_000_000, frame=1, time_s=0.0, phase_idx=-1, is_settle=0, dt_ms=10.0))
+                    return {"frame_count": 1}
+
+            stop_ev = threading.Event()
+            stop_ev.set()
+            with (
+                mock.patch("telem.watch.wait_pre_start_delay", side_effect=lambda d, **_kw: (cap_order.append(f"delay:{d:g}"), True)[1]),
+                mock.patch("telem.watch.start_wpr", side_effect=lambda **_kw: (cap_order.append("wpr_start"), {"ok": False, "started": False, "warning": None})[1]),
+            ):
+                run_coordinated_capture(
+                    _FakeCapClient(),  # type: ignore[arg-type]
+                    duration=1.0,
+                    pre_start_delay=3.0,
+                    enable_etw=True,
+                    enable_presentmon=False,
+                    enable_harvest=False,
+                    stop_event=stop_ev,
+                    log=lambda _m: None,
+                )
+            self.assertEqual(cap_order, ["get_status_envelope", "delay:3", "wpr_start", "capture_start"])
+
     def test_watch_server_health_endpoint(self) -> None:
         srv = create_watch_server(host="127.0.0.1", port=0, game_port=1)
         port = srv.server_address[1]

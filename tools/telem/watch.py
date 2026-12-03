@@ -29,11 +29,44 @@ from .presentmon import PresentMonSession, normalize_presentmon_csv
 from .report import generate_report
 
 
+def wait_pre_start_delay(
+    delay_sec: float,
+    *,
+    label: str = "telem",
+    stop_event: threading.Event | None = None,
+    log: Any = None,
+) -> bool:
+    """Sleep before starting WPR/PresentMon/in-game capture so the user can Alt-Tab into EFT.
+
+    Returns True if the full delay elapsed, or False if cancelled early via stop_event.
+    """
+    delay = float(delay_sec)
+    if delay < 0:
+        raise ValueError("delay must be >= 0")
+    if delay <= 0:
+        return True
+
+    emit = log or (lambda msg: print(msg, flush=True))
+    emit(f"[{label}] Starting in {delay:g}s — Alt-Tab into EscapeFromTarkov.exe (pass --delay 0 to skip)...")
+    deadline = time.monotonic() + delay
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return True
+        step = min(0.5, rem)
+        if stop_event is not None:
+            if stop_event.wait(timeout=step):
+                return False
+        else:
+            time.sleep(step)
+
+
 def run_coordinated_capture(
     client: TelemetryClient,
     *,
     duration: float = 15.0,
     tag: str = "capture",
+    pre_start_delay: float = 0.0,
     enable_player_loop: bool = True,
     enable_etw: bool = True,
     enable_presentmon: bool = True,
@@ -62,6 +95,10 @@ def run_coordinated_capture(
     status_pid = status_data.get("pid") if isinstance(status_data.get("pid"), int) else None
     raw_caps = str(status_data.get("captures_dir") or "").strip()
     captures_root = Path(raw_caps) if raw_caps else Path(captures_dir)
+
+    if pre_start_delay and float(pre_start_delay) > 0:
+        if not wait_pre_start_delay(float(pre_start_delay), label="telem", stop_event=stop_event, log=emit):
+            raise RuntimeError("Capture cancelled during pre-start delay.")
 
     pm_session = PresentMonSession()
     pm_active = False

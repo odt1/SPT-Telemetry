@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import sys
 import time
@@ -29,7 +30,19 @@ from .etw import cancel_wpr, process_etl, start_wpr, stop_wpr
 from .harvester import harvest_all
 from .presentmon import PresentMonSession, normalize_presentmon_csv
 from .report import generate_report
-from .watch import run_coordinated_capture, run_watch_server
+from .watch import run_coordinated_capture, run_watch_server, wait_pre_start_delay
+
+DEFAULT_PRE_START_DELAY_SEC = 3.0
+
+
+def _non_negative_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise argparse.ArgumentTypeError(f"value must be a finite number >= 0, got {raw!r}")
+    return val
 
 
 def _print_json(obj: Any) -> None:
@@ -148,6 +161,7 @@ def _cmd_capture(args: argparse.Namespace, client: TelemetryClient) -> int:
         client,
         duration=args.duration,
         tag=args.tag,
+        pre_start_delay=args.delay,
         enable_player_loop=not args.no_player_loop,
         enable_etw=not args.no_etw,
         enable_presentmon=not args.no_presentmon,
@@ -171,18 +185,17 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
     )
 
     qpc_freq = get_qpc_frequency()
-    status_data: dict[str, Any] = {}
-    try:
-        env = client.get_status_envelope()
-        status_data = env.get("data") or {}
-        if isinstance(env.get("qpc_freq"), int) and env["qpc_freq"] > 0:
-            qpc_freq = env["qpc_freq"]
-    except TelemetryClientError:
-        pass
+    env = client.get_status_envelope()
+    status_data = env.get("data") or {}
+    if isinstance(env.get("qpc_freq"), int) and env["qpc_freq"] > 0:
+        qpc_freq = env["qpc_freq"]
 
     status_pid = status_data.get("pid") if isinstance(status_data.get("pid"), int) else None
     raw_caps = str(status_data.get("captures_dir") or "").strip()
     captures_root = Path(raw_caps) if raw_caps else Path(args.captures_dir)
+
+    # Wait BEFORE starting WPR/PresentMon/bench_run so Alt-Tab focus bursts stay outside the trace.
+    wait_pre_start_delay(args.delay, label="bench")
 
     warnings: list[str] = []
     pm_session = PresentMonSession()
@@ -358,6 +371,9 @@ def _cmd_probe(args: argparse.Namespace, client: TelemetryClient) -> int:
         kind="probe",
         append_json_ext=False,
     )
+    if args.delay > 0:
+        client.get_status()
+        wait_pre_start_delay(args.delay, label="probe")
     start_res = client.probe_run(
         probe_body,
         duration_sec=args.duration,
@@ -530,6 +546,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap = sub.add_parser("capture", help="Run a coordinated live capture (frames + WPR + PresentMon + JIT + DuckDB + report)")
     p_cap.add_argument("--duration", type=float, default=15.0, help="Capture duration in seconds (default: 15)")
     p_cap.add_argument("--tag", default="capture", help="Capture tag (default: capture)")
+    p_cap.add_argument(
+        "--delay",
+        type=_non_negative_float,
+        default=DEFAULT_PRE_START_DELAY_SEC,
+        help="Pre-start Alt-Tab delay in seconds before starting WPR/PresentMon/capture (default: 3; pass 0 to skip)",
+    )
     p_cap.add_argument("--no-etw", action="store_true", help="Skip WPR/xperf ETW capture")
     p_cap.add_argument("--no-presentmon", action="store_true", help="Skip PresentMon GPU/Present capture")
     p_cap.add_argument("--no-harvest", action="store_true", help="Skip forensic log/RaidReview harvesting")
@@ -541,6 +563,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench = sub.add_parser("bench", help="Run a bracketed interleaved A/B benchmark preset or JSON spec")
     p_bench.add_argument("preset", nargs="?", default=None, help="Preset name (e.g. sun_shadows or sun_shadows.json), local JSON path, inline JSON, or '-' for stdin")
     p_bench.add_argument("--file", default=None, help="Path to ExperimentSpec JSON file, or '-' to read JSON from stdin")
+    p_bench.add_argument(
+        "--delay",
+        type=_non_negative_float,
+        default=DEFAULT_PRE_START_DELAY_SEC,
+        help="Pre-start Alt-Tab delay in seconds before starting WPR/PresentMon/bench (default: 3; pass 0 to skip)",
+    )
     p_bench.add_argument("--etw", action="store_true", help="Also record WPR ETW trace + live JIT resolve")
     p_bench.add_argument("--presentmon", action="store_true", help="Also record PresentMon GPU/Present metrics")
     p_bench.add_argument("--no-harvest", action="store_true", help="Skip forensic log/RaidReview harvesting")
@@ -551,6 +579,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe = sub.add_parser("probe", help="Run a time-boxed surgical Harmony probe preset or JSON spec")
     p_probe.add_argument("preset", nargs="?", default=None, help="Probe preset name (bot_update, physics_casts, shadow_hooks), local JSON path, inline JSON, or '-' for stdin")
     p_probe.add_argument("--file", default=None, help="Path to ProbeSpec JSON file, or '-' to read JSON from stdin")
+    p_probe.add_argument(
+        "--delay",
+        type=_non_negative_float,
+        default=DEFAULT_PRE_START_DELAY_SEC,
+        help="Pre-start Alt-Tab delay in seconds before attaching the Harmony probe (default: 3; pass 0 to skip)",
+    )
     p_probe.add_argument("--duration", type=float, default=None, help="Probe duration override in seconds")
     p_probe.add_argument("--callers", dest="callers", action="store_true", default=None, help="Force-enable sampled caller stacks")
     p_probe.add_argument("--no-callers", dest="callers", action="store_false", help="Force-disable sampled caller stacks")
@@ -603,6 +637,9 @@ def main(argv: list[str] | None = None) -> int:
     client = TelemetryClient(host=DEFAULT_HOST, port=args.port)
     try:
         return int(args.func(args, client))
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
     except TelemetryClientError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

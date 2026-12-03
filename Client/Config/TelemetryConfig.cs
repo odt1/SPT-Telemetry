@@ -39,7 +39,7 @@ internal static class TelemetryConfig
             SectionServer,
             "Host Watch Port",
             7778,
-            "Loopback port where `just telem watch` listens for in-game deep-capture triggers.");
+            "Loopback port where the host `telem watch` daemon listens for in-game deep-capture triggers.");
 
         EnableFlightRecorder = config.Bind(
             SectionRecorder,
@@ -87,7 +87,7 @@ internal static class TelemetryConfig
             SectionHotkeys,
             "Trigger Host Deep Capture",
             new KeyboardShortcut(KeyCode.F10, KeyCode.LeftShift),
-            "Signal `just telem watch` to start a coordinated WPR + PresentMon + JIT capture without Alt-Tab.");
+            "Signal the host `telem watch` daemon to start a coordinated WPR + PresentMon + JIT capture without Alt-Tab.");
 
         HotkeyRunPresetBench = config.Bind(
             SectionHotkeys,

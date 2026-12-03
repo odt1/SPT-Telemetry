@@ -11,7 +11,7 @@ using Newtonsoft.Json.Linq;
 
 namespace OdtTelemetry.Core;
 
-// Loopback-only (127.0.0.1) HTTP/JSON control plane allowing host CLI (`just telem`)
+// Loopback-only (127.0.0.1) HTTP/JSON control plane allowing the host CLI (`telem`)
 // to inspect state, trigger snapshots/captures/benchmarks/probes, and resolve live Mono JIT
 // symbols without ever Alt-Tabbing out of EFT.
 internal sealed class LoopbackServer
@@ -132,7 +132,7 @@ internal sealed class LoopbackServer
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogWarning($"[ODT-Telemetry] Host watch trigger failed (is `just telem watch` running on {hostWatchPort}?): {ex.Message}");
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] Host watch trigger failed (is `telem watch` running on {hostWatchPort}?): {ex.Message}");
                 HudBanner.Flash($"Host watch unreachable (:{hostWatchPort})", 3.0f);
             }
         });

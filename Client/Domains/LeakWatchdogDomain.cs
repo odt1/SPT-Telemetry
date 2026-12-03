@@ -35,8 +35,9 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private const int MaxErrorKeys = 512;
     private const int MaxGcFlips = 100;
     private const int MaxPlayerLoopReplacements = 50;
-    private const int MaxVisitedNodesGlobal = 250_000;
-    private const int MaxVisitedNodesPerField = 40_000;
+    private const int MaxVisitedNodesGlobal = 350_000;
+    private const int MaxVisitedNodesPerAssembly = 12_000;
+    private const int MaxVisitedNodesPerField = 6_000;
     private const float PostRaidDelaySec = 10.0f;
     private const float PostRaidFallbackTimeoutSec = 25.0f;
 
@@ -606,8 +607,10 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
         var leaks = new List<object>();
         int pluginsScanned = 0;
+        int totalAssemblies = 0;
         int totalNodesVisited = 0;
-        bool truncated = false;
+        bool globalTruncated = false;
+        var truncatedAssemblies = new HashSet<string>(StringComparer.Ordinal);
 
         if (survivors.Count > 0)
         {
@@ -623,6 +626,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
             var loadedAsmNames = CollectLoadedAssemblyNames();
             var pluginAssemblies = CollectPluginAssemblies();
+            totalAssemblies = pluginAssemblies.Count;
+            var asmNodesMap = new Dictionary<Assembly, int>(pluginAssemblies.Count + 16);
 
             const BindingFlags allDeclared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
             var fieldSeen = new HashSet<object>(ReferenceComparer.Instance);
@@ -637,7 +642,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 {
                     if (totalNodesVisited >= MaxVisitedNodesGlobal)
                     {
-                        truncated = true;
+                        globalTruncated = true;
                         break;
                     }
 
@@ -648,13 +653,21 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     if (pluginAsm == null || pluginAsm == OwnAssembly) continue;
 
                     string pluginAsmName = pluginAsm.GetName().Name;
+                    asmNodesMap.TryGetValue(pluginAsm, out int asmNodesVisited);
+                    bool asmTruncated = false;
+
                     for (Type walk = pluginType;
                          walk != null && walk != typeof(BaseUnityPlugin) && walk != typeof(MonoBehaviour) && walk != typeof(object);
                          walk = walk.BaseType)
                     {
                         if (totalNodesVisited >= MaxVisitedNodesGlobal)
                         {
-                            truncated = true;
+                            globalTruncated = true;
+                            break;
+                        }
+                        if (asmNodesVisited >= MaxVisitedNodesPerAssembly)
+                        {
+                            asmTruncated = true;
                             break;
                         }
 
@@ -666,7 +679,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                         {
                             if (totalNodesVisited >= MaxVisitedNodesGlobal)
                             {
-                                truncated = true;
+                                globalTruncated = true;
+                                break;
+                            }
+                            if (asmNodesVisited >= MaxVisitedNodesPerAssembly)
+                            {
+                                asmTruncated = true;
                                 break;
                             }
 
@@ -684,7 +702,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                             int hits = WalkGraphForLeaks(
                                 root, wanted, kindByObj, pluginAssemblies,
                                 fieldSeen, stack, sampleTypes,
-                                ref totalNodesVisited, ref truncated);
+                                ref totalNodesVisited, ref asmNodesVisited, MaxVisitedNodesPerAssembly,
+                                ref asmTruncated, ref globalTruncated);
 
                             if (hits > 0)
                             {
@@ -700,20 +719,35 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                             }
                         }
                     }
+
+                    asmNodesMap[pluginAsm] = asmNodesVisited;
+                    if (asmTruncated)
+                    {
+                        truncatedAssemblies.Add(pluginAsmName);
+                    }
                 }
             }
 
             // Phase 2: Scan static fields across entry [BepInPlugin] DLLs + companion DLLs in BepInEx/plugins.
+            // Per-assembly budgeting guarantees a single mod with large static caches cannot starve later assemblies.
             foreach (var pluginAsm in pluginAssemblies)
             {
                 if (totalNodesVisited >= MaxVisitedNodesGlobal)
                 {
-                    truncated = true;
+                    globalTruncated = true;
                     break;
                 }
 
                 pluginsScanned++;
                 string pluginAsmName = pluginAsm.GetName().Name;
+                asmNodesMap.TryGetValue(pluginAsm, out int asmNodesVisited);
+                bool asmTruncated = false;
+
+                if (asmNodesVisited >= MaxVisitedNodesPerAssembly)
+                {
+                    truncatedAssemblies.Add(pluginAsmName);
+                    continue;
+                }
 
                 Type[] types;
                 try { types = pluginAsm.GetTypes(); }
@@ -725,7 +759,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 {
                     if (totalNodesVisited >= MaxVisitedNodesGlobal)
                     {
-                        truncated = true;
+                        globalTruncated = true;
+                        break;
+                    }
+                    if (asmNodesVisited >= MaxVisitedNodesPerAssembly)
+                    {
+                        asmTruncated = true;
                         break;
                     }
 
@@ -762,7 +801,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     {
                         if (totalNodesVisited >= MaxVisitedNodesGlobal)
                         {
-                            truncated = true;
+                            globalTruncated = true;
+                            break;
+                        }
+                        if (asmNodesVisited >= MaxVisitedNodesPerAssembly)
+                        {
+                            asmTruncated = true;
                             break;
                         }
 
@@ -776,7 +820,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                         int hits = WalkGraphForLeaks(
                             root, wanted, kindByObj, pluginAssemblies,
                             fieldSeen, stack, sampleTypes,
-                            ref totalNodesVisited, ref truncated);
+                            ref totalNodesVisited, ref asmNodesVisited, MaxVisitedNodesPerAssembly,
+                            ref asmTruncated, ref globalTruncated);
 
                         if (hits > 0)
                         {
@@ -792,6 +837,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                         }
                     }
                 }
+
+                asmNodesMap[pluginAsm] = asmNodesVisited;
+                if (asmTruncated)
+                {
+                    truncatedAssemblies.Add(pluginAsmName);
+                }
             }
         }
 
@@ -799,9 +850,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         var deltas = ComputeResourceDeltas(_raidStartResources, capturedResources);
         sw.Stop();
 
+        bool scanTruncated = globalTruncated || truncatedAssemblies.Count > 0;
         Plugin.Log?.LogInfo(
             $"[ODT-Telemetry] LeakScan({reason}, map={_currentRaidMap}): {survivors.Count}/{trackedTotal} tracked objects surviving, " +
-            $"{leaks.Count} holder(s) across {pluginsScanned} plugin assembly(ies), mono={capturedResources.MonoUsedMb:0.0}MB ({sw.ElapsedMilliseconds}ms)");
+            $"{leaks.Count} holder(s) across {pluginsScanned}/{totalAssemblies} plugin assembly(ies) " +
+            $"(nodes={totalNodesVisited}, asm_capped={truncatedAssemblies.Count}, global_cap={globalTruncated}), " +
+            $"mono={capturedResources.MonoUsedMb:0.0}MB ({sw.ElapsedMilliseconds}ms)");
 
         return new
         {
@@ -814,8 +868,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             tracked_counts_by_type = trackedCountsByType,
             surviving_counts_by_type = survivingCountsByType,
             plugins_scanned = pluginsScanned,
+            total_assemblies = totalAssemblies,
+            assemblies_truncated = truncatedAssemblies.Count,
+            truncated_assemblies = truncatedAssemblies.OrderBy(s => s, StringComparer.Ordinal).ToArray(),
             nodes_visited = totalNodesVisited,
-            scan_truncated = truncated,
+            scan_truncated = scanTruncated,
+            global_truncated = globalTruncated,
             leaks,
             resource_counts = capturedResources.ToDto(),
             resource_deltas = deltas
@@ -831,7 +889,10 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         Stack<object> stack,
         HashSet<string> sampleTypes,
         ref int totalNodesVisited,
-        ref bool truncated)
+        ref int asmNodesVisited,
+        int maxAsmNodes,
+        ref bool asmTruncated,
+        ref bool globalTruncated)
     {
         const BindingFlags allDeclared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
@@ -847,12 +908,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         {
             if (totalNodesVisited >= MaxVisitedNodesGlobal)
             {
-                truncated = true;
+                globalTruncated = true;
                 break;
             }
-            if (fieldNodes >= MaxVisitedNodesPerField)
+            if (asmNodesVisited >= maxAsmNodes || fieldNodes >= MaxVisitedNodesPerField)
             {
-                truncated = true;
+                asmTruncated = true;
                 break;
             }
 
@@ -860,6 +921,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             if (!fieldSeen.Add(o)) continue;
 
             totalNodesVisited++;
+            asmNodesVisited++;
             fieldNodes++;
 
             if (wanted.Contains(o))
@@ -885,10 +947,15 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     var inv = d.GetInvocationList();
                     for (int di = 0; di < inv.Length; di++)
                     {
-                        if (fieldNodes + stack.Count >= MaxVisitedNodesPerField ||
-                            totalNodesVisited + stack.Count >= MaxVisitedNodesGlobal)
+                        if (totalNodesVisited + stack.Count >= MaxVisitedNodesGlobal)
                         {
-                            truncated = true;
+                            globalTruncated = true;
+                            break;
+                        }
+                        if (fieldNodes + stack.Count >= MaxVisitedNodesPerField ||
+                            asmNodesVisited + stack.Count >= maxAsmNodes)
+                        {
+                            asmTruncated = true;
                             break;
                         }
                         if (inv[di].Target != null) stack.Push(inv[di].Target);
@@ -898,6 +965,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 {
                     if (d.Target != null &&
                         fieldNodes + stack.Count < MaxVisitedNodesPerField &&
+                        asmNodesVisited + stack.Count < maxAsmNodes &&
                         totalNodesVisited + stack.Count < MaxVisitedNodesGlobal)
                     {
                         stack.Push(d.Target);
@@ -934,15 +1002,22 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 {
                     try
                     {
-                        int maxIter = Math.Min(MaxVisitedNodesPerField - fieldNodes, MaxVisitedNodesGlobal - totalNodesVisited);
+                        int maxIter = Math.Min(
+                            Math.Min(MaxVisitedNodesPerField - fieldNodes, maxAsmNodes - asmNodesVisited),
+                            MaxVisitedNodesGlobal - totalNodesVisited);
                         int iter = 0;
                         foreach (var item in items)
                         {
+                            if (totalNodesVisited + stack.Count >= MaxVisitedNodesGlobal)
+                            {
+                                globalTruncated = true;
+                                break;
+                            }
                             if (iter >= maxIter ||
                                 fieldNodes + stack.Count >= MaxVisitedNodesPerField ||
-                                totalNodesVisited + stack.Count >= MaxVisitedNodesGlobal)
+                                asmNodesVisited + stack.Count >= maxAsmNodes)
                             {
-                                truncated = true;
+                                asmTruncated = true;
                                 break;
                             }
                             iter++;
@@ -971,10 +1046,16 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
                     for (int ifi = 0; ifi < instFields.Length; ifi++)
                     {
-                        if (fieldNodes + stack.Count >= MaxVisitedNodesPerField ||
-                            totalNodesVisited + stack.Count >= MaxVisitedNodesGlobal)
+                        if (totalNodesVisited + stack.Count >= MaxVisitedNodesGlobal)
                         {
-                            truncated = true;
+                            globalTruncated = true;
+                            budgetHit = true;
+                            break;
+                        }
+                        if (fieldNodes + stack.Count >= MaxVisitedNodesPerField ||
+                            asmNodesVisited + stack.Count >= maxAsmNodes)
+                        {
+                            asmTruncated = true;
                             budgetHit = true;
                             break;
                         }

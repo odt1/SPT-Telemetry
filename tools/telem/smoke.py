@@ -767,6 +767,7 @@ def run_smoke_suite(
             "completed": unload_res["completed"],
             "transition_sec": unload_res["transition_sec"],
             "stall_count": len(unload_res["stalls"]),
+            "max_stall_s": max((float(s.get("rtt_s") or 0) for s in unload_res["stalls"]), default=0.0),
         }
 
     # Collect post-raid 150-mod static leak scan without clobbering an already-completed post_raid_auto scan!
@@ -867,9 +868,14 @@ def _write_master_report(smoke_dir: Path, summary: dict[str, Any], timeline: lis
     leak_scan = pr.get("leaks") if isinstance(pr.get("leaks"), dict) else None
     if leak_scan:
         holders = leak_scan.get("leaks") or []
+        scanned = leak_scan.get("plugins_scanned")
+        total_asm = leak_scan.get("total_assemblies")
+        scanned_lbl = f"{scanned}/{total_asm}" if total_asm else f"{scanned}"
+        capped = leak_scan.get("assemblies_truncated")
+        cap_note = f", asm_capped=`{capped}`" if capped else ""
         leak_str = (
             f"reason=`{leak_scan.get('reason')}`, surviving=`{leak_scan.get('surviving_total')}/{leak_scan.get('tracked_total')}`, "
-            f"holders=`{len(holders)}`, scanned=`{leak_scan.get('plugins_scanned')}` assemblies"
+            f"holders=`{len(holders)}`, scanned=`{scanned_lbl}` assemblies{cap_note}"
         )
         if holders:
             top_h = ", ".join(f"`{h.get('plugin_assembly')}:{h.get('type')}.{h.get('field')}` ({h.get('hit_count')})" for h in holders[:5])

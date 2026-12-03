@@ -628,6 +628,142 @@ def _cmd_probe(args: argparse.Namespace, client: TelemetryClient) -> int:
     return 0
 
 
+def _cmd_alloc(args: argparse.Namespace, client: TelemetryClient) -> int:
+    stride_bytes = max(0, int(round(float(args.sample_kb) * 1024)))
+    large_bytes = max(64, int(round(float(args.large_kb) * 1024)))
+    top_n = max(5, int(args.top))
+    if args.delay > 0:
+        st_pre = client.get_status()
+        pre_pid = st_pre.get("pid") if isinstance(st_pre, dict) and isinstance(st_pre.get("pid"), int) else None
+        wait_pre_start_delay(args.delay, label="alloc")
+        check_target_foreground(pre_pid, label="alloc")
+
+    start_res = client.alloc_run(
+        duration_sec=float(args.duration),
+        sample_stride_bytes=stride_bytes,
+        large_alloc_bytes=large_bytes,
+        capture_stacks=not bool(args.no_stacks),
+        top_types=max(40, top_n),
+        top_stacks=max(50, top_n),
+        gc_after=bool(args.gc_after),
+        save_dir=args.save_dir,
+    )
+    print(
+        f"[alloc] Started native Mono allocation profiler "
+        f"({start_res.get('duration_sec', args.duration)}s, stride={stride_bytes}B, large={large_bytes}B, "
+        f"stacks={'off' if args.no_stacks else 'on'}, main_tid={start_res.get('main_tid', '?')})...",
+        flush=True,
+    )
+
+    try:
+        while True:
+            st = client.alloc_status()
+            if not st.get("running"):
+                result = st.get("last_result") or {}
+                break
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        try:
+            client.alloc_stop()
+        except Exception:
+            pass
+        raise
+
+    if args.out:
+        out_path = Path(args.out)
+    else:
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        map_tag = re.sub(r"[^A-Za-z0-9_-]+", "_", str(result.get("map") or "unknown")).strip("_") or "unknown"
+        out_path = Path(args.captures_dir) / f"{ts}_{map_tag}_alloc_profile.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"[alloc] Saved JSON -> {out_path}", flush=True)
+
+    if result.get("error"):
+        print(f"ERROR: {result['error']}", file=sys.stderr)
+        return 1
+
+    elapsed = float(result.get("elapsed_sec") or 0.0)
+    print(
+        f"\nMono Allocation Profile ({elapsed:.2f}s, {result.get('frames', 0)} frames @ {result.get('fps', 0)} FPS, "
+        f"map={result.get('map', '?')}, bots={result.get('bots_alive', 0)})"
+    )
+    print(
+        f"  Exact Total : {float(result.get('mb_per_s', 0)):.3f} MB/s "
+        f"({float(result.get('total_mb', 0)):.2f} MB, {int(result.get('total_count', 0)):,} allocs, "
+        f"{float(result.get('count_per_s', 0)):,.0f}/s)"
+    )
+    print(
+        f"  Main vs BG  : Main {float(result.get('main_mb_per_s', 0)):.3f} MB/s ({int(result.get('main_count', 0)):,}) | "
+        f"BG {float(result.get('bg_mb_per_s', 0)):.3f} MB/s ({int(result.get('bg_count', 0)):,})"
+    )
+    print(
+        f"  Mono Heap   : {float(result.get('mono_used_start_mb', 0)):.1f} -> {float(result.get('mono_used_end_mb', 0)):.1f} MB "
+        f"(delta {float(result.get('mono_used_delta_mb', 0)):+.2f} MB, {float(result.get('mono_used_delta_mb_per_s', 0)):+.3f} MB/s, "
+        f"gc_gen0={result.get('gc_gen0_delta', 0)}, mode={result.get('gc_mode_start', '?')})"
+    )
+    if "post_gc_mono_used_mb" in result:
+        print(
+            f"  Post-GC     : {float(result.get('post_gc_mono_used_mb', 0)):.1f} MB "
+            f"(retained delta {float(result.get('retained_mono_delta_mb', 0)):+.2f} MB)"
+        )
+
+    owners = result.get("by_owner_assembly") or []
+    if owners:
+        print("\nBy Owner Assembly (byte-weighted stacks):")
+        print(f"  {'Assembly':<38} {'Est MB/s':>9} {'Main':>8} {'BG':>8} {'Share':>7} {'Walks':>8}")
+        print("  " + "-" * 84)
+        for row in owners[:top_n]:
+            asm = str(row.get("assembly") or "?")
+            if len(asm) > 38:
+                asm = asm[:35] + "..."
+            print(
+                f"  {asm:<38} {float(row.get('est_mb_per_s', 0)):>9.3f} "
+                f"{float(row.get('main_mb_per_s', 0)):>8.3f} {float(row.get('bg_mb_per_s', 0)):>8.3f} "
+                f"{float(row.get('pct', 0)):>6.1f}% {int(row.get('samples', 0)):>8,}"
+            )
+
+    types = result.get("top_types") or []
+    if types:
+        print("\nTop Allocated Types (100% exact):")
+        print(f"  {'Type':<44} {'MB/s':>8} {'Share':>6} {'Allocs/s':>10} {'Avg B':>7} {'Max B':>9} {'Main/BG MB/s':>15}")
+        print("  " + "-" * 105)
+        for row in types[:top_n]:
+            tp = str(row.get("type") or "?")
+            if len(tp) > 44:
+                tp = tp[:41] + "..."
+            print(
+                f"  {tp:<44} {float(row.get('mb_per_s', 0)):>8.3f} {float(row.get('pct', 0)):>5.1f}% "
+                f"{float(row.get('count_per_s', 0)):>10,.0f} {float(row.get('avg_bytes', 0)):>7.0f} "
+                f"{int(row.get('max_bytes', 0)):>9,} "
+                f"{float(row.get('main_mb_per_s', 0)):>6.2f} / {float(row.get('bg_mb_per_s', 0)):<6.2f}"
+            )
+
+    stacks = result.get("top_stacks") or []
+    if stacks:
+        print("\nTop Call Sites (byte-weighted, managed frames):")
+        print(f"  {'Est MB/s':>8} {'Share':>6} {'Thr':<4} {'Owner Assembly':<24} {'Type':<24} Owner Method")
+        print("  " + "-" * 116)
+        for row in stacks[:top_n]:
+            thr = "Main" if row.get("is_main") else "BG"
+            oasm = str(row.get("owner_assembly") or "?")
+            if len(oasm) > 24:
+                oasm = oasm[:21] + "..."
+            tp = str(row.get("type") or "?")
+            if len(tp) > 24:
+                tp = tp[:21] + "..."
+            om = str(row.get("owner_method") or "<native>")
+            if len(om) > 54:
+                om = om[:51] + "..."
+            print(
+                f"  {float(row.get('est_mb_per_s', 0)):>8.3f} {float(row.get('pct', 0)):>5.1f}% "
+                f"{thr:<4} {oasm:<24} {tp:<24} {om}"
+            )
+
+    _maybe_beep(args.beep)
+    return 0
+
+
 def _cmd_flush(args: argparse.Namespace, client: TelemetryClient) -> int:
     cap = client.capture_flush(seconds=args.seconds, tag=args.tag)
     raw_dir = str(cap.get("directory") or "").strip()
@@ -871,6 +1007,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--save-dir", default=None, help="Optional capture directory to save probe JSON")
     p_probe.add_argument("--out", default=None, help="Optional output file path for probe JSON")
     p_probe.set_defaults(func=_cmd_probe)
+
+    p_alloc = sub.add_parser("alloc", help="Run a time-boxed native Mono allocation profiler (exact types/threads + byte-weighted call stacks)")
+    p_alloc.add_argument("--duration", type=float, default=5.0, help="Profiling window duration in seconds (default: 5)")
+    p_alloc.add_argument("--sample-kb", type=_non_negative_float, default=4.0, help="Byte-weighted stack sampling stride in KB (default: 4; pass 0 for every allocation)")
+    p_alloc.add_argument("--large-kb", type=_non_negative_float, default=1.0, help="Always capture stack for single allocations >= this size in KB (default: 1)")
+    p_alloc.add_argument("--no-stacks", action="store_true", help="Disable managed stack walks (exact per-type and per-thread counts only)")
+    p_alloc.add_argument("--top", type=int, default=20, help="Top rows to print per table (default: 20)")
+    p_alloc.add_argument("--gc-after", action="store_true", help="Run GC.Collect after profiling to separate transient churn from retained delta")
+    p_alloc.add_argument(
+        "--delay",
+        type=_non_negative_float,
+        default=DEFAULT_PRE_START_DELAY_SEC,
+        help="Pre-start Alt-Tab delay in seconds before starting the allocation hook (default: 3; pass 0 to skip)",
+    )
+    p_alloc.add_argument(
+        "--beep",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Play a short completion beep on Windows when done (default: on; pass --no-beep to mute)",
+    )
+    p_alloc.add_argument("--save-dir", default=None, help="Optional capture directory to also save alloc_profile.json")
+    p_alloc.add_argument("--out", default=None, help="Optional JSON output path (defaults to captures/<ts>_<map>_alloc_profile.json)")
+    p_alloc.set_defaults(func=_cmd_alloc)
 
     p_flush = sub.add_parser("flush", help="Flush trailing ring buffer to disk and bundle")
     p_flush.add_argument("--seconds", type=float, default=60.0, help="Trailing seconds to flush (default: 60)")

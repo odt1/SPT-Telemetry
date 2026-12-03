@@ -28,6 +28,7 @@ internal sealed class LoopbackServer
     private readonly RingRecorder _recorder;
     private readonly BenchRunner _bench;
     private readonly SurgicalProbeRunner _probes;
+    private readonly AllocProfilerRunner _alloc;
     private readonly string _capturesRoot;
     private readonly Func<object> _statusProvider;
 
@@ -45,6 +46,7 @@ internal sealed class LoopbackServer
         RingRecorder recorder,
         BenchRunner bench,
         SurgicalProbeRunner probes,
+        AllocProfilerRunner alloc,
         string capturesRoot,
         Func<object> statusProvider)
     {
@@ -54,6 +56,7 @@ internal sealed class LoopbackServer
         _recorder = recorder;
         _bench = bench;
         _probes = probes;
+        _alloc = alloc;
         _capturesRoot = capturesRoot;
         _statusProvider = statusProvider;
     }
@@ -345,6 +348,47 @@ internal sealed class LoopbackServer
             else if (method == "GET" && path == "/probe/status")
             {
                 payload = await _mainThread.RunAsync(() => _probes.GetStatus()).ConfigureAwait(false);
+            }
+            else if (method == "POST" && path == "/alloc/run")
+            {
+                float dur = body.Value<float?>("duration_sec") ?? 5.0f;
+                uint stride = body.Value<uint?>("sample_stride_bytes") ?? 4096u;
+                uint large = body.Value<uint?>("large_alloc_bytes") ?? 1024u;
+                bool stacks = body.Value<bool?>("capture_stacks") ?? true;
+                uint topTypes = body.Value<uint?>("top_types") ?? 40u;
+                uint topStacks = body.Value<uint?>("top_stacks") ?? 50u;
+                bool gcAfter = body.Value<bool?>("gc_after") ?? false;
+                string explicitSaveDir = body.Value<string>("save_dir");
+
+                var allocResult = await _mainThread.RunAsync(() =>
+                {
+                    if (_bench.IsRunning)
+                        return (Conflict: true, Msg: "Benchmark is active; wait for it to finish or abort first.", Data: (object)null);
+                    if (_alloc.IsRunning)
+                        return (Conflict: true, Msg: "An allocation profiler run is already active.", Data: (object)null);
+
+                    string saveDir = explicitSaveDir ?? _recorder.ActiveCapture?.Directory;
+                    return (Conflict: false, Msg: (string)null,
+                        Data: _alloc.Start(dur, stride, large, stacks, topTypes, topStacks, gcAfter, saveDir));
+                }).ConfigureAwait(false);
+
+                if (allocResult.Conflict)
+                {
+                    statusCode = 409;
+                    payload = new { error = allocResult.Msg };
+                }
+                else
+                {
+                    payload = allocResult.Data;
+                }
+            }
+            else if (method == "GET" && path == "/alloc/status")
+            {
+                payload = await _mainThread.RunAsync(() => _alloc.GetStatus()).ConfigureAwait(false);
+            }
+            else if (method == "POST" && path == "/alloc/stop")
+            {
+                payload = await _mainThread.RunAsync(() => _alloc.StopEarly()).ConfigureAwait(false);
             }
             else if (method == "POST" && path == "/jit/resolve")
             {

@@ -270,6 +270,40 @@ class TelemetryClient:
         data = self._request_data("POST", "/etw/marker", body=body)
         return data if isinstance(data, dict) else {"emitted": True}
 
+    def alloc_run(
+        self,
+        *,
+        duration_sec: float = 5.0,
+        sample_stride_bytes: int = 4096,
+        large_alloc_bytes: int = 1024,
+        capture_stacks: bool = True,
+        top_types: int = 40,
+        top_stacks: int = 50,
+        gc_after: bool = False,
+        save_dir: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "duration_sec": float(duration_sec),
+            "sample_stride_bytes": int(sample_stride_bytes),
+            "large_alloc_bytes": int(large_alloc_bytes),
+            "capture_stacks": bool(capture_stacks),
+            "top_types": int(top_types),
+            "top_stacks": int(top_stacks),
+            "gc_after": bool(gc_after),
+        }
+        if save_dir:
+            body["save_dir"] = str(save_dir)
+        data = self._request_data("POST", "/alloc/run", body=body, timeout=max(self.timeout, 30.0))
+        return data if isinstance(data, dict) else {"started": True}
+
+    def alloc_status(self) -> dict[str, Any]:
+        data = self._request_data("GET", "/alloc/status", timeout=max(self.timeout, 30.0))
+        return data if isinstance(data, dict) else {"running": False}
+
+    def alloc_stop(self) -> dict[str, Any]:
+        data = self._request_data("POST", "/alloc/stop", body={}, timeout=max(self.timeout, 30.0))
+        return data if isinstance(data, dict) else {"stopped": True}
+
 
 def _looks_like_local_path(value: str) -> bool:
     s = value.strip()

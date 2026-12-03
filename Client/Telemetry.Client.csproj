@@ -12,5 +12,6 @@
 
   <ItemGroup>
     <None Include="presets\*.json" CopyToOutputDirectory="PreserveNewest" Link="presets\%(Filename)%(Extension)" Condition="Exists('presets')" />
+    <None Include="..\Native\OdtAllocProf.dll" CopyToOutputDirectory="PreserveNewest" Link="OdtAllocProf.dll" Condition="Exists('..\Native\OdtAllocProf.dll')" />
   </ItemGroup>
 </Project>

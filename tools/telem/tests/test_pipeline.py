@@ -27,7 +27,7 @@ if str(TOOLS_DIR) not in sys.path:
 from telem import ETW_PROVIDER_GUID, WPRP_PATH, find_wpr_exe  # noqa: E402
 from telem.bundle import build_bundle, query_duckdb_json  # noqa: E402
 from telem.cli import _resolve_capture_dir, build_parser, main as cli_main  # noqa: E402
-from telem.client import TelemetryClientError, _resolve_spec_body  # noqa: E402
+from telem.client import TelemetryClient, TelemetryClientError, _resolve_spec_body  # noqa: E402
 from telem.compare import compare_captures  # noqa: E402
 from telem.etw import (  # noqa: E402
     classify_thread_roles,
@@ -1573,6 +1573,60 @@ class TelemetryPipelineTests(unittest.TestCase):
         self.assertTrue(data["wprp"]["exists"])
         self.assertIn("control_plane", data)
         self.assertFalse(data["control_plane"]["reachable"])
+
+    def test_alloc_command_formats_report_and_writes_json(self) -> None:
+        fake_result = {
+            "elapsed_sec": 5.0,
+            "frames": 500,
+            "fps": 100.0,
+            "map": "TarkovStreets",
+            "bots_alive": 1,
+            "total_bytes": 23_068_672,
+            "total_mb": 22.0,
+            "mb_per_s": 4.4,
+            "total_count": 120_000,
+            "count_per_s": 24_000.0,
+            "main_bytes": 12_582_912,
+            "main_mb_per_s": 2.4,
+            "main_count": 70_000,
+            "bg_bytes": 10_485_760,
+            "bg_mb_per_s": 2.0,
+            "bg_count": 50_000,
+            "mono_used_start_mb": 4000.0,
+            "mono_used_end_mb": 4022.5,
+            "mono_used_delta_mb": 22.5,
+            "mono_used_delta_mb_per_s": 4.5,
+            "gc_gen0_delta": 0,
+            "gc_mode_start": "Disabled",
+            "by_owner_assembly": [
+                {"assembly": "Assembly-CSharp", "est_mb_per_s": 2.4, "main_mb_per_s": 2.4, "bg_mb_per_s": 0.0, "pct": 54.5, "samples": 3000},
+                {"assembly": "Satellite.Client", "est_mb_per_s": 2.0, "main_mb_per_s": 0.0, "bg_mb_per_s": 2.0, "pct": 45.5, "samples": 2500},
+            ],
+            "top_types": [
+                {"type": "System.String", "assembly": "mscorlib", "mb_per_s": 2.1, "pct": 47.7, "count_per_s": 18000.0, "avg_bytes": 122.0, "max_bytes": 4096, "main_mb_per_s": 0.5, "bg_mb_per_s": 1.6},
+            ],
+            "top_stacks": [
+                {"type": "System.String", "owner_assembly": "Satellite.Client", "owner_method": "Satellite.Relay:Pump", "is_main": False, "est_mb_per_s": 1.9, "pct": 43.2, "samples": 2100, "frames": ["[Satellite.Client] Satellite.Relay:Pump"]},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out_json = Path(td) / "alloc.json"
+            buf = io.StringIO()
+            with (
+                mock.patch.object(TelemetryClient, "alloc_run", return_value={"started": True, "duration_sec": 5.0, "main_tid": 1234}) as m_run,
+                mock.patch.object(TelemetryClient, "alloc_status", return_value={"running": False, "last_result": fake_result}),
+                mock.patch("sys.stdout", buf),
+            ):
+                rc = cli_main(["alloc", "--duration", "5", "--delay", "0", "--no-beep", "--out", str(out_json)])
+            self.assertEqual(rc, 0)
+            m_run.assert_called_once()
+            self.assertTrue(out_json.is_file())
+            saved = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(saved["mb_per_s"], 4.4)
+            text = buf.getvalue()
+            self.assertIn("Satellite.Client", text)
+            self.assertIn("System.String", text)
+            self.assertIn("Satellite.Relay:Pump", text)
 
     def test_watch_server_health_endpoint(self) -> None:
         srv = create_watch_server(host="127.0.0.1", port=0, game_port=1)

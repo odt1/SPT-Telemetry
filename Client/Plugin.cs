@@ -30,6 +30,7 @@ public sealed class Plugin : BaseUnityPlugin
     private RingRecorder _recorder;
     private BenchRunner _bench;
     private SurgicalProbeRunner _probes;
+    private AllocProfilerRunner _alloc;
     private LoopbackServer _server;
     private UiDiagDomain _uiDiag;
     private readonly Dictionary<string, float> _lastUpdateErrAt = new(StringComparer.Ordinal);
@@ -71,6 +72,7 @@ public sealed class Plugin : BaseUnityPlugin
         _registry.RegisterDomain(_uiDiag);
 
         _probes = new SurgicalProbeRunner();
+        _alloc = new AllocProfilerRunner();
         _bench = new BenchRunner(_registry, _recorder, _probes);
 
         _server = new LoopbackServer(
@@ -80,6 +82,7 @@ public sealed class Plugin : BaseUnityPlugin
             _recorder,
             _bench,
             _probes,
+            _alloc,
             CapturesDir,
             BuildStatus);
         _server.Start();
@@ -102,6 +105,9 @@ public sealed class Plugin : BaseUnityPlugin
 
         try { _probes.Tick(); }
         catch (Exception ex) { LogUpdateError("ProbesTick", ex); }
+
+        try { _alloc.Tick(); }
+        catch (Exception ex) { LogUpdateError("AllocTick", ex); }
 
         try { _uiDiag?.TickUpdate(); }
         catch (Exception ex) { LogUpdateError("UiDiagTick", ex); }
@@ -133,6 +139,7 @@ public sealed class Plugin : BaseUnityPlugin
         try { _server?.Stop(); } catch { }
         try { _bench?.Shutdown(); } catch { }
         try { _probes?.Shutdown(); } catch { }
+        try { _alloc?.Shutdown(); } catch { }
         try { _recorder?.Shutdown(); } catch { }
         try { _registry?.ShutdownAll(); } catch { }
         try { EventBus.Shutdown(); } catch { }
@@ -309,7 +316,8 @@ public sealed class Plugin : BaseUnityPlugin
             capturing = _recorder.IsCapturing,
             active_capture = _recorder.ActiveCapture,
             bench = _bench.GetStatus(),
-            probe = _probes.GetStatus()
+            probe = _probes.GetStatus(),
+            alloc_running = _alloc?.IsRunning ?? false
         };
     }
 }

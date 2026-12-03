@@ -36,6 +36,9 @@ On HTTP `4xx` / `5xx` errors, `ok` is `false`, `data` is `null`, and `error` con
 | `POST /bench/abort` | (`Ctrl+C` in CLI) | Aborts active benchmark cleanly and restores all mutated state (`{"reason": "..."}`) |
 | `POST /probe/run` | `.\telem.ps1 probe` | Attaches a time-boxed surgical Harmony probe from preset (`{"preset": "bot_update", "duration_sec": 5, "capture_callers": true}`) or custom `ProbeSpec` |
 | `GET /probe/status` | (polled by CLI) | Active probe progress or completed `last_result` |
+| `POST /alloc/run` | `.\telem.ps1 alloc` | Attaches time-boxed native Mono BDWGC allocation profiler (`OdtAllocProf.dll`) with exact per-type/per-thread bytes and byte-weighted managed stacks (`{"duration_sec": 5, "sample_stride_bytes": 4096, "large_alloc_bytes": 1024, "capture_stacks": true, "gc_after": false}`) |
+| `GET /alloc/status` | (polled by CLI) | Active allocation profiler progress or completed `last_result` |
+| `POST /alloc/stop` | (`Ctrl+C` in CLI) | Detaches allocation callback immediately and returns partial report |
 | `POST /jit/resolve` | (automatic in ETW) | Resolves raw hex addresses while game is alive (`{"addresses": ["0x..."], "signature": false}`) into `MonoJIT`, `NativeCave`, or `DynamicCode` |
 | `POST /etw/marker` | (internal) | Emits a custom `ODT-SPT-Telemetry` ETW + `EventBus` marker (`{"kind": "...", "detail": "..."}`) |
 

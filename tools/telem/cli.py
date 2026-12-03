@@ -1,4 +1,4 @@
-"""Command-line interface for ODT-Telemetry (`just telem ...`)."""
+"""Command-line interface for SPT-Telemetry (`telem.ps1` / `python tools/telem/cli.py`)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import math
 import re
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -23,7 +24,18 @@ from . import (
     DEFAULT_PORT,
     DEFAULT_SPT_ROOT,
     DEFAULT_WATCH_PORT,
+    EFT_PROCESS_NAME,
+    WPRP_PATH,
+    __version__,
+    find_duckdb_exe,
+    find_presentmon_exe,
+    find_wpr_exe,
+    find_xperf_exe,
     get_qpc_frequency,
+    is_admin,
+    resolve_default_captures_dir,
+    resolve_default_spt_root,
+    resolve_symbols_path,
 )
 from .bundle import build_bundle, run_duckdb_sql
 from .client import TelemetryClient, TelemetryClientError, _resolve_spec_body
@@ -164,6 +176,141 @@ def _wait_for_file_ready(path: Path, timeout_sec: float = 10.0) -> bool:
                 stable_ticks = 0
         time.sleep(0.15)
     return path.is_file() and path.stat().st_size > 0
+
+
+def _probe_binary_version(exe: str, version_args: list[str]) -> tuple[bool, str | None, str | None]:
+    resolved = shutil.which(exe) if not Path(exe).is_file() else str(Path(exe).resolve())
+    if not resolved:
+        return (False, None, None)
+    try:
+        res = subprocess.run(
+            [resolved, *version_args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+        text = (res.stdout or res.stderr or "").strip().splitlines()
+        ver = text[0].strip() if text else None
+        return (True, resolved, ver)
+    except Exception:
+        return (True, resolved, None)
+
+
+def _cmd_doctor(args: argparse.Namespace, client: TelemetryClient) -> int:
+    spt_root = Path(args.spt_root)
+    captures_dir = Path(args.captures_dir)
+    plugin_dll = spt_root / "BepInEx" / "plugins" / "ODT-Telemetry" / "ODT-Telemetry.dll"
+    eft_exe = spt_root / EFT_PROCESS_NAME
+
+    duck_found, duck_path, duck_ver = _probe_binary_version(find_duckdb_exe(), ["--version"])
+    wpr_found, wpr_path, _ = _probe_binary_version(find_wpr_exe(), ["-help"])
+    xperf_found, xperf_path, _ = _probe_binary_version(find_xperf_exe(), ["-help"])
+    pm_exe = find_presentmon_exe()
+    pm_found = pm_exe.is_file()
+
+    sym_path_str = resolve_symbols_path()
+    sym_dir_str = sym_path_str.split("*")[-1] if "*" in sym_path_str else sym_path_str
+    sym_dir = Path(sym_dir_str)
+    pdb_count = 0
+    if sym_dir.is_dir():
+        try:
+            for _ in sym_dir.rglob("*.pdb"):
+                pdb_count += 1
+                if pdb_count >= 50:
+                    break
+        except OSError:
+            pass
+
+    live_status: dict[str, Any] | None = None
+    live_err: str | None = None
+    try:
+        live_status = client.get_status(timeout=1.5)
+    except Exception as exc:
+        live_err = str(exc)
+
+    cap_count = 0
+    if captures_dir.is_dir():
+        try:
+            cap_count = sum(1 for d in captures_dir.iterdir() if d.is_dir() and (d / "frames.csv").is_file())
+        except OSError:
+            pass
+
+    admin = is_admin()
+    report: dict[str, Any] = {
+        "version": __version__,
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "is_admin": admin,
+        "spt_root": {
+            "path": str(spt_root),
+            "eft_exe_found": eft_exe.is_file(),
+            "plugin_dll_found": plugin_dll.is_file(),
+        },
+        "captures_dir": {
+            "path": str(captures_dir),
+            "exists": captures_dir.is_dir(),
+            "capture_count": cap_count,
+        },
+        "wprp": {
+            "path": str(WPRP_PATH),
+            "exists": WPRP_PATH.is_file(),
+        },
+        "tools": {
+            "duckdb": {"required": True, "found": duck_found, "path": duck_path, "version": duck_ver},
+            "wpr": {"required": False, "found": wpr_found, "path": wpr_path},
+            "xperf": {"required": False, "found": xperf_found, "path": xperf_path},
+            "presentmon": {"required": False, "found": pm_found, "path": str(pm_exe) if pm_found else None},
+        },
+        "symbols": {
+            "spec": sym_path_str,
+            "cache_dir": str(sym_dir),
+            "exists": sym_dir.is_dir(),
+            "pdb_sample_count": pdb_count,
+        },
+        "control_plane": {
+            "url": f"http://{DEFAULT_HOST}:{args.port}/status",
+            "reachable": live_status is not None,
+            "pid": live_status.get("pid") if isinstance(live_status, dict) else None,
+            "plugin_version": live_status.get("version") if isinstance(live_status, dict) else None,
+            "screen": live_status.get("screen") if isinstance(live_status, dict) else None,
+            "in_raid": live_status.get("in_raid") if isinstance(live_status, dict) else None,
+            "etw_registered": live_status.get("etw_registered") if isinstance(live_status, dict) else None,
+            "error": live_err,
+        },
+    }
+
+    if args.json:
+        _print_json(report)
+        return 0 if duck_found else 1
+
+    print(f"SPT-Telemetry Doctor (host CLI {__version__}, Python {report['python']})")
+    print(f"  Elevated (Admin)  : {'YES (ETW + PresentMon enabled)' if admin else 'NO (snapshots/bench/probes work; run elevated for WPR ETW + PresentMon)'}")
+    print(
+        f"  SPT Install       : {spt_root} "
+        f"[game={'OK' if eft_exe.is_file() else 'MISSING'}, plugin={'OK' if plugin_dll.is_file() else 'MISSING'}]"
+    )
+    print(f"  Captures Dir      : {captures_dir} ({cap_count} capture(s))")
+    print(f"  WPR Profile       : {WPRP_PATH} [{'OK' if WPRP_PATH.is_file() else 'MISSING'}]")
+    print(f"  DuckDB (required) : {'OK (' + (duck_ver or duck_path or '') + ')' if duck_found else 'MISSING -> winget install DuckDB.cli'}")
+    print(f"  WPR (optional)    : {'OK (' + str(wpr_path) + ')' if wpr_found else 'MISSING -> install Windows Performance Toolkit (Windows ADK)'}")
+    print(f"  xperf (optional)  : {'OK (' + str(xperf_path) + ')' if xperf_found else 'MISSING -> install Windows Performance Toolkit (Windows ADK)'}")
+    print(f"  PresentMon (opt.) : {'OK (' + str(pm_exe) + ')' if pm_found else 'MISSING -> https://github.com/GameTechDev/PresentMon/releases (or set TELEM_PRESENTMON_EXE)'}")
+    sym_note = f"{pdb_count}{'+' if pdb_count >= 50 else ''} cached PDB(s)" if sym_dir.is_dir() else "directory not found"
+    print(f"  Offline Symbols   : {sym_path_str} ({sym_note})")
+    if live_status is not None:
+        print(
+            f"  Live Control Plane: ONLINE http://{DEFAULT_HOST}:{args.port} "
+            f"(PID={live_status.get('pid')}, plugin={live_status.get('version')}, "
+            f"screen={live_status.get('screen')}, in_raid={live_status.get('in_raid')}, "
+            f"etw={live_status.get('etw_registered')})"
+        )
+    else:
+        print(f"  Live Control Plane: OFFLINE at http://{DEFAULT_HOST}:{args.port} (start the game with ODT-Telemetry installed)")
+    return 0 if duck_found else 1
 
 
 def _cmd_status(args: argparse.Namespace, client: TelemetryClient) -> int:
@@ -615,25 +762,31 @@ def _cmd_watch(args: argparse.Namespace, _client: TelemetryClient) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    default_spt = resolve_default_spt_root()
+    default_caps = resolve_default_captures_dir(default_spt)
     parser = argparse.ArgumentParser(
         prog="telem",
-        description="ODT-Telemetry host orchestrator, ETW/PresentMon capture, DuckDB bundler, and AI-first analyzer.",
+        description="SPT-Telemetry host orchestrator, ETW/PresentMon capture, DuckDB bundler, and analyzer.",
     )
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="In-game control plane port (default: 7777)")
     parser.add_argument(
         "--captures-dir",
-        default=str(DEFAULT_CAPTURES_DIR),
-        help=f"Captures directory (default: {DEFAULT_CAPTURES_DIR})",
+        default=None,
+        help=f"Captures directory (default: TELEM_CAPTURES_DIR or <spt-root>/BepInEx/plugins/ODT-Telemetry/captures; resolved: {default_caps})",
     )
     parser.add_argument(
         "--spt-root",
-        default=str(DEFAULT_SPT_ROOT),
-        help=f"SPT install root for log harvesting (default: {DEFAULT_SPT_ROOT})",
+        default=str(default_spt),
+        help=f"SPT install root for log harvesting (default: TELEM_SPT_PATH / SPT_PATH / auto-detect; resolved: {default_spt})",
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_status = sub.add_parser("status", help="Fetch live /status from EFT")
+    p_doc = sub.add_parser("doctor", help="Check prerequisites, tool paths, elevation, SPT install, and live control plane")
+    p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON diagnostics")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_status = sub.add_parser("status", help="Fetch live /status from the running game")
     p_status.set_defaults(func=_cmd_status)
 
     p_caps = sub.add_parser("caps", help="Fetch /capabilities catalog from EFT")
@@ -787,6 +940,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not args.captures_dir:
+        args.captures_dir = str(resolve_default_captures_dir(Path(args.spt_root)))
     client = TelemetryClient(host=DEFAULT_HOST, port=args.port)
     try:
         return int(args.func(args, client))

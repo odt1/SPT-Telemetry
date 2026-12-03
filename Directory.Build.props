@@ -1,16 +1,47 @@
 <Project>
-  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)..'))" />
+  <!--
+    Self-contained SPT 4.1 client mod build configuration.
+    Nothing above this repository is imported.
+
+    Where SPT is installed (the folder with EscapeFromTarkov.exe and SPT_Runtime), resolved in order:
+      1. -p:SptPath=D:\Games\SPT on the command line
+      2. Spt.User.props next to this file (git-ignored; copy from Spt.User.props.example)
+      3. the SPT_PATH environment variable
+      4. C:\Games\SPT
+  -->
+  <Import Project="$(MSBuildThisFileDirectory)Spt.User.props" Condition="Exists('$(MSBuildThisFileDirectory)Spt.User.props')" />
 
   <!--
-    Identity of this mod, shared by Server/ and Client/.
-    Both projects get these as constants in a generated ModInfo class, so ModMetadata and [BepInPlugin] never drift.
-    Install folders are <ModAuthor>-<ModName>: SPT_Runtime/user/mods/... and BepInEx/plugins/...
+    Identity of this mod. Client/ gets these as compile-time constants in ModInfo.g.cs so [BepInPlugin]
+    and HTTP /status never drift. The install folder is BepInEx/plugins/<ModAuthor>-<ModName>.
   -->
   <PropertyGroup>
     <ModName>Telemetry</ModName>
     <ModAuthor>ODT</ModAuthor>
     <ModGuid>com.odt.telemetry</ModGuid>
-    <Version>1.0.0</Version>
+    <Version>0.1.0-alpha.1</Version>
     <ModLicense>MIT</ModLicense>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <!--
+      The SPT release this mod is built against. The client references the install's own spt-*.dll.
+    -->
+    <SptVersion>4.1.6</SptVersion>
+
+    <SptPath Condition="'$(SptPath)' == '' and '$(SPT_PATH)' != ''">$(SPT_PATH)</SptPath>
+    <SptPath Condition="'$(SptPath)' == ''">C:\Games\SPT</SptPath>
+    <!-- Normalized copy used by build/*.targets. SptPath itself cannot be rewritten when passed as -p:SptPath=... -->
+    <SptRoot>$([MSBuild]::EnsureTrailingSlash('$(SptPath)'))</SptRoot>
+
+    <!-- Copy Debug builds into the install on every build. Release builds only stage for packaging. -->
+    <SptDeploy Condition="'$(SptDeploy)' == ''">true</SptDeploy>
+
+    <SptToolchainDir>$(MSBuildThisFileDirectory)build\</SptToolchainDir>
+    <SptRepoRoot>$(MSBuildThisFileDirectory)</SptRepoRoot>
+
+    <LangVersion>latest</LangVersion>
+    <Deterministic>true</Deterministic>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
   </PropertyGroup>
 </Project>

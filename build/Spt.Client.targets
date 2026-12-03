@@ -1,0 +1,43 @@
+<Project>
+  <!--
+    Client mods (BepInEx 5 plugins for the SPT-patched EFT client, Unity Mono, netstandard2.1).
+
+    References come straight from the install so they always match what the game loads:
+      EscapeFromTarkov_Data/Managed/*.dll   game + Unity assemblies (SPT-remapped Assembly-CSharp), minus framework facades
+      BepInEx/core                           BepInEx.dll, 0Harmony.dll (HarmonyX)
+      BepInEx/plugins/spt/spt-*.dll          SPT client modules (ModulePatch, PatchManager, RequestHandler, ...)
+    All references are Private=false: nothing from the game is ever copied next to the plugin.
+
+    The csproj must set: Sdk="Microsoft.NET.Sdk", TargetFramework netstandard2.1, SptModKind Client.
+  -->
+  <PropertyGroup>
+    <SptManagedDir>$(SptRoot)EscapeFromTarkov_Data\Managed\</SptManagedDir>
+    <SptDeployDir>$(SptRoot)BepInEx\plugins\$(SptModFolderName)\</SptDeployDir>
+    <SptPackageSubDir>BepInEx\plugins\$(SptModFolderName)\</SptPackageSubDir>
+    <DebugType Condition="'$(Configuration)' != 'Release'">portable</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Framework assemblies come from the netstandard2.1 targeting pack, not from the game folder. -->
+    <_SptManagedExclude Include="$(SptManagedDir)mscorlib.dll;$(SptManagedDir)netstandard.dll;$(SptManagedDir)System.dll;$(SptManagedDir)System.*.dll;$(SptManagedDir)Microsoft.*.dll;$(SptManagedDir)Mono.*.dll;$(SptManagedDir)Accessibility.dll;$(SptManagedDir)Novell.*.dll" />
+    <Reference Include="$(SptManagedDir)*.dll" Exclude="@(_SptManagedExclude)" Private="false" />
+    <Reference Include="$(SptRoot)BepInEx\core\BepInEx.dll" Private="false" />
+    <Reference Include="$(SptRoot)BepInEx\core\0Harmony.dll" Private="false" />
+    <Reference Include="$(SptRoot)BepInEx\plugins\spt\spt-*.dll" Private="false" />
+  </ItemGroup>
+
+  <!--
+    Opt-in publicizer: <SptPublicize>true</SptPublicize> in the csproj compiles against a copy of the listed
+    assemblies with every member public, so private game fields and methods can be used directly instead of through
+    AccessTools/Traverse. The game itself still loads the real assemblies; on Mono this works because
+    AllowUnsafeBlocks makes the compiler mark the plugin as skipping verification.
+  -->
+  <PropertyGroup Condition="'$(SptPublicize)' == 'true'">
+    <SptPublicizeAssemblies Condition="'$(SptPublicizeAssemblies)' == ''">Assembly-CSharp</SptPublicizeAssemblies>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(SptPublicize)' == 'true'">
+    <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.3" PrivateAssets="all" />
+    <Publicize Include="$(SptPublicizeAssemblies)" PublicizeTarget="All" PublicizeCompilerGenerated="false" IncludeOriginalAttributesAttribute="true" Strip="false" />
+  </ItemGroup>
+</Project>

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import get_qpc_frequency
+from . import find_duckdb_exe, get_qpc_frequency
 from .presentmon import normalize_presentmon_csv
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -170,8 +170,8 @@ def run_duckdb_sql(
     json_output: bool = False,
     timeout: int = 120,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute SQL against duckdb.exe via stdin (safe from shell quoting traps)."""
-    cmd = ["duckdb.exe"]
+    """Execute SQL against duckdb CLI via stdin (safe from shell quoting traps)."""
+    cmd = [find_duckdb_exe()]
     if readonly:
         cmd.append("-readonly")
     if json_output:

@@ -17,7 +17,10 @@ from . import (
     EFT_PROCESS_NAME,
     WPR_PROFILE_NAME,
     WPRP_PATH,
+    find_wpr_exe,
+    find_xperf_exe,
     get_qpc_frequency,
+    resolve_symbols_path,
 )
 
 NOISE_SYMBOLS = (
@@ -71,7 +74,7 @@ def start_wpr(
     if not wprp.is_file():
         return {"ok": False, "started": False, "warning": f"WPR profile not found: {wprp}"}
 
-    cmd = ["wpr.exe", "-start", f"{wprp}!{profile}", "-filemode"]
+    cmd = [find_wpr_exe(), "-start", f"{wprp}!{profile}", "-filemode"]
     try:
         res = subprocess.run(
             cmd,
@@ -116,7 +119,7 @@ def stop_wpr(etl_path: Path, timeout: int = 120) -> dict[str, Any]:
     etl.parent.mkdir(parents=True, exist_ok=True)
     try:
         res = subprocess.run(
-            ["wpr.exe", "-stop", str(etl)],
+            [find_wpr_exe(), "-stop", str(etl)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -141,7 +144,7 @@ def cancel_wpr() -> None:
     """Best-effort cancel of an active WPR session on abort."""
     try:
         subprocess.run(
-            ["wpr.exe", "-cancel"],
+            [find_wpr_exe(), "-cancel"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=15,
@@ -156,14 +159,14 @@ def _run_xperf(
     args: list[str],
     *,
     symbols: bool = False,
-    symbols_path: str = DEFAULT_SYMBOLS_PATH,
+    symbols_path: str | None = None,
     timeout: int = 360,
 ) -> subprocess.CompletedProcess[str]:
     """Run xperf.exe with mandatory -quiet flag and strictly offline _NT_SYMBOL_PATH."""
     env = os.environ.copy()
     if symbols:
-        env["_NT_SYMBOL_PATH"] = symbols_path
-    cmd = ["xperf.exe", "-quiet", *args]
+        env["_NT_SYMBOL_PATH"] = symbols_path or resolve_symbols_path()
+    cmd = [find_xperf_exe(), "-quiet", *args]
     return subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
@@ -1196,13 +1199,14 @@ def process_etl(
     phases: list[dict[str, Any]] | dict[str, Any] | None = None,
     qpc_freq: int | None = None,
     qpc_origin: int | None = None,
-    symbols_path: str = DEFAULT_SYMBOLS_PATH,
+    symbols_path: str | None = None,
 ) -> dict[str, Any]:
     """
     Post-process a WPR .etl trace using xperf -quiet (strictly offline symbols),
     resolve live Mono JIT symbols via TelemetryClient, map phases, strip noise,
     and emit etw_samples.csv + etw_butterfly.json.
     """
+    symbols_path = symbols_path or resolve_symbols_path()
     etl = Path(etl_path)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,31 @@
+{
+  "name": "example_custom_mod_probe",
+  "duration_sec": 5.0,
+  "capture_callers": true,
+  "max_stack_walks": 4000,
+  "targets": [
+    {
+      "assembly": "MyModAssembly",
+      "type": "MyMod.Core.HotController",
+      "method": "Update",
+      "label": "MyMod.HotController.Update"
+    },
+    {
+      "assembly": "MyModAssembly",
+      "type": "MyMod.Core.HotController",
+      "method": "LateUpdate",
+      "label": "MyMod.HotController.LateUpdate"
+    },
+    {
+      "type": "UnityEngine.Physics",
+      "method": "Raycast",
+      "label": "Physics.Raycast(Ray,out Hit,float,int)",
+      "parameter_types": [
+        "UnityEngine.Ray",
+        "UnityEngine.RaycastHit&",
+        "System.Single",
+        "System.Int32"
+      ]
+    }
+  ]
+}

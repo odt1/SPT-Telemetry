@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spt-telemetry"
+version = "0.1.0a1"
+description = "QPC-synchronized client telemetry, bracketed A/B benchmarking, surgical Harmony probing, ETW/PresentMon capture, and DuckDB analysis platform for SPT 4.1."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+spt-telem = "telem.cli:main"
+telem = "telem.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "tools" }
+
+[tool.setuptools.packages.find]
+where = ["tools"]
+include = ["telem*"]
+exclude = ["telem.tests*"]

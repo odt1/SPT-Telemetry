@@ -19,11 +19,12 @@ from unittest import mock
 
 # Ensure `telem` package is importable regardless of working directory.
 TOOLS_DIR = Path(__file__).resolve().parents[2]
-REPO_ROOT = Path(__file__).resolve().parents[5]
+MOD_ROOT = Path(__file__).resolve().parents[3]
+WORKSPACE_ROOT = MOD_ROOT.parent.parent if (MOD_ROOT.parent.parent / "justfile").is_file() else None
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from telem import ETW_PROVIDER_GUID, WPRP_PATH  # noqa: E402
+from telem import ETW_PROVIDER_GUID, WPRP_PATH, find_wpr_exe  # noqa: E402
 from telem.bundle import build_bundle, query_duckdb_json  # noqa: E402
 from telem.cli import _resolve_capture_dir, build_parser, main as cli_main  # noqa: E402
 from telem.client import TelemetryClientError, _resolve_spec_body  # noqa: E402
@@ -150,20 +151,24 @@ class TelemetryPipelineTests(unittest.TestCase):
             f"Expected provider GUID {ETW_PROVIDER_GUID} in {ev_providers}",
         )
 
-        # Validate schema with real Windows wpr.exe.
-        res = subprocess.run(
-            ["wpr.exe", "-profiledetails", f"{WPRP_PATH}!ODT_EFT_CPU"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            check=False,
-        )
-        self.assertEqual(res.returncode, 0, f"wpr -profiledetails failed:\n{res.stdout}\n{res.stderr}")
-        self.assertIn("ODT_EFT_CPU.Light.File", res.stdout)
-        self.assertIn(ETW_PROVIDER_GUID.lower(), res.stdout.lower())
+        # Validate schema with real Windows wpr.exe when installed.
+        wpr_exe = find_wpr_exe()
+        if Path(wpr_exe).is_file() or subprocess.run(
+            ["where", wpr_exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+        ).returncode == 0:
+            res = subprocess.run(
+                [wpr_exe, "-profiledetails", f"{WPRP_PATH}!ODT_EFT_CPU"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"wpr -profiledetails failed:\n{res.stdout}\n{res.stderr}")
+            self.assertIn("ODT_EFT_CPU.Light.File", res.stdout)
+            self.assertIn(ETW_PROVIDER_GUID.lower(), res.stdout.lower())
 
     def test_full_ab_duckdb_jit_etw_presentmon_report_pipeline(self) -> None:
         qpc_freq = 10_000_000
@@ -558,13 +563,14 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertIn("Harmony Audit", md)
             self.assertIn("Shadows", md)
 
-            # Verify CLI `sql`, `scripts/telem.ps1`, and live `just telem` SQL & comma forwarding!
+            # Verify CLI `sql` and standalone `telem.ps1` SQL & comma forwarding!
             self.assertEqual(cli_main(["report", str(cap_dir)]), 0)
-            ps1 = REPO_ROOT / "scripts" / "telem.ps1"
+            standalone_ps1 = MOD_ROOT / "telem.ps1"
+            self.assertTrue(standalone_ps1.is_file(), f"Missing standalone launcher {standalone_ps1}")
             ps_res = subprocess.run(
                 [
-                    "pwsh", "-NoProfile", "-File", str(ps1),
-                    "sql", str(cap_dir), "SELECT COUNT(*) AS n FROM v_phase_summary;", "--json",
+                    "pwsh", "-NoProfile", "-File", str(standalone_ps1),
+                    "sql", str(cap_dir), "SELECT phase_idx, n FROM v_phase_summary WHERE phase_idx IN (0, 1) ORDER BY phase_idx;", "--json",
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -573,45 +579,48 @@ class TelemetryPipelineTests(unittest.TestCase):
                 timeout=20,
                 check=False,
             )
-            self.assertEqual(ps_res.returncode, 0, f"telem.ps1 failed:\n{ps_res.stdout}\n{ps_res.stderr}")
-            parsed_ps = json.loads(ps_res.stdout)
-            self.assertEqual(parsed_ps[0]["n"], 5)
+            self.assertEqual(ps_res.returncode, 0, f"standalone telem.ps1 failed:\n{ps_res.stdout}\n{ps_res.stderr}")
+            rows_ps = json.loads(ps_res.stdout)
+            self.assertEqual(len(rows_ps), 2)
+            self.assertEqual(rows_ps[0]["phase_idx"], 0)
+            self.assertEqual(rows_ps[1]["phase_idx"], 1)
 
-            just_res = subprocess.run(
-                [
-                    "just", "telem",
-                    "sql", str(cap_dir), "SELECT COUNT(*) AS n FROM v_phase_summary;", "--json",
-                ],
-                cwd=str(REPO_ROOT),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                timeout=25,
-                check=False,
-            )
-            self.assertEqual(just_res.returncode, 0, f"just telem sql failed:\n{just_res.stdout}\n{just_res.stderr}")
-            self.assertEqual(json.loads(just_res.stdout)[0]["n"], 5)
+            # When running inside the multi-mod workspace, also verify workspace `scripts/telem.ps1` and `just telem`.
+            if WORKSPACE_ROOT is not None and (WORKSPACE_ROOT / "scripts" / "telem.ps1").is_file():
+                ws_ps1 = WORKSPACE_ROOT / "scripts" / "telem.ps1"
+                ws_res = subprocess.run(
+                    [
+                        "pwsh", "-NoProfile", "-File", str(ws_ps1),
+                        "sql", str(cap_dir), "SELECT COUNT(*) AS n FROM v_phase_summary;", "--json",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=20,
+                    check=False,
+                )
+                self.assertEqual(ws_res.returncode, 0, f"workspace telem.ps1 failed:\n{ws_res.stdout}\n{ws_res.stderr}")
+                self.assertEqual(json.loads(ws_res.stdout)[0]["n"], 5)
 
-            # Verify commas in arguments survive `just telem` intact (e.g. SQL with commas + semicolon).
-            just_comma = subprocess.run(
-                [
-                    "just", "telem",
-                    "sql", str(cap_dir), "SELECT phase_idx, n FROM v_phase_summary WHERE phase_idx IN (0, 1) ORDER BY phase_idx;", "--json",
-                ],
-                cwd=str(REPO_ROOT),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                timeout=25,
-                check=False,
-            )
-            self.assertEqual(just_comma.returncode, 0, f"just telem comma sql failed:\n{just_comma.stdout}\n{just_comma.stderr}")
-            rows_jc = json.loads(just_comma.stdout)
-            self.assertEqual(len(rows_jc), 2)
-            self.assertEqual(rows_jc[0]["phase_idx"], 0)
-            self.assertEqual(rows_jc[1]["phase_idx"], 1)
+                just_comma = subprocess.run(
+                    [
+                        "just", "telem",
+                        "sql", str(cap_dir), "SELECT phase_idx, n FROM v_phase_summary WHERE phase_idx IN (0, 1) ORDER BY phase_idx;", "--json",
+                    ],
+                    cwd=str(WORKSPACE_ROOT),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=25,
+                    check=False,
+                )
+                self.assertEqual(just_comma.returncode, 0, f"just telem comma sql failed:\n{just_comma.stdout}\n{just_comma.stderr}")
+                rows_jc = json.loads(just_comma.stdout)
+                self.assertEqual(len(rows_jc), 2)
+                self.assertEqual(rows_jc[0]["phase_idx"], 0)
+                self.assertEqual(rows_jc[1]["phase_idx"], 1)
 
     def test_bot_scaling_ols_regression_and_no_optional_files(self) -> None:
         qpc_freq = 10_000_000
@@ -1539,6 +1548,8 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertLess(events_log.index("coord:smoke10m_01_menu_ui"), events_log.index("action:ui/capture"))
             # Stage 2 survived the simulated main-thread load stall!
             self.assertTrue(res["stages"]["raid_load"]["completed"])
+            self.assertIn("max_stall_s", res["stages"]["raid_unload"])
+            self.assertGreaterEqual(res["stages"]["raid_unload"]["max_stall_s"], 0.0)
             # Stage 5 preserved post_raid_auto WITHOUT calling ?now=true!
             self.assertEqual(res["post_raid"]["leaks"]["reason"], "post_raid_auto")
             self.assertEqual(res["post_raid"]["leaks"]["tracked_total"], 42)
@@ -1549,6 +1560,19 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertIn("post_raid_auto", md)
             self.assertIn("LeakMod:LeakMod.Cache._last", md)
             self.assertIn("Tex2D `+2`", md)
+
+    def test_doctor_command_json_output(self) -> None:
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = cli_main(["--port", "1", "doctor", "--json"])
+        self.assertIn(rc, (0, 1))
+        data = json.loads(buf.getvalue())
+        self.assertIn("version", data)
+        self.assertIn("tools", data)
+        self.assertIn("duckdb", data["tools"])
+        self.assertTrue(data["wprp"]["exists"])
+        self.assertIn("control_plane", data)
+        self.assertFalse(data["control_plane"]["reachable"])
 
     def test_watch_server_health_endpoint(self) -> None:
         srv = create_watch_server(host="127.0.0.1", port=0, game_port=1)

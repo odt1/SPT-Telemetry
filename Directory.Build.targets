@@ -1,0 +1,8 @@
+<Project>
+  <!--
+    The client project declares <SptModKind>Client</SptModKind>; these add its references, deploy-on-build and
+    packaging. Other projects (Tests/) do not set SptModKind and build as plain .NET projects.
+  -->
+  <Import Project="$(SptToolchainDir)Spt.Common.targets" Condition="'$(SptModKind)' != ''" />
+  <Import Project="$(SptToolchainDir)Spt.Client.targets" Condition="'$(SptModKind)' == 'Client'" />
+</Project>

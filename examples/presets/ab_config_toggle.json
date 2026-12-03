@@ -1,0 +1,43 @@
+{
+  "name": "example_mod_ab_toggle",
+  "settle_sec": 1.5,
+  "measure_sec": 2.5,
+  "interleave_baselines": true,
+  "freeze_cam": true,
+  "lock_weather": true,
+  "weather": {
+    "cloud_density": -1.0,
+    "fog": 0.0,
+    "rain": 0.0,
+    "hour": 12.0
+  },
+  "enable_player_loop": true,
+  "phases": [
+    {
+      "name": "Feature_Disabled",
+      "settle_sec": 2.0,
+      "measure_sec": 3.0,
+      "mutations": [
+        {
+          "target": "bepinex:com.example.mymod:General:EnableOptimization",
+          "value": false
+        }
+      ]
+    },
+    {
+      "name": "Feature_Aggressive",
+      "settle_sec": 2.0,
+      "measure_sec": 3.0,
+      "mutations": [
+        {
+          "target": "bepinex:com.example.mymod:General:EnableOptimization",
+          "value": true
+        },
+        {
+          "target": "bepinex:com.example.mymod:General:UpdateIntervalMs",
+          "value": 100
+        }
+      ]
+    }
+  ]
+}

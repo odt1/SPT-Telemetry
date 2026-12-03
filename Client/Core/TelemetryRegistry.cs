@@ -187,7 +187,7 @@ internal sealed class TelemetryRegistry
     {
         return new
         {
-            version = ModInfo.Version,
+            version = ModInfo.DisplayVersion,
             guid = ModInfo.Guid,
             domains = _domains.Select(d => d.Name).ToArray(),
             snapshots = _snapshots.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),

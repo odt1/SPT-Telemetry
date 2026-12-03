@@ -84,7 +84,7 @@ public sealed class Plugin : BaseUnityPlugin
             BuildStatus);
         _server.Start();
 
-        Log.LogInfo($"{ModInfo.Name} {ModInfo.Version} loaded ({_registry.Domains.Count} domains, ETW={(EtwEmitter.IsRegistered ? "on" : "off")}, port={TelemetryConfig.ListenPort.Value})");
+        Log.LogInfo($"{ModInfo.Name} {ModInfo.DisplayVersion} loaded ({_registry.Domains.Count} domains, ETW={(EtwEmitter.IsRegistered ? "on" : "off")}, port={TelemetryConfig.ListenPort.Value})");
     }
 
     private void Update()
@@ -249,7 +249,7 @@ public sealed class Plugin : BaseUnityPlugin
 
         return new
         {
-            version = ModInfo.Version,
+            version = ModInfo.DisplayVersion,
             pid = Process.GetCurrentProcess().Id,
             frame = Time.frameCount,
             qpc_ticks = QpcClock.Now(),

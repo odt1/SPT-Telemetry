@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import DEFAULT_PRESENTMON_EXE, EFT_PROCESS_NAME, get_qpc_frequency
+from . import EFT_PROCESS_NAME, find_presentmon_exe, get_qpc_frequency
 
 NORMALIZED_COLUMNS = [
     "cpu_start_qpc",
@@ -60,11 +60,11 @@ class PresentMonSession:
     def __init__(
         self,
         *,
-        exe_path: Path = DEFAULT_PRESENTMON_EXE,
+        exe_path: Path | None = None,
         process_name: str = EFT_PROCESS_NAME,
         session_name: str = "ODT_Telem",
     ) -> None:
-        self.exe_path = Path(exe_path)
+        self.exe_path = Path(exe_path) if exe_path is not None else find_presentmon_exe()
         self.process_name = process_name
         self.session_name = session_name
         self.proc: subprocess.Popen[str] | None = None
@@ -206,21 +206,22 @@ def process_etl_with_presentmon(
     etl_path: Path,
     output_csv: Path,
     *,
-    exe_path: Path = DEFAULT_PRESENTMON_EXE,
+    exe_path: Path | None = None,
     process_name: str = EFT_PROCESS_NAME,
     timeout: int = 120,
 ) -> dict[str, Any]:
     """Run PresentMon offline against an existing .etl file."""
     etl_path = Path(etl_path)
     output_csv = Path(output_csv)
-    if not exe_path.is_file():
-        return {"ok": False, "warning": f"PresentMon executable not found at {exe_path}"}
+    resolved_exe = Path(exe_path) if exe_path is not None else find_presentmon_exe()
+    if not resolved_exe.is_file():
+        return {"ok": False, "warning": f"PresentMon executable not found at {resolved_exe}"}
     if not etl_path.is_file():
         return {"ok": False, "warning": f"ETL file not found at {etl_path}"}
 
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
-        str(exe_path),
+        str(resolved_exe),
         "--etl_file",
         str(etl_path),
         "--process_name",

@@ -1,0 +1,9 @@
+<Project>
+  <!--
+    Copy this file to Spt.User.props (git-ignored) to point builds at a custom SPT 4.1 install path
+    without passing -p:SptPath=... every time.
+  -->
+  <PropertyGroup>
+    <SptPath>D:\Games\SPT</SptPath>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,110 @@
+<Project>
+  <!--
+    Shared by SPT mod projects (imported from Directory.Build.targets when SptModKind is set).
+
+    Per-mod identity comes from Directory.Build.props:
+      ModName, ModAuthor, ModGuid, Version, ModLicense
+    Derived here:
+      BepInVersion      numeric Major.Minor.Build stripped of any -prerelease/+build suffix (required by BepInEx [BepInPlugin])
+      SptModFolderName  <ModAuthor>-<ModName>, the folder name used in BepInEx/plugins
+      SptModRoot        the repository root (parent of Client/)
+      SptStageDir       where Release builds stage the zip layout; tools/package.ps1 zips it
+  -->
+  <PropertyGroup>
+    <ModLicense Condition="'$(ModLicense)' == ''">MIT</ModLicense>
+    <BepInVersion Condition="'$(BepInVersion)' == ''">$([System.Text.RegularExpressions.Regex]::Replace('$(Version)', '[-+].*$', ''))</BepInVersion>
+    <SptModFolderName>$(ModAuthor)-$(ModName)</SptModFolderName>
+    <SptModRoot Condition="'$(SptModRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\'))</SptModRoot>
+    <SptModRoot>$([MSBuild]::EnsureTrailingSlash('$(SptModRoot)'))</SptModRoot>
+    <SptStageDir>$(SptModRoot)bin\package\</SptStageDir>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
+  <Target Name="SptValidateMod" BeforeTargets="BeforeBuild;CoreCompile">
+    <Error Condition="'$(ModName)' == '' or '$(ModAuthor)' == '' or '$(ModGuid)' == '' or '$(Version)' == ''"
+           Text="SPT mod projects need ModName, ModAuthor, ModGuid and Version (set them in Directory.Build.props)." />
+    <Error Condition="!Exists('$(SptRoot)EscapeFromTarkov.exe') or !Exists('$(SptRoot)SPT_Runtime\SPT.Server.exe')"
+           Text="SptPath '$(SptRoot)' is not an SPT 4.x install. Pass -p:SptPath=&quot;D:\Games\SPT&quot;, set SPT_PATH, or create $(SptRepoRoot)Spt.User.props." />
+  </Target>
+
+  <!--
+    Generates ModInfo.g.cs with compile-time constants so [BepInPlugin] and HTTP status never drift from Directory.Build.props.
+    Version is strictly numeric for BepInEx's System.Version parser; DisplayVersion preserves prerelease labels (e.g. 0.1.0-alpha.1).
+  -->
+  <Target Name="SptGenerateModInfo" BeforeTargets="CoreCompile" Condition="'$(SptGenerateModInfo)' != 'false'">
+    <PropertyGroup>
+      <_SptModInfoFile>$(IntermediateOutputPath)ModInfo.g.cs</_SptModInfoFile>
+    </PropertyGroup>
+    <ItemGroup>
+      <_SptModInfoLine Include="// &lt;auto-generated&gt; by build/Spt.Common.targets from Directory.Build.props. Do not edit." />
+      <_SptModInfoLine Include="namespace $(RootNamespace)%3B" />
+      <_SptModInfoLine Include="internal static class ModInfo" />
+      <_SptModInfoLine Include="{" />
+      <_SptModInfoLine Include="    public const string Guid = &quot;$(ModGuid)&quot;%3B" />
+      <_SptModInfoLine Include="    public const string Name = &quot;$(ModName)&quot;%3B" />
+      <_SptModInfoLine Include="    public const string Author = &quot;$(ModAuthor)&quot;%3B" />
+      <_SptModInfoLine Include="    public const string Version = &quot;$(BepInVersion)&quot;%3B" />
+      <_SptModInfoLine Include="    public const string DisplayVersion = &quot;$(Version)&quot;%3B" />
+      <_SptModInfoLine Include="    public const string License = &quot;$(ModLicense)&quot;%3B" />
+      <_SptModInfoLine Include="    public const string SptVersion = &quot;$(SptVersion)&quot;%3B" />
+      <_SptModInfoLine Include="}" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_SptModInfoFile)" Lines="@(_SptModInfoLine)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(_SptModInfoFile)" />
+      <FileWrites Include="$(_SptModInfoFile)" />
+    </ItemGroup>
+  </Target>
+
+  <!-- Everything the build put in OutDir is the mod payload: the dll, its pdb and any content marked CopyToOutputDirectory. -->
+  <Target Name="_SptCollectPayload">
+    <ItemGroup>
+      <_SptPayload Include="$(OutDir)**\*" />
+    </ItemGroup>
+  </Target>
+
+  <!--
+    Deploy and undeploy only touch folders this toolchain created. The marker file is how they know:
+    a folder of the same name without it is someone else's mod and is left alone.
+    BepInEx only scans *.dll, so the marker is inert.
+  -->
+  <Target Name="_SptCheckDeployOwnership">
+    <PropertyGroup>
+      <_SptDeployMarker>$(SptDeployDir).spt-toolchain</_SptDeployMarker>
+    </PropertyGroup>
+    <Error Condition="Exists('$(SptDeployDir)') and !Exists('$(_SptDeployMarker)')"
+           Text="$(SptDeployDir) exists but was not created by this toolchain (no .spt-toolchain marker). Refusing to touch it; remove that folder yourself if you want to deploy here." />
+  </Target>
+
+  <!-- Debug: copy into the install. Fails loudly if the game holds the dll open. -->
+  <Target Name="SptDeploy" AfterTargets="Build" DependsOnTargets="_SptCollectPayload;_SptCheckDeployOwnership"
+          Condition="'$(SptDeploy)' == 'true' and '$(Configuration)' == 'Debug' and '$(DesignTimeBuild)' != 'true' and '$(SptDeployDir)' != ''">
+    <Copy SourceFiles="@(_SptPayload)" DestinationFiles="@(_SptPayload->'$(SptDeployDir)%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" Retries="2" RetryDelayMilliseconds="500" />
+    <WriteLinesToFile File="$(_SptDeployMarker)" Lines="Deployed by $(SptRepoRoot) from $(MSBuildProjectFullPath)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Message Importance="High" Text="$(MSBuildProjectName) -> deployed to $(SptDeployDir)" />
+  </Target>
+
+  <!-- dotnet build -t:SptUndeploy removes this project's folder from the install. -->
+  <Target Name="SptUndeploy" DependsOnTargets="_SptCheckDeployOwnership" Condition="'$(SptDeployDir)' != ''">
+    <PropertyGroup>
+      <_SptWasDeployed>$([System.IO.File]::Exists('$(_SptDeployMarker)'))</_SptWasDeployed>
+    </PropertyGroup>
+    <RemoveDir Directories="$(SptDeployDir)" Condition="'$(_SptWasDeployed)' == 'True'" />
+    <Message Importance="High" Text="Removed $(SptDeployDir)" Condition="'$(_SptWasDeployed)' == 'True'" />
+    <Message Importance="High" Text="Not deployed: $(SptDeployDir)" Condition="'$(_SptWasDeployed)' != 'True'" />
+  </Target>
+
+  <!-- Release: stage the zip layout under bin/package/<SptPackageSubDir>. -->
+  <Target Name="SptStage" AfterTargets="Build" DependsOnTargets="_SptCollectPayload"
+          Condition="'$(Configuration)' == 'Release' and '$(DesignTimeBuild)' != 'true' and '$(SptPackageSubDir)' != ''">
+    <RemoveDir Directories="$(SptStageDir)$(SptPackageSubDir)" />
+    <Copy SourceFiles="@(_SptPayload)" DestinationFiles="@(_SptPayload->'$(SptStageDir)$(SptPackageSubDir)%(RecursiveDir)%(Filename)%(Extension)')" />
+    <Message Importance="High" Text="$(MSBuildProjectName) -> staged to $(SptStageDir)$(SptPackageSubDir)" />
+  </Target>
+</Project>

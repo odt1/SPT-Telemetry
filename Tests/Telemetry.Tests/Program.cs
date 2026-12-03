@@ -24,6 +24,7 @@ internal static class Program
         Console.WriteLine($"ODT-Telemetry offline self-check (root: {repoRoot})");
 
         Run("Preset JSON files parse and validate", () => TestPresets(repoRoot));
+        Run("Directory.Build.props Version maps to valid numeric BepInPlugin Version", () => TestBepInVersionNumeric(repoRoot));
         Run("CSV header matches 57-column Python bundle schema", () => TestCsvHeaderMatch(repoRoot));
         Run("ETW provider GUID matches eft_cpu.wprp", () => TestEtwGuidMatch(repoRoot));
         Run("Bench phase interleaving expands flanking baselines", TestBenchExpansion);
@@ -66,6 +67,19 @@ internal static class Program
             dir = Directory.GetParent(dir)?.FullName;
         }
         throw new DirectoryNotFoundException("Could not locate mods/Telemetry root directory.");
+    }
+
+    private static void TestBepInVersionNumeric(string modRoot)
+    {
+        string propsPath = Path.Combine(modRoot, "Directory.Build.props");
+        Assert(File.Exists(propsPath), "Missing Directory.Build.props");
+        string xml = File.ReadAllText(propsPath, Encoding.UTF8);
+        var m = Regex.Match(xml, @"<Version>\s*([^<\s]+)\s*</Version>");
+        Assert(m.Success, "Missing <Version> in Directory.Build.props");
+        string raw = m.Groups[1].Value;
+        string stripped = Regex.Replace(raw, @"[-+].*$", "");
+        Assert(Version.TryParse(stripped, out _),
+            $"Version '{raw}' strips to '{stripped}', which is not a valid System.Version for [BepInPlugin]");
     }
 
     private static void TestPresets(string modRoot)

@@ -74,6 +74,8 @@ Because `AGENTS.md`, `skills/spt-telemetry/SKILL.md`, `docs/HTTP_API.md`, and `d
   ```powershell
   winget install Python.Python.3.13
   ```
+  OR (recommended) `uv` managed `python` installation - https://docs.astral.sh/uv/getting-started/installation/#__tabbed_1_2
+
 - **DuckDB CLI (`duckdb.exe`)** on `PATH` (used to build Parquet files, `capture.duckdb`, reports, and SQL queries):
   ```powershell
   winget install DuckDB.cli

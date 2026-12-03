@@ -7,6 +7,7 @@
     <LangVersion>latest</LangVersion>
     <RootNamespace>OdtTelemetry</RootNamespace>
     <AssemblyName>ODT-Telemetry</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

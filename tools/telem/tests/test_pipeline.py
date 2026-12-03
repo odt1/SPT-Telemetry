@@ -25,8 +25,9 @@ if str(TOOLS_DIR) not in sys.path:
 
 from telem import ETW_PROVIDER_GUID, WPRP_PATH  # noqa: E402
 from telem.bundle import build_bundle, query_duckdb_json  # noqa: E402
-from telem.cli import build_parser, main as cli_main  # noqa: E402
+from telem.cli import _resolve_capture_dir, build_parser, main as cli_main  # noqa: E402
 from telem.client import _resolve_spec_body  # noqa: E402
+from telem.compare import compare_captures  # noqa: E402
 from telem.etw import (  # noqa: E402
     classify_thread_roles,
     parse_butterfly_html,
@@ -43,9 +44,9 @@ from telem.report import (  # noqa: E402
     _summarize_shadows,
     generate_report,
 )
-from telem.watch import create_watch_server, run_coordinated_capture  # noqa: E402
+from telem.watch import check_target_foreground, create_watch_server, run_coordinated_capture  # noqa: E402
 
-FRAMES_HEADER = [
+FRAMES_HEADER_LEGACY_56 = [
     "qpc_ticks", "frame", "time_s", "phase_idx", "is_settle",
     "dt_ms", "main_thread_ms", "draw_calls", "setpass", "shadow_casters", "batches", "skinned_meshes",
     "cam_count", "main_total_ms", "main_cull_ms", "main_draw_ms",
@@ -59,6 +60,8 @@ FRAMES_HEADER = [
     "bots_30m", "bots_80m", "bots_loading", "bots_delayed",
     "ragdolls_active", "animators_active", "smoothie_lod_skipped",
 ]
+
+FRAMES_HEADER = FRAMES_HEADER_LEGACY_56 + ["distant_shadow_rem"]
 
 
 def _make_frame_row(
@@ -77,20 +80,25 @@ def _make_frame_row(
     bots_alive: int = 8,
     bots_combat: int = 2,
     bots_visible: int = 1,
+    is_scoped: int = 0,
+    optic_cull_ms: float = 0.0,
+    optic_draw_ms: float = 0.0,
+    distant_shadow_rem: int = 0,
 ) -> list[object]:
+    optic_total = optic_cull_ms + optic_draw_ms
     return [
         qpc, frame, f"{time_s:.6f}", phase_idx, is_settle,
         f"{dt_ms:.4f}", f"{dt_ms * 0.92:.4f}", draw_calls, draw_calls // 4, shadow_casters, draw_calls // 2, 42,
-        1, f"{dt_ms * 0.55:.4f}", f"{dt_ms * 0.25:.4f}", f"{dt_ms * 0.30:.4f}",
-        "0.0000", "0.0000", "0.0000", "0.1000",
+        2 if is_scoped else 1, f"{dt_ms * 0.55:.4f}", f"{dt_ms * 0.25:.4f}", f"{dt_ms * 0.30:.4f}",
+        f"{optic_total:.4f}", f"{optic_cull_ms:.4f}", f"{optic_draw_ms:.4f}", "0.1000",
         "0.2000", "0.8000", f"{dt_ms * 0.25:.4f}", "0.6000", f"{dt_ms * 0.55:.4f}",
-        gc_gen0_delta, "1420.50", 1, 0, f"{cam_turn_deg:.4f}",
+        gc_gen0_delta, "1420.50", 1, is_scoped, f"{cam_turn_deg:.4f}",
         "10.000", "1.500", "-20.000", "90.00", "0.00",
         "42.50", f"{clouds:.4f}", "0.0100", "0.0000", "1.0000", 2,
         4, "120.0", "2.000", 0,
         bots_alive, bots_alive, bots_combat, bots_visible,
         min(bots_alive, 3), min(bots_alive, 6), 0, 0,
-        1, bots_alive, 0,
+        1, bots_alive, 0, distant_shadow_rem,
     ]
 
 
@@ -467,11 +475,19 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertEqual(v_fg[0]["n"], 200)
             self.assertEqual(v_fg[0]["pm_n"], 200)
 
-            v_ps = query_duckdb_json(db, "SELECT phase_idx, n, p50_dt, mean_abs_jitter, p50_gpu_busy FROM v_phase_summary ORDER BY phase_idx;")
+            v_ps = query_duckdb_json(
+                db,
+                "SELECT phase_idx, phase_name, is_baseline, n, p50_dt, mean_abs_jitter, mean_stage_update, mean_optic_cull, mean_optic_draw, p50_gpu_busy FROM v_phase_summary ORDER BY phase_idx;",
+            )
             self.assertEqual(len(v_ps), 5)
+            self.assertEqual(v_ps[0]["phase_name"], "Base_0")
+            self.assertEqual(v_ps[0]["is_baseline"], 1)
+            self.assertEqual(v_ps[1]["phase_name"], "SunOff")
+            self.assertEqual(v_ps[1]["is_baseline"], 0)
             self.assertAlmostEqual(v_ps[1]["p50_dt"], 10.0, delta=0.2)
+            self.assertIsNotNone(v_ps[1]["mean_stage_update"])
 
-            v_etw = query_duckdb_json(db, "SELECT thread_role, module, symbol, is_jit, samples FROM v_etw_hotspots;")
+            v_etw = query_duckdb_json(db, "SELECT phase_name, thread_role, module, symbol, is_jit, samples FROM v_etw_hotspots;")
             by_sym = {r["symbol"]: r for r in v_etw}
             self.assertIn("SAIN.Components.BotComponent:Update", by_sym)
             self.assertIn("EFT.BotOwner:UpdateManual", by_sym)
@@ -1096,10 +1112,13 @@ class TelemetryPipelineTests(unittest.TestCase):
                 mock.patch("telem.cli.start_wpr", side_effect=lambda **_kw: (order.append("wpr_start"), {"ok": True, "started": True, "warning": None})[1]),
                 mock.patch("telem.cli.stop_wpr", return_value={"ok": False, "warning": None}),
                 mock.patch("telem.cli.wait_pre_start_delay", side_effect=_fake_delay),
+                mock.patch("telem.cli.check_target_foreground", return_value=None),
+                mock.patch("telem.cli._maybe_beep") as mock_beep,
             ):
                 rc = cli_main(["bench", "sun_shadows", "--etw", "--presentmon", "--no-harvest", "--delay", "3"])
             self.assertEqual(rc, 0)
             self.assertEqual(order, ["get_status_envelope", "delay:bench:3", "pm_start", "wpr_start", "bench_run"])
+            mock_beep.assert_called_once_with(True)
 
         # Verify probe delay runs AFTER get_status and BEFORE probe_run, and --delay 0 skips both get_status and wait.
         probe_order: list[str] = []
@@ -1107,7 +1126,7 @@ class TelemetryPipelineTests(unittest.TestCase):
         class _FakeProbeClient:
             def get_status(self) -> dict[str, object]:
                 probe_order.append("get_status")
-                return {"ok": True}
+                return {"ok": True, "pid": 4242}
 
             def probe_run(self, *_a: object, **_kw: object) -> dict[str, object]:
                 probe_order.append("probe_run")
@@ -1119,17 +1138,22 @@ class TelemetryPipelineTests(unittest.TestCase):
         with (
             mock.patch("telem.cli.TelemetryClient", return_value=_FakeProbeClient()),
             mock.patch("telem.cli.wait_pre_start_delay", side_effect=lambda d, *, label="probe", **_kw: (probe_order.append(f"delay:{label}:{d:g}"), True)[1]),
+            mock.patch("telem.cli.check_target_foreground", return_value=None),
+            mock.patch("telem.cli._maybe_beep") as mock_probe_beep,
         ):
             self.assertEqual(cli_main(["probe", "physics_casts", "--delay", "3"]), 0)
         self.assertEqual(probe_order, ["get_status", "delay:probe:3", "probe_run"])
+        mock_probe_beep.assert_called_once_with(True)
 
         probe_order.clear()
         with (
             mock.patch("telem.cli.TelemetryClient", return_value=_FakeProbeClient()),
             mock.patch("telem.cli.wait_pre_start_delay") as mock_wait_zero,
+            mock.patch("telem.cli._maybe_beep") as mock_probe_nobeep,
         ):
-            self.assertEqual(cli_main(["probe", "physics_casts", "--delay", "0"]), 0)
+            self.assertEqual(cli_main(["probe", "physics_casts", "--delay", "0", "--no-beep"]), 0)
         mock_wait_zero.assert_not_called()
+        mock_probe_nobeep.assert_called_once_with(False)
         self.assertEqual(probe_order, ["probe_run"])
 
         # Verify capture forwards pre_start_delay AFTER get_status_envelope and BEFORE pm_start/wpr_start/capture_start.
@@ -1159,6 +1183,7 @@ class TelemetryPipelineTests(unittest.TestCase):
             stop_ev.set()
             with (
                 mock.patch("telem.watch.wait_pre_start_delay", side_effect=lambda d, **_kw: (cap_order.append(f"delay:{d:g}"), True)[1]),
+                mock.patch("telem.watch.check_target_foreground", return_value=None),
                 mock.patch("telem.watch.start_wpr", side_effect=lambda **_kw: (cap_order.append("wpr_start"), {"ok": False, "started": False, "warning": None})[1]),
             ):
                 run_coordinated_capture(
@@ -1172,6 +1197,160 @@ class TelemetryPipelineTests(unittest.TestCase):
                     log=lambda _m: None,
                 )
             self.assertEqual(cap_order, ["get_status_envelope", "delay:3", "wpr_start", "capture_start"])
+
+    def test_legacy_56col_bursts_drift_clouds_caves_scoped_split_latest_and_compare(self) -> None:
+        qpc_freq = 10_000_000
+        base_qpc = 600_000_000_000
+
+        with tempfile.TemporaryDirectory(prefix="odt_telem_v2_") as tmp:
+            caps_root = Path(tmp) / "captures"
+            cap_a = caps_root / "20261203-010000_tarkovstreets_bench_drift"
+            cap_b = caps_root / "20261203-020000_tarkovstreets_replay_scoped"
+            cap_a.mkdir(parents=True, exist_ok=True)
+            cap_b.mkdir(parents=True, exist_ok=True)
+
+            # 1. Legacy 56-column frames.csv + drifting Base_0/Base_1/Base_2 + sun-dead clouds (0.405) + ETW bursts + NativeCave/DynamicCode!
+            phases = [
+                (0, "Base_0", True, 10.4),
+                (1, "ExtCascades_2", False, 10.6),
+                (2, "Base_1", True, 9.3),
+                (3, "ExtClutter_Off", False, 9.6),
+                (4, "Base_2", True, 11.8),
+            ]
+            rows_56: list[list[object]] = []
+            exec_phases: list[dict[str, object]] = []
+            cur_qpc = base_qpc
+            fno = 1
+            t_s = 0.0
+            for pidx, pname, is_b, dt in phases:
+                ms = cur_qpc
+                for i in range(30):
+                    row57 = _make_frame_row(
+                        qpc=cur_qpc, frame=fno, time_s=t_s, phase_idx=pidx, is_settle=0, dt_ms=dt,
+                        clouds=0.405, shadow_casters=0, is_scoped=1, optic_cull_ms=1.1, optic_draw_ms=1.3,
+                    )
+                    rows_56.append(row57[:56])  # Legacy 56 columns!
+                    cur_qpc += int(dt * qpc_freq / 1000.0)
+                    t_s += dt / 1000.0
+                    fno += 1
+                me = cur_qpc - 1
+                exec_phases.append({
+                    "Index": pidx, "Name": pname, "IsBaseline": is_b,
+                    "SettleStartQpc": ms, "MeasureStartQpc": ms, "MeasureEndQpc": me,
+                    "Mutations": [] if is_b else [{"target": "unity:QualitySettings.shadowCascades", "value": 2}],
+                })
+            with (cap_a / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh, lineterminator="\n")
+                w.writerow(FRAMES_HEADER_LEGACY_56)
+                w.writerows(rows_56)
+            phases_obj = {"experiment": {"name": "derp_scoped"}, "aborted": False, "phases": exec_phases}
+            (cap_a / "phases.json").write_text(json.dumps(phases_obj, indent=2), encoding="utf-8")
+
+            # Synthetic sym_prof with: LzmaDec burst in Base_0 (90 samples), PhysX burst in Base_2 (70 samples),
+            # Smoothie NativeCave address, RWX DynamicCode address, and truly unknown non-PE address!
+            p0_q = (exec_phases[0]["MeasureStartQpc"] + exec_phases[0]["MeasureEndQpc"]) // 2
+            p4_q = (exec_phases[4]["MeasureStartQpc"] + exec_phases[4]["MeasureEndQpc"]) // 2
+            sym_lines = ["BeginHeader", "EndHeader"]
+            for i in range(90):
+                q = p0_q + i * 5
+                sym_lines.append(f"# 3 # 0x{q:016x} # {1000 + i} # 0")
+                sym_lines.append(
+                    f"SampledProfile, {1000 + i}, EscapeFromTarkov.exe (4242), 2002, 0x00007ffe44201000, 3, UnityPlayer.dll!JobWorker, UnityPlayer.dll!LzmaDec_DecodeReal_3, 1, Unbatched"
+                )
+            for i in range(70):
+                q = p4_q + i * 5
+                sym_lines.append(f"# 1 # 0x{q:016x} # {2000 + i} # 0")
+                sym_lines.append(
+                    f"SampledProfile, {2000 + i}, EscapeFromTarkov.exe (4242), 2001, 0x00007ffe44202000, 1, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!physx::Gu::distancePointTriangleSquared, 1, Unbatched"
+                )
+            for idx_addr, addr in enumerate(("0x0000000485810129", "0x0000000485820040", "0x0000000485830080")):
+                for j in range(15):
+                    q = p0_q + 2000 + idx_addr * 500 + j * 5
+                    sym_lines.append(f"# 1 # 0x{q:016x} # {3000 + idx_addr * 100 + j} # 0")
+                    sym_lines.append(
+                        f"SampledProfile, {3000 + idx_addr * 100 + j}, EscapeFromTarkov.exe (4242), 2001, {addr}, 1, EscapeFromTarkov.exe!WinMain, !{addr}, 1, Unbatched"
+                    )
+            sym_path = cap_a / "sym_prof.txt"
+            sym_path.write_text("\n".join(sym_lines) + "\n", encoding="utf-8")
+
+            cave_client = _MockJitClient({
+                "0x0000000485810129": "NativeCave!Smoothie.EnginePatch:LodLoop (LOD loop)",
+                "0x0000000485820040": "DynamicCode!RWX_0x485820000+0x40",
+                # 0x0000000485830080 returns "?" -> must become DynamicCode (NOT MonoJIT)!
+            })
+            process_sym_prof(sym_path, cap_a, client=cave_client, pid=4242, phases=phases_obj, qpc_freq=qpc_freq)
+
+            rep_a = generate_report(cap_a, rebuild_bundle=True)
+            data_a = rep_a["data"]
+            md_a = rep_a["markdown"]
+
+            # Verify legacy 56-col frames got default distant_shadow_rem = -1!
+            ds_rem = query_duckdb_json(cap_a / "capture.duckdb", "SELECT MIN(distant_shadow_rem) AS m FROM frames;")[0]["m"]
+            self.assertEqual(ds_rem, -1)
+
+            # Verify NativeCave + DynamicCode classification (none falsely marked MonoJIT!).
+            etw_rows = query_duckdb_json(cap_a / "capture.duckdb", "SELECT module, symbol, is_jit FROM v_etw_hotspots WHERE module IN ('NativeCave','DynamicCode','MonoJIT');")
+            mods_by_sym = {r["symbol"]: (r["module"], r["is_jit"]) for r in etw_rows}
+            self.assertEqual(mods_by_sym.get("Smoothie.EnginePatch:LodLoop (LOD loop)"), ("NativeCave", 0))
+            self.assertEqual(mods_by_sym.get("RWX_0x485820000+0x40"), ("DynamicCode", 0))
+            self.assertEqual(mods_by_sym.get("0x0000000485830080"), ("DynamicCode", 0))
+
+            # Verify baseline drift + transient burst + sun-dead clouds confounds all fired!
+            self.assertTrue(data_a["confounds"]["baseline_drift_warn"])
+            self.assertTrue(data_a["confounds"]["engine_burst_warn"])
+            self.assertTrue(data_a["confounds"]["sun_shadows_inactive_warn"])
+            self.assertIn("Flanking-Baseline Stability", md_a)
+            self.assertIn("Transient Engine Bursts", md_a)
+            self.assertIn("LzmaDec_DecodeReal_3", md_a)
+            self.assertIn("distancePointTriangleSquared", md_a)
+            self.assertIn("BASELINE_DRIFT", md_a)
+            self.assertIn("ENGINE_BURST", md_a)
+            self.assertIn("Per-Phase Summary", md_a)
+            self.assertIn("ΔOptic", md_a)
+
+            # 2. Mixed scoped/unscoped F10 replay capture -> automatic Scoped vs. Unscoped Split!
+            rows_b: list[list[object]] = []
+            cur_qpc = base_qpc
+            t_s = 0.0
+            for i in range(60):
+                scoped = 1 if i >= 30 else 0
+                dt = 8.2 if scoped else 5.5
+                if i == 30:
+                    dt = 10.5  # ADS transition frame
+                rows_b.append(
+                    _make_frame_row(
+                        qpc=cur_qpc, frame=i + 1, time_s=t_s, phase_idx=-1, is_settle=0, dt_ms=dt,
+                        is_scoped=scoped, optic_cull_ms=0.95 if scoped else 0.0, optic_draw_ms=1.15 if scoped else 0.0,
+                        draw_calls=6200 if scoped else 3600,
+                    )
+                )
+                cur_qpc += int(dt * qpc_freq / 1000.0)
+                t_s += dt / 1000.0
+            with (cap_b / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh, lineterminator="\n")
+                w.writerow(FRAMES_HEADER)
+                w.writerows(rows_b)
+
+            rep_b = generate_report(cap_b, rebuild_bundle=True)
+            sp = rep_b["data"]["scoped_split"]
+            self.assertIsNotNone(sp)
+            self.assertEqual(sp["transitions_0_to_1"], 1)
+            self.assertAlmostEqual(sp["transition_max_ms"], 10.5, delta=0.05)
+            self.assertIn("Scoped vs. Unscoped Split", rep_b["markdown"])
+
+            # 3. Verify `latest` / `latest~1` capture alias + `compare` CLI + foreground-window warning!
+            self.assertEqual(_resolve_capture_dir("latest", caps_root), cap_b.resolve())
+            self.assertEqual(_resolve_capture_dir("latest~1", caps_root), cap_a.resolve())
+            cmp_res = compare_captures(cap_a, cap_b, phases_a=[2], top_n=5)
+            self.assertIn("ODT-Telemetry Compare", cmp_res["markdown"])
+            self.assertEqual(cmp_res["capture_a"]["n"], 30)
+            self.assertEqual(cmp_res["capture_b"]["n"], 60)
+            self.assertEqual(cli_main(["--captures-dir", str(caps_root), "compare", "latest~1", "latest", "--phases-a", "2"]), 0)
+
+            with mock.patch("telem.watch.get_foreground_pid", return_value=9999):
+                fg_msg = check_target_foreground(4242, label="bench", log=lambda _m: None)
+            self.assertIsNotNone(fg_msg)
+            self.assertIn("NOT the foreground window", fg_msg or "")
 
     def test_watch_server_health_endpoint(self) -> None:
         srv = create_watch_server(host="127.0.0.1", port=0, game_port=1)

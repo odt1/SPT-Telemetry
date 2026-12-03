@@ -22,6 +22,8 @@ internal sealed class BenchPhaseSpec
 {
     [JsonProperty("name")] public string Name { get; set; }
     [JsonProperty("baseline")] public bool Baseline { get; set; }
+    [JsonProperty("settle_sec")] public float? SettleSec { get; set; }
+    [JsonProperty("measure_sec")] public float? MeasureSec { get; set; }
     [JsonProperty("mutations")] public List<MutationSpec> Mutations { get; set; } = new();
 }
 
@@ -33,6 +35,7 @@ internal sealed class ExperimentSpec
     [JsonProperty("interleave_baselines")] public bool InterleaveBaselines { get; set; } = true;
     [JsonProperty("freeze_cam")] public bool FreezeCam { get; set; } = true;
     [JsonProperty("lock_weather")] public bool LockWeather { get; set; }
+    [JsonProperty("weather")] public JObject Weather { get; set; }
     [JsonProperty("enable_player_loop")] public bool EnablePlayerLoop { get; set; } = true;
     [JsonProperty("phases")] public List<BenchPhaseSpec> Phases { get; set; } = new();
 }
@@ -42,6 +45,8 @@ internal sealed class ExecutedPhaseRecord
     public int Index { get; set; }
     public string Name { get; set; }
     public bool IsBaseline { get; set; }
+    public float SettleSec { get; set; }
+    public float MeasureSec { get; set; }
     public long SettleStartQpc { get; set; }
     public long MeasureStartQpc { get; set; }
     public long MeasureEndQpc { get; set; }
@@ -75,6 +80,8 @@ internal sealed class BenchRunner
     private readonly Stack<(IMutatorHandler Handler, string Target, object Saved)> _activeUndo = new();
     private bool _weFrozeCam;
     private bool _weLockedWeather;
+    private JObject _savedLockedWeatherValues;
+    private bool _appliedInitialWeather;
     private volatile object _lastResult;
 
     internal bool IsRunning => _running || _writing;
@@ -111,11 +118,15 @@ internal sealed class BenchRunner
         var baselineMutations = firstExplicitBaseline?.Mutations != null && firstExplicitBaseline.Mutations.Count > 0
             ? firstExplicitBaseline.Mutations
             : null;
+        float? baselineSettle = firstExplicitBaseline?.SettleSec;
+        float? baselineMeasure = firstExplicitBaseline?.MeasureSec;
 
         BenchPhaseSpec MakeBaselinePhase() => new()
         {
             Name = $"Base_{baseIdx++}",
             Baseline = true,
+            SettleSec = baselineSettle,
+            MeasureSec = baselineMeasure,
             Mutations = baselineMutations != null
                 ? new List<MutationSpec>(baselineMutations)
                 : new List<MutationSpec>()
@@ -198,7 +209,10 @@ internal sealed class BenchRunner
         }
 
         _weLockedWeather = false;
-        if (spec.LockWeather && _registry.TryGetAction("weather", "lock", out var lockWeatherAct))
+        _savedLockedWeatherValues = null;
+        _appliedInitialWeather = false;
+        bool wantWeatherControl = spec.LockWeather || (spec.Weather != null && spec.Weather.HasValues);
+        if (wantWeatherControl && _registry.TryGetAction("weather", "lock", out var lockWeatherAct))
         {
             try
             {
@@ -206,10 +220,24 @@ internal sealed class BenchRunner
                 bool? wasLocked = ReadReturnedBool(res, "was_locked");
                 bool? isLocked = ReadReturnedBool(res, "locked");
                 _weLockedWeather = (isLocked ?? true) && !(wasLocked ?? false);
+
+                if (spec.Weather != null && spec.Weather.HasValues)
+                {
+                    if (!_weLockedWeather)
+                    {
+                        // User already had weather locked before bench; snapshot current locked values to restore on Finish.
+                        _savedLockedWeatherValues = SnapshotReturnedWeather(res, spec.Weather);
+                    }
+                    if (_registry.TryGetAction("weather", "set", out var setWeatherAct))
+                    {
+                        setWeatherAct(spec.Weather);
+                        _appliedInitialWeather = true;
+                    }
+                }
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogWarning($"[ODT-Telemetry] Bench lock_weather failed: {ex.Message}");
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] Bench weather lock/set failed: {ex.Message}");
             }
         }
 
@@ -220,13 +248,19 @@ internal sealed class BenchRunner
             throw new InvalidOperationException($"Benchmark aborted on initial phase: {_lastAbortReason ?? "unknown"}");
         }
 
+        double estSec = 0.0;
+        for (int i = 0; i < _expanded.Count; i++)
+        {
+            estSec += ResolvePhaseSettleSec(_expanded[i], i) + ResolvePhaseMeasureSec(_expanded[i]);
+        }
+
         return new
         {
             status = "running",
             capture_id = _capture.Id,
             capture_dir = _capture.Directory,
             total_phases = _expanded.Count,
-            estimated_sec = Math.Round(_expanded.Count * (spec.SettleSec + spec.MeasureSec), 1)
+            estimated_sec = Math.Round(estSec, 1)
         };
     }
 
@@ -257,7 +291,7 @@ internal sealed class BenchRunner
             _recorder.SetPhase(_phaseCursor, isSettle: false);
             EtwEmitter.Emit("PhaseMeasureStart", rec.Name, _phaseCursor, isSettle: false);
             EventBus.Emit("bench_phase_measure", "bench", new { index = _phaseCursor, name = rec.Name });
-            _phaseEndsAt = now + Math.Max(0.1f, _spec.MeasureSec);
+            _phaseEndsAt = now + Math.Max(0.1f, rec.MeasureSec);
             HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {rec.Name} (MEAS)");
         }
         else
@@ -363,17 +397,22 @@ internal sealed class BenchRunner
             return;
         }
 
+        float phaseSettle = ResolvePhaseSettleSec(phase, _phaseCursor);
+        float phaseMeasure = ResolvePhaseMeasureSec(phase);
+
         long qpc = QpcClock.Now();
         _executed.Add(new ExecutedPhaseRecord
         {
             Index = _phaseCursor,
             Name = phase.Name,
             IsBaseline = phase.Baseline,
+            SettleSec = phaseSettle,
+            MeasureSec = phaseMeasure,
             SettleStartQpc = qpc,
             Mutations = phase.Mutations ?? new List<MutationSpec>()
         });
 
-        _inSettle = _spec.SettleSec > 0.01f;
+        _inSettle = phaseSettle > 0.01f;
         _recorder.SetPhase(_phaseCursor, isSettle: _inSettle);
         EtwEmitter.Emit(_inSettle ? "PhaseSettleStart" : "PhaseMeasureStart", phase.Name, _phaseCursor, isSettle: _inSettle);
         EventBus.Emit("bench_phase_start", "bench", new
@@ -381,18 +420,20 @@ internal sealed class BenchRunner
             index = _phaseCursor,
             name = phase.Name,
             baseline = phase.Baseline,
-            settle = _inSettle
+            settle = _inSettle,
+            settle_sec = phaseSettle,
+            measure_sec = phaseMeasure
         });
 
         if (!_inSettle)
         {
             _executed[_phaseCursor].MeasureStartQpc = qpc;
-            _phaseEndsAt = Time.realtimeSinceStartup + Math.Max(0.1f, _spec.MeasureSec);
+            _phaseEndsAt = Time.realtimeSinceStartup + Math.Max(0.1f, phaseMeasure);
             HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {phase.Name} (MEAS)");
         }
         else
         {
-            _phaseEndsAt = Time.realtimeSinceStartup + _spec.SettleSec;
+            _phaseEndsAt = Time.realtimeSinceStartup + phaseSettle;
             HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {phase.Name} (SETTLE)");
         }
     }
@@ -437,6 +478,12 @@ internal sealed class BenchRunner
             try { lockWeatherAct(new JObject { ["locked"] = false }); } catch { }
             _weLockedWeather = false;
         }
+        else if (_savedLockedWeatherValues != null && _registry.TryGetAction("weather", "set", out var restoreWeatherAct))
+        {
+            try { restoreWeatherAct(_savedLockedWeatherValues); } catch { }
+            _savedLockedWeatherValues = null;
+        }
+        _appliedInitialWeather = false;
 
         if (_weFrozeCam && _registry.TryGetAction("raid", "freeze_cam", out var freezeAct))
         {
@@ -537,6 +584,55 @@ internal sealed class BenchRunner
         HudBanner.SetPersistent("bench", null);
         HudBanner.Flash(aborted ? $"Bench ABORTED ({reason})" : $"Bench DONE: {specSnap?.Name} ({frameCount} frames)", 4.0f);
         return resultObj;
+    }
+
+    private float ResolvePhaseSettleSec(BenchPhaseSpec phase, int cursor)
+    {
+        float val = phase?.SettleSec ?? _spec?.SettleSec ?? 0.6f;
+        if (val < 0f) val = 0f;
+        // When spec.Weather changed clouds/time before Phase 0, give TOD_Sky >= 1.3 s to settle on Low shadows.
+        if (cursor == 0 && _appliedInitialWeather && val < 1.3f)
+        {
+            val = 1.3f;
+        }
+        return val;
+    }
+
+    private float ResolvePhaseMeasureSec(BenchPhaseSpec phase)
+    {
+        float val = phase?.MeasureSec ?? _spec?.MeasureSec ?? 2.0f;
+        return Math.Max(0.1f, val);
+    }
+
+    private static JObject SnapshotReturnedWeather(object lockResult, JObject requestedWeather)
+    {
+        if (lockResult == null || requestedWeather == null) return null;
+        var restore = new JObject();
+        foreach (string key in new[] { "cloud_density", "fog", "rain", "wind_magnitude", "hour" })
+        {
+            if (requestedWeather[key] == null) continue;
+            float? prev = ReadReturnedFloat(lockResult, key);
+            if (prev.HasValue)
+            {
+                restore[key] = prev.Value;
+            }
+        }
+        return restore.HasValues ? restore : null;
+    }
+
+    private static float? ReadReturnedFloat(object obj, string propName)
+    {
+        if (obj == null) return null;
+        if (obj is JObject jo) return jo.Value<float?>(propName);
+        var prop = obj.GetType().GetProperty(propName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.IgnoreCase);
+        if (prop != null && prop.GetIndexParameters().Length == 0)
+        {
+            object val = prop.GetValue(obj);
+            if (val is float f) return f;
+            if (val is double d) return (float)d;
+            if (val is int i) return i;
+        }
+        return null;
     }
 
     private static bool? ReadReturnedBool(object obj, string propName)

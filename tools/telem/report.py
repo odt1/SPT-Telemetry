@@ -33,9 +33,26 @@ def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[
     ab_diffs = _compute_ab_diffs(db_path, phases_meta, phase_rows) if phases_meta else []
     etw_phase_deltas = _compute_etw_phase_deltas(db_path, phases_meta) if (phases_meta and manifest.get("has_etw")) else []
     bot_ols = _compute_bot_scaling_ols(db_path)
+    scoped_split = _compute_scoped_split(db_path)
     domain_highlights = _collect_domain_highlights(capture_dir)
     verdict = _classify_verdict(overall, etw_hotspots, manifest, etw_role_totals=etw_role_totals)
     confounds = _refine_confounds_for_phases(dict(manifest.get("confounds", {})), phases_meta, phase_rows)
+    baseline_stability = _compute_baseline_stability(phases_meta, phase_rows) if phases_meta else None
+    transient_bursts = _detect_transient_bursts(
+        db_path,
+        phases_meta,
+        phase_rows,
+        domain_highlights,
+        has_etw=bool(manifest.get("has_etw")),
+    )
+    if baseline_stability is not None:
+        confounds["baseline_stability"] = baseline_stability
+        confounds["baseline_drift_warn"] = bool(baseline_stability["warn"])
+    if transient_bursts is not None:
+        confounds["transient_bursts"] = transient_bursts
+        confounds["engine_burst_warn"] = bool(transient_bursts["warn"])
+    if ab_diffs and transient_bursts:
+        _attach_burst_flags_to_ab_diffs(ab_diffs, phases_meta, transient_bursts)
 
     report_data: dict[str, Any] = {
         "capture_id": manifest.get("capture_id", capture_dir.name),
@@ -46,6 +63,7 @@ def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[
         "confounds": confounds,
         "phases_summary": phase_rows,
         "ab_diffs": ab_diffs,
+        "scoped_split": scoped_split,
         "etw_hotspots": etw_hotspots,
         "etw_phase_deltas": etw_phase_deltas,
         "etw_butterfly_summary": _summarize_butterfly(butterfly) if butterfly else None,
@@ -321,8 +339,11 @@ def _compute_ab_diffs(
         base_p50 = _base_avg("p50_dt") or 0.0
         base_p95 = _base_avg("p95_dt") or 0.0
         base_jit = _base_avg("mean_abs_jitter") or 0.0
+        base_cpu = _base_avg("p50_cpu_busy")
         base_gpu = _base_avg("p50_gpu_busy")
         base_draw = _base_avg("mean_main_draw")
+        base_main_cull = _base_avg("mean_main_cull")
+        base_optic = _base_avg("mean_optic")
         base_sc = _base_avg("mean_shadow_casters")
         base_dc = _base_avg("mean_draw_calls")
         base_sp = _base_avg("mean_setpass")
@@ -330,20 +351,55 @@ def _compute_ab_diffs(
         t_p50 = _f(t_stats.get("p50_dt")) or 0.0
         t_p95 = _f(t_stats.get("p95_dt")) or 0.0
         t_jit = _f(t_stats.get("mean_abs_jitter")) or 0.0
+        t_cpu = _f(t_stats.get("p50_cpu_busy"))
         t_gpu = _f(t_stats.get("p50_gpu_busy"))
         t_draw = _f(t_stats.get("mean_main_draw"))
+        t_main_cull = _f(t_stats.get("mean_main_cull"))
+        t_optic = _f(t_stats.get("mean_optic"))
         t_sc = _f(t_stats.get("mean_shadow_casters"))
         t_dc = _f(t_stats.get("mean_draw_calls"))
         t_sp = _f(t_stats.get("mean_setpass"))
 
+        base_main_tot = (
+            (base_main_cull + base_draw)
+            if (base_main_cull is not None and base_draw is not None)
+            else None
+        )
+        t_main_tot = (
+            (t_main_cull + t_draw)
+            if (t_main_cull is not None and t_draw is not None)
+            else None
+        )
+
+        flank_p50s = [_f(s.get("p50_dt")) for s in flank_stats]
+        flank_p50s_clean = [v for v in flank_p50s if v is not None]
+        flank_spread = (
+            (max(flank_p50s_clean) - min(flank_p50s_clean))
+            if len(flank_p50s_clean) >= 2
+            else 0.0
+        )
+        flank_min = min(flank_p50s_clean) if flank_p50s_clean else 0.0
+        baseline_drift_warn = len(flank_p50s_clean) >= 2 and flank_spread > max(0.35, flank_min * 0.04)
+
         ci_lo, ci_hi = _bootstrap_median_diff_ci(t_dts, flank_dts, rng=rng, n_boot=1000)
         jitter_ratio = (t_jit / base_jit) if base_jit > 1e-6 else 1.0
+        sawtooth_warn = jitter_ratio >= 1.5
+        flags: list[str] = []
+        if sawtooth_warn:
+            flags.append("SAWTOOTH_JITTER")
+        if baseline_drift_warn:
+            flags.append("BASELINE_DRIFT")
 
         results.append(
             {
                 "phase_idx": t_idx,
                 "name": info["name"],
                 "flanking_baselines": [b["name"] for b in flanks],
+                "flanking_indices": [b["index"] for b in flanks],
+                "flank_spread_ms": round(flank_spread, 3),
+                "baseline_drift_warn": baseline_drift_warn,
+                "burst_warn": False,
+                "flags": flags,
                 "n_test": int(t_stats.get("n") or len(t_dts)),
                 "test_p50_ms": round(t_p50, 3),
                 "base_p50_ms": round(base_p50, 3),
@@ -355,9 +411,12 @@ def _compute_ab_diffs(
                 "base_jitter_ms": round(base_jit, 3),
                 "delta_jitter_ms": round(t_jit - base_jit, 3),
                 "jitter_ratio": round(jitter_ratio, 2),
-                "sawtooth_jitter_warn": jitter_ratio >= 1.5,
+                "sawtooth_jitter_warn": sawtooth_warn,
+                "delta_cpu_busy_ms": round(t_cpu - base_cpu, 3) if (t_cpu is not None and base_cpu is not None) else None,
                 "delta_gpu_ms": round(t_gpu - base_gpu, 3) if (t_gpu is not None and base_gpu is not None) else None,
                 "delta_main_draw_ms": round(t_draw - base_draw, 3) if (t_draw is not None and base_draw is not None) else None,
+                "delta_main_total_ms": round(t_main_tot - base_main_tot, 3) if (t_main_tot is not None and base_main_tot is not None) else None,
+                "delta_optic_total_ms": round(t_optic - base_optic, 3) if (t_optic is not None and base_optic is not None) else None,
                 "delta_shadow_casters": round(t_sc - base_sc, 1) if (t_sc is not None and base_sc is not None) else None,
                 "delta_draw_calls": round(t_dc - base_dc, 1) if (t_dc is not None and base_dc is not None) else None,
                 "delta_setpass": round(t_sp - base_sp, 1) if (t_sp is not None and base_sp is not None) else None,
@@ -614,49 +673,350 @@ _BUTTERFLY_BOILERPLATE = (
 )
 
 
+_TRANSIENT_BURST_TOKENS = (
+    "LzmaDec_DecodeReal",
+    "AssetBundleLoadFromFileAsync",
+    "distancePointTriangleSquared",
+    "ConvertArchive",
+    "GarbageCollectSharedAssets",
+)
+
+_SHADOW_MUTATOR_TOKENS = (
+    "shadow",
+    "cascade",
+    "sunlight",
+    "distantshadow",
+    "distantgate",
+    "tinyprop",
+)
+
+
+def _compute_baseline_stability(
+    phases_meta: dict[str, Any],
+    phase_rows: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    raw_phases = phases_meta.get("phases") or []
+    by_idx = {int(r["phase_idx"]): r for r in phase_rows if r.get("phase_idx") is not None}
+    bases: list[dict[str, Any]] = []
+    for p in raw_phases:
+        if not isinstance(p, dict):
+            continue
+        is_base = bool(p.get("IsBaseline", p.get("is_baseline", p.get("baseline", False))))
+        if not is_base:
+            continue
+        idx = int(p.get("Index", p.get("index", -1)))
+        row = by_idx.get(idx)
+        if not row:
+            continue
+        p50 = _f(row.get("p50_dt"))
+        if p50 is None:
+            continue
+        bases.append(
+            {
+                "index": idx,
+                "name": str(p.get("Name", p.get("name", f"Base_{idx}"))),
+                "p50_ms": round(p50, 3),
+                "p95_ms": round(_f(row.get("p95_dt")) or 0.0, 3),
+                "jitter_ms": round(_f(row.get("mean_abs_jitter")) or 0.0, 3),
+            }
+        )
+    if len(bases) < 2:
+        return None
+    p50s = [b["p50_ms"] for b in bases]
+    jits = [b["jitter_ms"] for b in bases if b["jitter_ms"] > 0]
+    p50_min = min(p50s)
+    p50_max = max(p50s)
+    spread = p50_max - p50_min
+    spread_pct = (100.0 * spread / p50_min) if p50_min > 1e-6 else 0.0
+    jit_min = min(jits) if jits else 0.0
+    jit_max = max(jits) if jits else 0.0
+    jit_ratio = (jit_max / jit_min) if jit_min > 0.05 else 1.0
+    warn = spread > max(0.35, p50_min * 0.04) or jit_ratio >= 1.8
+    return {
+        "warn": warn,
+        "count": len(bases),
+        "p50_min_ms": round(p50_min, 3),
+        "p50_max_ms": round(p50_max, 3),
+        "spread_ms": round(spread, 3),
+        "spread_pct": round(spread_pct, 2),
+        "jitter_ratio": round(jit_ratio, 2),
+        "baselines": bases,
+    }
+
+
+def _detect_transient_bursts(
+    db_path: Path,
+    phases_meta: dict[str, Any] | None,
+    phase_rows: list[dict[str, Any]],
+    domain_highlights: dict[str, Any],
+    *,
+    has_etw: bool,
+) -> dict[str, Any]:
+    """Detect per-phase transient engine bursts (streaming LZMA, PhysX spikes, mid-pass DistantShadow)."""
+    phase_names: dict[int, str] = {}
+    if phases_meta:
+        for p in phases_meta.get("phases") or []:
+            if isinstance(p, dict):
+                idx = int(p.get("Index", p.get("index", -1)))
+                phase_names[idx] = str(p.get("Name", p.get("name", f"Phase_{idx}")))
+    all_pidxs = sorted(
+        int(r["phase_idx"])
+        for r in phase_rows
+        if r.get("phase_idx") is not None and int(r["phase_idx"]) >= 0
+    )
+
+    by_phase: dict[int, list[str]] = {}
+    items: list[dict[str, Any]] = []
+
+    if has_etw and len(all_pidxs) >= 2:
+        like_clauses = " OR ".join(f"symbol LIKE '%{tok}%'" for tok in _TRANSIENT_BURST_TOKENS)
+        rows = query_duckdb_json(
+            db_path,
+            f"""
+            SELECT phase_idx, thread_role, symbol, SUM(samples)::BIGINT AS samples
+            FROM v_etw_hotspots
+            WHERE phase_idx >= 0 AND ({like_clauses})
+            GROUP BY phase_idx, thread_role, symbol;
+            """,
+        )
+        per_sym: dict[tuple[str, str], dict[int, int]] = {}
+        for r in rows:
+            pidx = int(r["phase_idx"])
+            key = (str(r["thread_role"]), str(r["symbol"]))
+            per_sym.setdefault(key, {})[pidx] = int(r.get("samples") or 0)
+
+        for (role, sym), counts in per_sym.items():
+            for pidx in all_pidxs:
+                cnt = counts.get(pidx, 0)
+                if cnt < 50:
+                    continue
+                others = [counts.get(o, 0) for o in all_pidxs if o != pidx]
+                med_other = statistics.median(others) if others else 0.0
+                if (med_other == 0 and cnt >= 50) or (med_other > 0 and cnt >= max(med_other * 2.5, med_other + 60)):
+                    short_sym = sym.split("::")[-1]
+                    tag = f"{short_sym} ({cnt}s {role})"
+                    by_phase.setdefault(pidx, []).append(tag)
+                    items.append(
+                        {
+                            "phase_idx": pidx,
+                            "phase_name": phase_names.get(pidx, f"Phase_{pidx}"),
+                            "kind": "etw_burst",
+                            "thread_role": role,
+                            "symbol": sym,
+                            "samples": cnt,
+                            "other_median": round(float(med_other), 1),
+                        }
+                    )
+
+    # Detect mid-pass DistantShadow activity per phase (when distant_shadow_rem was captured).
+    ds_active_phases: list[tuple[int, int]] = []
+    for r in phase_rows:
+        pidx = r.get("phase_idx")
+        rem = r.get("max_distant_shadow_rem")
+        if pidx is not None and int(pidx) >= 0 and rem is not None and int(rem) > 0:
+            ds_active_phases.append((int(pidx), int(rem)))
+    if ds_active_phases and len(all_pidxs) >= 2 and len(ds_active_phases) < len(all_pidxs):
+        for pidx, rem in ds_active_phases:
+            by_phase.setdefault(pidx, []).append(f"DistantShadow pass (rem={rem})")
+            items.append(
+                {
+                    "phase_idx": pidx,
+                    "phase_name": phase_names.get(pidx, f"Phase_{pidx}"),
+                    "kind": "distant_shadow_pass",
+                    "remaining": rem,
+                }
+            )
+    elif (
+        not ds_active_phases
+        and phases_meta
+        and isinstance(domain_highlights.get("shadows"), dict)
+        and (domain_highlights["shadows"].get("distant_shadow_rem") or 0) > 0
+    ):
+        # Legacy 56-column captures without distant_shadow_rem: surface post-bench mid-pass DistantShadow when testing it.
+        names_low = " ".join(phase_names.values()).lower()
+        if "distant" in names_low:
+            rem = int(domain_highlights["shadows"]["distant_shadow_rem"])
+            items.append(
+                {
+                    "phase_idx": -1,
+                    "phase_name": "post-bench snapshot",
+                    "kind": "distant_shadow_mid_pass",
+                    "remaining": rem,
+                }
+            )
+
+    return {
+        "warn": len(items) > 0,
+        "by_phase": {str(k): v for k, v in by_phase.items()},
+        "items": items,
+    }
+
+
+def _attach_burst_flags_to_ab_diffs(
+    ab_diffs: list[dict[str, Any]],
+    phases_meta: dict[str, Any] | None,
+    transient_bursts: dict[str, Any],
+) -> None:
+    by_phase = transient_bursts.get("by_phase") or {}
+    if not by_phase:
+        return
+    for d in ab_diffs:
+        affected = [int(d["phase_idx"])] + [int(i) for i in (d.get("flanking_indices") or [])]
+        burst_notes: list[str] = []
+        for pidx in affected:
+            for note in by_phase.get(str(pidx), []):
+                burst_notes.append(note)
+        if burst_notes:
+            d["burst_warn"] = True
+            d["burst_notes"] = burst_notes
+            flags = d.setdefault("flags", [])
+            if "ENGINE_BURST" not in flags:
+                flags.append("ENGINE_BURST")
+
+
+def _compute_scoped_split(db_path: Path) -> dict[str, Any] | None:
+    """When a capture has both unscoped and scoped measured frames (>=20 each), split & analyze transitions."""
+    rows = query_duckdb_json(
+        db_path,
+        """
+        WITH m AS (
+            SELECT
+                *,
+                ABS(dt_ms - LAG(dt_ms) OVER (PARTITION BY phase_idx ORDER BY frame, qpc_ticks)) AS abs_dt_delta
+            FROM v_frames_gpu
+            WHERE is_settle = 0 AND is_scoped IN (0, 1)
+        )
+        SELECT
+            is_scoped,
+            COUNT(*)::BIGINT AS n,
+            QUANTILE_CONT(dt_ms, 0.50) AS p50_dt,
+            QUANTILE_CONT(dt_ms, 0.95) AS p95_dt,
+            AVG(abs_dt_delta) AS jitter_ms,
+            QUANTILE_CONT(cpu_busy_ms, 0.50) AS p50_cpu_busy,
+            QUANTILE_CONT(gpu_busy_ms, 0.50) AS p50_gpu_busy,
+            AVG(main_cull_ms) AS main_cull_ms,
+            AVG(main_draw_ms) AS main_draw_ms,
+            AVG(optic_cull_ms) AS optic_cull_ms,
+            AVG(optic_draw_ms) AS optic_draw_ms,
+            AVG(CASE WHEN stage_update_ms >= 0 THEN stage_update_ms END) AS stage_update_ms,
+            AVG(CASE WHEN stage_prelate_ms >= 0 THEN stage_prelate_ms END) AS stage_prelate_ms,
+            AVG(CASE WHEN stage_postlate_ms >= 0 THEN stage_postlate_ms END) AS stage_postlate_ms,
+            AVG(CASE WHEN draw_calls >= 0 THEN draw_calls END) AS draw_calls,
+            AVG(CASE WHEN setpass >= 0 THEN setpass END) AS setpass,
+            AVG(CASE WHEN shadow_casters >= 0 THEN shadow_casters END) AS shadow_casters
+        FROM m
+        GROUP BY is_scoped
+        ORDER BY is_scoped;
+        """,
+    )
+    by_s = {int(r["is_scoped"]): r for r in rows if r.get("is_scoped") is not None}
+    if 0 not in by_s or 1 not in by_s:
+        return None
+    if int(by_s[0].get("n") or 0) < 20 or int(by_s[1].get("n") or 0) < 20:
+        return None
+
+    for r in (by_s[0], by_s[1]):
+        p50 = _f(r.get("p50_dt"))
+        r["fps_p50"] = round(1000.0 / p50, 1) if p50 and p50 > 0.01 else 0.0
+
+    # Measure 0 -> 1 ADS transition frame spikes (window of 6 frames starting at each transition).
+    seq = query_duckdb_json(
+        db_path,
+        """
+        SELECT is_scoped, dt_ms
+        FROM v_frames_gpu
+        WHERE is_settle = 0
+        ORDER BY frame, qpc_ticks;
+        """,
+    )
+    trans_dts: list[float] = []
+    trans_count = 0
+    for i in range(1, len(seq)):
+        if int(seq[i - 1].get("is_scoped") or 0) == 0 and int(seq[i].get("is_scoped") or 0) == 1:
+            trans_count += 1
+            for j in range(i, min(len(seq), i + 6)):
+                val = _f(seq[j].get("dt_ms"))
+                if val is not None:
+                    trans_dts.append(val)
+    trans_dts.sort()
+    trans_p95 = trans_dts[min(len(trans_dts) - 1, int(0.95 * (len(trans_dts) - 1)))] if trans_dts else None
+    trans_max = trans_dts[-1] if trans_dts else None
+
+    return {
+        "unscoped": by_s[0],
+        "scoped": by_s[1],
+        "transitions_0_to_1": trans_count,
+        "transition_p95_ms": round(trans_p95, 2) if trans_p95 is not None else None,
+        "transition_max_ms": round(trans_max, 2) if trans_max is not None else None,
+    }
+
+
 def _refine_confounds_for_phases(
     confounds: dict[str, Any],
     phases_meta: dict[str, Any] | None,
     phase_rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """If a test phase intentionally mutates CloudDensity, evaluate cloud drift on baselines only."""
+    """Refine cloud drift for intentional CloudDensity tests & flag sun-dead (>=0.4) shadow benches."""
     if not phases_meta or not phase_rows:
         return confounds
     raw_phases = phases_meta.get("phases") or []
+    exp_name = str(
+        (phases_meta.get("experiment") or {}).get("name", "")
+        if isinstance(phases_meta.get("experiment"), dict)
+        else ""
+    ).lower()
+
     mutates_clouds = False
+    tests_shadows = any(tok in exp_name for tok in ("shadow", "derp"))
     base_indices: set[int] = set()
     for p in raw_phases:
         if not isinstance(p, dict):
             continue
         idx = int(p.get("Index", p.get("index", -1)))
         is_base = bool(p.get("IsBaseline", p.get("is_baseline", p.get("baseline", False))))
+        pname_low = str(p.get("Name", p.get("name", ""))).lower()
+        if any(tok in pname_low for tok in _SHADOW_MUTATOR_TOKENS):
+            tests_shadows = True
         if is_base:
             base_indices.add(idx)
         else:
             for m in p.get("Mutations") or p.get("mutations") or []:
-                if isinstance(m, dict) and "clouddensity" in str(m.get("Target") or m.get("target") or "").lower():
+                if not isinstance(m, dict):
+                    continue
+                targ = str(m.get("Target") or m.get("target") or "").lower()
+                if "clouddensity" in targ:
                     mutates_clouds = True
-    if not mutates_clouds or not base_indices:
-        return confounds
+                if any(tok in targ for tok in _SHADOW_MUTATOR_TOKENS):
+                    tests_shadows = True
 
-    base_rows = [r for r in phase_rows if r.get("phase_idx") is not None and int(r["phase_idx"]) in base_indices]
-    c_mins = [_f(r.get("cloud_min")) for r in base_rows]
-    c_maxs = [_f(r.get("cloud_max")) for r in base_rows]
-    c_mins_clean = [v for v in c_mins if v is not None]
-    c_maxs_clean = [v for v in c_maxs if v is not None]
-    if not c_mins_clean or not c_maxs_clean:
-        return confounds
+    if mutates_clouds and base_indices:
+        base_rows = [r for r in phase_rows if r.get("phase_idx") is not None and int(r["phase_idx"]) in base_indices]
+        c_mins = [_f(r.get("cloud_min")) for r in base_rows]
+        c_maxs = [_f(r.get("cloud_max")) for r in base_rows]
+        c_mins_clean = [v for v in c_mins if v is not None]
+        c_maxs_clean = [v for v in c_maxs if v is not None]
+        if c_mins_clean and c_maxs_clean:
+            cmin = min(c_mins_clean)
+            cmax = max(c_maxs_clean)
+            crng = cmax - cmin
+            crossed = cmin < 0.4 < cmax
+            confounds["clouds_intentional_mutation"] = True
+            confounds["cloud_min"] = round(cmin, 4)
+            confounds["cloud_max"] = round(cmax, 4)
+            confounds["cloud_range"] = round(crng, 4)
+            confounds["clouds_crossed_0_4"] = crossed
+            confounds["clouds_range_warn"] = crng > 0.05 or crossed
 
-    cmin = min(c_mins_clean)
-    cmax = max(c_maxs_clean)
-    crng = cmax - cmin
-    crossed = cmin < 0.4 < cmax
-    confounds["clouds_intentional_mutation"] = True
-    confounds["cloud_min"] = round(cmin, 4)
-    confounds["cloud_max"] = round(cmax, 4)
-    confounds["cloud_range"] = round(crng, 4)
-    confounds["clouds_crossed_0_4"] = crossed
-    confounds["clouds_range_warn"] = crng > 0.05 or crossed
+    # Flag shadow/cascade benchmarks locked above EFT's 0.40 cloudiness sun-shadow cutoff.
+    cmin_eff = _f(confounds.get("cloud_min"))
+    mean_sc = _f(confounds.get("mean_shadow_casters"))
+    if tests_shadows and cmin_eff is not None and cmin_eff >= 0.4:
+        confounds["sun_shadows_inactive_warn"] = True
+        confounds["clouds_range_warn"] = True
+    elif tests_shadows and mean_sc is not None and mean_sc == 0.0 and cmin_eff is not None and cmin_eff >= 0.35:
+        confounds["sun_shadows_inactive_warn"] = True
+        confounds["clouds_range_warn"] = True
+
     return confounds
 
 
@@ -813,12 +1173,16 @@ def _summarize_shadows(data: dict[str, Any]) -> dict[str, Any]:
             for k, v in sorted(by_layer.items(), key=lambda kv: -int(kv[1] or 0))[:5]
             if int(v or 0) > 0
         ]
+    ds = data.get("distant_shadow") if isinstance(data.get("distant_shadow"), dict) else {}
+    lights = data.get("lights") if isinstance(data.get("lights"), dict) else {}
     return {
         "sun_shadows": sun_light.get("shadows") if isinstance(sun_light, dict) else None,
         "sun_intensity": sun_light.get("intensity") if isinstance(sun_light, dict) else None,
         "cascades": qs.get("shadowCascades", qs.get("shadow_cascades")) if isinstance(qs, dict) else None,
         "shadow_distance": qs.get("shadowDistance", qs.get("shadow_distance")) if isinstance(qs, dict) else None,
         "total_casters": total_casters,
+        "distant_shadow_rem": ds.get("objects_to_render_info"),
+        "inactive_default_mask_lights": lights.get("inactive_default_mask_count"),
         "top_layers": top_layers,
     }
 
@@ -946,6 +1310,13 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
 
     lines.append("")
     lines.append("## 2. Confound Checks")
+    cloud_notes: list[str] = []
+    if cf.get("clouds_intentional_mutation"):
+        cloud_notes.append("baselines only; CloudDensity mutated in test")
+    if cf.get("sun_shadows_inactive_warn"):
+        cloud_notes.append("clouds >= 0.400 — sun shadows disabled by EFT cutoff!")
+    cloud_note_s = f" [{' ; '.join(cloud_notes)}]" if cloud_notes else ""
+
     checks = [
         (
             "Camera Turn (>2°)",
@@ -956,7 +1327,7 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
             "Cloudiness (cross 0.4 or range >0.05)",
             "WARN" if cf.get("clouds_range_warn") else "PASS",
             f"`{cf.get('cloud_min', 0):.3f}..{cf.get('cloud_max', 0):.3f}` (Δ`{cf.get('cloud_range', 0):.3f}`, crossed_0.4=`{cf.get('clouds_crossed_0_4', False)}`)"
-            + (" [baselines only; CloudDensity mutated in test]" if cf.get("clouds_intentional_mutation") else ""),
+            + cloud_note_s,
         ),
         (
             "Mono GC Collections",
@@ -974,25 +1345,121 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
             f"total `{cf.get('etw_noise_samples', 0)}` (AltTab=`{cf.get('etw_alttab_samples', 0)}`, StackWalk=`{cf.get('etw_stackwalk_samples', 0)}`)",
         ),
     ]
+    bs = cf.get("baseline_stability")
+    if isinstance(bs, dict):
+        base_str = ", ".join(f"{b['name']}={b['p50_ms']:.2f}" for b in bs.get("baselines") or [])
+        checks.append(
+            (
+                "Flanking-Baseline Stability",
+                "WARN" if bs.get("warn") else "PASS",
+                f"spread `{bs.get('spread_ms', 0):.2f} ms` ({bs.get('spread_pct', 0):.1f}%, jitter_ratio `{bs.get('jitter_ratio', 1):.2f}x`): {base_str}",
+            )
+        )
+    tb = cf.get("transient_bursts")
+    if isinstance(tb, dict) and (tb.get("warn") or bs is not None):
+        if tb.get("warn"):
+            burst_desc = "; ".join(
+                f"{it['phase_name']}: {it.get('symbol', it.get('kind'))}"
+                + (f" ({it['samples']}s {it['thread_role']})" if it.get("samples") else f" (rem={it.get('remaining')})")
+                for it in (tb.get("items") or [])[:6]
+            )
+            checks.append(("Transient Engine Bursts", "WARN", burst_desc))
+        else:
+            checks.append(("Transient Engine Bursts", "PASS", "none detected"))
     for label, status, detail in checks:
         lines.append(f"- [{status}] **{label}**: {detail}")
 
     if r["ab_diffs"]:
         lines.append("")
         lines.append("## 3. Interleaved Bracketed A/B Diffs (vs Flanking Baselines)")
-        lines.append("| Phase | Flanks | Test p50 | Δmedian (95% CI) | Δp95 | Δjitter (ratio) | ΔDraw | ΔGPU | ΔShadowC | ΔDrawC | ΔSetPass | Flag |")
-        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        any_scoped = any((_f(p.get("scoped_frac")) or 0.0) >= 0.1 or (_f(p.get("mean_optic")) or 0.0) >= 0.05 for p in (r.get("phases_summary") or []))
+        burst_by_phase = (tb.get("by_phase") or {}) if isinstance(tb, dict) else {}
+
+        if r.get("phases_summary"):
+            lines.append("### Per-Phase Summary")
+            lines.append("| Phase | N | p50 | p95 | Jitter | CPU Busy | GPU Busy | Main (C/D) | Optic (C/D) | Draws | ShC | Notes |")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+            for pr in r["phases_summary"]:
+                pidx = pr.get("phase_idx")
+                pname = str(pr.get("phase_name") or f"Phase_{pidx}")
+                notes: list[str] = []
+                if int(pr.get("is_baseline") or 0) == 1:
+                    notes.append("BASE")
+                for bn in burst_by_phase.get(str(pidx), []):
+                    notes.append(f"BURST:{bn}")
+                mc = _fmt(pr.get("mean_main_cull"))
+                md = _fmt(pr.get("mean_main_draw"))
+                oc = _fmt(pr.get("mean_optic_cull")) if pr.get("mean_optic_cull") is not None else _fmt(pr.get("mean_optic"))
+                od = _fmt(pr.get("mean_optic_draw")) if pr.get("mean_optic_draw") is not None else "-"
+                optic_cell = f"{oc}/{od}" if od != "-" else oc
+                lines.append(
+                    f"| `{pname}` | {int(pr.get('n') or 0)} | {_fmt(pr.get('p50_dt'))} ms | "
+                    f"{_fmt(pr.get('p95_dt'))} ms | {_fmt(pr.get('mean_abs_jitter'))} ms | "
+                    f"{_fmt(pr.get('p50_cpu_busy'))} | {_fmt(pr.get('p50_gpu_busy'))} | "
+                    f"{mc}/{md} | {optic_cell} | {_fmt(pr.get('mean_draw_calls'), 0)} | "
+                    f"{_fmt(pr.get('mean_shadow_casters'), 0)} | {', '.join(notes) or '-'} |"
+                )
+            lines.append("")
+
+        lines.append("### Flanking-Baseline Diffs")
+        if any_scoped:
+            lines.append("| Phase | Flanks | Test p50 | Δmedian (95% CI) | Δp95 | Δjitter (ratio) | ΔCPU | ΔMain | ΔOptic | ΔGPU | ΔShadowC | ΔDrawC | ΔSetPass | Flag |")
+            lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        else:
+            lines.append("| Phase | Flanks | Test p50 | Δmedian (95% CI) | Δp95 | Δjitter (ratio) | ΔCPU | ΔDraw | ΔGPU | ΔShadowC | ΔDrawC | ΔSetPass | Flag |")
+            lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
         for d in r["ab_diffs"]:
             flanks_str = "+".join(d["flanking_baselines"])
-            flag = "SAWTOOTH_JITTER" if d["sawtooth_jitter_warn"] else "ok"
+            flag_list = list(d.get("flags") or [])
+            if not flag_list and d.get("sawtooth_jitter_warn"):
+                flag_list.append("SAWTOOTH_JITTER")
+            flag = ",".join(flag_list) if flag_list else "ok"
+            if any_scoped:
+                lines.append(
+                    f"| `{d['name']}` | {flanks_str} | {d['test_p50_ms']:.2f} ms | "
+                    f"{d['delta_median_ms']:+.2f} ms [{d['ci95_lo_ms']:+.2f}, {d['ci95_hi_ms']:+.2f}] | "
+                    f"{d['delta_p95_ms']:+.2f} ms | {d['delta_jitter_ms']:+.2f} ms ({d['jitter_ratio']:.2f}x) | "
+                    f"{_fmt_signed(d.get('delta_cpu_busy_ms'))} | {_fmt_signed(d.get('delta_main_total_ms'))} | "
+                    f"{_fmt_signed(d.get('delta_optic_total_ms'))} | {_fmt_signed(d['delta_gpu_ms'])} | "
+                    f"{_fmt_signed(d['delta_shadow_casters'], 0)} | {_fmt_signed(d['delta_draw_calls'], 0)} | "
+                    f"{_fmt_signed(d.get('delta_setpass'), 0)} | {flag} |"
+                )
+            else:
+                lines.append(
+                    f"| `{d['name']}` | {flanks_str} | {d['test_p50_ms']:.2f} ms | "
+                    f"{d['delta_median_ms']:+.2f} ms [{d['ci95_lo_ms']:+.2f}, {d['ci95_hi_ms']:+.2f}] | "
+                    f"{d['delta_p95_ms']:+.2f} ms | {d['delta_jitter_ms']:+.2f} ms ({d['jitter_ratio']:.2f}x) | "
+                    f"{_fmt_signed(d.get('delta_cpu_busy_ms'))} | {_fmt_signed(d.get('delta_main_draw_ms'))} | "
+                    f"{_fmt_signed(d['delta_gpu_ms'])} | {_fmt_signed(d['delta_shadow_casters'], 0)} | "
+                    f"{_fmt_signed(d['delta_draw_calls'], 0)} | {_fmt_signed(d.get('delta_setpass'), 0)} | {flag} |"
+                )
+
+    if r.get("scoped_split"):
+        sp = r["scoped_split"]
+        u = sp["unscoped"]
+        sc = sp["scoped"]
+        lines.append("")
+        lines.append("## 3b. Scoped vs. Unscoped Split")
+        lines.append("| State | N | p50 (FPS) | p95 | Jitter | Main (C/D) | Optic (C/D) | Stages (Upd/PreL/PostL) | Draws | SetPass | ShC |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for lbl, row in (("Unscoped (`0`)", u), ("Scoped (`1`)", sc)):
             lines.append(
-                f"| `{d['name']}` | {flanks_str} | {d['test_p50_ms']:.2f} ms | "
-                f"{d['delta_median_ms']:+.2f} ms [{d['ci95_lo_ms']:+.2f}, {d['ci95_hi_ms']:+.2f}] | "
-                f"{d['delta_p95_ms']:+.2f} ms | {d['delta_jitter_ms']:+.2f} ms ({d['jitter_ratio']:.2f}x) | "
-                f"{_fmt_signed(d.get('delta_main_draw_ms'))} | {_fmt_signed(d['delta_gpu_ms'])} | "
-                f"{_fmt_signed(d['delta_shadow_casters'], 0)} | {_fmt_signed(d['delta_draw_calls'], 0)} | "
-                f"{_fmt_signed(d.get('delta_setpass'), 0)} | {flag} |"
+                f"| {lbl} | {int(row.get('n') or 0)} | {_fmt(row.get('p50_dt'))} ms ({row.get('fps_p50', 0):.1f}) | "
+                f"{_fmt(row.get('p95_dt'))} ms | {_fmt(row.get('jitter_ms'))} ms | "
+                f"{_fmt(row.get('main_cull_ms'))}/{_fmt(row.get('main_draw_ms'))} | "
+                f"{_fmt(row.get('optic_cull_ms'))}/{_fmt(row.get('optic_draw_ms'))} | "
+                f"{_fmt(row.get('stage_update_ms'))}/{_fmt(row.get('stage_prelate_ms'))}/{_fmt(row.get('stage_postlate_ms'))} | "
+                f"{_fmt(row.get('draw_calls'), 0)} | {_fmt(row.get('setpass'), 0)} | {_fmt(row.get('shadow_casters'), 0)} |"
             )
+        dp50 = (_f(sc.get("p50_dt")) or 0.0) - (_f(u.get("p50_dt")) or 0.0)
+        dp95 = (_f(sc.get("p95_dt")) or 0.0) - (_f(u.get("p95_dt")) or 0.0)
+        ddc = (_f(sc.get("draw_calls")) or 0.0) - (_f(u.get("draw_calls")) or 0.0)
+        dsp = (_f(sc.get("setpass")) or 0.0) - (_f(u.get("setpass")) or 0.0)
+        dsc = (_f(sc.get("shadow_casters")) or 0.0) - (_f(u.get("shadow_casters")) or 0.0)
+        lines.append(
+            f"- **Scoped Δ**: `{dp50:+.2f} ms` p50 (`{dp95:+.2f} ms` p95, `{ddc:+.0f}` draws, `{dsp:+.0f}` SetPass, `{dsc:+.0f}` ShadowCasters); "
+            f"**ADS transitions (`0→1`)**: `{sp['transitions_0_to_1']}` (p95 `{_fmt(sp.get('transition_p95_ms'))} ms`, max `{_fmt(sp.get('transition_max_ms'))} ms`)"
+        )
 
     if r["bot_scaling_ols"]:
         ols = r["bot_scaling_ols"]
@@ -1018,7 +1485,15 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
             lines.append("| # | Kind | Module | Symbol | Samples | % Role |")
             lines.append("|---:|---|---|---|---:|---:|")
             for idx, row in enumerate(rows[:20], start=1):
-                kind = "JIT" if int(row.get("is_jit") or 0) == 1 else "Native"
+                mod_name = str(row.get("module") or "")
+                if int(row.get("is_jit") or 0) == 1:
+                    kind = "JIT"
+                elif mod_name == "NativeCave":
+                    kind = "Cave"
+                elif mod_name == "DynamicCode":
+                    kind = "DynCode"
+                else:
+                    kind = "Native"
                 sym = str(row.get("symbol") or "").replace("|", "\\|")
                 if len(sym) > 78:
                     sym = sym[:75] + "..."
@@ -1054,9 +1529,14 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
         doms = r["domains"]
         if "shadows" in doms:
             s = doms["shadows"]
+            extra = ""
+            if s.get("distant_shadow_rem") is not None:
+                extra += f", ds_rem=`{s.get('distant_shadow_rem')}`"
+            if s.get("inactive_default_mask_lights"):
+                extra += f", inactive_mask_-1_lights=`{s.get('inactive_default_mask_lights')}`"
             lines.append(
                 f"- **Shadows**: sun=`{s.get('sun_shadows')}`, cascades=`{s.get('cascades')}`, "
-                f"dist=`{s.get('shadow_distance')}`, casters=`{s.get('total_casters')}`"
+                f"dist=`{s.get('shadow_distance')}`, casters=`{s.get('total_casters')}`{extra}"
             )
         if "bots" in doms:
             b = doms["bots"]

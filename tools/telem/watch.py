@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import shutil
 import sys
@@ -27,6 +28,38 @@ from .etw import cancel_wpr, process_etl, start_wpr, stop_wpr
 from .harvester import harvest_all
 from .presentmon import PresentMonSession, normalize_presentmon_csv
 from .report import generate_report
+
+
+def get_foreground_pid() -> int | None:
+    """Return the PID owning the current Windows foreground window, or None if unavailable."""
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value) if pid.value else None
+    except Exception:
+        return None
+
+
+def check_target_foreground(target_pid: int | None, *, label: str = "telem", log: Any = None) -> str | None:
+    """Warn if EscapeFromTarkov.exe (target_pid) is not the foreground window when recording starts."""
+    if not target_pid:
+        return None
+    fg_pid = get_foreground_pid()
+    if fg_pid is None or fg_pid == int(target_pid):
+        return None
+    msg = (
+        f"EscapeFromTarkov.exe (pid={target_pid}) is NOT the foreground window (foreground pid={fg_pid}) "
+        "— unfocused runs can skew frametimes."
+    )
+    emit = log or (lambda text: print(text, flush=True))
+    emit(f"[{label}] WARN: {msg}")
+    return msg
 
 
 def wait_pre_start_delay(
@@ -99,6 +132,9 @@ def run_coordinated_capture(
     if pre_start_delay and float(pre_start_delay) > 0:
         if not wait_pre_start_delay(float(pre_start_delay), label="telem", stop_event=stop_event, log=emit):
             raise RuntimeError("Capture cancelled during pre-start delay.")
+        fg_warn = check_target_foreground(status_pid, label="telem", log=emit)
+        if fg_warn:
+            warnings.append(fg_warn)
 
     pm_session = PresentMonSession()
     pm_active = False

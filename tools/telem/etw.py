@@ -685,16 +685,29 @@ def resolve_jit_samples(
     for s in samples:
         if not s.get("is_jit") and _is_unresolved_jit_candidate(s["module"], s["symbol"], s["raw_addr"]):
             name = resolved_lower.get(s["raw_addr"].strip().lower())
-            if name:
+            if name and name.startswith("NativeCave!"):
+                cave_sym = name.split("!", 1)[1].strip() or s["raw_addr"]
+                s["module"] = "NativeCave"
+                s["symbol"] = cave_sym
+                s["is_jit"] = 0
+                s["is_noise"] = 1 if is_noise_symbol(cave_sym, "NativeCave") else 0
+                patched += 1
+            elif name and name.startswith("DynamicCode!"):
+                dyn_sym = name.split("!", 1)[1].strip() or s["raw_addr"]
+                s["module"] = "DynamicCode"
+                s["symbol"] = dyn_sym
+                s["is_jit"] = 0
+            elif name:
                 s["module"] = "MonoJIT"
                 s["symbol"] = name
                 s["is_jit"] = 1
                 s["is_noise"] = 1 if is_noise_symbol(name, "MonoJIT") else 0
                 patched += 1
             else:
-                # Unresolved user-mode IP outside any PE module (Mono trampoline / Harmony DMD stub).
-                s["module"] = "MonoJIT"
-                s["is_jit"] = 1
+                # Unresolved user-mode IP outside any PE module (VirtualAlloc code cave / trampoline):
+                # tag as DynamicCode (is_jit=0) rather than falsely attributing it to MonoJIT.
+                s["module"] = "DynamicCode"
+                s["is_jit"] = 0
 
     jit_info["requested"] = int(res.get("requested", res.get("Requested", len(unique_addrs))))
     jit_info["found"] = int(res.get("found", res.get("Found", len(resolved_lower))))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shutil
 import sys
 import time
@@ -26,13 +27,59 @@ from . import (
 )
 from .bundle import build_bundle, run_duckdb_sql
 from .client import TelemetryClient, TelemetryClientError, _resolve_spec_body
+from .compare import compare_captures
 from .etw import cancel_wpr, process_etl, start_wpr, stop_wpr
 from .harvester import harvest_all
 from .presentmon import PresentMonSession, normalize_presentmon_csv
 from .report import generate_report
-from .watch import run_coordinated_capture, run_watch_server, wait_pre_start_delay
+from .watch import check_target_foreground, run_coordinated_capture, run_watch_server, wait_pre_start_delay
 
 DEFAULT_PRE_START_DELAY_SEC = 3.0
+_LATEST_ALIAS_RE = re.compile(r"^latest(?:~(\d+))?$", re.IGNORECASE)
+
+
+def _maybe_beep(enabled: bool, *, freq_hz: int = 880, duration_ms: int = 150) -> None:
+    if not enabled or sys.platform != "win32":
+        return
+    try:
+        import winsound
+
+        winsound.Beep(int(freq_hz), int(duration_ms))
+    except Exception:
+        pass
+
+
+def _resolve_capture_dir(arg: str, captures_dir: Path) -> Path:
+    """Resolve a capture path or `latest` / `latest~N` alias against captures_dir."""
+    m = _LATEST_ALIAS_RE.match((arg or "").strip())
+    if not m:
+        return Path(arg).resolve()
+    offset = int(m.group(1) or 0)
+    root = Path(captures_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Captures directory not found: {root}")
+    candidates = sorted(
+        (d for d in root.iterdir() if d.is_dir() and (d / "frames.csv").is_file()),
+        key=lambda d: d.name,
+        reverse=True,
+    )
+    if offset >= len(candidates):
+        raise FileNotFoundError(f"Capture alias '{arg}' out of range (found {len(candidates)} captures in {root}).")
+    chosen = candidates[offset].resolve()
+    print(f"[telem] Resolved '{arg}' -> {chosen.name}", flush=True)
+    return chosen
+
+
+def _parse_phase_list(raw: str | None) -> list[int] | None:
+    if not raw or not raw.strip():
+        return None
+    out: list[int] = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        out.append(int(tok))
+    return out or None
 
 
 def _non_negative_float(raw: str) -> float:
@@ -172,6 +219,7 @@ def _cmd_capture(args: argparse.Namespace, client: TelemetryClient) -> int:
     )
     if args.print_report:
         print("\n" + Path(res["report_md"]).read_text(encoding="utf-8"))
+    _maybe_beep(args.beep)
     return 0
 
 
@@ -198,6 +246,10 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
     wait_pre_start_delay(args.delay, label="bench")
 
     warnings: list[str] = []
+    if args.delay > 0:
+        fg_warn = check_target_foreground(status_pid, label="bench")
+        if fg_warn:
+            warnings.append(fg_warn)
     pm_session = PresentMonSession()
     pm_active = False
     wpr_active = False
@@ -346,6 +398,7 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
         rep = generate_report(cap_dir, rebuild_bundle=False)
         print(f"[bench] Report written: {rep['report_md']}\n", flush=True)
         print(rep["markdown"])
+        _maybe_beep(args.beep)
         return 0
     finally:
         if bench_active:
@@ -372,8 +425,10 @@ def _cmd_probe(args: argparse.Namespace, client: TelemetryClient) -> int:
         append_json_ext=False,
     )
     if args.delay > 0:
-        client.get_status()
+        st_probe = client.get_status()
+        probe_pid = st_probe.get("pid") if isinstance(st_probe, dict) and isinstance(st_probe.get("pid"), int) else None
         wait_pre_start_delay(args.delay, label="probe")
+        check_target_foreground(probe_pid, label="probe")
     start_res = client.probe_run(
         probe_body,
         duration_sec=args.duration,
@@ -421,6 +476,7 @@ def _cmd_probe(args: argparse.Namespace, client: TelemetryClient) -> int:
             f"{float(m.get('avg_us_per_call', 0)):>9.2f} "
             f"{float(m.get('max_frame_ms', 0)):>8.2f}  {top_c}"
         )
+    _maybe_beep(args.beep)
     return 0
 
 
@@ -455,7 +511,7 @@ def _cmd_harvest(args: argparse.Namespace, _client: TelemetryClient) -> int:
 
 
 def _cmd_bundle(args: argparse.Namespace, client: TelemetryClient) -> int:
-    cap_dir = Path(args.capture_dir).resolve()
+    cap_dir = _resolve_capture_dir(args.capture_dir, Path(args.captures_dir))
     etl_path = cap_dir / "trace.etl"
     if etl_path.is_file() and not (cap_dir / "etw_samples.csv").is_file():
         live_client = client if client.is_reachable(timeout=1.0) else None
@@ -468,7 +524,7 @@ def _cmd_bundle(args: argparse.Namespace, client: TelemetryClient) -> int:
 
 
 def _cmd_report(args: argparse.Namespace, _client: TelemetryClient) -> int:
-    cap_dir = Path(args.capture_dir).resolve()
+    cap_dir = _resolve_capture_dir(args.capture_dir, Path(args.captures_dir))
     rep = generate_report(cap_dir, rebuild_bundle=args.rebuild)
     print(f"Report written: {rep['report_md']}")
     if args.print_report:
@@ -477,7 +533,11 @@ def _cmd_report(args: argparse.Namespace, _client: TelemetryClient) -> int:
 
 
 def _cmd_sql(args: argparse.Namespace, _client: TelemetryClient) -> int:
-    cap_dir = Path(args.capture_dir).resolve()
+    raw_arg = (args.capture_dir or "").strip()
+    if _LATEST_ALIAS_RE.match(raw_arg):
+        cap_dir = _resolve_capture_dir(raw_arg, Path(args.captures_dir))
+    else:
+        cap_dir = Path(raw_arg).resolve()
     db_path = cap_dir if cap_dir.suffix.lower() == ".duckdb" else (cap_dir / "capture.duckdb")
     if not db_path.is_file():
         raise FileNotFoundError(f"capture.duckdb not found at {db_path}")
@@ -487,6 +547,25 @@ def _cmd_sql(args: argparse.Namespace, _client: TelemetryClient) -> int:
     if res.stderr:
         print(res.stderr, file=sys.stderr, end="")
     return res.returncode
+
+
+def _cmd_compare(args: argparse.Namespace, _client: TelemetryClient) -> int:
+    caps_root = Path(args.captures_dir)
+    dir_a = _resolve_capture_dir(args.capture_a, caps_root)
+    dir_b = _resolve_capture_dir(args.capture_b, caps_root)
+    res = compare_captures(
+        dir_a,
+        dir_b,
+        phases_a=_parse_phase_list(args.phases_a),
+        phases_b=_parse_phase_list(args.phases_b),
+        top_n=args.top,
+    )
+    if args.json:
+        out = {k: v for k, v in res.items() if k != "markdown"}
+        _print_json(out)
+    else:
+        print(res["markdown"])
+    return 0
 
 
 def _cmd_watch(args: argparse.Namespace, _client: TelemetryClient) -> int:
@@ -552,6 +631,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PRE_START_DELAY_SEC,
         help="Pre-start Alt-Tab delay in seconds before starting WPR/PresentMon/capture (default: 3; pass 0 to skip)",
     )
+    p_cap.add_argument(
+        "--beep",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Play a short completion beep on Windows when done (default: on; pass --no-beep to mute)",
+    )
     p_cap.add_argument("--no-etw", action="store_true", help="Skip WPR/xperf ETW capture")
     p_cap.add_argument("--no-presentmon", action="store_true", help="Skip PresentMon GPU/Present capture")
     p_cap.add_argument("--no-harvest", action="store_true", help="Skip forensic log/RaidReview harvesting")
@@ -569,6 +654,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PRE_START_DELAY_SEC,
         help="Pre-start Alt-Tab delay in seconds before starting WPR/PresentMon/bench (default: 3; pass 0 to skip)",
     )
+    p_bench.add_argument(
+        "--beep",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Play a short completion beep on Windows when done (default: on; pass --no-beep to mute)",
+    )
     p_bench.add_argument("--etw", action="store_true", help="Also record WPR ETW trace + live JIT resolve")
     p_bench.add_argument("--presentmon", action="store_true", help="Also record PresentMon GPU/Present metrics")
     p_bench.add_argument("--no-harvest", action="store_true", help="Skip forensic log/RaidReview harvesting")
@@ -584,6 +675,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=_non_negative_float,
         default=DEFAULT_PRE_START_DELAY_SEC,
         help="Pre-start Alt-Tab delay in seconds before attaching the Harmony probe (default: 3; pass 0 to skip)",
+    )
+    p_probe.add_argument(
+        "--beep",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Play a short completion beep on Windows when done (default: on; pass --no-beep to mute)",
     )
     p_probe.add_argument("--duration", type=float, default=None, help="Probe duration override in seconds")
     p_probe.add_argument("--callers", dest="callers", action="store_true", default=None, help="Force-enable sampled caller stacks")
@@ -604,20 +701,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_harv.set_defaults(func=_cmd_harvest)
 
     p_bun = sub.add_parser("bundle", help="Build Parquet files + capture.duckdb + manifest.json for a capture dir")
-    p_bun.add_argument("capture_dir", help="Path to capture directory containing frames.csv")
+    p_bun.add_argument("capture_dir", help="Path to capture directory containing frames.csv (or 'latest' / 'latest~N')")
     p_bun.set_defaults(func=_cmd_bundle)
 
     p_rep = sub.add_parser("report", help="Generate report.md and report.json for a capture dir")
-    p_rep.add_argument("capture_dir", help="Path to capture directory")
+    p_rep.add_argument("capture_dir", help="Path to capture directory (or 'latest' / 'latest~N')")
     p_rep.add_argument("--rebuild", action="store_true", help="Rebuild capture.duckdb before generating report")
     p_rep.add_argument("--print", dest="print_report", action="store_true", help="Print report.md to stdout")
     p_rep.set_defaults(func=_cmd_report)
 
     p_sql = sub.add_parser("sql", help="Run a read-only SQL query against capture.duckdb via duckdb.exe")
-    p_sql.add_argument("capture_dir", help="Path to capture directory or capture.duckdb file")
+    p_sql.add_argument("capture_dir", help="Path to capture directory, capture.duckdb file, or 'latest' / 'latest~N'")
     p_sql.add_argument("query", help="SQL query string")
     p_sql.add_argument("--json", action="store_true", help="Emit JSON output")
     p_sql.set_defaults(func=_cmd_sql)
+
+    p_cmp = sub.add_parser("compare", help="Compare frametimes, PlayerLoop stages, cameras, and ETW movers across two captures")
+    p_cmp.add_argument("capture_a", help="Baseline capture directory (or 'latest' / 'latest~N')")
+    p_cmp.add_argument("capture_b", help="Comparison capture directory (or 'latest' / 'latest~N')")
+    p_cmp.add_argument("--phases-a", default=None, help="Optional comma-separated phase_idx filter for capture A (e.g. 0,2,4)")
+    p_cmp.add_argument("--phases-b", default=None, help="Optional comma-separated phase_idx filter for capture B (e.g. 0,2,4)")
+    p_cmp.add_argument("--top", type=int, default=12, help="Top ETW movers per thread role (default: 12)")
+    p_cmp.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_cmp.set_defaults(func=_cmd_compare)
 
     p_watch = sub.add_parser("watch", help="Run host watch daemon (127.0.0.1:7778) for Shift+F10 zero-Alt-Tab captures")
     p_watch.add_argument("--port", dest="watch_port", type=int, default=DEFAULT_WATCH_PORT, help="Watch listener port (default: 7778)")

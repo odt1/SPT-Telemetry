@@ -134,6 +134,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         }
 
         scalars.SmoothieLodSkipped = ReflectionBridge.GetSmoothieLodSkipped();
+        scalars.DistantShadowRemaining = DistantShadow.ObjectsToRenderInfo;
     }
 
     public void OnShutdown()
@@ -515,6 +516,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     var wc = RequireWeatherController();
                     EnsureWeatherDebugActive(wc);
                     wc.WeatherDebug.CloudDensity = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    ForceSunRecalculateNextFrame();
                     break;
                 }
                 case "eft:weather.fog":
@@ -784,15 +786,65 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             render_list_count = ds._renderList != null ? ds._renderList.Count : 0
         } : new { present = false };
 
-        // 4. All active local shadow-casting Lights
-        var allLights = UnityEngine.Object.FindObjectsOfType<Light>(false);
+        // 4. All Lights (active + inactive so inactive default cullingMask == -1 lights are visible!)
+        var allLights = UnityEngine.Object.FindObjectsOfType<Light>(true);
         var localShadowLights = new List<(float Dist, object Info)>();
+        var inactiveDefaultMaskLights = new List<object>();
+        int totalLightsIncludingInactive = 0;
         int totalActiveLights = 0;
+        int inactiveLightsCount = 0;
+        int inactiveDefaultMaskCount = 0;
+        uint combinedActiveShadowMask = 0u;
+        uint combinedAllShadowMask = 0u;
+        uint combinedAllLightsMask = 0u;
+
+        if (sunLight != null && sunLight.enabled && sunLight.gameObject.activeInHierarchy)
+        {
+            combinedActiveShadowMask |= unchecked((uint)sunLight.cullingMask);
+        }
+
         for (int i = 0; i < allLights.Length; i++)
         {
             var l = allLights[i];
-            if (l == null || !l.enabled || !l.gameObject.activeInHierarchy) continue;
+            if (l == null) continue;
+            totalLightsIncludingInactive++;
+            uint mask = unchecked((uint)l.cullingMask);
+            combinedAllLightsMask |= mask;
+            bool isShadowCaster = l.shadows != LightShadows.None || l.type == LightType.Directional;
+            if (isShadowCaster)
+            {
+                combinedAllShadowMask |= mask;
+            }
+
+            bool isActive = l.enabled && l.gameObject.activeInHierarchy;
+            if (!isActive)
+            {
+                inactiveLightsCount++;
+                if (l.cullingMask == -1)
+                {
+                    inactiveDefaultMaskCount++;
+                    if (inactiveDefaultMaskLights.Count < 10)
+                    {
+                        inactiveDefaultMaskLights.Add(new
+                        {
+                            name = l.name,
+                            path = CoreDomain.GetTransformPath(l.transform),
+                            type = l.type.ToString(),
+                            shadows = l.shadows.ToString(),
+                            enabled = l.enabled,
+                            active_in_hierarchy = l.gameObject.activeInHierarchy,
+                            culling_mask = l.cullingMask
+                        });
+                    }
+                }
+                continue;
+            }
+
             totalActiveLights++;
+            if (isShadowCaster)
+            {
+                combinedActiveShadowMask |= mask;
+            }
             if (ReferenceEquals(l, sunLight)) continue;
             if (l.shadows == LightShadows.None) continue;
 
@@ -1018,7 +1070,14 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             distant_shadow = distantShadowState,
             lights = new
             {
+                total_lights_including_inactive = totalLightsIncludingInactive,
                 total_active_lights = totalActiveLights,
+                inactive_lights_count = inactiveLightsCount,
+                inactive_default_mask_count = inactiveDefaultMaskCount,
+                combined_active_shadow_mask = $"0x{combinedActiveShadowMask:X8}",
+                combined_all_shadow_mask = $"0x{combinedAllShadowMask:X8}",
+                combined_all_lights_mask = $"0x{combinedAllLightsMask:X8}",
+                inactive_default_mask_lights = inactiveDefaultMaskLights,
                 local_shadow_casting_count = localShadowLights.Count,
                 local_shadow_lights = localShadowLights.Select(x => x.Info).ToArray()
             },
@@ -1291,7 +1350,11 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         float? windMag = body?.Value<float?>("wind_magnitude");
         float? hour = body?.Value<float?>("hour");
 
-        if (cloudDensity.HasValue) wd.CloudDensity = cloudDensity.Value;
+        if (cloudDensity.HasValue)
+        {
+            wd.CloudDensity = cloudDensity.Value;
+            ForceSunRecalculateNextFrame();
+        }
         if (fog.HasValue) wd.Fog = fog.Value;
         if (rain.HasValue) wd.Rain = rain.Value;
         if (windMag.HasValue) wd.WindMagnitude = windMag.Value;

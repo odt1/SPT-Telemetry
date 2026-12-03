@@ -13,7 +13,7 @@ from .presentmon import normalize_presentmon_csv
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-# Explicit 56-column schema matching Client/Core/RingRecorder.cs verbatim so 0-row
+# Explicit 57-column schema matching Client/Core/RingRecorder.cs verbatim so 0-row
 # header-only frames.csv never fails DuckDB type inference with Binder Error.
 _FRAMES_COLS = [
     ("qpc_ticks", "BIGINT"),
@@ -72,7 +72,14 @@ _FRAMES_COLS = [
     ("ragdolls_active", "INTEGER"),
     ("animators_active", "INTEGER"),
     ("smoothie_lod_skipped", "INTEGER"),
+    ("distant_shadow_rem", "INTEGER"),
 ]
+
+_FRAMES_COL_MAP = dict(_FRAMES_COLS)
+_FRAMES_MISSING_DEFAULTS = {
+    "distant_shadow_rem": "CAST(-1 AS INTEGER)",
+    "smoothie_lod_skipped": "CAST(0 AS INTEGER)",
+}
 
 _PM_COLS = [
     ("cpu_start_qpc", "BIGINT"),
@@ -92,6 +99,67 @@ _PM_COLS = [
 def _sql_path(path: Path) -> str:
     """Format a filesystem path safely as a DuckDB single-quoted string literal."""
     return str(path.resolve()).replace("\\", "/").replace("'", "''")
+
+
+def _sql_str(text: str) -> str:
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def _read_csv_header(path: Path) -> list[str]:
+    with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+        header = fh.readline().strip()
+    if not header:
+        return []
+    return [c.strip().strip('"') for c in header.split(",") if c.strip()]
+
+
+def _build_phases_table_sql(phases_path: Path) -> str:
+    """Materialize phases.json into a DuckDB `phases` table (empty if phases.json is absent)."""
+    ddl = """
+    CREATE OR REPLACE TABLE phases (
+        phase_idx INTEGER,
+        phase_name VARCHAR,
+        is_baseline INTEGER,
+        settle_sec DOUBLE,
+        measure_sec DOUBLE,
+        settle_start_qpc BIGINT,
+        measure_start_qpc BIGINT,
+        measure_end_qpc BIGINT
+    );
+    """
+    if not phases_path.is_file():
+        return ddl
+    try:
+        raw = json.loads(phases_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return ddl
+    phase_list = raw.get("phases") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    exp = raw.get("experiment") if isinstance(raw, dict) and isinstance(raw.get("experiment"), dict) else {}
+    def_settle = exp.get("settle_sec", exp.get("SettleSec"))
+    def_measure = exp.get("measure_sec", exp.get("MeasureSec"))
+
+    rows_sql: list[str] = []
+    for p in phase_list or []:
+        if not isinstance(p, dict):
+            continue
+        idx = p.get("Index", p.get("index"))
+        if idx is None:
+            continue
+        name = str(p.get("Name", p.get("name", f"Phase_{idx}")))
+        is_base = 1 if bool(p.get("IsBaseline", p.get("is_baseline", p.get("baseline", False)))) else 0
+        s_sec = p.get("SettleSec", p.get("settle_sec", def_settle))
+        m_sec = p.get("MeasureSec", p.get("measure_sec", def_measure))
+        s_qpc = int(p.get("SettleStartQpc", p.get("settle_start_qpc", 0)) or 0)
+        ms_qpc = int(p.get("MeasureStartQpc", p.get("measure_start_qpc", 0)) or 0)
+        me_qpc = int(p.get("MeasureEndQpc", p.get("measure_end_qpc", 0)) or 0)
+        s_sql = "NULL" if s_sec is None else str(float(s_sec))
+        m_sql = "NULL" if m_sec is None else str(float(m_sec))
+        rows_sql.append(
+            f"({int(idx)}, {_sql_str(name)}, {is_base}, {s_sql}, {m_sql}, {s_qpc}, {ms_qpc}, {me_qpc})"
+        )
+    if not rows_sql:
+        return ddl
+    return ddl + "INSERT INTO phases VALUES\n  " + ",\n  ".join(rows_sql) + ";\n"
 
 
 def run_duckdb_sql(
@@ -181,16 +249,37 @@ def build_bundle(
     etw_pq = capture_dir / "etw_samples.parquet"
     db_path = capture_dir / "capture.duckdb"
 
-    frames_col_types = ", ".join(f"'{name}': '{dtype}'" for name, dtype in _FRAMES_COLS)
+    # Inspect actual frames.csv header so legacy 56-column captures remain 100% compatible with
+    # the 57-column canonical schema (missing newer columns project safe defaults).
+    csv_cols = _read_csv_header(frames_csv)
+    if not csv_cols:
+        csv_cols = [name for name, _ in _FRAMES_COLS]
+    csv_col_set = set(csv_cols)
+    read_col_types = ", ".join(
+        f"'{name}': '{_FRAMES_COL_MAP.get(name, 'VARCHAR')}'" for name in csv_cols
+    )
+    select_exprs: list[str] = []
+    for name, dtype in _FRAMES_COLS:
+        if name in csv_col_set:
+            select_exprs.append(f'"{name}"')
+        else:
+            default_expr = _FRAMES_MISSING_DEFAULTS.get(name, f"CAST(NULL AS {dtype})")
+            select_exprs.append(f'{default_expr} AS "{name}"')
+    frames_select = ",\n            ".join(select_exprs)
+
     sql_parts: list[str] = [
         "SET preserve_insertion_order = false;",
-        # 1. Frames table + Parquet (explicit schema handles 0-row header-only frames.csv safely)
+        # 0. Phases metadata table (always created, even when phases.json is absent)
+        _build_phases_table_sql(capture_dir / "phases.json"),
+        # 1. Frames table + Parquet (explicit schema handles 0-row header-only & legacy CSVs safely)
         f"""
         CREATE OR REPLACE TABLE frames AS
-        SELECT * FROM read_csv(
+        SELECT
+            {frames_select}
+        FROM read_csv(
             '{_sql_path(frames_csv)}',
             header=true,
-            columns={{{frames_col_types}}},
+            columns={{{read_col_types}}},
             nullstr=''
         );
         COPY frames TO '{_sql_path(frames_pq)}' (FORMAT PARQUET, COMPRESSION ZSTD);
@@ -268,7 +357,7 @@ def build_bundle(
             """
         )
 
-    # 3. v_phase_summary view
+    # 3. v_phase_summary view (includes phase_name/is_baseline from phases + PlayerLoop/optic breakdowns)
     sql_parts.append(
         """
         CREATE OR REPLACE VIEW v_phase_summary AS
@@ -278,41 +367,59 @@ def build_bundle(
                 ABS(dt_ms - LAG(dt_ms) OVER (PARTITION BY phase_idx ORDER BY frame, qpc_ticks)) AS abs_dt_delta
             FROM v_frames_gpu
             WHERE is_settle = 0
+        ),
+        grouped AS (
+            SELECT
+                phase_idx,
+                COUNT(*)::BIGINT AS n,
+                AVG(dt_ms) AS mean_dt,
+                QUANTILE_CONT(dt_ms, 0.50) AS p50_dt,
+                QUANTILE_CONT(dt_ms, 0.95) AS p95_dt,
+                QUANTILE_CONT(dt_ms, 0.99) AS p99_dt,
+                AVG(abs_dt_delta) AS mean_abs_jitter,
+                AVG(CASE WHEN main_thread_ms >= 0 THEN main_thread_ms END) AS mean_main_thread,
+                AVG(main_cull_ms) AS mean_main_cull,
+                AVG(main_draw_ms) AS mean_main_draw,
+                AVG(optic_total_ms) AS mean_optic,
+                AVG(optic_cull_ms) AS mean_optic_cull,
+                AVG(optic_draw_ms) AS mean_optic_draw,
+                AVG(other_cams_ms) AS mean_other_cams,
+                AVG(CASE WHEN stage_early_ms >= 0 THEN stage_early_ms END) AS mean_stage_early,
+                AVG(CASE WHEN stage_fixed_ms >= 0 THEN stage_fixed_ms END) AS mean_stage_fixed,
+                AVG(CASE WHEN stage_update_ms >= 0 THEN stage_update_ms END) AS mean_stage_update,
+                AVG(CASE WHEN stage_prelate_ms >= 0 THEN stage_prelate_ms END) AS mean_stage_prelate,
+                AVG(CASE WHEN stage_postlate_ms >= 0 THEN stage_postlate_ms END) AS mean_stage_postlate,
+                AVG(CASE WHEN shadow_casters >= 0 THEN shadow_casters END) AS mean_shadow_casters,
+                AVG(CASE WHEN draw_calls >= 0 THEN draw_calls END) AS mean_draw_calls,
+                AVG(CASE WHEN setpass >= 0 THEN setpass END) AS mean_setpass,
+                AVG(CASE WHEN batches >= 0 THEN batches END) AS mean_batches,
+                AVG(CASE WHEN skinned_meshes >= 0 THEN skinned_meshes END) AS mean_skinned_meshes,
+                AVG(is_scoped) AS scoped_frac,
+                MAX(CASE WHEN distant_shadow_rem >= 0 THEN distant_shadow_rem END) AS max_distant_shadow_rem,
+                SUM(CASE WHEN gc_gen0_delta > 0 THEN 1 ELSE 0 END)::BIGINT AS gc_frames,
+                MAX(cam_turn_deg) AS max_cam_turn,
+                MIN(clouds) AS cloud_min,
+                MAX(clouds) AS cloud_max,
+                AVG(bots_alive) AS bots_alive_mean,
+                MIN(bots_alive) AS bots_alive_min,
+                MAX(bots_alive) AS bots_alive_max,
+                QUANTILE_CONT(cpu_busy_ms, 0.50) AS p50_cpu_busy,
+                QUANTILE_CONT(cpu_wait_ms, 0.50) AS p50_cpu_wait,
+                QUANTILE_CONT(gpu_busy_ms, 0.50) AS p50_gpu_busy,
+                QUANTILE_CONT(gpu_wait_ms, 0.50) AS p50_gpu_wait,
+                QUANTILE_CONT(gpu_time_ms, 0.50) AS p50_gpu_time,
+                QUANTILE_CONT(display_latency_ms, 0.50) AS p50_display_latency
+            FROM measured
+            GROUP BY phase_idx
         )
         SELECT
-            phase_idx,
-            COUNT(*)::BIGINT AS n,
-            AVG(dt_ms) AS mean_dt,
-            QUANTILE_CONT(dt_ms, 0.50) AS p50_dt,
-            QUANTILE_CONT(dt_ms, 0.95) AS p95_dt,
-            QUANTILE_CONT(dt_ms, 0.99) AS p99_dt,
-            AVG(abs_dt_delta) AS mean_abs_jitter,
-            AVG(CASE WHEN main_thread_ms >= 0 THEN main_thread_ms END) AS mean_main_thread,
-            AVG(main_cull_ms) AS mean_main_cull,
-            AVG(main_draw_ms) AS mean_main_draw,
-            AVG(optic_total_ms) AS mean_optic,
-            AVG(other_cams_ms) AS mean_other_cams,
-            AVG(CASE WHEN shadow_casters >= 0 THEN shadow_casters END) AS mean_shadow_casters,
-            AVG(CASE WHEN draw_calls >= 0 THEN draw_calls END) AS mean_draw_calls,
-            AVG(CASE WHEN setpass >= 0 THEN setpass END) AS mean_setpass,
-            AVG(CASE WHEN batches >= 0 THEN batches END) AS mean_batches,
-            AVG(CASE WHEN skinned_meshes >= 0 THEN skinned_meshes END) AS mean_skinned_meshes,
-            SUM(CASE WHEN gc_gen0_delta > 0 THEN 1 ELSE 0 END)::BIGINT AS gc_frames,
-            MAX(cam_turn_deg) AS max_cam_turn,
-            MIN(clouds) AS cloud_min,
-            MAX(clouds) AS cloud_max,
-            AVG(bots_alive) AS bots_alive_mean,
-            MIN(bots_alive) AS bots_alive_min,
-            MAX(bots_alive) AS bots_alive_max,
-            QUANTILE_CONT(cpu_busy_ms, 0.50) AS p50_cpu_busy,
-            QUANTILE_CONT(cpu_wait_ms, 0.50) AS p50_cpu_wait,
-            QUANTILE_CONT(gpu_busy_ms, 0.50) AS p50_gpu_busy,
-            QUANTILE_CONT(gpu_wait_ms, 0.50) AS p50_gpu_wait,
-            QUANTILE_CONT(gpu_time_ms, 0.50) AS p50_gpu_time,
-            QUANTILE_CONT(display_latency_ms, 0.50) AS p50_display_latency
-        FROM measured
-        GROUP BY phase_idx
-        ORDER BY phase_idx;
+            g.phase_idx,
+            COALESCE(p.phase_name, CASE WHEN g.phase_idx < 0 THEN 'All' ELSE 'Phase_' || CAST(g.phase_idx AS VARCHAR) END) AS phase_name,
+            COALESCE(p.is_baseline, 0)::INTEGER AS is_baseline,
+            g.* EXCLUDE (phase_idx)
+        FROM grouped g
+        LEFT JOIN phases p ON g.phase_idx = p.phase_idx
+        ORDER BY g.phase_idx;
         """
     )
 
@@ -353,15 +460,18 @@ def build_bundle(
                 GROUP BY phase_idx, thread_role, module, symbol
             )
             SELECT
-                phase_idx,
-                thread_role,
-                module,
-                symbol,
-                is_jit,
-                samples,
-                ROUND(100.0 * samples / NULLIF(SUM(samples) OVER (PARTITION BY phase_idx, thread_role), 0), 3) AS pct_role
-            FROM agg
-            ORDER BY phase_idx, thread_role, samples DESC;
+                a.phase_idx,
+                COALESCE(p.phase_name, CASE WHEN a.phase_idx < 0 THEN 'All' ELSE 'Phase_' || CAST(a.phase_idx AS VARCHAR) END) AS phase_name,
+                COALESCE(p.is_baseline, 0)::INTEGER AS is_baseline,
+                a.thread_role,
+                a.module,
+                a.symbol,
+                a.is_jit,
+                a.samples,
+                ROUND(100.0 * a.samples / NULLIF(SUM(a.samples) OVER (PARTITION BY a.phase_idx, a.thread_role), 0), 3) AS pct_role
+            FROM agg a
+            LEFT JOIN phases p ON a.phase_idx = p.phase_idx
+            ORDER BY a.phase_idx, a.thread_role, a.samples DESC;
             """
         )
     else:
@@ -371,6 +481,8 @@ def build_bundle(
             CREATE OR REPLACE VIEW v_etw_hotspots AS
             SELECT
                 CAST(NULL AS INTEGER) AS phase_idx,
+                CAST(NULL AS VARCHAR) AS phase_name,
+                CAST(NULL AS INTEGER) AS is_baseline,
                 CAST(NULL AS VARCHAR) AS thread_role,
                 CAST(NULL AS VARCHAR) AS module,
                 CAST(NULL AS VARCHAR) AS symbol,
@@ -409,6 +521,8 @@ def build_bundle(
             SUM(gc_gen0_delta)::BIGINT AS gc_gen0_total,
             MIN(bots_alive) AS bots_min,
             MAX(bots_alive) AS bots_max,
+            AVG(CASE WHEN shadow_casters >= 0 THEN shadow_casters END) AS mean_shadow_casters,
+            MAX(CASE WHEN distant_shadow_rem >= 0 THEN distant_shadow_rem END) AS max_distant_shadow_rem,
             COUNT(cpu_start_qpc)::BIGINT AS presentmon_matched_frames
         FROM v_frames_gpu
         WHERE is_settle = 0;
@@ -447,6 +561,9 @@ def build_bundle(
         "cloud_min": round(cloud_min, 4),
         "cloud_max": round(cloud_max, 4),
         "cloud_range": round(cloud_range, 4),
+        "sun_shadows_inactive_clouds": cloud_min >= 0.4,
+        "mean_shadow_casters": round(float(ov["mean_shadow_casters"]), 1) if ov.get("mean_shadow_casters") is not None else None,
+        "max_distant_shadow_rem": int(ov["max_distant_shadow_rem"]) if ov.get("max_distant_shadow_rem") is not None else None,
         "gc_warn": gc_frames > 0,
         "gc_frames": gc_frames,
         "gc_gen0_total": int(ov.get("gc_gen0_total") or 0),

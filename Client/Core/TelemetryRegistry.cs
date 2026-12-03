@@ -44,8 +44,9 @@ internal struct WorldScalars
     public int RagdollsActive;
     public int AnimatorsActive;
 
-    // Optional external mod counters (Smoothie / DERP)
+    // Optional external mod counters (Smoothie / DERP) & DistantShadow progress
     public int SmoothieLodSkipped;
+    public int DistantShadowRemaining;
 }
 
 internal interface ITelemetryDomain

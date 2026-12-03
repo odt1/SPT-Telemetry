@@ -81,6 +81,7 @@ internal struct FrameSample
     public short RagdollsActive;
     public short AnimatorsActive;
     public int SmoothieLodSkipped;
+    public int DistantShadowRemaining;
 }
 
 internal sealed class CaptureHandle
@@ -340,7 +341,8 @@ internal sealed class RingRecorder
             BotsDelayed = (short)Math.Min(_scalars.BotsDelayed, short.MaxValue),
             RagdollsActive = (short)Math.Min(_scalars.RagdollsActive, short.MaxValue),
             AnimatorsActive = (short)Math.Min(_scalars.AnimatorsActive, short.MaxValue),
-            SmoothieLodSkipped = _scalars.SmoothieLodSkipped
+            SmoothieLodSkipped = _scalars.SmoothieLodSkipped,
+            DistantShadowRemaining = _scalars.DistantShadowRemaining
         };
 
         lock (_sync)
@@ -1037,7 +1039,7 @@ internal sealed class RingRecorder
                 "gc_gen0_delta,mono_heap_mb,gc_mode,is_scoped,cam_turn_deg," +
                 "pos_x,pos_y,pos_z,yaw,pitch," +
                 "sun_alt,clouds,fog,rain,sun_intensity,sun_shadows,shadow_cascades,shadow_dist,lod_bias,indoor," +
-                "bots_alive,bots_active,bots_combat,bots_visible,bots_30m,bots_80m,bots_loading,bots_delayed,ragdolls_active,animators_active,smoothie_lod_skipped");
+                "bots_alive,bots_active,bots_combat,bots_visible,bots_30m,bots_80m,bots_loading,bots_delayed,ragdolls_active,animators_active,smoothie_lod_skipped,distant_shadow_rem");
 
             var ic = CultureInfo.InvariantCulture;
             var sb = new StringBuilder(512);
@@ -1100,7 +1102,8 @@ internal sealed class RingRecorder
                   .Append(s.BotsDelayed).Append(',')
                   .Append(s.RagdollsActive).Append(',')
                   .Append(s.AnimatorsActive).Append(',')
-                  .Append(s.SmoothieLodSkipped);
+                  .Append(s.SmoothieLodSkipped).Append(',')
+                  .Append(s.DistantShadowRemaining);
                 sw.WriteLine(sb.ToString());
             }
         }

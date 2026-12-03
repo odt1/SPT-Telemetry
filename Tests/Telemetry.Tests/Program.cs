@@ -24,7 +24,7 @@ internal static class Program
         Console.WriteLine($"ODT-Telemetry offline self-check (root: {repoRoot})");
 
         Run("Preset JSON files parse and validate", () => TestPresets(repoRoot));
-        Run("CSV header matches 56-column Python bundle schema", () => TestCsvHeaderMatch(repoRoot));
+        Run("CSV header matches 57-column Python bundle schema", () => TestCsvHeaderMatch(repoRoot));
         Run("ETW provider GUID matches eft_cpu.wprp", () => TestEtwGuidMatch(repoRoot));
         Run("Bench phase interleaving expands flanking baselines", TestBenchExpansion);
         Run("BepInEx mutator key splitting handles colons", TestMutatorKeyParsing);
@@ -78,11 +78,23 @@ internal static class Program
             Assert(File.Exists(path), $"Missing preset {name}");
             var obj = JObject.Parse(File.ReadAllText(path, Encoding.UTF8));
             Assert(!string.IsNullOrWhiteSpace(obj.Value<string>("name")), $"{name}: missing name");
+            if (obj["weather"] != null)
+            {
+                Assert(obj["weather"] is JObject, $"{name}: weather pre-condition must be a JSON object");
+            }
             var phases = obj["phases"] as JArray;
             Assert(phases != null && phases.Count > 0, $"{name}: missing phases");
             foreach (var p in phases)
             {
                 Assert(!string.IsNullOrWhiteSpace(p.Value<string>("name")), $"{name}: phase missing name");
+                if (p["settle_sec"] != null)
+                {
+                    Assert(p.Value<float>("settle_sec") >= 0f, $"{name}/{p["name"]}: negative settle_sec");
+                }
+                if (p["measure_sec"] != null)
+                {
+                    Assert(p.Value<float>("measure_sec") > 0f, $"{name}/{p["name"]}: non-positive measure_sec");
+                }
                 var muts = p["mutations"] as JArray;
                 if (!(p.Value<bool?>("baseline") ?? false))
                 {
@@ -129,11 +141,11 @@ internal static class Program
         }
         string header = string.Concat(parts);
         string[] cols = header.Split(',');
-        Assert(cols.Length == 56, $"Expected 56 CSV columns in RingRecorder.cs, found {cols.Length}");
+        Assert(cols.Length == 57, $"Expected 57 CSV columns in RingRecorder.cs, found {cols.Length}");
         Assert(cols[0] == "qpc_ticks", "First column must be qpc_ticks");
-        Assert(cols[cols.Length - 1] == "smoothie_lod_skipped", "Last column must be smoothie_lod_skipped");
+        Assert(cols[cols.Length - 1] == "distant_shadow_rem", "Last column must be distant_shadow_rem");
 
-        // Also read tools/telem/bundle.py `_FRAMES_COLS` and verify all 56 columns match 1-to-1 in exact order.
+        // Also read tools/telem/bundle.py `_FRAMES_COLS` and verify all 57 columns match 1-to-1 in exact order.
         string bundlePath = Path.Combine(modRoot, "tools", "telem", "bundle.py");
         Assert(File.Exists(bundlePath), $"Missing {bundlePath}");
         string bundleText = File.ReadAllText(bundlePath, Encoding.UTF8);

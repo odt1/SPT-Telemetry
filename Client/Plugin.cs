@@ -38,6 +38,7 @@ public sealed class Plugin : BaseUnityPlugin
     private void Awake()
     {
         Log = Logger;
+        useGUILayout = false;
         string assemblyPath = Assembly.GetExecutingAssembly().Location;
         PluginDir = !string.IsNullOrEmpty(assemblyPath)
             ? Path.GetDirectoryName(assemblyPath)

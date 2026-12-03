@@ -182,7 +182,7 @@ internal sealed class AllocProfilerRunner
             running = _running,
             remaining_sec = Math.Round(remaining, 2),
             native_loaded = _nativeLoaded,
-            last_result = _lastResult
+            last_result = _running ? null : _lastResult
         };
     }
 

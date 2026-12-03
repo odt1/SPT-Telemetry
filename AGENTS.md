@@ -19,7 +19,7 @@ python tools\telem\cli.py doctor --json
 Inspect the JSON output to determine:
 
 - `tools.duckdb.found`: Required for `bundle`, `report`, `compare`, and `sql`. If missing, instruct the user to run `winget install DuckDB.cli`.
-- `tools.wpr.found`, `tools.xperf.found`, `tools.presentmon.found`, and `is_admin`: Optional for basic snapshots/frametime A/B/probes, required for `--etw` and `--presentmon`. When `is_admin` is `false`, hand the user a single copy-paste **Administrator PowerShell** command for `--etw --presentmon` runs instead of running them un-elevated.
+- `tools.wpr.found`, `tools.xperf.found`, `tools.presentmon.found`, and `is_admin`: Optional for basic snapshots/frametime A/B/probes/allocation profiling, required for `--etw` and `--presentmon`. When `is_admin` is `false`, hand the user a single copy-paste **Administrator PowerShell** command for `--etw --presentmon` runs instead of running them un-elevated.
 - `control_plane.reachable`: Whether `EscapeFromTarkov.exe` is currently running with `ODT-Telemetry.dll` listening on `http://127.0.0.1:7777`.
 - `spt_root.path` and `captures_dir.path`: Resolved automatically from `TELEM_SPT_PATH`, `SPT_PATH`, parent directory auto-detection, or default `C:\Games\SPT`.
 
@@ -37,7 +37,7 @@ Inspect the JSON output to determine:
 2. **Windows PowerShell 5.1 quote stripping**: PowerShell 5.1 strips unescaped `"` passed to native executables (`python`, `duckdb`, etc.). Always pass JSON bodies via `--file <path>` or stdin (`@' {...} '@ | .\telem.ps1 action <domain> <verb> --file -`), never inline double-quoted JSON strings.
 3. **Never run `xperf` without `-quiet`**: Unquiet `xperf` writes directly to `CONOUT$` and corrupts interactive terminals. The `telem` Python modules enforce `-quiet` and strictly offline `_NT_SYMBOL_PATH` automatically; preserve this if invoking `xperf` directly.
 4. **Resolve Mono JIT symbols while the game is still running**: JIT code addresses change on every launch and are unresolvable once the process exits. `capture`, `bench --etw`, and `smoke` call `/jit/resolve` automatically immediately after `wpr -stop`.
-5. **Respect Alt-Tab focus and countdown**: `capture`, `bench`, and `probe` wait `--delay 3` seconds by default, warn if the game window is not in the foreground, and beep on completion (`--beep`). Unfocused benchmarks can invert small CPU/render deltas — instruct the user to keep the game focused during A/B runs.
+5. **Respect Alt-Tab focus and countdown**: `capture`, `bench`, `probe`, and `alloc` wait `--delay 3` seconds by default, warn if the game window is not in the foreground, and beep on completion (`--beep`). Unfocused benchmarks can invert small CPU/render deltas — instruct the user to keep the game focused during A/B runs.
 6. **Control confounds in A/B benchmarks**:
    - Lock clear sun (`"lock_weather": true` and `"weather": {"cloud_density": -1.0, "fog": 0.0, "rain": 0.0}`) for rendering/shadow tests so clouds never cross `0.4` (where the game disables sun shadows).
    - Set `settle_sec` (globally or per-phase) long enough for the mutator being tested (`>= 1.3 s` for weather/sun updates; `>= 8–10 s` for multi-frame budgeted state machines).

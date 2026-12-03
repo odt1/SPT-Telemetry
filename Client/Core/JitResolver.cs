@@ -158,6 +158,8 @@ internal static class JitResolver
 
             CollectPatchTypeCaves(smoothieAsm.GetType("Smoothie.EnginePatch", false), "EnginePatch", "_memory", ranges);
             CollectPatchTypeCaves(smoothieAsm.GetType("Smoothie.MonoPatch", false), "MonoPatch", "_slowMemory", ranges);
+            CollectHolderPatchCaves(smoothieAsm.GetType("Smoothie.UiNativePatches", false), "UiNativePatches", "_memory", ranges);
+            CollectStaticSingleCave(smoothieAsm.GetType("Smoothie.LodLoopV2Patch", false), "LodLoopV2Patch", "_memory", "LodLoopV2", ranges);
         }
         catch
         {
@@ -197,6 +199,65 @@ internal static class JitResolver
             ulong size = QueryRegionSizeOrDefault(baseAddr, 4096UL);
             outRanges.Add(new CodeCaveRange(baseAddr, baseAddr + size, $"NativeCave!Smoothie.{shortTypeName}:{labelName}"));
         }
+    }
+
+    private static void CollectHolderPatchCaves(Type holderType, string shortTypeName, string ptrFieldName, List<CodeCaveRange> outRanges)
+    {
+        if (holderType == null) return;
+        const BindingFlags StaticFlags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        const BindingFlags InstFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+        foreach (var field in holderType.GetFields(StaticFlags))
+        {
+            var ft = field.FieldType;
+            if (ft == null || ft.IsPrimitive || ft == typeof(string) || ft.IsArray) continue;
+            var memField = ft.GetField(ptrFieldName, InstFlags);
+            if (memField == null) continue;
+
+            object inst;
+            try { inst = field.GetValue(null); }
+            catch { continue; }
+            if (inst == null) continue;
+
+            ulong baseAddr = ReadPointerField(memField, inst);
+            if (baseAddr == 0) continue;
+
+            string patchName = null;
+            var nameField = ft.GetField("_name", InstFlags);
+            if (nameField != null)
+            {
+                try { patchName = nameField.GetValue(inst) as string; }
+                catch { }
+            }
+            string labelName = !string.IsNullOrEmpty(patchName) ? $"{field.Name} ({patchName})" : field.Name;
+            ulong size = QueryRegionSizeOrDefault(baseAddr, 4096UL);
+            outRanges.Add(new CodeCaveRange(baseAddr, baseAddr + size, $"NativeCave!Smoothie.{shortTypeName}:{labelName}"));
+        }
+    }
+
+    private static void CollectStaticSingleCave(Type staticType, string shortTypeName, string ptrFieldName, string defaultLabel, List<CodeCaveRange> outRanges)
+    {
+        if (staticType == null) return;
+        const BindingFlags StaticFlags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+        var memField = staticType.GetField(ptrFieldName, StaticFlags);
+        if (memField == null) return;
+
+        ulong baseAddr = ReadPointerField(memField, null);
+        if (baseAddr == 0) return;
+
+        string detail = null;
+        var noteField = staticType.GetField("_onNote", StaticFlags);
+        if (noteField != null)
+        {
+            try { detail = noteField.GetValue(null) as string; }
+            catch { }
+        }
+        if (!string.IsNullOrEmpty(detail) && detail.EndsWith(": on", StringComparison.Ordinal))
+            detail = detail.Substring(0, detail.Length - 4);
+        string labelName = !string.IsNullOrEmpty(detail) ? $"{defaultLabel} ({detail})" : defaultLabel;
+        ulong size = QueryRegionSizeOrDefault(baseAddr, 4096UL);
+        outRanges.Add(new CodeCaveRange(baseAddr, baseAddr + size, $"NativeCave!Smoothie.{shortTypeName}:{labelName}"));
     }
 
     private static unsafe ulong ReadPointerField(FieldInfo field, object instance)

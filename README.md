@@ -1,6 +1,6 @@
 # SPT-Telemetry
 
-> **Alpha Release (`0.1.0-alpha.1`)** — Built for **SPT 4.1.x** (`4.1.6` tested, Unity 2022.3.43f1, BepInEx 5). Primarily aimed at SPT mod developers, performance engineers, and coding-agent workflows.
+> **Alpha Release (`0.1.0-alpha.2`)** — Built for **SPT 4.1.x** (`4.1.6` tested, Unity 2022.3.43f1, BepInEx 5). Primarily aimed at SPT mod developers, performance engineers, and coding-agent workflows.
 
 `SPT-Telemetry` is a self-contained client telemetry and autonomous control plugin (`ODT-Telemetry.dll`) and zero-dependency Python + DuckDB host toolkit for profiling, A/B benchmarking, controlling and debugging modded SPT clients. It unifies in-game frame counters, Unity camera and `PlayerLoop` stage timings, Intel PresentMon GPU/Present metrics, and symbolized Native C++ + live Mono C# JIT ETW traces onto one shared hardware `QueryPerformanceCounter` (QPC) clock inside a single queryable DuckDB bundle (`capture.duckdb`), 60 second instant-replay ring buffer and human/LLM-readable report (`report.md` / `report.json`).
 
@@ -21,6 +21,7 @@ Performance and stability work on a heavily modded SPT client (100–150+ BepInE
 - **Bracketed interleaved A/B runner (`Base_0 -> Test_0 -> Base_1 -> ...`)** with automatic camera freeze, weather lock, BepInEx `SaveOnConfigSet = false` rollback safety, flanking-baseline median deltas, 95% bootstrap confidence intervals, and confound detectors (`BASELINE_DRIFT`, `SAWTOOTH_JITTER`, `ENGINE_BURST`, cloud-shadow warnings).
 - **Live Mono JIT & native code cave symbolization** via `mono_jit_info_table_find` while `EscapeFromTushonka.exe` is still running, merging resolved C# plugin/game frames with offline `UnityPlayer.dll` and `mono-2.0-bdwgc.dll` PDBs.
 - **Time-boxed surgical Harmony probes** that attach for 3–10 seconds using a thread-local nesting stack, measure exact `calls/f`, `incl ms/f`, `self ms/f`, and sampled caller stacks, and completely unpatch themselves afterward.
+- **Native Mono BDWGC allocation profiler (`OdtAllocProf.dll`, `.\telem.ps1 alloc`)** that attaches directly to `mono-2.0-bdwgc.dll`'s profiler API for 5–30 seconds with zero managed allocations in the callback, capturing exact `MB/s` per allocated type, thread, owner assembly, and symbolized managed callstack (`--gc-after` separates live heap leaks from short-lived garbage churn) — works without Administrator privileges.
 - **Full modlist auditing** (`harmony`, `errors`, `leaks`, `ui`, `bots`, `shadows`, `scene`, `mods`, `configs`) plus a staged 10-minute systems smoke suite (`smoke`) covering Main Menu UI, raid load, bot AI A/B, endurance heap slope, raid unload, and post-raid leak scanning across every loaded plugin assembly.
 
 ## Manual & Scripted Workflows vs. LLM / Agent-Driven Workflows
@@ -102,7 +103,7 @@ All live snapshots, ring captures, A/B frametime benchmarks, surgical Harmony pr
 
 1. Download `SPT-Telemetry-<version>.zip` from GitHub Releases.
 2. Extract the archive into your SPT root folder (for example `C:\Games\SPT` or `D:\Games\SPT`):
-   - `BepInEx/plugins/ODT-Telemetry/` installs the client plugin (`ODT-Telemetry.dll` and default `presets/*.json`).
+   - `BepInEx/plugins/ODT-Telemetry/` installs the client plugin (`ODT-Telemetry.dll`, native allocation profiler `OdtAllocProf.dll`, and default `presets/*.json`).
    - `SPT-Telemetry-Host/` installs the standalone host CLI (`telem.ps1`, `tools/`, `AGENTS.md`, `skills/`, `docs/`, `examples/`). When placed inside your SPT folder, `telem.ps1` auto-detects your SPT path automatically.
 3. Verify your host environment:
    ```powershell
@@ -127,7 +128,7 @@ dotnet build Client\Telemetry.Client.csproj -c Debug
 - **Release ZIP packaging**:
   ```powershell
   pwsh -NoProfile -File tools\package.ps1 -SptPath "D:\Games\SPT"
-  # Writes dist/SPT-Telemetry-0.1.0-alpha.1.zip
+  # Writes dist/SPT-Telemetry-0.1.0-alpha.2.zip
   ```
 - **Run offline tests**:
   ```powershell
@@ -180,10 +181,11 @@ Start the game with `ODT-Telemetry.dll` installed (check `BepInEx/LogOutput.log`
 .\telem.ps1 bench sun_shadows.json --etw --presentmon --snapshots shadows
 .\telem.ps1 bench --file examples\presets\ab_config_toggle.json --etw --presentmon
 
-# 6. Run a 5-second zero-residue surgical Harmony probe
+# 6. Run a 5-second zero-residue surgical Harmony probe or a 10-second live Mono allocation profile (no Admin required)
 .\telem.ps1 probe bot_update --duration 5
 .\telem.ps1 probe physics_casts --duration 5 --callers
 .\telem.ps1 probe --file examples\presets\probe_custom_mod.json --duration 5
+.\telem.ps1 alloc --duration 10 --gc-after
 
 # 7. Bundle, report, compare, and query SQL
 .\telem.ps1 report latest --rebuild --print

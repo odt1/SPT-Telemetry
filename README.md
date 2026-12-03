@@ -2,7 +2,7 @@
 
 > **Alpha Release (`0.1.0-alpha.1`)** — Built for **SPT 4.1.x** (`4.1.6` tested, Unity 2022.3.43f1, BepInEx 5). Primarily aimed at SPT mod developers, performance engineers, and coding-agent workflows.
 
-`SPT-Telemetry` is a self-contained client telemetry plugin (`ODT-Telemetry.dll`) and zero-dependency Python + DuckDB host toolkit for profiling, A/B benchmarking, and debugging modded SPT clients. It unifies in-game frame counters, Unity camera and `PlayerLoop` stage timings, Intel PresentMon GPU/Present metrics, and symbolized Native C++ + live Mono C# JIT ETW traces onto one shared hardware `QueryPerformanceCounter` (QPC) clock inside a single queryable DuckDB bundle (`capture.duckdb`) and human/LLM-readable report (`report.md` / `report.json`).
+`SPT-Telemetry` is a self-contained client telemetry and autonomous control plugin (`ODT-Telemetry.dll`) and zero-dependency Python + DuckDB host toolkit for profiling, A/B benchmarking, controlling and debugging modded SPT clients. It unifies in-game frame counters, Unity camera and `PlayerLoop` stage timings, Intel PresentMon GPU/Present metrics, and symbolized Native C++ + live Mono C# JIT ETW traces onto one shared hardware `QueryPerformanceCounter` (QPC) clock inside a single queryable DuckDB bundle (`capture.duckdb`), 60 second instant-replay ring buffer and human/LLM-readable report (`report.md` / `report.json`).
 
 ## Why This Exists (The Problems It Solves)
 

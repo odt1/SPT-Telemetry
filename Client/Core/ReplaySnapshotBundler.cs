@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using BepInEx;
@@ -56,6 +57,32 @@ internal static class ReplaySnapshotBundler
     private const long MaxPrevLogBytes = 1L * 1024L * 1024L;
     private const long MaxEftLogsTotalBytes = 16L * 1024L * 1024L;
     private const int MaxEftLogFiles = 20;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessMemoryCountersEx
+    {
+        public uint cb;
+        public uint PageFaultCount;
+        public UIntPtr PeakWorkingSetSize;
+        public UIntPtr WorkingSetSize;
+        public UIntPtr QuotaPeakPagedPoolUsage;
+        public UIntPtr QuotaPagedPoolUsage;
+        public UIntPtr QuotaPeakNonPagedPoolUsage;
+        public UIntPtr QuotaNonPagedPoolUsage;
+        public UIntPtr PagefileUsage;
+        public UIntPtr PeakPagefileUsage;
+        public UIntPtr PrivateUsage;
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool K32GetProcessMemoryInfo(
+        IntPtr process,
+        out ProcessMemoryCountersEx ppsmemCounters,
+        uint cb);
 
     private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly JsonSerializerSettings SafeJsonSettings = new()
@@ -359,6 +386,24 @@ internal static class ReplaySnapshotBundler
         }
         catch { }
 
+        // Unity's Mono Process.WorkingSet64 / PrivateMemorySize64 return 0; query Win32 directly.
+        if (workingSet <= 0 || privateMem <= 0)
+        {
+            try
+            {
+                var pmc = new ProcessMemoryCountersEx
+                {
+                    cb = (uint)Marshal.SizeOf<ProcessMemoryCountersEx>()
+                };
+                if (K32GetProcessMemoryInfo(GetCurrentProcess(), out pmc, pmc.cb))
+                {
+                    if (workingSet <= 0) workingSet = (long)pmc.WorkingSetSize.ToUInt64();
+                    if (privateMem <= 0) privateMem = (long)pmc.PrivateUsage.ToUInt64();
+                }
+            }
+            catch { }
+        }
+
         const double mb = 1024.0 * 1024.0;
         string qualityName = null;
         try
@@ -521,7 +566,7 @@ internal static class ReplaySnapshotBundler
                     var item = hands.Item;
                     if (item != null)
                     {
-                        heldName = item.ShortName;
+                        heldName = !string.IsNullOrEmpty(item.Template?._name) ? item.Template._name : item.ShortName;
                         heldTpl = item.TemplateId.ToString();
                     }
                 }

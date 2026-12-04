@@ -227,6 +227,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             int? quadTreeMode = ReadStatic<int?>(fixType, "_quadTreeWorkerMode");
             bool? hasMapBudgets = ReadStatic<bool?>(fixType, "_hasActiveMapBudgets");
             float? vanillaBudgetMb = ReadStatic<float?>(fixType, "_vanillaBudgetMb");
+            int? targetUploadBufMb = ReadStatic<int?>(fixType, "_activeTargetUploadBufferMb");
 
             int pinnedTotal = ReadStaticCollectionCount(fixType, "PinnedTextures");
             int pinned1p = ReadStaticCollectionCount(fixType, "CurrentFirstPersonTexIds");
@@ -247,7 +248,10 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 anomalies.Add("ENGINEFIXES_MIPSTREAMING_FAILED");
             if (streamingActive && gateOn == true && nativeActive != true)
                 anomalies.Add("NATIVE_DISTSQ_PATCH_INACTIVE");
-            if (uploadBufMb > 64 && (activeSceneLoads ?? 0) == 0)
+            int maxExpectedBufMb = (streamingActive && gateOn == true && targetUploadBufMb.HasValue && targetUploadBufMb.Value > 64)
+                ? targetUploadBufMb.Value
+                : 64;
+            if (uploadBufMb > maxExpectedBufMb && (activeSceneLoads ?? 0) == 0)
                 anomalies.Add($"UPLOAD_BUFFER_LEAKED:{uploadBufMb}MB");
 
             return new
@@ -262,6 +266,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 quadtree_worker_mode = quadTreeMode,
                 has_active_map_budgets = hasMapBudgets,
                 vanilla_budget_mb = vanillaBudgetMb.HasValue ? Math.Round(vanillaBudgetMb.Value, 2) : (double?)null,
+                target_upload_buffer_mb = targetUploadBufMb,
                 pinned_textures_count = pinnedTotal,
                 pinned_1p_count = pinned1p,
                 tracked_preview_cameras = trackedPreviews

@@ -64,6 +64,7 @@ public sealed class Plugin : BaseUnityPlugin
         _registry = new TelemetryRegistry();
         _registry.RegisterDomain(new CoreDomain());
         _registry.RegisterDomain(new RenderShadowsDomain());
+        _registry.RegisterDomain(new MipStreamingDomain());
         _registry.RegisterDomain(new RaidControlDomain());
         _registry.RegisterDomain(new MenuAutomationDomain());
         _registry.RegisterDomain(new BotsDomain());

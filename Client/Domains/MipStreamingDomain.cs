@@ -1,0 +1,691 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using BepInEx.Bootstrap;
+using Comfort.Common;
+using EFT;
+using EFT.CameraControl;
+using EFT.Settings;
+using EFT.Settings.Graphics;
+using EFT.Visual;
+using HarmonyLib;
+using OdtTelemetry.Core;
+using UnityEngine;
+using UnityEngine.Profiling;
+using UnityEngine.Rendering;
+
+namespace OdtTelemetry.Domains;
+
+/// <summary>
+/// On-demand Texture Mipmap Streaming diagnostic snapshot ("mipstreaming") for auditing
+/// Unity streaming budgets/VRAM, EngineFixes MipStreamingFix/UnityMipStreamingPatch state,
+/// camera StreamingController biases, first-person weapon/attachment/hands mip levels,
+/// world Texture2D streaming vs non-streaming census, and TextureQuadTree decal state.
+/// </summary>
+internal sealed class MipStreamingDomain : ITelemetryDomain
+{
+    private const double BytesPerMb = 1048576.0;
+
+    private static readonly Func<Texture2D, bool> GetLoadAllMips = BuildLoadAllMipsGetter();
+
+    public string Name => "mipstreaming";
+
+    public void Register(TelemetryRegistry registry)
+    {
+        registry.RegisterSnapshot("mipstreaming", SnapshotMipStreaming);
+    }
+
+    public void OnTick2Hz(ref WorldScalars scalars)
+    {
+        // Purely on-demand snapshot; zero per-frame or 2 Hz overhead.
+    }
+
+    public void OnShutdown()
+    {
+    }
+
+    private static Func<Texture2D, bool> BuildLoadAllMipsGetter()
+    {
+        try
+        {
+            MethodInfo getter = AccessTools.PropertyGetter(typeof(Texture2D), "loadAllMips");
+            if (getter != null)
+            {
+                return (Func<Texture2D, bool>)Delegate.CreateDelegate(typeof(Func<Texture2D, bool>), getter);
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private static bool ReadLoadAllMips(Texture2D tex)
+    {
+        if (GetLoadAllMips == null || tex == null) return false;
+        try { return GetLoadAllMips(tex); }
+        catch { return false; }
+    }
+
+    private static object SnapshotMipStreaming(Dictionary<string, string> query)
+    {
+        int topN = 15;
+        if (query != null && query.TryGetValue("top", out string topStr) && int.TryParse(topStr, out int parsedTop))
+        {
+            topN = Math.Clamp(parsedTop, 1, 100);
+        }
+
+        bool includeAll1p = query != null
+            && query.TryGetValue("include_all_1p", out string all1pStr)
+            && string.Equals(all1pStr, "true", StringComparison.OrdinalIgnoreCase);
+
+        var anomalies = new List<string>();
+
+        // 1. Unity QualitySettings & Texture streaming live state
+        bool streamingActive = QualitySettings.streamingMipmapsActive;
+        float budgetMb = QualitySettings.streamingMipmapsMemoryBudget;
+        int maxReduction = QualitySettings.streamingMipmapsMaxLevelReduction;
+        int rpf = QualitySettings.streamingMipmapsRenderersPerFrame;
+        int maxIo = QualitySettings.streamingMipmapsMaxFileIORequests;
+        bool addAllCameras = QualitySettings.streamingMipmapsAddAllCameras;
+        int globalMipLimit = QualitySettings.globalTextureMipmapLimit;
+        int uploadSliceMs = QualitySettings.asyncUploadTimeSlice;
+        int uploadBufMb = QualitySettings.asyncUploadBufferSize;
+        bool discardUnused = Texture.streamingTextureDiscardUnusedMips;
+        bool forceLoadAll = Texture.streamingTextureForceLoadAll;
+        int gpuVramMb = SystemInfo.graphicsMemorySize;
+
+        double currentTexMb = Math.Round(Texture.currentTextureMemory / BytesPerMb, 2);
+        double desiredTexMb = Math.Round(Texture.desiredTextureMemory / BytesPerMb, 2);
+        double targetTexMb = Math.Round(Texture.targetTextureMemory / BytesPerMb, 2);
+        double nonStreamingMb = Math.Round(Texture.nonStreamingTextureMemory / BytesPerMb, 2);
+        double headroomMb = Math.Round(budgetMb - nonStreamingMb, 2);
+        double deficitMb = Math.Round(Math.Max(0.0, desiredTexMb - budgetMb), 2);
+
+        if (streamingActive && discardUnused)
+            anomalies.Add("DISCARD_UNUSED_MIPS_ON");
+        if (streamingActive && nonStreamingMb + 512.0 > budgetMb)
+            anomalies.Add($"BUDGET_STARVED_BY_NON_STREAMING:nonStream={nonStreamingMb:F0}MB,budget={budgetMb:F0}MB");
+        if (streamingActive && desiredTexMb > budgetMb + 1.0)
+            anomalies.Add($"DESIRED_EXCEEDS_BUDGET:desired={desiredTexMb:F0}MB,budget={budgetMb:F0}MB");
+        if (streamingActive && globalMipLimit != 0)
+            anomalies.Add($"SDMODE_GLOBAL_MIP_LIMIT_STUCK:{globalMipLimit}");
+
+        // 2. EFT graphics settings & active LevelSettings budgets
+        int? eftTexQuality = null;
+        bool? eftMipStreaming = null;
+        int? eftMipBuf = null;
+        int? eftMipIo = null;
+        if (Singleton<SettingsManager>.Instantiated)
+        {
+            var grp = Singleton<SettingsManager>.Instance?.Graphics?.Settings;
+            if (grp != null)
+            {
+                eftTexQuality = grp.TextureQuality.Value;
+                eftMipStreaming = grp.MipStreaming.Value;
+                eftMipBuf = grp.MipStreamingBufferSize.Value;
+                eftMipIo = grp.MipStreamingIOCount.Value;
+            }
+        }
+
+        float[] levelBudgets = null;
+        if (Singleton<LevelSettings>.Instantiated && Singleton<LevelSettings>.Instance != null)
+        {
+            Vector4 v = Singleton<LevelSettings>.Instance.MaxMapTextureMemory;
+            levelBudgets = new[] { v.x, v.y, v.z, v.w };
+        }
+
+        // 3. EngineFixes MipStreamingFix & UnityMipStreamingPatch live reflection audit
+        object engineFixesInfo = InspectEngineFixes(streamingActive, uploadBufMb, anomalies);
+
+        // 4. Camera StreamingControllers & SSAA upscaler state
+        var cameras = InspectCameras(streamingActive, anomalies);
+
+        // 5. First-person held weapon, attachments, hands, and watches texture audit
+        object firstPersonInfo = InspectFirstPersonTextures(streamingActive, includeAll1p, anomalies);
+
+        // 6. World Texture2D census (streaming vs non-streaming, degraded streaming mips, largest non-streaming)
+        object worldCensus = InspectWorldTextures(topN);
+
+        // 7. TextureQuadTree static deferred decal audit
+        object quadTreeInfo = InspectTextureQuadTrees(anomalies);
+
+        return new
+        {
+            timestamp_utc = DateTime.UtcNow.ToString("O"),
+            frame = Time.frameCount,
+            anomaly_count = anomalies.Count,
+            anomalies,
+            unity = new
+            {
+                streaming_active = streamingActive,
+                budget_mb = Math.Round(budgetMb, 2),
+                max_level_reduction = maxReduction,
+                renderers_per_frame = rpf,
+                max_file_io_requests = maxIo,
+                add_all_cameras = addAllCameras,
+                global_mip_limit = globalMipLimit,
+                async_upload_time_slice_ms = uploadSliceMs,
+                async_upload_buffer_size_mb = uploadBufMb,
+                discard_unused_mips = discardUnused,
+                force_load_all = forceLoadAll,
+                gpu_vram_mb = gpuVramMb
+            },
+            memory = new
+            {
+                current_texture_mb = currentTexMb,
+                desired_texture_mb = desiredTexMb,
+                target_texture_mb = targetTexMb,
+                non_streaming_mb = nonStreamingMb,
+                streaming_headroom_mb = headroomMb,
+                budget_deficit_mb = deficitMb,
+                streaming_texture_count = Texture.streamingTextureCount,
+                non_streaming_texture_count = Texture.nonStreamingTextureCount,
+                upload_count = Texture.streamingMipmapUploadCount,
+                pending_load_count = Texture.streamingTexturePendingLoadCount,
+                loading_count = Texture.streamingTextureLoadingCount
+            },
+            eft = new
+            {
+                texture_quality = eftTexQuality,
+                mip_streaming_setting = eftMipStreaming,
+                mip_buffer_setting = eftMipBuf,
+                mip_io_setting = eftMipIo,
+                gsc_budget_mb = Math.Round(GraphicsSettingsController.MipStreamingMemoryBudget, 2),
+                gsc_max_level_reduction = GraphicsSettingsController.StreamingMipmapsMaxLevelReduction,
+                sd_mode_level = GraphicsSettingsController.SDModeLevel,
+                sd_mode_active = GraphicsSettingsController.ApplySDModeOnRuntime,
+                level_max_map_texture_memory = levelBudgets
+            },
+            enginefixes = engineFixesInfo,
+            cameras,
+            first_person = firstPersonInfo,
+            world_census = worldCensus,
+            quadtrees = quadTreeInfo
+        };
+    }
+
+    private static object InspectEngineFixes(bool streamingActive, int uploadBufMb, List<string> anomalies)
+    {
+        if (!Chainloader.PluginInfos.TryGetValue("com.odt.enginefixes", out var info) || info?.Instance == null)
+        {
+            return new { loaded = false };
+        }
+
+        try
+        {
+            Assembly asm = info.Instance.GetType().Assembly;
+            Type gateType = asm.GetType("EngineFixes.Core.RuntimeGate");
+            Type settingsType = asm.GetType("EngineFixes.Config.Settings");
+            Type fixType = asm.GetType("EngineFixes.Systems.MipStreamingFix");
+            Type nativeType = asm.GetType("EngineFixes.NativePatches.UnityMipStreamingPatch");
+
+            bool? gateOn = ReadStatic<bool?>(gateType, "GateFixMipStreaming");
+            bool? nativeActive = ReadStatic<bool?>(nativeType, "IsActive");
+            bool? appliedOverrides = ReadStatic<bool?>(fixType, "_appliedStreamingOverrides");
+            int? activeSceneLoads = ReadStatic<int?>(fixType, "_activeSceneLoads");
+            int? quadTreeMode = ReadStatic<int?>(fixType, "_quadTreeWorkerMode");
+            bool? hasMapBudgets = ReadStatic<bool?>(fixType, "_hasActiveMapBudgets");
+            float? vanillaBudgetMb = ReadStatic<float?>(fixType, "_vanillaBudgetMb");
+
+            int pinnedTotal = ReadStaticCollectionCount(fixType, "PinnedTextures");
+            int pinned1p = ReadStaticCollectionCount(fixType, "CurrentFirstPersonTexIds");
+            int trackedPreviews = ReadStaticCollectionCount(fixType, "TrackedWeaponPreviewControllers");
+
+            bool? failed = null;
+            if (gateType != null && settingsType != null)
+            {
+                object fixEntry = settingsType.GetField("FixMipStreaming", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+                MethodInfo isFailedMi = gateType.GetMethod("IsFailed", BindingFlags.Public | BindingFlags.Static);
+                if (fixEntry != null && isFailedMi != null)
+                {
+                    failed = (bool)isFailedMi.Invoke(null, new[] { fixEntry });
+                }
+            }
+
+            if (failed == true)
+                anomalies.Add("ENGINEFIXES_MIPSTREAMING_FAILED");
+            if (streamingActive && gateOn == true && nativeActive != true)
+                anomalies.Add("NATIVE_DISTSQ_PATCH_INACTIVE");
+            if (uploadBufMb > 64 && (activeSceneLoads ?? 0) == 0)
+                anomalies.Add($"UPLOAD_BUFFER_LEAKED:{uploadBufMb}MB");
+
+            return new
+            {
+                loaded = true,
+                version = info.Metadata?.Version?.ToString(),
+                gate_fix_mip_streaming = gateOn,
+                failed,
+                native_distsq_active = nativeActive,
+                applied_overrides = appliedOverrides,
+                active_scene_loads = activeSceneLoads,
+                quadtree_worker_mode = quadTreeMode,
+                has_active_map_budgets = hasMapBudgets,
+                vanilla_budget_mb = vanillaBudgetMb.HasValue ? Math.Round(vanillaBudgetMb.Value, 2) : (double?)null,
+                pinned_textures_count = pinnedTotal,
+                pinned_1p_count = pinned1p,
+                tracked_preview_cameras = trackedPreviews
+            };
+        }
+        catch (Exception ex)
+        {
+            return new { loaded = true, error = ex.Message };
+        }
+    }
+
+    private static List<object> InspectCameras(bool streamingActive, List<string> anomalies)
+    {
+        var list = new List<object>();
+        Camera[] allCams = UnityEngine.Object.FindObjectsOfType<Camera>(true);
+        SSAA mainSsaa = CameraManager.Exist && CameraManager.Instance != null ? CameraManager.Instance._sSAA : null;
+        Camera opticCam = CameraManager.Exist && CameraManager.Instance?.OpticCameraManager != null
+            ? CameraManager.Instance.OpticCameraManager.Camera
+            : null;
+
+        for (int i = 0; i < allCams.Length; i++)
+        {
+            Camera cam = allCams[i];
+            if (cam == null) continue;
+
+            StreamingController sc = cam.GetComponent<StreamingController>();
+            SSAA ssaa = cam.GetComponent<SSAA>();
+            if (ssaa == null && CameraManager.Exist && CameraManager.Instance != null && ReferenceEquals(cam, CameraManager.Instance.Camera))
+            {
+                ssaa = mainSsaa;
+            }
+
+            bool upscaler = false;
+            float ssRatio = 1f;
+            int inputW = 0;
+            int outputW = 0;
+            if (ssaa != null)
+            {
+                upscaler = ssaa.UsesDLSSUpscaler()
+                    || ssaa.UsesFSRUpscaler()
+                    || ssaa.UsesFSR2Upscaler()
+                    || ssaa.UsesFSR3Upscaler();
+                ssRatio = ssaa.GetCurrentSSRatio();
+                inputW = ssaa.GetInputWidth();
+                outputW = ssaa.GetOutputWidth();
+            }
+
+            if (streamingActive && sc != null && ReferenceEquals(cam, opticCam) && sc.streamingMipmapBias < -0.5f)
+            {
+                anomalies.Add($"OPTIC_CAMERA_OVERBIASED:{sc.streamingMipmapBias:F2}");
+            }
+
+            list.Add(new
+            {
+                name = cam.name,
+                active = cam.gameObject.activeInHierarchy,
+                enabled = cam.enabled,
+                has_streaming_controller = sc != null,
+                streaming_bias = sc != null ? Math.Round(sc.streamingMipmapBias, 3) : (double?)null,
+                ssaa_upscaler = ssaa != null ? upscaler : (bool?)null,
+                ssaa_ratio = ssaa != null ? Math.Round(ssRatio, 4) : (double?)null,
+                input_w = ssaa != null ? inputW : (int?)null,
+                output_w = ssaa != null ? outputW : (int?)null
+            });
+        }
+
+        return list;
+    }
+
+    private static object InspectFirstPersonTextures(bool streamingActive, bool includeAll, List<string> anomalies)
+    {
+        GameWorld world = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        Player player = world != null ? world.MainPlayer : null;
+        if (player == null)
+        {
+            return new { player_present = false };
+        }
+
+        GameObject handsRoot = player.HandsController != null ? player.HandsController.ControllerGameObject : null;
+        PlayerBody body = player.PlayerBody;
+
+        var seenIds = new HashSet<int>();
+        var allEntries = new List<object>();
+        var blurredEntries = new List<object>();
+        int totalCount = 0;
+        int streamingCount = 0;
+        int nonStreamingCount = 0;
+        int atMip0Count = 0;
+        int blurredCount = 0;
+
+        void ScanRoot(GameObject root, string sourceLabel)
+        {
+            if (root == null) return;
+            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(true);
+            var mats = new List<Material>(8);
+            var propIds = new List<int>(16);
+
+            for (int r = 0; r < renderers.Length; r++)
+            {
+                Renderer rend = renderers[r];
+                if (rend == null) continue;
+                mats.Clear();
+                rend.GetSharedMaterials(mats);
+
+                for (int m = 0; m < mats.Count; m++)
+                {
+                    Material mat = mats[m];
+                    if (mat == null) continue;
+                    propIds.Clear();
+                    mat.GetTexturePropertyNameIDs(propIds);
+
+                    for (int p = 0; p < propIds.Count; p++)
+                    {
+                        Texture raw = mat.GetTexture(propIds[p]);
+                        if (raw == null || raw.dimension != TextureDimension.Tex2D || raw is not Texture2D tex)
+                            continue;
+
+                        int id = tex.GetInstanceID();
+                        if (!seenIds.Add(id))
+                            continue;
+
+                        totalCount++;
+                        bool isStream = tex.streamingMipmaps && tex.mipmapCount > 1;
+                        if (isStream) streamingCount++;
+                        else nonStreamingCount++;
+
+                        int loaded = isStream ? tex.loadedMipmapLevel : 0;
+                        int desired = isStream ? tex.desiredMipmapLevel : 0;
+                        int requested = isStream ? tex.requestedMipmapLevel : -1;
+                        int minMip = isStream ? tex.minimumMipmapLevel : 0;
+                        bool loadAll = isStream && ReadLoadAllMips(tex);
+
+                        bool blurred = streamingActive && isStream && loaded > 0;
+                        if (isStream && loaded == 0) atMip0Count++;
+                        if (blurred) blurredCount++;
+
+                        if (blurred || includeAll)
+                        {
+                            var entry = new
+                            {
+                                source = sourceLabel,
+                                renderer = rend.name,
+                                renderer_active = rend.gameObject.activeInHierarchy && rend.enabled,
+                                name = tex.name,
+                                width = tex.width,
+                                height = tex.height,
+                                mip_count = tex.mipmapCount,
+                                streaming = isStream,
+                                loaded_mip = loaded,
+                                desired_mip = desired,
+                                requested_mip = requested,
+                                min_mip = minMip,
+                                load_all_mips = loadAll
+                            };
+                            if (blurred) blurredEntries.Add(entry);
+                            if (includeAll) allEntries.Add(entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        ScanRoot(handsRoot, "hands_controller");
+        if (body != null)
+        {
+            if (body.BodySkins != null && body.BodySkins.TryGetValue(EBodyModelPart.Hands, out LoddedSkin handsSkin) && handsSkin != null)
+            {
+                ScanRoot(handsSkin.gameObject, "body_hands");
+            }
+            if (body._watches != null)
+            {
+                ScanRoot(body._watches.gameObject, "watches");
+            }
+        }
+
+        if (blurredCount > 0)
+        {
+            anomalies.Add($"FIRST_PERSON_WEAPON_BLURRED:{blurredCount}");
+        }
+
+        return new
+        {
+            player_present = true,
+            hands_root = handsRoot != null ? handsRoot.name : null,
+            total_textures = totalCount,
+            streaming_count = streamingCount,
+            non_streaming_count = nonStreamingCount,
+            at_mip0_count = atMip0Count,
+            blurred_count = blurredCount,
+            blurred_textures = blurredEntries,
+            all_textures = includeAll ? allEntries : null
+        };
+    }
+
+    private struct DegradedTexInfo
+    {
+        public string Name;
+        public int Width;
+        public int Height;
+        public int MipCount;
+        public int LoadedMip;
+        public int DesiredMip;
+        public int RequestedMip;
+        public int MinMip;
+        public bool LoadAllMips;
+        public long Score;
+    }
+
+    private struct LargeTexInfo
+    {
+        public string Name;
+        public int Width;
+        public int Height;
+        public string Format;
+        public int MipCount;
+        public bool IsReadable;
+        public long RuntimeBytes;
+    }
+
+    private static object InspectWorldTextures(int topN)
+    {
+        Texture2D[] allTex = Resources.FindObjectsOfTypeAll<Texture2D>();
+        int total2d = 0;
+        int streaming2d = 0;
+        int nonStreaming2d = 0;
+        int degradedCount = 0;
+        int pinnedLoadAllCount = 0;
+        long streamingBytes = 0;
+        long nonStreamingBytes = 0;
+
+        var degraded = new List<DegradedTexInfo>(64);
+        var largeNonStream = new List<LargeTexInfo>(64);
+
+        for (int i = 0; i < allTex.Length; i++)
+        {
+            Texture2D tex = allTex[i];
+            if (tex == null) continue;
+
+            total2d++;
+            long bytes = Profiler.GetRuntimeMemorySizeLong(tex);
+
+            if (tex.streamingMipmaps && tex.mipmapCount > 1)
+            {
+                streaming2d++;
+                streamingBytes += bytes;
+
+                bool loadAll = ReadLoadAllMips(tex);
+                if (loadAll) pinnedLoadAllCount++;
+
+                int loaded = tex.loadedMipmapLevel;
+                int desired = tex.desiredMipmapLevel;
+                if (loaded > desired)
+                {
+                    degradedCount++;
+                    long score = (long)tex.width * tex.height * (loaded - desired);
+                    degraded.Add(new DegradedTexInfo
+                    {
+                        Name = tex.name,
+                        Width = tex.width,
+                        Height = tex.height,
+                        MipCount = tex.mipmapCount,
+                        LoadedMip = loaded,
+                        DesiredMip = desired,
+                        RequestedMip = tex.requestedMipmapLevel,
+                        MinMip = tex.minimumMipmapLevel,
+                        LoadAllMips = loadAll,
+                        Score = score
+                    });
+                }
+            }
+            else
+            {
+                nonStreaming2d++;
+                nonStreamingBytes += bytes;
+
+                if (tex.width >= 512 || tex.height >= 512)
+                {
+                    largeNonStream.Add(new LargeTexInfo
+                    {
+                        Name = tex.name,
+                        Width = tex.width,
+                        Height = tex.height,
+                        Format = tex.format.ToString(),
+                        MipCount = tex.mipmapCount,
+                        IsReadable = tex.isReadable,
+                        RuntimeBytes = bytes
+                    });
+                }
+            }
+        }
+
+        degraded.Sort((a, b) => b.Score.CompareTo(a.Score));
+        largeNonStream.Sort((a, b) => b.RuntimeBytes.CompareTo(a.RuntimeBytes));
+
+        var topDegraded = degraded.Take(topN).Select(x => new
+        {
+            name = x.Name,
+            width = x.Width,
+            height = x.Height,
+            mip_count = x.MipCount,
+            loaded_mip = x.LoadedMip,
+            desired_mip = x.DesiredMip,
+            requested_mip = x.RequestedMip,
+            min_mip = x.MinMip,
+            load_all_mips = x.LoadAllMips
+        }).ToList();
+
+        var topNonStreaming = largeNonStream.Take(topN).Select(x => new
+        {
+            name = x.Name,
+            width = x.Width,
+            height = x.Height,
+            format = x.Format,
+            mip_count = x.MipCount,
+            is_readable = x.IsReadable,
+            runtime_mb = Math.Round(x.RuntimeBytes / BytesPerMb, 2)
+        }).ToList();
+
+        return new
+        {
+            total_2d = total2d,
+            streaming_2d = streaming2d,
+            non_streaming_2d = nonStreaming2d,
+            streaming_runtime_mb = Math.Round(streamingBytes / BytesPerMb, 2),
+            non_streaming_runtime_mb = Math.Round(nonStreamingBytes / BytesPerMb, 2),
+            degraded_streaming_count = degradedCount,
+            pinned_load_all_mips_count = pinnedLoadAllCount,
+            top_degraded = topDegraded,
+            top_non_streaming_512plus = topNonStreaming
+        };
+    }
+
+    private static object InspectTextureQuadTrees(List<string> anomalies)
+    {
+        int treeCount = 0;
+        int invalidBoundsCount = 0;
+        int explicitRequestCount = 0;
+        int clearedRequestCount = 0;
+
+        try
+        {
+            if (TextureQuadTree._treesLock != null && TextureQuadTree._trees != null)
+            {
+                lock (TextureQuadTree._treesLock)
+                {
+                    treeCount = TextureQuadTree._trees.Count;
+                    foreach (TextureQuadTree tree in TextureQuadTree._trees)
+                    {
+                        if (tree == null) continue;
+                        if (tree.Bounds.width <= 0f || tree.Bounds.height <= 0f)
+                            invalidBoundsCount++;
+                        if (tree._texture != null)
+                        {
+                            if (tree._texture.requestedMipmapLevel >= 0)
+                                explicitRequestCount++;
+                            else
+                                clearedRequestCount++;
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        if (invalidBoundsCount > 0)
+            anomalies.Add($"QUADTREE_INVALID_BOUNDS:{invalidBoundsCount}");
+
+        bool workerAlive = TextureQuadTree._workThreads != null && TextureQuadTree._workThreads.IsAlive;
+        bool ctsCancelled = TextureQuadTree._terminateToken.IsCancellationRequested;
+
+        return new
+        {
+            tree_count = treeCount,
+            worker_alive = workerAlive,
+            cts_cancelled = ctsCancelled,
+            invalid_bounds_count = invalidBoundsCount,
+            explicit_request_count = explicitRequestCount,
+            cleared_request_count = clearedRequestCount
+        };
+    }
+
+    private static T ReadStatic<T>(Type type, string memberName)
+    {
+        if (type == null) return default;
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+        try
+        {
+            PropertyInfo pi = type.GetProperty(memberName, flags);
+            if (pi != null)
+            {
+                object v = pi.GetValue(null);
+                return v != null ? (T)v : default;
+            }
+            FieldInfo fi = type.GetField(memberName, flags);
+            if (fi != null)
+            {
+                object v = fi.GetValue(null);
+                return v != null ? (T)v : default;
+            }
+        }
+        catch
+        {
+        }
+        return default;
+    }
+
+    private static int ReadStaticCollectionCount(Type type, string fieldName)
+    {
+        if (type == null) return -1;
+        try
+        {
+            FieldInfo fi = type.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            object col = fi?.GetValue(null);
+            if (col == null) return -1;
+            PropertyInfo countPi = col.GetType().GetProperty("Count", BindingFlags.Public | BindingFlags.Instance);
+            if (countPi != null)
+                return (int)countPi.GetValue(col);
+        }
+        catch
+        {
+        }
+        return -1;
+    }
+}

@@ -94,6 +94,11 @@ internal sealed class CaptureHandle
     public int FrameCount { get; set; }
     public string FramesCsvPath { get; set; }
     public string EventsJsonlPath { get; set; }
+    public string ManifestPath { get; set; }
+    public string SnapshotsDir { get; set; }
+    public string LogsDir { get; set; }
+    public bool DiagnosticsIncluded { get; set; }
+    public bool LogsIncluded { get; set; }
 }
 
 // Zero-alloc per-frame flight recorder + explicit capture accumulator.
@@ -537,7 +542,7 @@ internal sealed class RingRecorder
         return handle;
     }
 
-    internal CaptureHandle FlushReplaySnapshot(string capturesRoot, float seconds, string tag, out FrameSample[] snapshot)
+    internal CaptureHandle FlushReplaySnapshot(string capturesRoot, float seconds, string tag, out FrameSample[] snapshot, bool flashHud = true)
     {
         long nowQpc = QpcClock.Now();
         long minQpc = seconds > 0f
@@ -550,20 +555,32 @@ internal sealed class RingRecorder
         string baseId = $"{DateTime.Now:yyyyMMdd-HHmmss}_{map}_{safeTag}";
         var (id, dir) = AllocateCaptureDir(capturesRoot, baseId);
 
+        long eventMinQpc = snapshot.Length > 0 ? Math.Min(snapshot[0].QpcTicks, minQpc) : minQpc;
         var handle = new CaptureHandle
         {
             Id = id,
             Directory = dir,
             Tag = safeTag,
-            StartQpc = snapshot.Length > 0 ? snapshot[0].QpcTicks : nowQpc,
+            StartQpc = snapshot.Length > 0 ? snapshot[0].QpcTicks : minQpc,
             StopQpc = nowQpc,
             FrameCount = snapshot.Length,
             FramesCsvPath = Path.Combine(dir, "frames.csv"),
             EventsJsonlPath = Path.Combine(dir, "events.jsonl")
         };
 
-        EventBus.WriteEventsJsonl(handle.EventsJsonlPath, handle.StartQpc);
-        HudBanner.Flash($"Flushed {snapshot.Length} frames ({seconds:0}s) -> {id}", 3.0f);
+        EventBus.Emit("replay_flush", "recorder", new
+        {
+            id,
+            tag = safeTag,
+            map,
+            seconds = Math.Round(seconds, 1),
+            frames = snapshot.Length
+        }, mirrorEtw: true);
+        EventBus.WriteEventsJsonl(handle.EventsJsonlPath, eventMinQpc);
+        if (flashHud)
+        {
+            HudBanner.Flash($"Flushed {snapshot.Length} frames ({seconds:0}s) -> {id}", 3.0f);
+        }
         return handle;
     }
 

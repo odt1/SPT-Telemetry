@@ -782,6 +782,14 @@ def run_smoke_suite(
             leaks_snap = _safe_snapshot(client, "leaks", snaps_dir / "post_raid_leaks.json", params={"resources": "true"}, log=emit)
             if not isinstance(leaks_snap, dict) or not leaks_snap.get("pending_post_raid_scan"):
                 break
+    elif (
+        not skip_leave
+        and isinstance(leaks_snap, dict)
+        and leaks_snap.get("last_scan") is None
+        and int(leaks_snap.get("tracked_count") or 0) > 0
+    ):
+        emit("[smoke] Post-raid auto leak scan is disabled; waiting 10s for scene-unload GC before on-demand leak scan...")
+        time.sleep(10.0)
     if isinstance(leaks_snap, dict) and (leaks_snap.get("last_scan") is None or leaks_snap.get("pending_post_raid_scan")):
         leaks_snap = _safe_snapshot(client, "leaks", snaps_dir / "post_raid_leaks.json", params={"now": "true"}, log=emit)
 

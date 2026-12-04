@@ -29,6 +29,8 @@ internal static class Program
         Run("ETW provider GUID matches eft_cpu.wprp", () => TestEtwGuidMatch(repoRoot));
         Run("Bench phase interleaving expands flanking baselines", TestBenchExpansion);
         Run("BepInEx mutator key splitting handles colons", TestMutatorKeyParsing);
+        Run("24/7 defaults: post-raid static leak scan is off by default", () => TestSafe247Defaults(repoRoot));
+        Run("F10 replay bundler covers full snapshots, error events, and debug logs", () => TestReplayBundlerWiring(repoRoot));
 
         Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -217,5 +219,49 @@ internal static class Program
         Assert(rest.Substring(0, c1) == "com.tominocz.smoothie", "GUID mismatch");
         Assert(rest.Substring(c1 + 1, c2 - c1 - 1) == "4. Overlay and logs", "Section mismatch");
         Assert(rest.Substring(c2 + 1) == "Turn off all fixes (A/B test)", "Key mismatch");
+    }
+
+    private static void TestSafe247Defaults(string modRoot)
+    {
+        string cfgPath = Path.Combine(modRoot, "Client", "Config", "TelemetryConfig.cs");
+        string cfg = File.ReadAllText(cfgPath, Encoding.UTF8);
+        Assert(
+            Regex.IsMatch(cfg, @"EnablePostRaidLeakScan\s*=\s*config\.Bind\([\s\S]*?""Enable Post-Raid Static Leak Scan""\s*,\s*false\s*,"),
+            "EnablePostRaidLeakScan must default to false for 24/7 play.");
+        Assert(
+            Regex.IsMatch(cfg, @"ReplayIncludeDiagnostics\s*=\s*config\.Bind\([\s\S]*?""Include Full Diagnostics In Replay""\s*,\s*true\s*,"),
+            "ReplayIncludeDiagnostics must default to true.");
+        Assert(
+            Regex.IsMatch(cfg, @"ReplayIncludeDebugLogs\s*=\s*config\.Bind\([\s\S]*?""Include Debug Logs In Replay""\s*,\s*true\s*,"),
+            "ReplayIncludeDebugLogs must default to true.");
+    }
+
+    private static void TestReplayBundlerWiring(string modRoot)
+    {
+        string bundlerPath = Path.Combine(modRoot, "Client", "Core", "ReplaySnapshotBundler.cs");
+        Assert(File.Exists(bundlerPath), "Missing Client/Core/ReplaySnapshotBundler.cs");
+        string bundler = File.ReadAllText(bundlerPath, Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "\"errors\"", "\"bots\"", "\"mods\"", "\"configs\"", "\"harmony\"",
+            "\"leaks\"", "\"mipstreaming\"", "\"shadows\"", "\"scene\"", "\"ui\"",
+            "\"player_state\"", "Player.log", "LogOutput.log", "replay_manifest.json",
+            "Application.consoleLogPath"
+        })
+        {
+            Assert(bundler.IndexOf(expected, StringComparison.Ordinal) >= 0,
+                $"ReplaySnapshotBundler.cs missing expected item {expected}");
+        }
+
+        string leakPath = Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs");
+        string leakSrc = File.ReadAllText(leakPath, Encoding.UTF8);
+        Assert(leakSrc.IndexOf("EventBus.Emit(\"error\"", StringComparison.Ordinal) >= 0,
+            "LeakWatchdogDomain.RecordError must emit rate-limited error events to EventBus.");
+
+        string botsPath = Path.Combine(modRoot, "Client", "Domains", "BotsDomain.cs");
+        string botsSrc = File.ReadAllText(botsPath, Encoding.UTF8);
+        Assert(botsSrc.IndexOf("stuck_dead", StringComparison.Ordinal) >= 0 &&
+               botsSrc.IndexOf("dead_without_corpse", StringComparison.Ordinal) >= 0,
+            "BotsDomain.SnapshotBots must expose stuck_dead and dead_without_corpse diagnostics.");
     }
 }

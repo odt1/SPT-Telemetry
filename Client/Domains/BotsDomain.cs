@@ -394,6 +394,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         int activeCount = 0;
         int combatCount = 0;
         int visibleCount = 0;
+        int stuckDeadCount = 0;
 
         var botSet = botsController.Bots?._botOwners;
         if (botSet != null)
@@ -403,8 +404,11 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 if (bot == null) continue;
                 Player player = bot.GetPlayer;
                 bool hasPlayer = player != null;
-                bool isAlive = !bot.IsDead && hasPlayer && player.HealthController != null && player.HealthController.IsAlive;
+                bool? healthIsAlive = hasPlayer && player.HealthController != null ? (bool?)player.HealthController.IsAlive : null;
+                bool isAlive = !bot.IsDead && healthIsAlive == true;
+                bool isStuckDead = !bot.IsDead && healthIsAlive == false;
                 if (isAlive) aliveCount++;
+                if (isStuckDead) stuckDeadCount++;
 
                 bool isActive = isAlive && bot.BotState == EBotState.Active &&
                     (bot.StandBy == null || bot.StandBy.StandByType != BotStandByType.paused);
@@ -453,6 +457,11 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                     catch { }
                 }
 
+                bool hasCorpse = hasPlayer && player.Corpse != null;
+                bool? ragdollDone = hasCorpse && player.Corpse.Ragdoll != null ? (bool?)player.Corpse.Ragdoll._isPhysicsDone : null;
+                string lastAggressor = null;
+                try { if (hasPlayer) lastAggressor = player.LastAggressor?.Profile?.Nickname; } catch { }
+
                 rows.Add(new
                 {
                     id = bot.Id,
@@ -462,24 +471,35 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                     difficulty = settings?.BotDifficulty.ToString(),
                     side = info?.Side.ToString(),
                     alive = isAlive,
+                    bot_is_dead = bot.IsDead,
+                    health_is_alive = healthIsAlive,
+                    stuck_dead = isStuckDead,
+                    has_corpse = hasCorpse,
+                    ragdoll_physics_done = ragdollDone,
                     state = bot.BotState.ToString(),
                     standby = bot.StandBy?.StandByType.ToString(),
                     brain = brainName,
                     active_layer = activeLayer,
                     last_decision = lastDecision,
                     has_enemy = hasEnemy,
+                    pos = hasPlayer ? new { x = Math.Round(pos.x, 2), y = Math.Round(pos.y, 2), z = Math.Round(pos.z, 2) } : null,
                     distance_m = dist >= 0f ? Math.Round(dist, 2) : -1.0,
                     in_frustum = inFrustum,
                     renderer_visible = rendererVisible,
                     update_queue = hasPlayer ? player.UpdateQueue.ToString() : null,
+                    enabled_animators = hasPlayer ? player.EnabledAnimators.ToString() : null,
                     animator_enabled = animEnabled,
                     animator_culling_mode = animCullMode,
+                    last_damage_type = hasPlayer ? player.LastDamageType.ToString() : null,
+                    last_damaged_body_part = hasPlayer ? player.LastDamagedBodyPart.ToString() : null,
+                    last_aggressor = lastAggressor,
                     sain = ReflectionBridge.GetSainBotInfo(profileId)
                 });
             }
         }
 
         int ragdollsActive = 0;
+        var deadWithoutCorpse = new List<object>();
         if (gw != null && gw._allPlayersEverExisted != null)
         {
             foreach (var kv in gw._allPlayersEverExisted)
@@ -490,6 +510,25 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 if (corpse != null && corpse.HasRagdoll && corpse.Ragdoll != null && !corpse.Ragdoll._isPhysicsDone)
                 {
                     ragdollsActive++;
+                }
+                else if (corpse == null && p.HealthController != null && !p.HealthController.IsAlive)
+                {
+                    Vector3 pPos = p.Position;
+                    string agg = null;
+                    try { agg = p.LastAggressor?.Profile?.Nickname; } catch { }
+                    deadWithoutCorpse.Add(new
+                    {
+                        game_object = p.name,
+                        profile_id = p.ProfileId,
+                        name = p.Profile?.Nickname,
+                        role = p.Profile?.Info?.Settings?.Role.ToString(),
+                        pos = new { x = Math.Round(pPos.x, 2), y = Math.Round(pPos.y, 2), z = Math.Round(pPos.z, 2) },
+                        layer = p.gameObject.layer,
+                        enabled_animators = p.EnabledAnimators.ToString(),
+                        last_damage_type = p.LastDamageType.ToString(),
+                        last_damaged_body_part = p.LastDamagedBodyPart.ToString(),
+                        last_aggressor = agg
+                    });
                 }
             }
         }
@@ -518,8 +557,11 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 active = activeCount,
                 combat = combatCount,
                 visible = visibleCount,
+                stuck_dead = stuckDeadCount,
+                dead_without_corpse = deadWithoutCorpse.Count,
                 ragdolls_active = ragdollsActive
             },
+            dead_without_corpse = deadWithoutCorpse,
             bots = rows
         };
     }

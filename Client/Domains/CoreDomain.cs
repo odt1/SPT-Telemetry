@@ -21,6 +21,8 @@ namespace OdtTelemetry.Domains;
 internal sealed class CoreDomain : ITelemetryDomain
 {
     private const string ModProfilerGuid = "com.maschine.ModProfiler";
+    private static readonly Dictionary<string, (string ProductVersion, string FileVersion)> VersionInfoCache =
+        new(StringComparer.OrdinalIgnoreCase);
 
     public string Name => "core";
 
@@ -321,17 +323,26 @@ internal sealed class CoreDomain : ITelemetryDomain
             string location = info?.Location;
             string productVersion = null;
             string fileVersion = null;
-            if (!string.IsNullOrEmpty(location) && File.Exists(location))
+            if (!string.IsNullOrEmpty(location))
             {
-                try
+                if (VersionInfoCache.TryGetValue(location, out var cached))
                 {
-                    var fvi = FileVersionInfo.GetVersionInfo(location);
-                    productVersion = fvi.ProductVersion;
-                    fileVersion = fvi.FileVersion;
+                    productVersion = cached.ProductVersion;
+                    fileVersion = cached.FileVersion;
                 }
-                catch
+                else if (File.Exists(location))
                 {
-                    // Ignore unreadable file metadata.
+                    try
+                    {
+                        var fvi = FileVersionInfo.GetVersionInfo(location);
+                        productVersion = fvi.ProductVersion;
+                        fileVersion = fvi.FileVersion;
+                        VersionInfoCache[location] = (productVersion, fileVersion);
+                    }
+                    catch
+                    {
+                        // Ignore unreadable file metadata.
+                    }
                 }
             }
 

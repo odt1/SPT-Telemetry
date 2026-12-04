@@ -40,6 +40,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private const int MaxVisitedNodesPerField = 6_000;
     private const float PostRaidDelaySec = 10.0f;
     private const float PostRaidFallbackTimeoutSec = 25.0f;
+    private static readonly long ErrorEventMinIntervalTicks = QpcClock.Frequency * 2;
 
     private static readonly Assembly OwnAssembly = typeof(LeakWatchdogDomain).Assembly;
     private static readonly Assembly HarmonyAssembly = typeof(Harmony).Assembly;
@@ -168,7 +169,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             return;
         }
 
-        if (!inRaid && _raidEndedAt >= 0f && !_postRaidScanDone)
+        bool autoScanEnabled = TelemetryConfig.EnablePostRaidLeakScan != null && TelemetryConfig.EnablePostRaidLeakScan.Value;
+        if (!inRaid && _raidEndedAt >= 0f && !_postRaidScanDone && autoScanEnabled)
         {
             float sinceEnd = Time.unscaledTime - _raidEndedAt;
             if (sinceEnd >= PostRaidDelaySec &&
@@ -177,22 +179,15 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 _postRaidScanDone = true;
                 _raidEndedAt = -1f;
 
-                if (TelemetryConfig.EnablePostRaidLeakScan == null || TelemetryConfig.EnablePostRaidLeakScan.Value)
+                try
                 {
-                    try
-                    {
-                        var scan = RunLeakScan("post_raid_auto", clearAfterScan: true, out _);
-                        _lastLeakScan = scan;
-                        EventBus.Emit("post_raid_leak_scan", "watchdogs", scan, mirrorEtw: true);
-                    }
-                    catch (Exception ex)
-                    {
-                        Plugin.Log?.LogWarning($"[ODT-Telemetry] Post-raid leak scan failed: {ex.Message}");
-                    }
+                    var scan = RunLeakScan("post_raid_auto", clearAfterScan: true, out _);
+                    _lastLeakScan = scan;
+                    EventBus.Emit("post_raid_leak_scan", "watchdogs", scan, mirrorEtw: true);
                 }
-                else
+                catch (Exception ex)
                 {
-                    _trackedTargets.Clear();
+                    Plugin.Log?.LogWarning($"[ODT-Telemetry] Post-raid leak scan failed: {ex.Message}");
                 }
             }
         }
@@ -367,6 +362,10 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         int frame = GetSafeFrameCount();
 
         var key = new ErrorKey(source, typeOrPrefix, topModFrame);
+        bool shouldEmit = false;
+        long emitCount = 0;
+        string emitAttributedAsm = null;
+
         lock (_errorLock)
         {
             _totalErrors++;
@@ -375,6 +374,14 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 bucket.Count++;
                 bucket.LastFrame = frame;
                 bucket.LastQpc = qpc;
+                if (bucket.Count <= 3 || bucket.Count == 5 || bucket.Count == 10 ||
+                    qpc - bucket.LastEmitQpc >= ErrorEventMinIntervalTicks)
+                {
+                    bucket.LastEmitQpc = qpc;
+                    shouldEmit = true;
+                    emitCount = bucket.Count;
+                    emitAttributedAsm = bucket.AttributedAssembly;
+                }
             }
             else if (_errors.Count < MaxErrorKeys)
             {
@@ -386,15 +393,33 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     LastFrame = frame,
                     FirstQpc = qpc,
                     LastQpc = qpc,
+                    LastEmitQpc = qpc,
                     SampleMessage = Truncate(message, 500),
                     SampleStack = Truncate(stack, 1200),
                     AttributedAssembly = attributedAsm
                 };
+                shouldEmit = true;
+                emitCount = 1;
+                emitAttributedAsm = attributedAsm;
             }
             else
             {
                 _droppedDistinctKeys++;
             }
+        }
+
+        if (shouldEmit)
+        {
+            EventBus.Emit("error", "watchdogs", new
+            {
+                source,
+                type_or_prefix = typeOrPrefix,
+                top_mod_frame = topModFrame,
+                attributed_assembly = emitAttributedAsm,
+                count = emitCount,
+                message = Truncate(message, 400),
+                stack = Truncate(stack, 800)
+            }, frame, mirrorEtw: true);
         }
     }
 
@@ -1406,11 +1431,18 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         bool inRaid = IsInRaid(out _);
         bool runNow = IsTruthy(query, "now");
         bool includeResources = IsTruthy(query, "resources");
+        bool autoScanEnabled = TelemetryConfig.EnablePostRaidLeakScan != null && TelemetryConfig.EnablePostRaidLeakScan.Value;
 
         ResourceSnapshot currentResources = default;
         if (runNow)
         {
-            _lastLeakScan = RunLeakScan("on_demand", clearAfterScan: !inRaid && _postRaidScanDone, out currentResources);
+            bool clearAfter = !inRaid && (_postRaidScanDone || !autoScanEnabled);
+            _lastLeakScan = RunLeakScan("on_demand", clearAfterScan: clearAfter, out currentResources);
+            if (!inRaid)
+            {
+                _postRaidScanDone = true;
+                _raidEndedAt = -1f;
+            }
         }
         else if (includeResources)
         {
@@ -1430,7 +1462,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         {
             in_raid = inRaid,
             map = _currentRaidMap,
-            pending_post_raid_scan = !inRaid && _raidEndedAt >= 0f && !_postRaidScanDone,
+            auto_scan_enabled = autoScanEnabled,
+            pending_post_raid_scan = autoScanEnabled && !inRaid && _raidEndedAt >= 0f && !_postRaidScanDone,
             tracked_count = _trackedTargets.Count,
             current_resources = currentResources.HasValue ? currentResources.ToDto() : null,
             raid_start_resources = _raidStartResources.HasValue ? _raidStartResources.ToDto() : null,
@@ -1830,6 +1863,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         public int LastFrame;
         public long FirstQpc;
         public long LastQpc;
+        public long LastEmitQpc;
         public string SampleMessage;
         public string SampleStack;
         public string AttributedAssembly;

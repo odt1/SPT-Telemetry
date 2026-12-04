@@ -39,7 +39,7 @@ Performance and stability work on a heavily modded SPT client (100–150+ BepInE
 ### Example: Manual / Hotkey Workflow (Zero CLI Required for Replays)
 
 1. Install the plugin and launch the game normally.
-2. Notice a hitch or stutter in raid? Press **`F10`** to flush the last 60 seconds of the zero-alloc ring buffer (57 columns/frame) into `BepInEx/plugins/ODT-Telemetry/captures/`.
+2. Notice a hitch, bug, or stuck bot in raid? Press **`F10`** to flush the last 60 seconds of the zero-alloc ring buffer (57 columns/frame), QPC-aligned error/watchdog events, live diagnostic snapshots (`errors`, `bots`, `player_state`, `mods`, `configs_changed`, `harmony`, `mipstreaming`, `shadows`, `scene`, `ui`, `leaks`), and debug logs (`Player.log`, `LogOutput.log`, latest EFT `Logs/log_*/*.log`) into `BepInEx/plugins/ODT-Telemetry/captures/`.
 3. Want a full WPR CPU + PresentMon GPU + live Mono JIT capture without Alt-Tabbing? Start `.\telem.ps1 watch` once in an Administrator PowerShell window, then press **`Shift+F10`** in-game whenever you want a 15-second deep capture.
 4. Want to run a quick A/B preset from inside the game? Press **`Ctrl+F10`** to run the preset configured in `F12` (`sun_shadows.json` by default).
 5. Turn any raw `F10` replay into a full DuckDB database + Markdown report at any time with `.\telem.ps1 report latest --rebuild --print`.
@@ -203,7 +203,7 @@ Start the game with `ODT-Telemetry.dll` installed (check `BepInEx/LogOutput.log`
 
 ### In-Game Hotkeys (Configurable via BepInEx `F12`)
 
-- **`F10`** — Flush trailing instant-replay ring buffer (`60 s` default) + live events to `BepInEx/plugins/ODT-Telemetry/captures/`.
+- **`F10`** - Flush trailing instant-replay ring buffer (`60 s` default), QPC-aligned error/watchdog events, full live diagnostic snapshots, and debug logs (`Player.log`, `LogOutput.log`, latest EFT `Logs/log_*/*.log`) to `BepInEx/plugins/ODT-Telemetry/captures/`.
 - **`Shift+F10`** — Signal `.\telem.ps1 watch` on `127.0.0.1:7778` to run a coordinated WPR + PresentMon + live JIT capture without Alt-Tabbing.
 - **`Ctrl+F10`** — Start or abort the configured benchmark preset (`DefaultBenchPreset`, `sun_shadows.json` by default).
 
@@ -249,7 +249,7 @@ See [`docs/DATA_SCHEMA.md`](docs/DATA_SCHEMA.md) for every column definition and
 
 ## Roadmap & TODO: End-User Player Bug-Reporting Mode
 
-Right now, `SPT-Telemetry` ships with developer defaults (loopback HTTP control plane on `:7777`, 36,000-frame ring buffer, `ProfilerRecorder` counters, camera hooks, and automatic post-raid static leak scans).
+Right now, `SPT-Telemetry` ships with developer defaults (loopback HTTP control plane on `:7777`, 36,000-frame ring buffer, `ProfilerRecorder` counters, and camera hooks; automatic post-raid static leak scanning is off by default for safe 24/7 play and remains available on demand via `snap leaks --param now=true`, `smoke`, or `F12`).
 
 A major planned milestone is a dedicated **End-User Player Mode** (`PlayerBugReporter`) for regular, non-technical **players** who want to leave `SPT-Telemetry` installed 24/7 with near-zero overhead so that whenever a freeze, bug, stutter, or mod conflict happens, pressing one key produces a clean, privacy-scrubbed `.zip` bundle they can drag straight into a Discord support channel or GitHub issue — with **no Python, no DuckDB, no PowerShell, and no Administrator terminal required**.
 

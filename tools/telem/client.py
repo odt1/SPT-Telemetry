@@ -159,11 +159,24 @@ class TelemetryClient:
         data = self._request_data("POST", "/capture/stop", body={})
         return _normalize_capture_handle(data)
 
-    def capture_flush(self, seconds: float = 60.0, tag: str = "replay") -> dict[str, Any]:
+    def capture_flush(
+        self,
+        seconds: float = 60.0,
+        tag: str = "replay",
+        *,
+        include_diagnostics: bool | None = None,
+        include_logs: bool | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"seconds": float(seconds), "tag": tag}
+        if include_diagnostics is not None:
+            body["include_diagnostics"] = bool(include_diagnostics)
+        if include_logs is not None:
+            body["include_logs"] = bool(include_logs)
         data = self._request_data(
             "POST",
             "/capture/flush",
-            body={"seconds": float(seconds), "tag": tag},
+            body=body,
+            timeout=max(self.timeout, 35.0),
         )
         return _normalize_capture_handle(data)
 
@@ -394,6 +407,11 @@ def _normalize_capture_handle(data: Any) -> dict[str, Any]:
         "frame_count": ("FrameCount", "frame_count", "frames"),
         "frames_csv_path": ("FramesCsvPath", "frames_csv_path"),
         "events_jsonl_path": ("EventsJsonlPath", "events_jsonl_path"),
+        "manifest_path": ("ManifestPath", "manifest_path"),
+        "snapshots_dir": ("SnapshotsDir", "snapshots_dir"),
+        "logs_dir": ("LogsDir", "logs_dir"),
+        "diagnostics_included": ("DiagnosticsIncluded", "diagnostics_included"),
+        "logs_included": ("LogsIncluded", "logs_included"),
     }
     for snake, candidates in aliases.items():
         if snake not in out:

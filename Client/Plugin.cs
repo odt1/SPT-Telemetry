@@ -182,7 +182,23 @@ public sealed class Plugin : BaseUnityPlugin
 
             if (IsShortcutTriggered(TelemetryConfig.HotkeyFlushReplay.Value))
             {
-                _recorder.FlushReplay(CapturesDir, TelemetryConfig.ReplayFlushSeconds.Value, "replay");
+                bool includeDiag = TelemetryConfig.ReplayIncludeDiagnostics.Value;
+                bool includeLogs = TelemetryConfig.ReplayIncludeDebugLogs.Value;
+                float seconds = TelemetryConfig.ReplayFlushSeconds.Value;
+                var handle = _recorder.FlushReplaySnapshot(CapturesDir, seconds, "replay", out var frames, flashHud: false);
+                var payload = ReplaySnapshotBundler.CaptureOnMainThread(
+                    _registry,
+                    BuildStatus,
+                    handle,
+                    includeDiag,
+                    includeLogs);
+                _ = ReplaySnapshotBundler.WriteAllAsync(handle, frames, payload);
+
+                string extras = includeDiag && includeLogs ? " + snapshots + logs"
+                    : includeDiag ? " + snapshots"
+                    : includeLogs ? " + logs"
+                    : string.Empty;
+                HudBanner.Flash($"Flushed {frames.Length} frames ({seconds:0}s){extras} -> {handle.Id}", 3.5f);
             }
         }
         catch (Exception ex)

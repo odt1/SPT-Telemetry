@@ -254,13 +254,21 @@ internal sealed class LoopbackServer
             {
                 float seconds = body.Value<float?>("seconds") ?? 60f;
                 string tag = body.Value<string>("tag") ?? "replay";
+                bool includeDiag = body.Value<bool?>("include_diagnostics") ?? Config.TelemetryConfig.ReplayIncludeDiagnostics.Value;
+                bool includeLogs = body.Value<bool?>("include_logs") ?? Config.TelemetryConfig.ReplayIncludeDebugLogs.Value;
                 var flushResult = await _mainThread.RunAsync(() =>
                 {
-                    var h = _recorder.FlushReplaySnapshot(_capturesRoot, seconds, tag, out var snap);
-                    return (Handle: h, Snapshot: snap);
-                }).ConfigureAwait(false);
+                    var h = _recorder.FlushReplaySnapshot(_capturesRoot, seconds, tag, out var snap, flashHud: true);
+                    var diag = ReplaySnapshotBundler.CaptureOnMainThread(
+                        _registry,
+                        _statusProvider,
+                        h,
+                        includeDiag,
+                        includeLogs);
+                    return (Handle: h, Snapshot: snap, Diag: diag);
+                }, timeoutMs: 30000).ConfigureAwait(false);
 
-                await Task.Run(() => RingRecorder.WriteFramesCsv(flushResult.Handle.FramesCsvPath, flushResult.Snapshot)).ConfigureAwait(false);
+                await ReplaySnapshotBundler.WriteAllAsync(flushResult.Handle, flushResult.Snapshot, flushResult.Diag).ConfigureAwait(false);
                 payload = flushResult.Handle;
             }
             else if (method == "POST" && path == "/bench/run")

@@ -7,7 +7,7 @@ Every capture folder under `<SPT_PATH>\BepInEx\plugins\ODT-Telemetry\captures\<y
 | File / Folder | Producer | Description |
 |---|---|---|
 | `frames.csv` / `frames.parquet` | `RingRecorder` -> `bundle.py` | 57-column per-frame telemetry on hardware QPC ticks |
-| `events.jsonl` | `EventBus` | QPC-stamped discrete events (phase flips, config changes, GCMode flips, hitches, leak scans) |
+| `events.jsonl` | `EventBus` | QPC-stamped discrete events (phase flips, config changes, rate-limited Unity/BepInEx errors, GCMode flips, hitches, replay flushes, leak scans) |
 | `phases.json` | `BenchRunner` | Executed A/B phase schedule with settle/measure QPC boundaries and mutations |
 | `presentmon.csv` / `presentmon_norm.csv` / `presentmon.parquet` | `PresentMon` -> `presentmon.py` | Hardware CPU/GPU busy/wait, display latency, present mode, dropped frames |
 | `trace.etl` / `etw_samples.csv` / `etw_samples.parquet` | `wpr` -> `etw.py` | Symbolized Native C++ + `NativeCave` + `DynamicCode` + live-resolved `MonoJIT` CPU samples |
@@ -15,10 +15,12 @@ Every capture folder under `<SPT_PATH>\BepInEx\plugins\ODT-Telemetry\captures\<y
 | `capture.duckdb` | `bundle.py` | DuckDB database with tables `phases`, `frames`, `presentmon`, `etw_samples` and views `v_frames_gpu`, `v_phase_summary`, `v_etw_hotspots` |
 | `manifest.json` | `bundle.py` | Capture metadata (`qpc_freq`, frame counts, optional stream flags, warnings) |
 | `report.md` / `report.json` | `report.py` | Executive verdict, confound checks, A/B flanking diffs, scoped/unscoped split, bot OLS, ETW movers, snapshot summaries |
-| `snapshots/*.json` | `cli.py` / `watch.py` | Raw domain snapshots (`shadows.json`, `bots.json`, `harmony.json`, `leaks.json`, etc.) |
-| `logs_slice/` | `harvester.py` | Sliced `LogOutput.log`, `*application.log` GC lines, `Player.log`, WER dump inventory, WAL-safe `raid_review.json`, and `ModProfiler` metadata |
+| `snapshots/*.json` | `ReplaySnapshotBundler` / `cli.py` / `watch.py` | Raw domain snapshots (`errors.json`, `bots.json`, `player_state.json`, `mods.json`, `configs_changed.json`, `harmony.json`, `leaks.json`, `mipstreaming.json`, `shadows.json`, `scene.json`, `ui.json`) |
+| `status.json` / `replay_manifest.json` | `ReplaySnapshotBundler` | Live status, hardware/display/EFT graphics/memory info, and replay triage summary written on `F10` / `/capture/flush` |
+| `logs/` | `ReplaySnapshotBundler` | In-game background copy of Unity `Player.log` (and `Player-prev.log`), BepInEx `LogOutput.log`, and EFT's newest `Logs/log_*/*.log` files (safely tail-capped) |
+| `logs_slice/` | `harvester.py` | Host-harvested `LogOutput.log`, `*application.log` GC lines, `Player.log`, WER dump inventory, WAL-safe `raid_review.json`, and `ModProfiler` metadata |
 
-> **Raw `F10` instant replays**: Pressing `F10` in-game writes `frames.csv` and `events.jsonl` without running the host bundler. Run `.\telem.ps1 report latest --rebuild --print` to generate `capture.duckdb`, Parquet files, and `report.md` from any raw replay folder.
+> **Raw `F10` instant replays**: Pressing `F10` in-game writes `frames.csv`, `events.jsonl`, `status.json`, `replay_manifest.json`, live domain `snapshots/*.json`, and `logs/` (`Player.log`, `LogOutput.log`, latest EFT debug logs) without needing the host CLI. Run `.\telem.ps1 report latest --rebuild --print` at any time to also generate `capture.duckdb`, Parquet files, and `report.md`.
 
 ## `frames` / `frames.csv` Schema (57 Columns)
 

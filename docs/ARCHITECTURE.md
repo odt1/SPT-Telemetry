@@ -64,7 +64,7 @@ A subtle pitfall in Unity/Mono on Windows is that `System.Diagnostics.Stopwatch.
 - **Nested camera stack tracking**: Subscribes to `Camera.onPreCull`, `Camera.onPreRender`, and `Camera.onPostRender` with a fixed-size stack so nested cameras (such as `FPS Camera`, `BaseOpticCamera` during PiP scoping, and nested shadow/icon cameras) are timed cleanly without overwriting parent spans.
 - **On-demand 5-stage `PlayerLoop` timing**: Injects lightweight QPC boundary markers around `EarlyUpdate`, `FixedUpdate`, `Update`, `PreLateUpdate`, and `PostLateUpdate` only while a capture or benchmark is active (unless `EnablePlayerLoopTiming` is explicitly turned on in config), restoring the original `PlayerLoop` on stop.
 - **2 Hz world scalars**: Expensive scene/bot/weather queries run on a 2 Hz cadence via registered `ITelemetryDomain.OnTick2Hz` callbacks and stamp the latest `WorldScalars` struct onto every frame sample.
-- **Background CSV flush**: When a capture stops or `F10` flushes replay, `RingRecorder` copies the ring slice on the main thread and writes `frames.csv` on a background thread pool worker so the game does not freeze.
+- **Background replay & CSV flush**: When a capture stops or `F10` / `POST /capture/flush` flushes instant replay, `RingRecorder` copies the ring slice and `ReplaySnapshotBundler` captures live domain snapshots on the main thread, then writes `frames.csv`, `status.json`, `snapshots/*.json`, `logs/` (`Player.log`, `LogOutput.log`, latest EFT `Logs/log_*/*.log`), and `replay_manifest.json` on a background thread pool worker so the game does not stall on disk I/O.
 
 ## 3. Pluggable Domain Registry (`ITelemetryDomain`)
 
@@ -117,7 +117,7 @@ However, Mono JIT-compiled C# methods and runtime-allocated native patches live 
 
 During a raid, `LeakWatchdogDomain` weakly tracks (`WeakReference` + `ConditionalWeakTable`) the active `GameWorld`, every `Player` (including `_allPlayersEverExisted` so dead bots are not missed), `BotOwner`, and airdrop synchronizable objects.
 
-Ten seconds after leaving a raid (once Gen0 GC has run, or at a 25 s fallback), it walks:
+Automatic post-raid scanning (`Enable Post-Raid Static Leak Scan`) is **disabled by default** so `ODT-Telemetry` can stay installed 24/7 with zero post-raid stutter. When explicitly enabled in `F12` (or triggered on demand via `GET /snapshot/leaks?now=true` / `.\telem.ps1 smoke`), ten seconds after leaving a raid (once Gen0 GC has run, or at a 25 s fallback) it walks:
 
 - **Phase 1**: Live `BaseUnityPlugin` instance fields (zero `.cctor` trigger risk).
 - **Phase 2**: Static reference-holding fields across every loaded plugin assembly and companion DLL under `BepInEx/plugins/`, pre-filtering primitive/config/unloaded-interop types before calling `FieldInfo.GetValue(null)`.

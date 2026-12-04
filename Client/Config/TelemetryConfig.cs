@@ -15,6 +15,8 @@ internal static class TelemetryConfig
     internal static ConfigEntry<bool> EnableFlightRecorder;
     internal static ConfigEntry<int> RingCapacityFrames;
     internal static ConfigEntry<int> ReplayFlushSeconds;
+    internal static ConfigEntry<bool> ReplayIncludeDiagnostics;
+    internal static ConfigEntry<bool> ReplayIncludeDebugLogs;
     internal static ConfigEntry<float> AutoHitchDumpMs;
     internal static ConfigEntry<bool> EnablePlayerLoopTiming;
     internal static ConfigEntry<bool> ShowHudBanner;
@@ -59,6 +61,18 @@ internal static class TelemetryConfig
             60,
             "Seconds of trailing ring history saved when pressing the Flush Replay hotkey.");
 
+        ReplayIncludeDiagnostics = config.Bind(
+            SectionRecorder,
+            "Include Full Diagnostics In Replay",
+            true,
+            "When flushing instant replay (F10 or /capture/flush), also save live status, system info, and domain snapshots (errors, bots, mods, changed configs, Harmony collisions, mipstreaming, shadows, scene, UI, leaks, player state).");
+
+        ReplayIncludeDebugLogs = config.Bind(
+            SectionRecorder,
+            "Include Debug Logs In Replay",
+            true,
+            "When flushing instant replay (F10 or /capture/flush), also copy Unity Player.log, BepInEx LogOutput.log, and EFT's latest Logs/log_*/*.log files (capped safely per file) into logs/ on a background thread.");
+
         AutoHitchDumpMs = config.Bind(
             SectionRecorder,
             "Auto Hitch Dump Threshold Ms",
@@ -81,7 +95,7 @@ internal static class TelemetryConfig
             SectionHotkeys,
             "Flush Instant Replay",
             new KeyboardShortcut(KeyCode.F10),
-            "Flush trailing ring buffer + live state snapshot to the captures folder.");
+            "Flush trailing ring buffer, live diagnostic snapshots, and debug logs to the captures folder.");
 
         HotkeyHostDeepCapture = config.Bind(
             SectionHotkeys,
@@ -110,7 +124,7 @@ internal static class TelemetryConfig
         EnablePostRaidLeakScan = config.Bind(
             SectionWatchdogs,
             "Enable Post-Raid Static Leak Scan",
-            true,
-            "After raid end + GC, scan all loaded BepInEx plugins for retained raid objects (Player, BotOwner, Airdrops).");
+            false,
+            "Off by default so ODT-Telemetry can stay installed 24/7 with zero post-raid stutter. Enable to automatically scan all loaded BepInEx plugins after raid end + GC for retained raid objects (Player, BotOwner, Airdrops), or trigger on demand via /snapshot/leaks?now=true.");
     }
 }

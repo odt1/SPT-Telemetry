@@ -16,7 +16,7 @@
       "name": "EngineFixes_Disabled_1",
       "mutations": [
         {
-          "target": "bepinex:com.odt.enginefixes:7. Diagnostics and A/B:Disable all fixes (A/B test)",
+          "target": "bepinex:com.odt.enginefixes:7. Troubleshooting and Benchmarks:Disable all fixes (A/B test)",
           "value": true
         }
       ]
@@ -25,7 +25,7 @@
       "name": "EngineFixes_Disabled_2",
       "mutations": [
         {
-          "target": "bepinex:com.odt.enginefixes:7. Diagnostics and A/B:Disable all fixes (A/B test)",
+          "target": "bepinex:com.odt.enginefixes:7. Troubleshooting and Benchmarks:Disable all fixes (A/B test)",
           "value": true
         }
       ]

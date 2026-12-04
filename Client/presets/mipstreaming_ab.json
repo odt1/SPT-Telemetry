@@ -16,7 +16,7 @@
       "name": "MipStreamingFix_OFF_1",
       "mutations": [
         {
-          "target": "bepinex:com.odt.enginefixes:3. Rendering and Raid Fixes:Fix and modernize MipStreaming",
+          "target": "bepinex:com.odt.enginefixes:3. Graphics, Textures, and Raid Fixes:Fix and modernize Texture MipStreaming",
           "value": false
         }
       ]
@@ -25,7 +25,7 @@
       "name": "MipStreamingFix_OFF_2",
       "mutations": [
         {
-          "target": "bepinex:com.odt.enginefixes:3. Rendering and Raid Fixes:Fix and modernize MipStreaming",
+          "target": "bepinex:com.odt.enginefixes:3. Graphics, Textures, and Raid Fixes:Fix and modernize Texture MipStreaming",
           "value": false
         }
       ]

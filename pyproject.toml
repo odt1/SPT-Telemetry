@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spt-telemetry"
-version = "0.1.0a3"
+version = "0.1.0a4"
 description = "QPC-synchronized client telemetry, bracketed A/B benchmarking, surgical Harmony probing, ETW/PresentMon capture, and DuckDB analysis platform for SPT 4.1."
 readme = "README.md"
 license = { text = "MIT" }

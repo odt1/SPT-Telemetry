@@ -1,6 +1,6 @@
 # SPT-Telemetry
 
-> **Alpha Release (`0.1.0-alpha.3`)** - Built for **SPT 4.1.x** (`4.1.6` tested, Unity 2022.3.43f1, BepInEx 5).
+> **Alpha Release (`0.1.0-alpha.4`)** - Built for **SPT 4.1.x** (`4.1.6` tested, Unity 2022.3.43f1, BepInEx 5).
 
 `SPT-Telemetry` is a client plugin (`ODT-Telemetry.dll`) and optional host CLI (`telem.ps1`) built for two everyday jobs:
 
@@ -121,7 +121,7 @@ dotnet build Client\Telemetry.Client.csproj -c Debug
 - **Release ZIP packaging**:
   ```powershell
   pwsh -NoProfile -File tools\package.ps1 -SptPath "D:\Games\SPT"
-  # Writes dist/SPT-Telemetry-0.1.0-alpha.3.zip
+  # Writes dist/SPT-Telemetry-0.1.0-alpha.4.zip
   ```
 - **Run offline tests**:
   ```powershell

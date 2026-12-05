@@ -19,6 +19,17 @@ Instead of guessing from an FPS counter, digging through giant log files, or res
 - **Live memory allocation profiling (`alloc`)**: Temporarily hook Mono's allocator via `OdtAllocProf.dll` (no Administrator privileges required) to see exact `MB/s` allocated per type, per thread, per mod assembly, and per C# call stack. Pass `--gc-after` to separate short-lived garbage churn from retained memory leaks.
 - **Deep CPU + GPU traces (optional)**: Combine in-game frames with Intel PresentMon GPU/CPU busy timings and Windows Performance Recorder (`wpr`) CPU traces on the same hardware clock (`QueryPerformanceCounter`). Live Mono JIT and native code-cave symbolization resolves C# method names while `EscapeFromTushonka.exe` is still running, so traces show real C# and C++ function names instead of raw hex addresses.
 
+## Why This Exists & The Problems It Solves
+
+Debugging and optimizing a heavily modded SPT setup (often 100-150+ plugins) usually runs into the same six walls:
+
+- **Eyeballing an FPS counter lies**: Clouds drifting past `0.4` quietly turn off sun shadows mid-test, a bot wave spawns 20 seconds in, or an unfocused game window after Alt-Tabbing changes CPU scheduling. A real optimization can easily look like noise or a regression. `SPT-Telemetry` freezes camera movement and weather, alternates `Baseline -> Test -> Baseline` passes, and flags drift, bursts, or cloud flips automatically.
+- **Logs, frames, and CPU/GPU traces do not line up**: Game logs, Unity counters, PresentMon GPU metrics, and Windows CPU samples normally use different clocks, making it hard to tell whether a 45 ms hitch was a Mono GC pause, a shadow-culling spike, a GPU stall, or a bot raycast storm. Everything here shares Windows' hardware `QueryPerformanceCounter` (QPC) clock so every spike lines up to the microsecond.
+- **Windows CPU traces hide C# method names**: Standard Windows traces (`wpr`) show native `UnityPlayer.dll` C++ functions, while C# methods from the base game and BepInEx plugins turn into unreadable hex addresses (`0x7ff...`) once the game closes. `SPT-Telemetry` resolves live Mono JIT methods and native code caves while `EscapeFromTushonka.exe` is still running and merges them with offline engine PDBs.
+- **Always-on profilers distort what they measure**: Leaving Harmony profiling hooks attached for an entire raid adds steady per-frame overhead that masks small wins and skews traces. Surgical `probe` and native `alloc` runs attach only for a few seconds and unhook completely afterward.
+- **Large modlist bugs are painful to narrow down**: Two mods patching the same method, a prefix short-circuiting another plugin, silent per-frame exceptions, UI layout rebuild loops, or static references leaking dead raid objects are tedious to hunt one plugin at a time. Live snapshots and `F10` `.zip` bundles capture all of that state in one shot, whether you are debugging locally or triaging a player's bug report.
+- **Manual test loops are slow to repeat**: Clicking menus, reading screenshots, and comparing CSVs by hand burns hours. Because every action, snapshot, benchmark, and SQL report works over the same CLI, both human modders and AI coding agents can inspect live state, benchmark a change, pinpoint the exact slow method, and verify the fix in minutes.
+
 ## For Players: 24/7 Bug Reporting (No Tools Needed)
 
 You do **not** need Python, DuckDB, PowerShell, or Administrator access to use `SPT-Telemetry` as a bug reporter:

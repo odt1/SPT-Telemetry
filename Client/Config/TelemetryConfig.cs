@@ -10,6 +10,8 @@ internal static class TelemetryConfig
     private const string SectionHotkeys = "Hotkeys";
     private const string SectionWatchdogs = "Watchdogs";
 
+    internal static ConfigEntry<bool> EnableHttpControlPlane;
+    internal static ConfigEntry<bool> EnableRemoteControl;
     internal static ConfigEntry<int> ListenPort;
     internal static ConfigEntry<int> HostWatchPort;
     internal static ConfigEntry<bool> EnableFlightRecorder;
@@ -31,11 +33,23 @@ internal static class TelemetryConfig
 
     internal static void Bind(ConfigFile config)
     {
+        EnableHttpControlPlane = config.Bind(
+            SectionServer,
+            "Enable HTTP Control Plane",
+            false,
+            "Off by default so end users run with zero open local ports. Enable to start the loopback-only (127.0.0.1) HTTP server for live status, diagnostic snapshots, captures, and ETW JIT symbolization, and to enable the Shift+F10 host deep-capture hotkey. Toggleable live in F12.");
+
+        EnableRemoteControl = config.Bind(
+            SectionServer,
+            "Enable Remote Control",
+            false,
+            "Off by default for safe end-user play. Enable to allow remote-control actions (/action/*: teleport, bots, weather, raid/menu control, config/member edits), A/B benchmarks (/bench/run and Ctrl+F10), surgical Harmony probes (/probe/run), and live Mono allocation profiling (/alloc/run). Toggleable live in F12.");
+
         ListenPort = config.Bind(
             SectionServer,
             "Listen Port",
             7777,
-            "Loopback HTTP port on 127.0.0.1 for telemetry control and queries.");
+            "Loopback HTTP port on 127.0.0.1 used when 'Enable HTTP Control Plane' is enabled.");
 
         HostWatchPort = config.Bind(
             SectionServer,
@@ -101,13 +115,13 @@ internal static class TelemetryConfig
             SectionHotkeys,
             "Trigger Host Deep Capture",
             new KeyboardShortcut(KeyCode.F10, KeyCode.LeftShift),
-            "Signal the host `telem watch` daemon to start a coordinated WPR + PresentMon + JIT capture without Alt-Tab.");
+            "Signal the host `telem watch` daemon to start a coordinated WPR + PresentMon + JIT capture without Alt-Tab. Only active when 'Enable HTTP Control Plane' is enabled.");
 
         HotkeyRunPresetBench = config.Bind(
             SectionHotkeys,
             "Run Preset A/B Benchmark",
             new KeyboardShortcut(KeyCode.F10, KeyCode.LeftControl),
-            "Run the configured JSON bracketed interleaved A/B preset from presets/.");
+            "Run the configured JSON bracketed interleaved A/B preset from presets/. Only active when 'Enable Remote Control' is enabled.");
 
         DefaultBenchPreset = config.Bind(
             SectionHotkeys,

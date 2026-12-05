@@ -156,6 +156,14 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         scalars.AnimatorsActive = animActive;
     }
 
+    internal void ClearRemoteOverrides()
+    {
+        if (_aiPaused)
+        {
+            SetAiPaused(false);
+        }
+    }
+
     public void OnShutdown()
     {
         SetAiPaused(false);

@@ -12,6 +12,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import urlparse
 
 from . import (
     DEFAULT_CAPTURES_DIR,
@@ -314,6 +315,88 @@ def run_coordinated_capture(
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
+def _is_allowed_loopback_host(host_header: str | None, expected_port: int) -> bool:
+    raw = (host_header or "").strip()
+    if not raw:
+        return False
+    port_part: str | None = None
+    if raw.startswith("["):
+        close = raw.find("]")
+        if close <= 1:
+            return False
+        host_part = raw[1:close]
+        if close < len(raw) - 1:
+            if raw[close + 1] != ":":
+                return False
+            port_part = raw[close + 2 :]
+    else:
+        if raw.count(":") > 1:
+            return False
+        if ":" in raw:
+            host_part, port_part = raw.split(":", 1)
+        else:
+            host_part = raw
+
+    if host_part.lower() not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    if port_part is not None:
+        if not port_part.isdigit() or int(port_part) != int(expected_port):
+            return False
+    return True
+
+
+def _is_allowed_loopback_referer(referer: str | None, expected_port: int) -> bool:
+    raw = (referer or "").strip()
+    if not raw:
+        return True
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+    if (parsed.scheme or "").lower() != "http":
+        return False
+    if (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    return parsed.port == int(expected_port)
+
+
+def _extract_media_type(content_type: str | None) -> str:
+    raw = (content_type or "").strip()
+    if not raw:
+        return ""
+    return raw.split(";", 1)[0].strip().lower()
+
+
+def _validate_watch_request(handler: BaseHTTPRequestHandler, method: str, expected_port: int) -> tuple[int, str] | None:
+    client_ip = (handler.client_address[0] if handler.client_address else "").strip()
+    if client_ip and client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return (403, "Only loopback requests (127.0.0.1 / ::1) are allowed.")
+
+    if not _is_allowed_loopback_host(handler.headers.get("Host"), expected_port):
+        return (403, "Rejected non-loopback Host header (DNS rebinding protection).")
+
+    if (handler.headers.get("Origin") or "").strip():
+        return (403, "Cross-origin browser requests (Origin header) are blocked.")
+
+    sec_fetch_site = (handler.headers.get("Sec-Fetch-Site") or "").strip()
+    if sec_fetch_site and sec_fetch_site.lower() != "none":
+        return (403, f"Browser fetch requests with Sec-Fetch-Site '{sec_fetch_site}' are blocked.")
+
+    referer = (handler.headers.get("Referer") or "").strip()
+    if referer and not _is_allowed_loopback_referer(referer, expected_port):
+        return (403, "Requests with a non-loopback Referer header are blocked.")
+
+    if method == "OPTIONS":
+        return (403, "CORS preflight requests are not allowed.")
+
+    if method == "POST":
+        media_type = _extract_media_type(handler.headers.get("Content-Type"))
+        if media_type and media_type != "application/json":
+            return (415, f"POST requests must use Content-Type: application/json (got '{media_type}').")
+
+    return None
+
+
 def create_watch_server(
     *,
     host: str = DEFAULT_HOST,
@@ -376,11 +459,27 @@ def create_watch_server(
             raw = json.dumps(obj).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
 
+        def _check_security(self, method: str) -> bool:
+            bound_port = int(self.server.server_address[1])
+            err = _validate_watch_request(self, method, bound_port)
+            if err is not None:
+                code, msg = err
+                self._send_json(code, {"ok": False, "error": msg})
+                return False
+            return True
+
+        def do_OPTIONS(self) -> None:
+            self._check_security("OPTIONS")
+
         def do_GET(self) -> None:
+            if not self._check_security("GET"):
+                return
             if self.path.rstrip("/") in ("", "/health", "/status"):
                 self._send_json(
                     200,
@@ -396,11 +495,16 @@ def create_watch_server(
                 self._send_json(404, {"ok": False, "error": f"Not found: {self.path}"})
 
         def do_POST(self) -> None:
+            if not self._check_security("POST"):
+                return
             if self.path.rstrip("/") != "/trigger":
                 self._send_json(404, {"ok": False, "error": f"Not found: {self.path}"})
                 return
 
             length = int(self.headers.get("Content-Length") or 0)
+            if length > 0 and _extract_media_type(self.headers.get("Content-Type")) != "application/json":
+                self._send_json(415, {"ok": False, "error": "POST requests with a body must specify Content-Type: application/json."})
+                return
             body_raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
             try:
                 payload = json.loads(body_raw) if body_raw.strip() else {}

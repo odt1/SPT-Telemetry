@@ -32,7 +32,13 @@ public sealed class Plugin : BaseUnityPlugin
     private SurgicalProbeRunner _probes;
     private AllocProfilerRunner _alloc;
     private LoopbackServer _server;
+    private RenderShadowsDomain _renderShadows;
+    private RaidControlDomain _raidControl;
+    private BotsDomain _bots;
     private UiDiagDomain _uiDiag;
+    private volatile bool _remoteControlEnabled;
+    private volatile bool _controlPlaneConfigDirty;
+    private volatile bool _remoteControlDisabledPending;
     private readonly Dictionary<string, float> _lastUpdateErrAt = new(StringComparer.Ordinal);
 
     private void Awake()
@@ -63,11 +69,14 @@ public sealed class Plugin : BaseUnityPlugin
 
         _registry = new TelemetryRegistry();
         _registry.RegisterDomain(new CoreDomain());
-        _registry.RegisterDomain(new RenderShadowsDomain());
+        _renderShadows = new RenderShadowsDomain();
+        _registry.RegisterDomain(_renderShadows);
         _registry.RegisterDomain(new MipStreamingDomain());
-        _registry.RegisterDomain(new RaidControlDomain());
+        _raidControl = new RaidControlDomain();
+        _registry.RegisterDomain(_raidControl);
         _registry.RegisterDomain(new MenuAutomationDomain());
-        _registry.RegisterDomain(new BotsDomain());
+        _bots = new BotsDomain();
+        _registry.RegisterDomain(_bots);
         _registry.RegisterDomain(new HarmonyAuditDomain());
         _registry.RegisterDomain(new LeakWatchdogDomain());
         _uiDiag = new UiDiagDomain();
@@ -77,8 +86,9 @@ public sealed class Plugin : BaseUnityPlugin
         _alloc = new AllocProfilerRunner();
         _bench = new BenchRunner(_registry, _recorder, _probes);
 
+        _remoteControlEnabled = TelemetryConfig.EnableRemoteControl.Value;
         _server = new LoopbackServer(
-            TelemetryConfig.ListenPort.Value,
+            ResolveConfiguredListenPort(),
             _mainThread,
             _registry,
             _recorder,
@@ -86,15 +96,117 @@ public sealed class Plugin : BaseUnityPlugin
             _probes,
             _alloc,
             CapturesDir,
-            BuildStatus);
-        _server.Start();
+            BuildStatus,
+            () => _remoteControlEnabled);
 
-        Log.LogInfo($"{ModInfo.Name} {ModInfo.DisplayVersion} loaded ({_registry.Domains.Count} domains, ETW={(EtwEmitter.IsRegistered ? "on" : "off")}, port={TelemetryConfig.ListenPort.Value})");
+        TelemetryConfig.EnableHttpControlPlane.SettingChanged += OnControlPlaneSettingChanged;
+        TelemetryConfig.ListenPort.SettingChanged += OnControlPlaneSettingChanged;
+        TelemetryConfig.EnableRemoteControl.SettingChanged += OnRemoteControlSettingChanged;
+
+        SyncHttpServerState();
+
+        string httpState = _server.IsRunning ? $"http=on (127.0.0.1:{_server.Port})" : "http=off";
+        string remoteState = _remoteControlEnabled ? "remote=on" : "remote=off";
+        Log.LogInfo($"{ModInfo.Name} {ModInfo.DisplayVersion} loaded ({_registry.Domains.Count} domains, ETW={(EtwEmitter.IsRegistered ? "on" : "off")}, {httpState}, {remoteState})");
+    }
+
+    private void OnControlPlaneSettingChanged(object sender, EventArgs e)
+    {
+        _controlPlaneConfigDirty = true;
+    }
+
+    private void OnRemoteControlSettingChanged(object sender, EventArgs e)
+    {
+        bool enabled = TelemetryConfig.EnableRemoteControl.Value;
+        _remoteControlEnabled = enabled;
+        if (!enabled)
+        {
+            _remoteControlDisabledPending = true;
+        }
+        else
+        {
+            Log?.LogInfo("[ODT-Telemetry] Remote control enabled via config.");
+        }
+    }
+
+    private int ResolveConfiguredListenPort()
+    {
+        int port = TelemetryConfig.ListenPort.Value;
+        if (port < 1 || port > 65535)
+        {
+            Log?.LogWarning($"[ODT-Telemetry] Invalid Listen Port {port}; falling back to 7777.");
+            return 7777;
+        }
+        return port;
+    }
+
+    private void SyncHttpServerState()
+    {
+        if (_server == null) return;
+        bool wantHttp = TelemetryConfig.EnableHttpControlPlane.Value;
+        int desiredPort = ResolveConfiguredListenPort();
+
+        if (!wantHttp)
+        {
+            if (_server.IsRunning)
+            {
+                _server.Stop();
+                Log?.LogInfo("[ODT-Telemetry] HTTP control plane disabled (stopped listening).");
+            }
+            return;
+        }
+
+        if (_server.IsRunning && _server.Port != desiredPort)
+        {
+            _server.Stop();
+        }
+
+        if (!_server.IsRunning)
+        {
+            _server.Start(desiredPort);
+        }
+    }
+
+    private void SyncControlPlaneFromConfig()
+    {
+        if (_controlPlaneConfigDirty)
+        {
+            _controlPlaneConfigDirty = false;
+            SyncHttpServerState();
+        }
+
+        if (_remoteControlDisabledPending)
+        {
+            _remoteControlDisabledPending = false;
+            if (!_remoteControlEnabled)
+            {
+                if (_bench != null && _bench.IsRunning)
+                {
+                    try { _bench.Abort("remote_control_disabled"); } catch { }
+                }
+                if (_probes != null && _probes.IsRunning)
+                {
+                    try { _probes.Shutdown(); } catch { }
+                }
+                if (_alloc != null && _alloc.IsRunning)
+                {
+                    try { _alloc.StopEarly(); } catch { }
+                }
+                try { _uiDiag?.StopIfRunning(); } catch { }
+                try { _raidControl?.ClearFreezeCam(); } catch { }
+                try { _renderShadows?.ClearRemoteOverrides(); } catch { }
+                try { _bots?.ClearRemoteOverrides(); } catch { }
+                Log?.LogInfo("[ODT-Telemetry] Remote control disabled; stopped active remote sessions and restored overrides.");
+            }
+        }
     }
 
     private void Update()
     {
         EtwEmitter.SetFrame(Time.frameCount);
+
+        try { SyncControlPlaneFromConfig(); }
+        catch (Exception ex) { LogUpdateError("SyncControlPlane", ex); }
 
         try { _mainThread.Drain(); }
         catch (Exception ex) { LogUpdateError("MainThreadDrain", ex); }
@@ -138,6 +250,13 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void OnDestroy()
     {
+        if (TelemetryConfig.EnableHttpControlPlane != null)
+            TelemetryConfig.EnableHttpControlPlane.SettingChanged -= OnControlPlaneSettingChanged;
+        if (TelemetryConfig.ListenPort != null)
+            TelemetryConfig.ListenPort.SettingChanged -= OnControlPlaneSettingChanged;
+        if (TelemetryConfig.EnableRemoteControl != null)
+            TelemetryConfig.EnableRemoteControl.SettingChanged -= OnRemoteControlSettingChanged;
+
         try { _server?.Stop(); } catch { }
         try { _bench?.Shutdown(); } catch { }
         try { _probes?.Shutdown(); } catch { }
@@ -160,7 +279,7 @@ public sealed class Plugin : BaseUnityPlugin
                 {
                     _bench.Abort("hotkey_toggle");
                 }
-                else
+                else if (_remoteControlEnabled)
                 {
                     string presetFile = TelemetryConfig.DefaultBenchPreset.Value;
                     string presetPath = Path.IsPathRooted(presetFile)
@@ -173,10 +292,13 @@ public sealed class Plugin : BaseUnityPlugin
 
             if (IsShortcutTriggered(TelemetryConfig.HotkeyHostDeepCapture.Value))
             {
-                LoopbackServer.TriggerHostWatchAsync(
-                    TelemetryConfig.HostWatchPort.Value,
-                    _recorder.LatestScalars.MapId,
-                    "hotkey");
+                if (TelemetryConfig.EnableHttpControlPlane.Value && _server != null && _server.IsRunning)
+                {
+                    LoopbackServer.TriggerHostWatchAsync(
+                        TelemetryConfig.HostWatchPort.Value,
+                        _recorder.LatestScalars.MapId,
+                        "hotkey");
+                }
                 return;
             }
 
@@ -280,6 +402,12 @@ public sealed class Plugin : BaseUnityPlugin
             qpc_ticks = QpcClock.Now(),
             qpc_freq = QpcClock.Frequency,
             etw_registered = EtwEmitter.IsRegistered,
+            control_plane = new
+            {
+                http_enabled = _server?.IsRunning ?? false,
+                port = _server?.Port ?? ResolveConfiguredListenPort(),
+                remote_control_enabled = _remoteControlEnabled
+            },
             captures_dir = CapturesDir,
             plugin_dir = PluginDir,
             screen = screenType,

@@ -1636,12 +1636,210 @@ class TelemetryPipelineTests(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as resp:
                 self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
                 body = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(body["ok"])
                 self.assertFalse(body["busy"])
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_watch_server_csrf_and_host_hardening(self) -> None:
+        import http.client
+        import urllib.error
+
+        srv = create_watch_server(host="127.0.0.1", port=0, game_port=1)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            # 1. Cross-origin browser request (Origin header) -> 403
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/trigger",
+                data=b'{"map":"bigmap"}',
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(ctx.exception.code, 403)
+            ctx.exception.close()
+
+            # 2. Cross-site Sec-Fetch-Site -> 403
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/health",
+                headers={"Sec-Fetch-Site": "cross-site"},
+                method="GET",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(ctx.exception.code, 403)
+            ctx.exception.close()
+
+            # 3. Non-loopback Referer -> 403
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/health",
+                headers={"Referer": "https://evil.example/page"},
+                method="GET",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(ctx.exception.code, 403)
+            ctx.exception.close()
+
+            # 4. Non-loopback Host header (DNS rebinding) -> 403
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                conn.putrequest("GET", "/health", skip_host=True)
+                conn.putheader("Host", f"evil.example:{port}")
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+            finally:
+                conn.close()
+
+            # 5. OPTIONS CORS preflight -> 403
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                conn.request("OPTIONS", "/trigger")
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+            finally:
+                conn.close()
+
+            # 6. Browser simple POST Content-Type: text/plain -> 415
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/trigger",
+                data=b'{"map":"bigmap"}',
+                headers={"Content-Type": "text/plain"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(ctx.exception.code, 415)
+            ctx.exception.close()
+
+            # 7. Non-empty POST without Content-Type -> 415
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                conn.request("POST", "/trigger", body=b'{"map":"bigmap"}')
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 415)
+            finally:
+                conn.close()
+
+            # 8. Valid loopback GET with direct browser Sec-Fetch-Site: none -> 200
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/health",
+                headers={"Sec-Fetch-Site": "none"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_doctor_reports_remote_control_flag_and_get_status_timeout(self) -> None:
+        fake_status = {
+            "pid": 4321,
+            "version": "0.1.0-alpha.3",
+            "screen": "MainMenu",
+            "in_raid": False,
+            "etw_registered": True,
+            "control_plane": {
+                "http_enabled": True,
+                "port": 7777,
+                "remote_control_enabled": False,
+            },
+        }
+        buf = io.StringIO()
+        with (
+            mock.patch.object(
+                TelemetryClient,
+                "_request_data",
+                return_value=fake_status,
+            ) as m_req,
+            mock.patch("sys.stdout", buf),
+        ):
+            cli_main(["doctor", "--json"])
+        m_req.assert_called_once_with("GET", "/status", timeout=1.5)
+        parsed = json.loads(buf.getvalue())
+        self.assertTrue(parsed["control_plane"]["reachable"])
+        self.assertIs(parsed["control_plane"]["remote_control_enabled"], False)
+
+    def test_remote_control_disabled_fails_fast_before_delay_or_wpr(self) -> None:
+        status_disabled = {
+            "pid": 1234,
+            "captures_dir": "C:/Games/SPT/BepInEx/plugins/ODT-Telemetry/captures",
+            "control_plane": {
+                "http_enabled": True,
+                "port": 7777,
+                "remote_control_enabled": False,
+            },
+        }
+        env_disabled = {"ok": True, "qpc_freq": 10_000_000, "data": status_disabled}
+
+        # 1. bench fails fast before wait_pre_start_delay / start_wpr / bench_run
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(TelemetryClient, "get_status_envelope", return_value=env_disabled),
+            mock.patch("telem.cli.wait_pre_start_delay") as m_wait,
+            mock.patch("telem.cli.start_wpr") as m_wpr,
+            mock.patch.object(TelemetryClient, "bench_run") as m_bench,
+            mock.patch("sys.stderr", err_buf),
+        ):
+            rc = cli_main(["bench", "sun_shadows.json", "--etw", "--delay", "3", "--no-beep"])
+        self.assertEqual(rc, 2)
+        m_wait.assert_not_called()
+        m_wpr.assert_not_called()
+        m_bench.assert_not_called()
+        self.assertIn("Enable Remote Control", err_buf.getvalue())
+
+        # 2. probe fails fast before wait_pre_start_delay / probe_run
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(TelemetryClient, "get_status", return_value=status_disabled),
+            mock.patch("telem.cli.wait_pre_start_delay") as m_wait,
+            mock.patch.object(TelemetryClient, "probe_run") as m_probe,
+            mock.patch("sys.stderr", err_buf),
+        ):
+            rc = cli_main(["probe", "bot_update", "--delay", "3", "--no-beep"])
+        self.assertEqual(rc, 2)
+        m_wait.assert_not_called()
+        m_probe.assert_not_called()
+        self.assertIn("Enable Remote Control", err_buf.getvalue())
+
+        # 3. alloc fails fast before wait_pre_start_delay / alloc_run
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(TelemetryClient, "get_status", return_value=status_disabled),
+            mock.patch("telem.cli.wait_pre_start_delay") as m_wait,
+            mock.patch.object(TelemetryClient, "alloc_run") as m_alloc,
+            mock.patch("sys.stderr", err_buf),
+        ):
+            rc = cli_main(["alloc", "--delay", "3", "--no-beep"])
+        self.assertEqual(rc, 2)
+        m_wait.assert_not_called()
+        m_alloc.assert_not_called()
+        self.assertIn("Enable Remote Control", err_buf.getvalue())
+
+        # 4. smoke fails fast before creating directories or waiting
+        with tempfile.TemporaryDirectory() as td:
+            fake_client = mock.MagicMock()
+            fake_client.get_status_envelope.return_value = {
+                "ok": True,
+                "qpc_freq": 10_000_000,
+                "data": {**status_disabled, "captures_dir": td},
+            }
+            with self.assertRaises(TelemetryClientError) as ctx:
+                run_smoke_suite(fake_client, captures_dir=Path(td), pre_start_delay=3.0)
+            self.assertEqual(ctx.exception.status_code, 403)
+            self.assertEqual(list(Path(td).iterdir()), [])
 
 
 if __name__ == "__main__":

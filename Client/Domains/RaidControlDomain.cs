@@ -95,6 +95,15 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         scalars.OpticTpl = opticTpl;
     }
 
+    internal void ClearFreezeCam()
+    {
+        if (_freezeInput)
+        {
+            _freezeInput = false;
+            EventBus.Emit("freeze_cam_auto_cleared", "raid", new { reason = "remote_control_disabled" });
+        }
+    }
+
     public void OnShutdown()
     {
         _freezeInput = false;

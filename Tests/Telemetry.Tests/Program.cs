@@ -29,7 +29,8 @@ internal static class Program
         Run("ETW provider GUID matches eft_cpu.wprp", () => TestEtwGuidMatch(repoRoot));
         Run("Bench phase interleaving expands flanking baselines", TestBenchExpansion);
         Run("BepInEx mutator key splitting handles colons", TestMutatorKeyParsing);
-        Run("24/7 defaults: post-raid static leak scan is off by default", () => TestSafe247Defaults(repoRoot));
+        Run("24/7 safe end-user defaults: HTTP control plane, remote control, and post-raid leak scan are off by default", () => TestSafe247Defaults(repoRoot));
+        Run("Remote control gating, live F12 toggle wiring, hotkey gating, and loopback CSRF hardening", () => TestRemoteControlAndCsrfGating(repoRoot));
         Run("F10 replay bundler covers full snapshots, error events, and debug logs", () => TestReplayBundlerWiring(repoRoot));
 
         Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
@@ -226,6 +227,12 @@ internal static class Program
         string cfgPath = Path.Combine(modRoot, "Client", "Config", "TelemetryConfig.cs");
         string cfg = File.ReadAllText(cfgPath, Encoding.UTF8);
         Assert(
+            Regex.IsMatch(cfg, @"EnableHttpControlPlane\s*=\s*config\.Bind\([\s\S]*?""Enable HTTP Control Plane""\s*,\s*false\s*,"),
+            "EnableHttpControlPlane must default to false so end users have zero open local ports by default.");
+        Assert(
+            Regex.IsMatch(cfg, @"EnableRemoteControl\s*=\s*config\.Bind\([\s\S]*?""Enable Remote Control""\s*,\s*false\s*,"),
+            "EnableRemoteControl must default to false so remote control/mutations/bench/probes/alloc stay disabled by default.");
+        Assert(
             Regex.IsMatch(cfg, @"EnablePostRaidLeakScan\s*=\s*config\.Bind\([\s\S]*?""Enable Post-Raid Static Leak Scan""\s*,\s*false\s*,"),
             "EnablePostRaidLeakScan must default to false for 24/7 play.");
         Assert(
@@ -234,6 +241,60 @@ internal static class Program
         Assert(
             Regex.IsMatch(cfg, @"ReplayIncludeDebugLogs\s*=\s*config\.Bind\([\s\S]*?""Include Debug Logs In Replay""\s*,\s*true\s*,"),
             "ReplayIncludeDebugLogs must default to true.");
+    }
+
+    private static void TestRemoteControlAndCsrfGating(string modRoot)
+    {
+        string pluginSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
+        Assert(pluginSrc.IndexOf("_server.Start();", StringComparison.Ordinal) < 0,
+            "Plugin.Awake must not unconditionally start LoopbackServer; use SyncHttpServerState().");
+        Assert(pluginSrc.IndexOf("SyncHttpServerState();", StringComparison.Ordinal) >= 0,
+            "Plugin.cs must sync LoopbackServer state from EnableHttpControlPlane.");
+        Assert(pluginSrc.IndexOf("EnableHttpControlPlane.SettingChanged +=", StringComparison.Ordinal) >= 0 &&
+               pluginSrc.IndexOf("EnableRemoteControl.SettingChanged +=", StringComparison.Ordinal) >= 0,
+            "Plugin.cs must wire live SettingChanged handlers for HTTP control plane and remote control.");
+        Assert(pluginSrc.IndexOf("remote_control_enabled = _remoteControlEnabled", StringComparison.Ordinal) >= 0,
+            "Plugin.BuildStatus must report control_plane.remote_control_enabled.");
+        Assert(pluginSrc.IndexOf("else if (_remoteControlEnabled)", StringComparison.Ordinal) >= 0,
+            "Plugin.PollHotkeys must gate Ctrl+F10 preset benchmark starts on _remoteControlEnabled.");
+        Assert(pluginSrc.IndexOf("TelemetryConfig.EnableHttpControlPlane.Value && _server != null && _server.IsRunning", StringComparison.Ordinal) >= 0,
+            "Plugin.PollHotkeys must gate Shift+F10 host watch trigger on EnableHttpControlPlane.");
+
+        string serverSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "LoopbackServer.cs"), Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "TryValidateRequestSecurity",
+            "IsAllowedLoopbackHost",
+            "IsAllowedLoopbackReferer",
+            "req.Headers[\"Origin\"]",
+            "req.Headers[\"Sec-Fetch-Site\"]",
+            "req.Headers[\"Referer\"]",
+            "method == \"OPTIONS\"",
+            "UnsupportedMediaTypeException",
+            "RemoteControlDisabledException",
+            "EnsureRemoteControlEnabled",
+            "remote_control_disabled",
+            "X-Content-Type-Options",
+            "Cache-Control"
+        })
+        {
+            Assert(serverSrc.IndexOf(expected, StringComparison.Ordinal) >= 0,
+                $"LoopbackServer.cs missing expected security/gating construct '{expected}'.");
+        }
+
+        // Verify all four remote-control routes gate on remoteEnabled + EnsureRemoteControlEnabled.
+        foreach (string routeMarker in new[] { "\"/action/\"", "\"/bench/run\"", "\"/probe/run\"", "\"/alloc/run\"" })
+        {
+            int routeIdx = serverSrc.IndexOf(routeMarker, StringComparison.Ordinal);
+            Assert(routeIdx >= 0, $"LoopbackServer.cs missing route {routeMarker}");
+            int nextRouteIdx = serverSrc.IndexOf("else if (method ==", routeIdx + routeMarker.Length, StringComparison.Ordinal);
+            int len = nextRouteIdx > routeIdx ? nextRouteIdx - routeIdx : serverSrc.Length - routeIdx;
+            string slice = serverSrc.Substring(routeIdx, len);
+            Assert(slice.IndexOf("!remoteEnabled", StringComparison.Ordinal) >= 0 &&
+                   slice.IndexOf("statusCode = 403", StringComparison.Ordinal) >= 0 &&
+                   slice.IndexOf("EnsureRemoteControlEnabled", StringComparison.Ordinal) >= 0,
+                $"Route {routeMarker} in LoopbackServer.cs must enforce remoteEnabled (403) and main-thread EnsureRemoteControlEnabled.");
+        }
     }
 
     private static void TestReplayBundlerWiring(string modRoot)

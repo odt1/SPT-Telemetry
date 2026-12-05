@@ -1,6 +1,20 @@
 # HTTP Control Plane API (`127.0.0.1:7777`)
 
-`ODT-Telemetry.dll` exposes a loopback-only HTTP/JSON server on `http://127.0.0.1:7777` (configurable via BepInEx `Control Plane -> Listen Port`). The host CLI (`telem.ps1` / `tools/telem/`) wraps every endpoint, and any external script or agent can also talk to the API directly.
+`ODT-Telemetry.dll` includes an opt-in, loopback-only HTTP/JSON server on `http://127.0.0.1:7777` (configurable via BepInEx `Control Plane -> Listen Port`). The host CLI (`telem.ps1` / `tools/telem/`) wraps every endpoint, and any external script or agent can also talk to the API directly.
+
+## Opt-In Security Switches & CSRF Hardening
+
+Both control-plane switches under BepInEx **`F12` -> Control Plane** default to **`false`** so regular end users run with zero open local ports and zero remote-control exposure, and both toggle live without restarting the game:
+
+- **`Enable HTTP Control Plane`** (default `false`): Starts or stops the `127.0.0.1:<Listen Port>` listener and enables the `Shift+F10` host deep-capture hotkey. When enabled alone, only read-only/observation endpoints (`GET /status`, `GET /capabilities`, `GET /snapshot/*`, `GET /*/status`, `POST /capture/*`, `POST /jit/resolve`, `POST /etw/marker`, and safe stop endpoints `POST /bench/abort`, `POST /alloc/stop`) are active.
+- **`Enable Remote Control`** (default `false`): Enables `POST /action/*`, `POST /bench/run`, `POST /probe/run`, `POST /alloc/run`, and the `Ctrl+F10` preset benchmark hotkey. Calling those routes while disabled returns HTTP `403 Forbidden` with `"code": "remote_control_disabled"`. Disabling it live immediately aborts any running benchmark/probe/alloc/UI capture and clears camera freeze, weather lock, and bot AI pause overrides.
+
+When enabled, both `LoopbackServer` (`:7777`) and the host `watch` daemon (`:7778`) enforce loopback-only defense in depth against browser CSRF and DNS rebinding:
+
+- Rejects non-loopback client IPs and non-loopback `Host` headers (`127.0.0.1`, `localhost`, or `[::1]` on the bound port only).
+- Rejects any request carrying an `Origin` header, a `Sec-Fetch-Site` value other than `none`, a non-loopback `Referer`, or `OPTIONS` CORS preflights (`403 Forbidden`).
+- Rejects `POST` requests carrying a non-`application/json` `Content-Type` or a non-empty body without `Content-Type: application/json` (`415 Unsupported Media Type`).
+- Sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` on all responses.
 
 ## Response Envelope
 
@@ -18,29 +32,29 @@ Every response returns `application/json; charset=utf-8` wrapped in a consistent
 
 On HTTP `4xx` / `5xx` errors, `ok` is `false`, `data` is `null`, and `error` contains `{"error": "...", "exception": "..."}`. Request bodies are capped at 4 MB.
 
-> **PowerShell 5.1 tip**: Always pipe JSON payloads via stdin (`@' {...} '@ | .\telem.ps1 action <domain> <verb> --file -`) or use `curl.exe --data-binary "@-"` instead of inline double-quoted arguments, because Windows PowerShell 5.1 strips unescaped `"` passed to native binaries.
+> **PowerShell 5.1 tip**: Always pipe JSON payloads via stdin (`@' {...} '@ | .\telem.ps1 action <domain> <verb> --file -`) or use `curl.exe -H "Content-Type: application/json" --data-binary "@-"` instead of inline double-quoted arguments, because Windows PowerShell 5.1 strips unescaped `"` passed to native binaries.
 
 ## Core Endpoints
 
-| Method & Path | CLI Equivalent | Purpose |
-|---|---|---|
-| `GET /status` | `.\telem.ps1 status` | Live process PID, version, screen, `in_raid`, map, profile, rolling FPS/p50/p95, GC/heap, pose, weather/shadows, bot counts, active capture/bench/probe |
-| `GET /capabilities` | `.\telem.ps1 caps` | Lists registered domains, snapshot names, `domain/verb` actions, mutator prefixes, and surgical probe presets |
-| `GET /snapshot/<domain>` | `.\telem.ps1 snap <domain> [--param k=v]` | Runs a main-thread diagnostic snapshot for `<domain>` |
-| `POST /action/<domain>/<verb>` | `.\telem.ps1 action <domain> <verb> --file -` | Executes a live control action with a JSON body |
-| `POST /capture/start` | `.\telem.ps1 capture` | Starts an in-game capture (`{"tag": "name", "enable_player_loop": true}`) |
-| `POST /capture/stop` | (internal) | Stops active capture and writes `frames.csv` asynchronously (`409` if a benchmark is active) |
-| `POST /capture/flush` | `.\telem.ps1 flush` | Flushes trailing ring history plus live diagnostic snapshots and debug logs (`{"seconds": 60, "tag": "replay", "include_diagnostics": true, "include_logs": true}`) |
-| `POST /bench/run` | `.\telem.ps1 bench` | Starts a benchmark from a preset (`{"preset": "sun_shadows.json"}`) or an inline `ExperimentSpec` JSON object |
-| `GET /bench/status` | (polled by CLI) | Current phase index/name, settle vs. measure state, and `last_result` |
-| `POST /bench/abort` | (`Ctrl+C` in CLI) | Aborts active benchmark cleanly and restores all mutated state (`{"reason": "..."}`) |
-| `POST /probe/run` | `.\telem.ps1 probe` | Attaches a time-boxed surgical Harmony probe from preset (`{"preset": "bot_update", "duration_sec": 5, "capture_callers": true}`) or custom `ProbeSpec` |
-| `GET /probe/status` | (polled by CLI) | Active probe progress or completed `last_result` |
-| `POST /alloc/run` | `.\telem.ps1 alloc` | Attaches time-boxed native Mono BDWGC allocation profiler (`OdtAllocProf.dll`) with exact per-type/per-thread bytes and byte-weighted managed stacks (`{"duration_sec": 5, "sample_stride_bytes": 4096, "large_alloc_bytes": 1024, "capture_stacks": true, "gc_after": false}`) |
-| `GET /alloc/status` | (polled by CLI) | Active allocation profiler progress or completed `last_result` |
-| `POST /alloc/stop` | (`Ctrl+C` in CLI) | Detaches allocation callback immediately and returns partial report |
-| `POST /jit/resolve` | (automatic in ETW) | Resolves raw hex addresses while game is alive (`{"addresses": ["0x..."], "signature": false}`) into `MonoJIT`, `NativeCave`, or `DynamicCode` |
-| `POST /etw/marker` | (internal) | Emits a custom `ODT-SPT-Telemetry` ETW + `EventBus` marker (`{"kind": "...", "detail": "..."}`) |
+| Method & Path | CLI Equivalent | Access | Purpose |
+|---|---|---|---|
+| `GET /status` | `.\telem.ps1 status` | HTTP | Live process PID, version, `control_plane` flags, screen, `in_raid`, map, profile, rolling FPS/p50/p95, GC/heap, pose, weather/shadows, bot counts, active capture/bench/probe |
+| `GET /capabilities` | `.\telem.ps1 caps` | HTTP | Lists `remote_control_enabled`, registered domains, snapshot names, `domain/verb` actions, mutator prefixes, and surgical probe presets |
+| `GET /snapshot/<domain>` | `.\telem.ps1 snap <domain> [--param k=v]` | HTTP | Runs a main-thread diagnostic snapshot for `<domain>` |
+| `POST /action/<domain>/<verb>` | `.\telem.ps1 action <domain> <verb> --file -` | Remote Control | Executes a live control action with a JSON body (`403` when disabled) |
+| `POST /capture/start` | `.\telem.ps1 capture` | HTTP | Starts an in-game capture (`{"tag": "name", "enable_player_loop": true}`) |
+| `POST /capture/stop` | (internal) | HTTP | Stops active capture and writes `frames.csv` asynchronously (`409` if a benchmark is active) |
+| `POST /capture/flush` | `.\telem.ps1 flush` | HTTP | Flushes trailing ring history plus live diagnostic snapshots and debug logs (`{"seconds": 60, "tag": "replay", "include_diagnostics": true, "include_logs": true}`) |
+| `POST /bench/run` | `.\telem.ps1 bench` | Remote Control | Starts a benchmark from a preset (`{"preset": "sun_shadows.json"}`) or an inline `ExperimentSpec` JSON object (`403` when disabled) |
+| `GET /bench/status` | (polled by CLI) | HTTP | Current phase index/name, settle vs. measure state, and `last_result` |
+| `POST /bench/abort` | (`Ctrl+C` in CLI) | HTTP | Aborts active benchmark cleanly and restores all mutated state (`{"reason": "..."}`) |
+| `POST /probe/run` | `.\telem.ps1 probe` | Remote Control | Attaches a time-boxed surgical Harmony probe from preset (`{"preset": "bot_update", "duration_sec": 5, "capture_callers": true}`) or custom `ProbeSpec` (`403` when disabled) |
+| `GET /probe/status` | (polled by CLI) | HTTP | Active probe progress or completed `last_result` |
+| `POST /alloc/run` | `.\telem.ps1 alloc` | Remote Control | Attaches time-boxed native Mono BDWGC allocation profiler (`OdtAllocProf.dll`) with exact per-type/per-thread bytes and byte-weighted managed stacks (`403` when disabled) |
+| `GET /alloc/status` | (polled by CLI) | HTTP | Active allocation profiler progress or completed `last_result` |
+| `POST /alloc/stop` | (`Ctrl+C` in CLI) | HTTP | Detaches allocation callback immediately and returns partial report |
+| `POST /jit/resolve` | (automatic in ETW) | HTTP | Resolves raw hex addresses while game is alive (`{"addresses": ["0x..."], "signature": false}`) into `MonoJIT`, `NativeCave`, or `DynamicCode` |
+| `POST /etw/marker` | (internal) | HTTP | Emits a custom `ODT-SPT-Telemetry` ETW + `EventBus` marker (`{"kind": "...", "detail": "..."}`) |
 
 ## Snapshot Domains (`GET /snapshot/<domain>`)
 

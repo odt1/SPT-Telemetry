@@ -494,6 +494,13 @@ def run_smoke_suite(
 
     env = client.get_status_envelope()
     status0 = env.get("data") or {}
+    cp = status0.get("control_plane") if isinstance(status0, dict) else None
+    if isinstance(cp, dict) and cp.get("remote_control_enabled") is False:
+        raise TelemetryClientError(
+            "Remote control is disabled on the game client. Enable 'Control Plane -> Enable Remote Control' "
+            "in BepInEx F12 config (or com.odt.telemetry.cfg) before running `telem smoke`.",
+            status_code=403,
+        )
     qpc_freq = int(env.get("qpc_freq") or get_qpc_frequency())
     pid = status0.get("pid") if isinstance(status0.get("pid"), int) else None
     raw_caps = str(status0.get("captures_dir") or "").strip()

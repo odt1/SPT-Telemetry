@@ -183,12 +183,13 @@ internal sealed class TelemetryRegistry
         }
     }
 
-    internal object GetCapabilities()
+    internal object GetCapabilities(bool remoteControlEnabled = false)
     {
         return new
         {
             version = ModInfo.DisplayVersion,
             guid = ModInfo.Guid,
+            remote_control_enabled = remoteControlEnabled,
             domains = _domains.Select(d => d.Name).ToArray(),
             snapshots = _snapshots.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),
             actions = _actions.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),

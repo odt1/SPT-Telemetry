@@ -20,7 +20,7 @@ Inspect the JSON output to determine:
 
 - `tools.duckdb.found`: Required for `bundle`, `report`, `compare`, and `sql`. If missing, instruct the user to run `winget install DuckDB.cli`.
 - `tools.wpr.found`, `tools.xperf.found`, `tools.presentmon.found`, and `is_admin`: Optional for basic snapshots/frametime A/B/probes/allocation profiling, required for `--etw` and `--presentmon`. When `is_admin` is `false`, hand the user a single copy-paste **Administrator PowerShell** command for `--etw --presentmon` runs instead of running them un-elevated.
-- `control_plane.reachable`: Whether `EscapeFromTarkov.exe` is currently running with `ODT-Telemetry.dll` listening on `http://127.0.0.1:7777`.
+- `control_plane.reachable` and `control_plane.remote_control_enabled`: Whether `EscapeFromTarkov.exe` is currently running with `ODT-Telemetry.dll` listening on `http://127.0.0.1:7777` and whether remote control (`action`, `bench`, `probe`, `alloc`, `smoke`) is enabled. Both `Control Plane -> Enable HTTP Control Plane` and `Control Plane -> Enable Remote Control` default to `false` for end-user safety and can be toggled live in BepInEx `F12` without restarting the game.
 - `spt_root.path` and `captures_dir.path`: Resolved automatically from `TELEM_SPT_PATH`, `SPT_PATH`, parent directory auto-detection, or default `C:\Games\SPT`.
 
 ## 2. Read the Operational Skill & Reference Docs

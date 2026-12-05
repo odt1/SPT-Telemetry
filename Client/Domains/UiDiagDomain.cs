@@ -111,6 +111,14 @@ internal sealed class UiDiagDomain : ITelemetryDomain
     {
     }
 
+    internal void StopIfRunning()
+    {
+        if (!_active) return;
+        Detach();
+        ClearScratch();
+        HudBanner.SetPersistent(null);
+    }
+
     public void OnShutdown()
     {
         Detach();

@@ -137,7 +137,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         scalars.DistantShadowRemaining = DistantShadow.ObjectsToRenderInfo;
     }
 
-    public void OnShutdown()
+    internal void ClearRemoteOverrides()
     {
         ClearSunIntensityOverride();
         if (_weatherLocked)
@@ -148,9 +148,14 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed restoring weather lock on shutdown: {ex.Message}");
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed restoring weather lock: {ex.Message}");
             }
         }
+    }
+
+    public void OnShutdown()
+    {
+        ClearRemoteOverrides();
     }
 
     // -------------------------------------------------------------------------

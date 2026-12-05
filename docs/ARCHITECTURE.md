@@ -79,7 +79,7 @@ A subtle pitfall in Unity/Mono on Windows is that `System.Diagnostics.Stopwatch.
 7. **`LeakWatchdogDomain`** (`leaks`, `errors`, `watchdogs/clear_errors`, passive Unity/BepInEx error aggregation, `GCModeChanged`, `PlayerLoop.SetPlayerLoop` monitor, post-raid per-assembly budgeted static + plugin-instance leak scanner)
 8. **`UiDiagDomain`** (`ui`, `ui/capture` temporary Harmony hooks for `RectTransform` redundant setters and `LayoutRebuilder.MarkLayoutForRebuild`)
 
-All HTTP handlers marshal Unity/EFT calls onto the Unity main thread through `MainThreadQueue` (`Client/Core/MainThreadQueue.cs`) with explicit timeouts, so background `HttpListener` threads never touch Unity objects off-thread.
+All HTTP handlers marshal Unity/EFT calls onto the Unity main thread through `MainThreadQueue` (`Client/Core/MainThreadQueue.cs`) with explicit timeouts, so background `HttpListener` threads never touch Unity objects off-thread. For safe end-user defaults, `LoopbackServer` stays stopped unless `Control Plane -> Enable HTTP Control Plane` is enabled in BepInEx `F12`, and all mutating/instrumenting endpoints (`/action/*`, `/bench/run`, `/probe/run`, `/alloc/run`) plus the `Ctrl+F10` benchmark hotkey additionally require `Control Plane -> Enable Remote Control` (both toggleable live in `F12`, with loopback `Host`/`Origin`/`Sec-Fetch-Site`/`Referer`/`Content-Type` CSRF checks).
 
 ## 4. Bracketed Interleaved A/B Runner (`BenchRunner`)
 

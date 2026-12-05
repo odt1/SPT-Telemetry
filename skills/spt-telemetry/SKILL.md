@@ -20,7 +20,7 @@ Check:
 
 - `tools.duckdb.found` — required for `bundle`, `report`, `compare`, and `sql`.
 - `is_admin`, `tools.wpr.found`, `tools.xperf.found`, `tools.presentmon.found` — required for `--etw` and `--presentmon`. If `is_admin` is `false`, provide copy-paste **Administrator PowerShell** commands for the user to run instead of silently dropping ETW/PresentMon.
-- `control_plane.reachable` — `true` when the game is running with `ODT-Telemetry.dll` loaded.
+- `control_plane.reachable` and `control_plane.remote_control_enabled` - `Control Plane -> Enable HTTP Control Plane` and `Control Plane -> Enable Remote Control` both default to `false` in BepInEx `F12` for end-user safety (live-toggleable without restart). Enable HTTP Control Plane for `status`/`snap`/`capture`/`flush`/`watch`, and also enable Remote Control for `action`/`bench`/`probe`/`alloc`/`smoke`.
 - Path overrides (when SPT is not in `C:\Games\SPT`): set `SPT_PATH` / `TELEM_SPT_PATH`, `TELEM_CAPTURES_DIR`, `TELEM_SYMBOLS_PATH`, `TELEM_PRESENTMON_EXE`, `TELEM_DUCKDB_EXE`, or pass `--spt-root` / `--captures-dir`.
 
 ## 2. Clock Alignment & Capture Layout

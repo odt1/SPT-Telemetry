@@ -151,9 +151,20 @@ dotnet build Client\Telemetry.Client.csproj -c Debug
 | `TELEM_PRESENTMON_EXE` | Auto-discovered on `PATH` or `Program Files\Intel\PresentMon\...` | Custom path to `PresentMon-*-x64.exe` |
 | `TELEM_WPR_EXE` / `TELEM_XPERF_EXE` | Auto-discovered on `PATH` or Windows Performance Toolkit dir | Custom paths to WPR / xperf |
 
+## Safe End-User Defaults (`F12` Opt-In Switches)
+
+Out of the box, `ODT-Telemetry.dll` runs in a safe passive mode for regular players:
+
+- **Zero open local ports by default**: `Control Plane -> Enable HTTP Control Plane` defaults to `false`, so `127.0.0.1:7777` is not bound and `Shift+F10` host deep capture is inactive until you opt in.
+- **Remote control disabled by default**: `Control Plane -> Enable Remote Control` defaults to `false`, so mutating actions (`/action/*`: teleport, bot spawn/clear/pause, weather overrides, raid/menu automation, live config/member edits), A/B benchmarks (`/bench/run` and `Ctrl+F10`), surgical Harmony probes (`/probe/run`), and native Mono allocation profiling (`/alloc/run`) stay blocked (`403 Forbidden`) until you explicitly enable them. Disabling it live in `F12` immediately aborts any running benchmark/probe/alloc/UI capture and restores camera freeze, weather lock, and bot AI pause overrides.
+- **Instant bug/hitch replay (`F10`) works out of the box**: The trailing ring buffer, passive error/GC/PlayerLoop watchdogs, and `F10` full diagnostic + debug log flush run locally with no open ports, and automatic post-raid static leak scanning defaults to `false` for zero post-raid stutter.
+- **Loopback CSRF hardening**: Even when enabled, the loopback control plane (`:7777`) and host watch daemon (`:7778`) reject non-loopback `Host` headers, `Origin`, cross-context `Sec-Fetch-Site`, non-loopback `Referer`, CORS preflights, and non-JSON `POST` content types.
+
+Both `Control Plane` switches take effect **live in BepInEx `F12`** (or `BepInEx/config/com.odt.telemetry.cfg`) without restarting the game.
+
 ## Quickstart & Core Commands
 
-Start the game with `ODT-Telemetry.dll` installed (check `BepInEx/LogOutput.log` for `Control plane listening on http://127.0.0.1:7777/`).
+Start the game with `ODT-Telemetry.dll` installed. To use the host CLI (`telem.ps1`), open BepInEx **`F12` -> Telemetry -> Control Plane** and enable **`Enable HTTP Control Plane`** (for `status`, `caps`, `snap`, `capture`, `flush`, `watch`, and live ETW JIT symbolization; check `BepInEx/LogOutput.log` for `Control plane listening on http://127.0.0.1:7777/`). Also enable **`Enable Remote Control`** when you want `action`, `bench`, `probe`, `alloc`, `smoke`, or `Ctrl+F10`.
 
 ```powershell
 # 1. Verify prerequisites, tools, elevation, and live game reachability
@@ -203,9 +214,9 @@ Start the game with `ODT-Telemetry.dll` installed (check `BepInEx/LogOutput.log`
 
 ### In-Game Hotkeys (Configurable via BepInEx `F12`)
 
-- **`F10`** - Flush trailing instant-replay ring buffer (`60 s` default), QPC-aligned error/watchdog events, full live diagnostic snapshots, and debug logs (`Player.log`, `LogOutput.log`, latest EFT `Logs/log_*/*.log`) to `BepInEx/plugins/ODT-Telemetry/captures/`.
-- **`Shift+F10`** — Signal `.\telem.ps1 watch` on `127.0.0.1:7778` to run a coordinated WPR + PresentMon + live JIT capture without Alt-Tabbing.
-- **`Ctrl+F10`** — Start or abort the configured benchmark preset (`DefaultBenchPreset`, `sun_shadows.json` by default).
+- **`F10`** - Always active. Flushes trailing instant-replay ring buffer (`60 s` default), QPC-aligned error/watchdog events, full live diagnostic snapshots, and debug logs (`Player.log`, `LogOutput.log`, latest game `Logs/log_*/*.log`) to `BepInEx/plugins/ODT-Telemetry/captures/`.
+- **`Shift+F10`** - Requires `Control Plane -> Enable HTTP Control Plane` (`false` by default). Signals `.\telem.ps1 watch` on `127.0.0.1:7778` to run a coordinated WPR + PresentMon + live JIT capture without Alt-Tabbing.
+- **`Ctrl+F10`** - Requires `Control Plane -> Enable Remote Control` (`false` by default). Starts or aborts the configured benchmark preset (`DefaultBenchPreset`, `sun_shadows.json` by default).
 
 ## Parsing and Using the Resulting Data
 
@@ -249,7 +260,7 @@ See [`docs/DATA_SCHEMA.md`](docs/DATA_SCHEMA.md) for every column definition and
 
 ## Roadmap & TODO: End-User Player Bug-Reporting Mode
 
-Right now, `SPT-Telemetry` ships with developer defaults (loopback HTTP control plane on `:7777`, 36,000-frame ring buffer, `ProfilerRecorder` counters, and camera hooks; automatic post-raid static leak scanning is off by default for safe 24/7 play and remains available on demand via `snap leaks --param now=true`, `smoke`, or `F12`).
+Right now, `SPT-Telemetry` ships with safe end-user control defaults (`Enable HTTP Control Plane`, `Enable Remote Control`, and `Enable Post-Raid Static Leak Scan` all default to `false` so there are zero open ports, zero remote-control endpoints, and zero post-raid reflection stutters until you opt in live via `F12`), while keeping the full 36,000-frame ring buffer, `ProfilerRecorder` counters, camera hooks, passive watchdogs, and `F10` replay bundler active.
 
 A major planned milestone is a dedicated **End-User Player Mode** (`PlayerBugReporter`) for regular, non-technical **players** who want to leave `SPT-Telemetry` installed 24/7 with near-zero overhead so that whenever a freeze, bug, stutter, or mod conflict happens, pressing one key produces a clean, privacy-scrubbed `.zip` bundle they can drag straight into a Discord support channel or GitHub issue — with **no Python, no DuckDB, no PowerShell, and no Administrator terminal required**.
 

@@ -85,7 +85,8 @@ class TelemetryClient:
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise TelemetryClientError(
-                f"Cannot reach ODT-Telemetry at {self.base_url}{path}: {exc}",
+                f"Cannot reach ODT-Telemetry at {self.base_url}{path} "
+                f"(ensure the game is running and 'Control Plane -> Enable HTTP Control Plane' is enabled in BepInEx F12): {exc}",
                 unreachable=True,
             ) from exc
 
@@ -127,8 +128,8 @@ class TelemetryClient:
         except TelemetryClientError:
             return False
 
-    def get_status(self) -> dict[str, Any]:
-        data = self._request_data("GET", "/status")
+    def get_status(self, *, timeout: float | None = None) -> dict[str, Any]:
+        data = self._request_data("GET", "/status", timeout=timeout)
         return data if isinstance(data, dict) else {"value": data}
 
     def get_status_envelope(self) -> dict[str, Any]:

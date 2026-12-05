@@ -201,6 +201,19 @@ def _probe_binary_version(exe: str, version_args: list[str]) -> tuple[bool, str 
         return (True, resolved, None)
 
 
+def _require_remote_control(status_data: dict[str, Any] | None, command: str) -> None:
+    """Fail fast before pre-start delays or WPR/PresentMon when remote control is disabled on the client."""
+    if not isinstance(status_data, dict):
+        return
+    cp = status_data.get("control_plane")
+    if isinstance(cp, dict) and cp.get("remote_control_enabled") is False:
+        raise TelemetryClientError(
+            f"Remote control is disabled on the game client. Enable 'Control Plane -> Enable Remote Control' "
+            f"in BepInEx F12 config (or com.odt.telemetry.cfg) before running `telem {command}`.",
+            status_code=403,
+        )
+
+
 def _cmd_doctor(args: argparse.Namespace, client: TelemetryClient) -> int:
     spt_root = Path(args.spt_root)
     captures_dir = Path(args.captures_dir)
@@ -240,6 +253,13 @@ def _cmd_doctor(args: argparse.Namespace, client: TelemetryClient) -> int:
         except OSError:
             pass
 
+    cp_status = live_status.get("control_plane") if isinstance(live_status, dict) else None
+    remote_control_enabled = (
+        cp_status.get("remote_control_enabled")
+        if isinstance(cp_status, dict) and isinstance(cp_status.get("remote_control_enabled"), bool)
+        else None
+    )
+
     admin = is_admin()
     report: dict[str, Any] = {
         "version": __version__,
@@ -274,6 +294,7 @@ def _cmd_doctor(args: argparse.Namespace, client: TelemetryClient) -> int:
         "control_plane": {
             "url": f"http://{DEFAULT_HOST}:{args.port}/status",
             "reachable": live_status is not None,
+            "remote_control_enabled": remote_control_enabled,
             "pid": live_status.get("pid") if isinstance(live_status, dict) else None,
             "plugin_version": live_status.get("version") if isinstance(live_status, dict) else None,
             "screen": live_status.get("screen") if isinstance(live_status, dict) else None,
@@ -302,14 +323,24 @@ def _cmd_doctor(args: argparse.Namespace, client: TelemetryClient) -> int:
     sym_note = f"{pdb_count}{'+' if pdb_count >= 50 else ''} cached PDB(s)" if sym_dir.is_dir() else "directory not found"
     print(f"  Offline Symbols   : {sym_path_str} ({sym_note})")
     if live_status is not None:
+        rc_label = (
+            "remote_control=ON"
+            if remote_control_enabled is True
+            else ("remote_control=OFF" if remote_control_enabled is False else "remote_control=unknown")
+        )
         print(
             f"  Live Control Plane: ONLINE http://{DEFAULT_HOST}:{args.port} "
             f"(PID={live_status.get('pid')}, plugin={live_status.get('version')}, "
             f"screen={live_status.get('screen')}, in_raid={live_status.get('in_raid')}, "
-            f"etw={live_status.get('etw_registered')})"
+            f"etw={live_status.get('etw_registered')}, {rc_label})"
         )
+        if remote_control_enabled is False:
+            print("                      Note: Enable 'Control Plane -> Enable Remote Control' in F12 to use action/bench/probe/alloc/smoke.")
     else:
-        print(f"  Live Control Plane: OFFLINE at http://{DEFAULT_HOST}:{args.port} (start the game with ODT-Telemetry installed)")
+        print(
+            f"  Live Control Plane: OFFLINE at http://{DEFAULT_HOST}:{args.port} "
+            f"(start the game and enable 'Control Plane -> Enable HTTP Control Plane' in BepInEx F12)"
+        )
     return 0 if duck_found else 1
 
 
@@ -383,6 +414,7 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
     qpc_freq = get_qpc_frequency()
     env = client.get_status_envelope()
     status_data = env.get("data") or {}
+    _require_remote_control(status_data, "bench")
     if isinstance(env.get("qpc_freq"), int) and env["qpc_freq"] > 0:
         qpc_freq = env["qpc_freq"]
 
@@ -574,6 +606,7 @@ def _cmd_probe(args: argparse.Namespace, client: TelemetryClient) -> int:
     )
     if args.delay > 0:
         st_probe = client.get_status()
+        _require_remote_control(st_probe, "probe")
         probe_pid = st_probe.get("pid") if isinstance(st_probe, dict) and isinstance(st_probe.get("pid"), int) else None
         wait_pre_start_delay(args.delay, label="probe")
         check_target_foreground(probe_pid, label="probe")
@@ -634,6 +667,7 @@ def _cmd_alloc(args: argparse.Namespace, client: TelemetryClient) -> int:
     top_n = max(5, int(args.top))
     if args.delay > 0:
         st_pre = client.get_status()
+        _require_remote_control(st_pre, "alloc")
         pre_pid = st_pre.get("pid") if isinstance(st_pre, dict) and isinstance(st_pre.get("pid"), int) else None
         wait_pre_start_delay(args.delay, label="alloc")
         check_target_foreground(pre_pid, label="alloc")

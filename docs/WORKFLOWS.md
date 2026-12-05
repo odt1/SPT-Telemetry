@@ -31,18 +31,20 @@ Best when playing normally and hunting intermittent stutters, hitches, or quick 
    - Right after a stutter, press `F10`. The HUD banner confirms the flush path.
    - Later, run `.\telem.ps1 report latest --rebuild --print` to inspect GC frames, camera spikes, and `PlayerLoop` stage outliers.
 2. **Zero-Alt-Tab Deep Capture (`Shift+F10`)**:
+   - Enable `Control Plane -> Enable HTTP Control Plane` in BepInEx `F12` (disabled by default for end users).
    - Open an **Administrator PowerShell** once before launching the game and run:
      ```powershell
      .\telem.ps1 watch --duration 15 --snapshots shadows,bots
      ```
    - Play in fullscreen/borderless. Whenever you encounter a slow spot, press `Shift+F10`. The watch daemon runs WPR + PresentMon + frame capture + live JIT resolve + DuckDB bundling while you never leave the game.
 3. **One-Key A/B Benchmark (`Ctrl+F10`)**:
+   - Enable `Control Plane -> Enable Remote Control` in BepInEx `F12` (disabled by default for end users).
    - Set `DefaultBenchPreset` in `F12` (defaults to `sun_shadows.json`, or drop your own `.json` into `BepInEx/plugins/ODT-Telemetry/presets/`).
    - Stand still in raid and press `Ctrl+F10` (press again to abort cleanly and restore all settings).
 
 ## 3. Scripted PowerShell Workflow (Repeatable Mod Optimization)
 
-Best when iterating on a mod feature and comparing builds deterministically:
+Best when iterating on a mod feature and comparing builds deterministically (enable `Control Plane -> Enable HTTP Control Plane` and `Enable Remote Control` in BepInEx `F12` first):
 
 1. **Inspect your mod's exact BepInEx config keys**:
    ```powershell

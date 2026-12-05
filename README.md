@@ -39,10 +39,10 @@ Performance and stability work on a heavily modded SPT client (100–150+ BepInE
 ### Example: Manual / Hotkey Workflow (Zero CLI Required for Replays)
 
 1. Install the plugin and launch the game normally.
-2. Notice a hitch, bug, or stuck bot in raid? Press **`F10`** to flush the last 60 seconds of the zero-alloc ring buffer (57 columns/frame), QPC-aligned error/watchdog events, live diagnostic snapshots (`errors`, `bots`, `player_state`, `mods`, `configs_changed`, `harmony`, `mipstreaming`, `shadows`, `scene`, `ui`, `leaks`), and debug logs (`Player.log`, `LogOutput.log`, latest EFT `Logs/log_*/*.log`) into `BepInEx/plugins/ODT-Telemetry/captures/`.
+2. Notice a hitch, bug, or stuck bot in raid? Press **`F10`** to flush the last 60 seconds of the zero-alloc ring buffer (57 columns/frame), QPC-aligned error/watchdog events, live diagnostic snapshots (`errors`, `bots`, `player_state`, `mods`, `configs_changed`, `harmony`, `mipstreaming`, `shadows`, `scene`, `ui`, `leaks`), and debug logs (`Player.log`, `LogOutput.log`, latest game `Logs/log_*/*.log`) into `BepInEx/plugins/ODT-Telemetry/captures/`, and automatically archive the bundle into a single shareable `<capture_id>.zip` (`Flight Recorder -> Archive Replay As Zip`, enabled by default).
 3. Want a full WPR CPU + PresentMon GPU + live Mono JIT capture without Alt-Tabbing? Start `.\telem.ps1 watch` once in an Administrator PowerShell window, then press **`Shift+F10`** in-game whenever you want a 15-second deep capture.
 4. Want to run a quick A/B preset from inside the game? Press **`Ctrl+F10`** to run the preset configured in `F12` (`sun_shadows.json` by default).
-5. Turn any raw `F10` replay into a full DuckDB database + Markdown report at any time with `.\telem.ps1 report latest --rebuild --print`.
+5. Turn any raw `F10` replay directory or shared `<capture_id>.zip` archive into a full DuckDB database + Markdown report at any time with `.\telem.ps1 report latest --rebuild --print` (or `.\telem.ps1 report path\to\replay.zip --print`).
 
 ### Example: Scripted PowerShell Workflow
 
@@ -157,7 +157,7 @@ Out of the box, `ODT-Telemetry.dll` runs in a safe passive mode for regular play
 
 - **Zero open local ports by default**: `Control Plane -> Enable HTTP Control Plane` defaults to `false`, so `127.0.0.1:7777` is not bound and `Shift+F10` host deep capture is inactive until you opt in.
 - **Remote control disabled by default**: `Control Plane -> Enable Remote Control` defaults to `false`, so mutating actions (`/action/*`: teleport, bot spawn/clear/pause, weather overrides, raid/menu automation, live config/member edits), A/B benchmarks (`/bench/run` and `Ctrl+F10`), surgical Harmony probes (`/probe/run`), and native Mono allocation profiling (`/alloc/run`) stay blocked (`403 Forbidden`) until you explicitly enable them. Disabling it live in `F12` immediately aborts any running benchmark/probe/alloc/UI capture and restores camera freeze, weather lock, and bot AI pause overrides.
-- **Instant bug/hitch replay (`F10`) works out of the box**: The trailing ring buffer, passive error/GC/PlayerLoop watchdogs, and `F10` full diagnostic + debug log flush run locally with no open ports, and automatic post-raid static leak scanning defaults to `false` for zero post-raid stutter.
+- **Instant bug/hitch replay (`F10`) works out of the box**: The trailing ring buffer, passive error/GC/PlayerLoop watchdogs, and `F10` full diagnostic + debug log flush run locally with no open ports, automatically packaging each replay into a single shareable `<capture_id>.zip` in `captures/` (`Flight Recorder -> Archive Replay As Zip`, default `true`), and automatic post-raid static leak scanning defaults to `false` for zero post-raid stutter.
 - **Loopback CSRF hardening**: Even when enabled, the loopback control plane (`:7777`) and host watch daemon (`:7778`) reject non-loopback `Host` headers, `Origin`, cross-context `Sec-Fetch-Site`, non-loopback `Referer`, CORS preflights, and non-JSON `POST` content types.
 
 Both `Control Plane` switches take effect **live in BepInEx `F12`** (or `BepInEx/config/com.odt.telemetry.cfg`) without restarting the game.
@@ -214,7 +214,7 @@ Start the game with `ODT-Telemetry.dll` installed. To use the host CLI (`telem.p
 
 ### In-Game Hotkeys (Configurable via BepInEx `F12`)
 
-- **`F10`** - Always active. Flushes trailing instant-replay ring buffer (`60 s` default), QPC-aligned error/watchdog events, full live diagnostic snapshots, and debug logs (`Player.log`, `LogOutput.log`, latest game `Logs/log_*/*.log`) to `BepInEx/plugins/ODT-Telemetry/captures/`.
+- **`F10`** - Always active. Flushes trailing instant-replay ring buffer (`60 s` default), QPC-aligned error/watchdog events, full live diagnostic snapshots, and debug logs (`Player.log`, `LogOutput.log`, latest game `Logs/log_*/*.log`) to `BepInEx/plugins/ODT-Telemetry/captures/` and archives them into a shareable `<capture_id>.zip` (configurable via `Flight Recorder -> Archive Replay As Zip`, default `true`).
 - **`Shift+F10`** - Requires `Control Plane -> Enable HTTP Control Plane` (`false` by default). Signals `.\telem.ps1 watch` on `127.0.0.1:7778` to run a coordinated WPR + PresentMon + live JIT capture without Alt-Tabbing.
 - **`Ctrl+F10`** - Requires `Control Plane -> Enable Remote Control` (`false` by default). Starts or aborts the configured benchmark preset (`DefaultBenchPreset`, `sun_shadows.json` by default).
 

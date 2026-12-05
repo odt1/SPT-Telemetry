@@ -241,6 +241,9 @@ internal static class Program
         Assert(
             Regex.IsMatch(cfg, @"ReplayIncludeDebugLogs\s*=\s*config\.Bind\([\s\S]*?""Include Debug Logs In Replay""\s*,\s*true\s*,"),
             "ReplayIncludeDebugLogs must default to true.");
+        Assert(
+            Regex.IsMatch(cfg, @"ReplayArchiveZip\s*=\s*config\.Bind\([\s\S]*?""Archive Replay As Zip""\s*,\s*true\s*,"),
+            "ReplayArchiveZip must default to true so F10 captures are easy to share.");
     }
 
     private static void TestRemoteControlAndCsrfGating(string modRoot)
@@ -307,12 +310,21 @@ internal static class Program
             "\"errors\"", "\"bots\"", "\"mods\"", "\"configs\"", "\"harmony\"",
             "\"leaks\"", "\"mipstreaming\"", "\"shadows\"", "\"scene\"", "\"ui\"",
             "\"player_state\"", "Player.log", "LogOutput.log", "replay_manifest.json",
-            "Application.consoleLogPath"
+            "Application.consoleLogPath", "CreateReplayZipArchive", "ZipArchive",
+            "archive_requested", "archive_file"
         })
         {
             Assert(bundler.IndexOf(expected, StringComparison.Ordinal) >= 0,
                 $"ReplaySnapshotBundler.cs missing expected item {expected}");
         }
+
+        string pluginSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
+        Assert(pluginSrc.IndexOf("TelemetryConfig.ReplayArchiveZip.Value", StringComparison.Ordinal) >= 0,
+            "Plugin.cs must pass TelemetryConfig.ReplayArchiveZip.Value on F10 flush.");
+
+        string serverSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "LoopbackServer.cs"), Encoding.UTF8);
+        Assert(serverSrc.IndexOf("\"archive_zip\"", StringComparison.Ordinal) >= 0,
+            "LoopbackServer.cs /capture/flush must accept optional archive_zip override.");
 
         string leakPath = Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs");
         string leakSrc = File.ReadAllText(leakPath, Encoding.UTF8);

@@ -1841,6 +1841,98 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertEqual(ctx.exception.status_code, 403)
             self.assertEqual(list(Path(td).iterdir()), [])
 
+    def test_replay_zip_flush_extract_report_and_zipslip_protection(self) -> None:
+        import zipfile
+
+        # 1. client.capture_flush forwards archive_zip and normalizes ArchivePath/ArchiveBytes/ArchiveIncluded
+        c = TelemetryClient(port=7777)
+        with mock.patch.object(
+            c,
+            "_request_data",
+            return_value={
+                "Id": "20261205-120000_bigmap_replay",
+                "Directory": "C:/caps/20261205-120000_bigmap_replay",
+                "FrameCount": 120,
+                "ArchivePath": "C:/caps/20261205-120000_bigmap_replay.zip",
+                "ArchiveBytes": 4096,
+                "ArchiveIncluded": True,
+            },
+        ) as m_req:
+            res = c.capture_flush(seconds=30.0, tag="replay", archive_zip=False)
+        m_req.assert_called_once()
+        self.assertIs(m_req.call_args.kwargs["body"]["archive_zip"], False)
+        self.assertEqual(res["archive_path"], "C:/caps/20261205-120000_bigmap_replay.zip")
+        self.assertEqual(res["archive_bytes"], 4096)
+        self.assertIs(res["archive_included"], True)
+
+        # 2. CLI flush --no-zip passes archive_zip=False and prints archive path when returned
+        with tempfile.TemporaryDirectory() as td:
+            cap_dir = Path(td) / "20261205-120000_bigmap_replay"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            (cap_dir / "frames.csv").write_text(",".join(FRAMES_HEADER) + "\n", encoding="utf-8")
+            zip_out = Path(td) / "20261205-120000_bigmap_replay.zip"
+            out_buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    TelemetryClient,
+                    "capture_flush",
+                    return_value={
+                        "directory": str(cap_dir),
+                        "frame_count": 10,
+                        "archive_path": str(zip_out),
+                    },
+                ) as m_flush,
+                mock.patch("sys.stdout", out_buf),
+            ):
+                rc = cli_main(["flush", "--no-zip", "--no-bundle"])
+            self.assertEqual(rc, 0)
+            m_flush.assert_called_once_with(seconds=60.0, tag="replay", archive_zip=False)
+            self.assertIn(str(zip_out), out_buf.getvalue())
+
+        # 3. Shared F10 .zip archive extracts safely and feeds directly into `telem report <zip>`
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            zip_path = tmp / "20261205-120500_TarkovStreets_replay.zip"
+            buf_csv = io.StringIO()
+            writer = csv.writer(buf_csv, lineterminator="\n")
+            writer.writerow(FRAMES_HEADER)
+            base_qpc = 500_000_000_000
+            for i in range(10):
+                writer.writerow(
+                    _make_frame_row(
+                        qpc=base_qpc + i * 100_000,
+                        frame=100 + i,
+                        time_s=i * 0.01,
+                        phase_idx=-1,
+                        is_settle=0,
+                        dt_ms=10.0,
+                    )
+                )
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("frames.csv", buf_csv.getvalue())
+                zf.writestr("snapshots/errors.json", json.dumps({"total_errors": 0, "buckets": []}))
+
+            resolved1 = _resolve_capture_dir(str(zip_path), tmp)
+            self.assertTrue((resolved1 / "frames.csv").is_file())
+            self.assertTrue((resolved1 / "snapshots" / "errors.json").is_file())
+            # Second resolution reuses the extracted folder without re-extracting.
+            resolved2 = _resolve_capture_dir(str(zip_path), tmp)
+            self.assertEqual(resolved1, resolved2)
+
+            rep_buf = io.StringIO()
+            with mock.patch("sys.stdout", rep_buf):
+                rc = cli_main(["report", str(zip_path), "--rebuild"])
+            self.assertEqual(rc, 0)
+            self.assertTrue((resolved1 / "report.md").is_file())
+
+            # 4. Zip-slip entry must be rejected cleanly
+            bad_zip = tmp / "evil.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escaped.txt", "nope")
+            with self.assertRaises(ValueError):
+                _resolve_capture_dir(str(bad_zip), tmp)
+            self.assertFalse((tmp / "escaped.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

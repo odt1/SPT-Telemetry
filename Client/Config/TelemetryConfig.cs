@@ -19,6 +19,7 @@ internal static class TelemetryConfig
     internal static ConfigEntry<int> ReplayFlushSeconds;
     internal static ConfigEntry<bool> ReplayIncludeDiagnostics;
     internal static ConfigEntry<bool> ReplayIncludeDebugLogs;
+    internal static ConfigEntry<bool> ReplayArchiveZip;
     internal static ConfigEntry<float> AutoHitchDumpMs;
     internal static ConfigEntry<bool> EnablePlayerLoopTiming;
     internal static ConfigEntry<bool> ShowHudBanner;
@@ -86,6 +87,12 @@ internal static class TelemetryConfig
             "Include Debug Logs In Replay",
             true,
             "When flushing instant replay (F10 or /capture/flush), also copy Unity Player.log, BepInEx LogOutput.log, and EFT's latest Logs/log_*/*.log files (capped safely per file) into logs/ on a background thread.");
+
+        ReplayArchiveZip = config.Bind(
+            SectionRecorder,
+            "Archive Replay As Zip",
+            true,
+            "When flushing instant replay (F10 or /capture/flush), also compress the capture folder into a single shareable <capture_id>.zip archive in captures/ on a background thread.");
 
         AutoHitchDumpMs = config.Bind(
             SectionRecorder,

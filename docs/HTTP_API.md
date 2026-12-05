@@ -44,7 +44,7 @@ On HTTP `4xx` / `5xx` errors, `ok` is `false`, `data` is `null`, and `error` con
 | `POST /action/<domain>/<verb>` | `.\telem.ps1 action <domain> <verb> --file -` | Remote Control | Executes a live control action with a JSON body (`403` when disabled) |
 | `POST /capture/start` | `.\telem.ps1 capture` | HTTP | Starts an in-game capture (`{"tag": "name", "enable_player_loop": true}`) |
 | `POST /capture/stop` | (internal) | HTTP | Stops active capture and writes `frames.csv` asynchronously (`409` if a benchmark is active) |
-| `POST /capture/flush` | `.\telem.ps1 flush` | HTTP | Flushes trailing ring history plus live diagnostic snapshots and debug logs (`{"seconds": 60, "tag": "replay", "include_diagnostics": true, "include_logs": true}`) |
+| `POST /capture/flush` | `.\telem.ps1 flush` | HTTP | Flushes trailing ring history plus live diagnostic snapshots, debug logs, and optional shareable `.zip` archive (`{"seconds": 60, "tag": "replay", "include_diagnostics": true, "include_logs": true, "archive_zip": true}`) |
 | `POST /bench/run` | `.\telem.ps1 bench` | Remote Control | Starts a benchmark from a preset (`{"preset": "sun_shadows.json"}`) or an inline `ExperimentSpec` JSON object (`403` when disabled) |
 | `GET /bench/status` | (polled by CLI) | HTTP | Current phase index/name, settle vs. measure state, and `last_result` |
 | `POST /bench/abort` | (`Ctrl+C` in CLI) | HTTP | Aborts active benchmark cleanly and restores all mutated state (`{"reason": "..."}`) |

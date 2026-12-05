@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -34,6 +35,7 @@ internal sealed class ReplayDiagnosticPayload
 {
     public bool IncludeDiagnostics { get; set; }
     public bool IncludeLogs { get; set; }
+    public bool ArchiveZip { get; set; }
     public double CaptureMainThreadMs { get; set; }
     public string CapturedAtUtc { get; set; }
     public object Status { get; set; }
@@ -109,18 +111,23 @@ internal static class ReplaySnapshotBundler
         Func<object> statusProvider,
         CaptureHandle handle,
         bool includeDiagnostics,
-        bool includeLogs)
+        bool includeLogs,
+        bool archiveZip = false)
     {
         var totalSw = Stopwatch.StartNew();
         var payload = new ReplayDiagnosticPayload
         {
             IncludeDiagnostics = includeDiagnostics,
             IncludeLogs = includeLogs,
+            ArchiveZip = archiveZip,
             CapturedAtUtc = DateTime.UtcNow.ToString("O")
         };
 
         handle.DiagnosticsIncluded = includeDiagnostics;
         handle.LogsIncluded = includeLogs;
+        handle.ArchiveIncluded = archiveZip;
+        handle.ArchivePath = archiveZip ? ResolveArchiveZipPath(handle) : null;
+        handle.ArchiveBytes = 0;
         handle.ManifestPath = Path.Combine(handle.Directory, "replay_manifest.json");
         handle.SnapshotsDir = includeDiagnostics ? Path.Combine(handle.Directory, "snapshots") : null;
         handle.LogsDir = includeLogs ? Path.Combine(handle.Directory, "logs") : null;
@@ -253,6 +260,10 @@ internal static class ReplaySnapshotBundler
 
         try
         {
+            bool archiveRequested = payload?.ArchiveZip ?? false;
+            string archiveFileName = archiveRequested && !string.IsNullOrEmpty(handle.Id)
+                ? handle.Id + ".zip"
+                : null;
             var manifest = new
             {
                 capture_id = handle.Id,
@@ -266,6 +277,8 @@ internal static class ReplaySnapshotBundler
                 write_background_ms = Math.Round(writeSw.Elapsed.TotalMilliseconds, 2),
                 diagnostics_included = payload?.IncludeDiagnostics ?? false,
                 logs_included = payload?.IncludeLogs ?? false,
+                archive_requested = archiveRequested,
+                archive_file = archiveFileName,
                 frame_stats = ComputeFrameStats(frames),
                 triage = BuildTriageSummary(serializedByKey),
                 snapshots = snapshotManifest,
@@ -278,6 +291,116 @@ internal static class ReplaySnapshotBundler
         catch (Exception ex)
         {
             Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed writing replay_manifest.json: {ex.Message}");
+        }
+
+        if (payload != null && payload.ArchiveZip)
+        {
+            CreateReplayZipArchive(handle);
+        }
+    }
+
+    internal static string ResolveArchiveZipPath(CaptureHandle handle)
+    {
+        if (handle == null || string.IsNullOrWhiteSpace(handle.Directory)) return null;
+        string trimmed = handle.Directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string parent = Path.GetDirectoryName(trimmed);
+        string name = !string.IsNullOrWhiteSpace(handle.Id) ? handle.Id : Path.GetFileName(trimmed);
+        if (string.IsNullOrWhiteSpace(parent) || string.IsNullOrWhiteSpace(name)) return null;
+        return Path.Combine(parent, name + ".zip");
+    }
+
+    internal static void CreateReplayZipArchive(CaptureHandle handle)
+    {
+        if (handle == null || string.IsNullOrWhiteSpace(handle.Directory) || !Directory.Exists(handle.Directory))
+        {
+            if (handle != null)
+            {
+                handle.ArchiveIncluded = false;
+                handle.ArchivePath = null;
+                handle.ArchiveBytes = 0;
+            }
+            return;
+        }
+
+        string zipPath = !string.IsNullOrWhiteSpace(handle.ArchivePath)
+            ? handle.ArchivePath
+            : ResolveArchiveZipPath(handle);
+        if (string.IsNullOrWhiteSpace(zipPath))
+        {
+            handle.ArchiveIncluded = false;
+            handle.ArchivePath = null;
+            handle.ArchiveBytes = 0;
+            return;
+        }
+
+        string tmpPath = zipPath + ".tmp";
+        var zipSw = Stopwatch.StartNew();
+        try
+        {
+            string sourceRoot = Path.GetFullPath(handle.Directory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string rootPrefix = sourceRoot + Path.DirectorySeparatorChar;
+            string[] files = Directory.GetFiles(sourceRoot, "*", SearchOption.AllDirectories);
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+
+            string zipDir = Path.GetDirectoryName(zipPath);
+            if (!string.IsNullOrEmpty(zipDir))
+            {
+                Directory.CreateDirectory(zipDir);
+            }
+
+            if (File.Exists(tmpPath))
+            {
+                try { File.Delete(tmpPath); } catch { }
+            }
+
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var archive = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false, entryNameEncoding: Utf8NoBom))
+            {
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string fullFile = Path.GetFullPath(files[i]);
+                    if (fullFile.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!fullFile.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    // ZIP spec requires forward-slash '/' separators regardless of host OS.
+                    string relPath = fullFile.Substring(rootPrefix.Length)
+                        .Replace(Path.DirectorySeparatorChar, '/')
+                        .Replace('\\', '/');
+                    if (string.IsNullOrWhiteSpace(relPath)) continue;
+
+                    var entry = archive.CreateEntry(relPath, System.IO.Compression.CompressionLevel.Optimal);
+                    using var entryStream = entry.Open();
+                    using var srcStream = new FileStream(fullFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    srcStream.CopyTo(entryStream);
+                }
+            }
+
+            if (File.Exists(zipPath))
+            {
+                File.Delete(zipPath);
+            }
+            File.Move(tmpPath, zipPath);
+
+            zipSw.Stop();
+            long bytes = new FileInfo(zipPath).Length;
+            handle.ArchivePath = zipPath;
+            handle.ArchiveBytes = bytes;
+            handle.ArchiveIncluded = true;
+            Plugin.Log?.LogInfo(
+                $"[ODT-Telemetry] Archived replay -> {zipPath} ({bytes / 1024.0:0.1} KB in {zipSw.Elapsed.TotalMilliseconds:0} ms)");
+        }
+        catch (Exception ex)
+        {
+            handle.ArchiveIncluded = false;
+            handle.ArchivePath = null;
+            handle.ArchiveBytes = 0;
+            try
+            {
+                if (File.Exists(tmpPath)) File.Delete(tmpPath);
+            }
+            catch { }
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed archiving replay folder '{handle.Directory}' to zip: {ex.Message}");
         }
     }
 

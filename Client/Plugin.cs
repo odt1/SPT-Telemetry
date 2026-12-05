@@ -306,6 +306,7 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 bool includeDiag = TelemetryConfig.ReplayIncludeDiagnostics.Value;
                 bool includeLogs = TelemetryConfig.ReplayIncludeDebugLogs.Value;
+                bool archiveZip = TelemetryConfig.ReplayArchiveZip.Value;
                 float seconds = TelemetryConfig.ReplayFlushSeconds.Value;
                 var handle = _recorder.FlushReplaySnapshot(CapturesDir, seconds, "replay", out var frames, flashHud: false);
                 var payload = ReplaySnapshotBundler.CaptureOnMainThread(
@@ -313,14 +314,16 @@ public sealed class Plugin : BaseUnityPlugin
                     BuildStatus,
                     handle,
                     includeDiag,
-                    includeLogs);
+                    includeLogs,
+                    archiveZip);
                 _ = ReplaySnapshotBundler.WriteAllAsync(handle, frames, payload);
 
                 string extras = includeDiag && includeLogs ? " + snapshots + logs"
                     : includeDiag ? " + snapshots"
                     : includeLogs ? " + logs"
                     : string.Empty;
-                HudBanner.Flash($"Flushed {frames.Length} frames ({seconds:0}s){extras} -> {handle.Id}", 3.5f);
+                string targetLabel = archiveZip ? $"{handle.Id}.zip" : handle.Id;
+                HudBanner.Flash($"Flushed {frames.Length} frames ({seconds:0}s){extras} -> {targetLabel}", 3.5f);
             }
         }
         catch (Exception ex)

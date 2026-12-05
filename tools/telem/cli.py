@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -62,11 +63,70 @@ def _maybe_beep(enabled: bool, *, freq_hz: int = 880, duration_ms: int = 150) ->
         pass
 
 
+def _find_extracted_capture_root(base_dir: Path) -> Path | None:
+    if (base_dir / "frames.csv").is_file():
+        return base_dir
+    if not base_dir.is_dir():
+        return None
+    children = [p for p in base_dir.iterdir() if p.is_dir()]
+    if len(children) == 1 and (children[0] / "frames.csv").is_file():
+        return children[0]
+    return None
+
+
+def _extract_capture_zip(zip_path: Path) -> Path:
+    """Safely extract a shared F10 replay .zip archive into a sibling directory (with zip-slip checks)."""
+    resolved_zip = zip_path.resolve()
+    if not zipfile.is_zipfile(resolved_zip):
+        raise ValueError(f"Not a valid zip archive: {resolved_zip}")
+
+    preferred = resolved_zip.parent / resolved_zip.stem
+    existing_root = _find_extracted_capture_root(preferred)
+    if existing_root is not None:
+        return existing_root.resolve()
+
+    if not preferred.exists():
+        dest_dir = preferred
+    else:
+        dest_dir = resolved_zip.parent / f"{resolved_zip.stem}_extracted"
+        existing_ext = _find_extracted_capture_root(dest_dir)
+        if existing_ext is not None:
+            return existing_ext.resolve()
+        suffix = 2
+        while dest_dir.exists():
+            dest_dir = resolved_zip.parent / f"{resolved_zip.stem}_extracted_{suffix}"
+            suffix += 1
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(resolved_zip, "r") as zf:
+        for info in zf.infolist():
+            raw_name = info.filename.replace("\\", "/")
+            if not raw_name or raw_name.endswith("/"):
+                continue
+            parts = [p for p in raw_name.split("/") if p not in ("", ".")]
+            if not parts or any(p == ".." for p in parts) or ":" in parts[0]:
+                raise ValueError(f"Unsafe zip entry path rejected: {info.filename!r}")
+            target = (dest_resolved / Path(*parts)).resolve()
+            if not target.is_relative_to(dest_resolved):
+                raise ValueError(f"Zip entry escapes destination directory: {info.filename!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+    cap_root = (_find_extracted_capture_root(dest_resolved) or dest_resolved).resolve()
+    print(f"[telem] Extracted zip '{resolved_zip.name}' -> {cap_root}", flush=True)
+    return cap_root
+
+
 def _resolve_capture_dir(arg: str, captures_dir: Path) -> Path:
-    """Resolve a capture path or `latest` / `latest~N` alias against captures_dir."""
+    """Resolve a capture directory, shared .zip archive, or `latest` / `latest~N` alias."""
     m = _LATEST_ALIAS_RE.match((arg or "").strip())
     if not m:
-        return Path(arg).resolve()
+        candidate = Path(arg).resolve()
+        if candidate.is_file() and candidate.suffix.lower() == ".zip":
+            return _extract_capture_zip(candidate)
+        return candidate
     offset = int(m.group(1) or 0)
     root = Path(captures_dir)
     if not root.is_dir():
@@ -799,12 +859,16 @@ def _cmd_alloc(args: argparse.Namespace, client: TelemetryClient) -> int:
 
 
 def _cmd_flush(args: argparse.Namespace, client: TelemetryClient) -> int:
-    cap = client.capture_flush(seconds=args.seconds, tag=args.tag)
+    archive_zip = False if args.no_zip else None
+    cap = client.capture_flush(seconds=args.seconds, tag=args.tag, archive_zip=archive_zip)
     raw_dir = str(cap.get("directory") or "").strip()
     if not raw_dir:
         raise RuntimeError(f"capture_flush did not return a capture directory: {cap}")
     cap_dir = Path(raw_dir)
     print(f"[flush] Flushed {cap.get('frame_count', '?')} frames -> {cap_dir}", flush=True)
+    archive_path = str(cap.get("archive_path") or "").strip()
+    if archive_path:
+        print(f"[flush] Archive written: {archive_path}", flush=True)
 
     if _wait_for_file_ready(cap_dir / "frames.csv", timeout_sec=10.0):
         if args.harvest:
@@ -852,7 +916,7 @@ def _cmd_report(args: argparse.Namespace, _client: TelemetryClient) -> int:
 
 def _cmd_sql(args: argparse.Namespace, _client: TelemetryClient) -> int:
     raw_arg = (args.capture_dir or "").strip()
-    if _LATEST_ALIAS_RE.match(raw_arg):
+    if _LATEST_ALIAS_RE.match(raw_arg) or raw_arg.lower().endswith(".zip"):
         cap_dir = _resolve_capture_dir(raw_arg, Path(args.captures_dir))
     else:
         cap_dir = Path(raw_arg).resolve()
@@ -1069,6 +1133,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_flush.add_argument("--seconds", type=float, default=60.0, help="Trailing seconds to flush (default: 60)")
     p_flush.add_argument("--tag", default="replay", help="Capture tag (default: replay)")
     p_flush.add_argument("--harvest", action="store_true", help="Also harvest logs, crashes, and RaidReview")
+    p_flush.add_argument("--no-zip", action="store_true", help="Skip creating a shareable <capture_id>.zip archive")
     p_flush.add_argument("--no-bundle", action="store_true", help="Skip DuckDB bundle and report generation")
     p_flush.set_defaults(func=_cmd_flush)
 
@@ -1076,12 +1141,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_harv.add_argument("--out", default=None, help="Target output directory")
     p_harv.set_defaults(func=_cmd_harvest)
 
-    p_bun = sub.add_parser("bundle", help="Build Parquet files + capture.duckdb + manifest.json for a capture dir")
-    p_bun.add_argument("capture_dir", help="Path to capture directory containing frames.csv (or 'latest' / 'latest~N')")
+    p_bun = sub.add_parser("bundle", help="Build Parquet files + capture.duckdb + manifest.json for a capture dir or .zip")
+    p_bun.add_argument("capture_dir", help="Path to capture directory, replay .zip archive, or 'latest' / 'latest~N'")
     p_bun.set_defaults(func=_cmd_bundle)
 
-    p_rep = sub.add_parser("report", help="Generate report.md and report.json for a capture dir")
-    p_rep.add_argument("capture_dir", help="Path to capture directory (or 'latest' / 'latest~N')")
+    p_rep = sub.add_parser("report", help="Generate report.md and report.json for a capture dir or .zip")
+    p_rep.add_argument("capture_dir", help="Path to capture directory, replay .zip archive, or 'latest' / 'latest~N'")
     p_rep.add_argument("--rebuild", action="store_true", help="Rebuild capture.duckdb before generating report")
     p_rep.add_argument("--print", dest="print_report", action="store_true", help="Print report.md to stdout")
     p_rep.set_defaults(func=_cmd_report)

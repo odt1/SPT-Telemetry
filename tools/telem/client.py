@@ -167,12 +167,15 @@ class TelemetryClient:
         *,
         include_diagnostics: bool | None = None,
         include_logs: bool | None = None,
+        archive_zip: bool | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"seconds": float(seconds), "tag": tag}
         if include_diagnostics is not None:
             body["include_diagnostics"] = bool(include_diagnostics)
         if include_logs is not None:
             body["include_logs"] = bool(include_logs)
+        if archive_zip is not None:
+            body["archive_zip"] = bool(archive_zip)
         data = self._request_data(
             "POST",
             "/capture/flush",
@@ -411,8 +414,11 @@ def _normalize_capture_handle(data: Any) -> dict[str, Any]:
         "manifest_path": ("ManifestPath", "manifest_path"),
         "snapshots_dir": ("SnapshotsDir", "snapshots_dir"),
         "logs_dir": ("LogsDir", "logs_dir"),
+        "archive_path": ("ArchivePath", "archive_path"),
+        "archive_bytes": ("ArchiveBytes", "archive_bytes"),
         "diagnostics_included": ("DiagnosticsIncluded", "diagnostics_included"),
         "logs_included": ("LogsIncluded", "logs_included"),
+        "archive_included": ("ArchiveIncluded", "archive_included"),
     }
     for snake, candidates in aliases.items():
         if snake not in out:

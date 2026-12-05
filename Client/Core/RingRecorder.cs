@@ -97,8 +97,11 @@ internal sealed class CaptureHandle
     public string ManifestPath { get; set; }
     public string SnapshotsDir { get; set; }
     public string LogsDir { get; set; }
+    public string ArchivePath { get; set; }
+    public long ArchiveBytes { get; set; }
     public bool DiagnosticsIncluded { get; set; }
     public bool LogsIncluded { get; set; }
+    public bool ArchiveIncluded { get; set; }
 }
 
 // Zero-alloc per-frame flight recorder + explicit capture accumulator.

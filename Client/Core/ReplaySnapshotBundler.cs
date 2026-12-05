@@ -388,7 +388,12 @@ internal static class ReplaySnapshotBundler
             handle.ArchiveBytes = bytes;
             handle.ArchiveIncluded = true;
             Plugin.Log?.LogInfo(
-                $"[ODT-Telemetry] Archived replay -> {zipPath} ({bytes / 1024.0:0.1} KB in {zipSw.Elapsed.TotalMilliseconds:0} ms)");
+                string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    "[ODT-Telemetry] Archived replay -> {0} ({1:0.0} KB in {2:0} ms)",
+                    zipPath,
+                    bytes / 1024.0,
+                    zipSw.Elapsed.TotalMilliseconds));
         }
         catch (Exception ex)
         {

@@ -12,7 +12,8 @@
 
 Instead of guessing from an FPS counter, digging through giant log files, or restarting the game ten times to test a tweak, `SPT-Telemetry` gives you concrete answers in seconds:
 
-- **One-key bug report `.zip` (`F10`, zero setup)**: Continuously keeps the last 60 seconds of frame timings in a lightweight memory buffer. When a hitch, freeze, error, or weird bot bug happens, press `F10` to save the trailing frametime trace, timestamped errors, 11 live diagnostic snapshots, and the relevant game/BepInEx/Unity logs into one shareable `.zip` file.
+- **One-key bug report `.zip` (`F10`, zero setup)**: Continuously keeps the last 60 seconds of frame timings in a lightweight memory buffer. When a hitch, freeze, error, or weird bot bug happens, press `F10` to save `SUMMARY.md`, the trailing frametime trace, timestamped errors (Unity, BepInEx, and internal game NLog errors), live diagnostic snapshots (including native freeze/hitch stacks and cross-raid memory progression), and head+tail preserved game/BepInEx/Unity logs into one privacy-scrubbed `.zip` file.
+- **Native Freeze & Hitch Watchdog (`OdtHangWatch.dll`, always-on safe)**: A tiny native Win32 watchdog thread samples MainThread callstacks on hitches (`>= 250 ms`) and multi-thread stack histograms on freezes (`>= 2,000 ms`) without touching Mono while paused, resolves C# JIT method names on recovery, writes `captures/<ts>_hang/hang.json`, and even writes a raw native stack dump if the game stays frozen for 15 seconds.
 - **Real-time mod debugging (no restart needed)**: Query live game state while playing - loaded plugins, non-default BepInEx configs, Harmony patch collisions and short-circuits, deduplicated exceptions, UI layout rebuild storms, active bots and AI layers, cameras, shadows, mipmap streaming/VRAM health, and on-demand post-raid memory leak checks.
 - **Automated A/B performance benchmarks**: Toggle any mod config entry, Unity quality setting, shadow/weather parameter, or bot AI pause switch automatically in alternating `Baseline -> Test -> Baseline` passes. Camera movement and weather are locked so drifting clouds or stray mouse movement do not ruin your numbers, and every setting is safely restored afterward without modifying your `.cfg` files on disk.
 - **Microsecond-precision (`μs`) method timing (`probe`)**: Temporarily attach Harmony timers to specific C# methods (built-in presets for bots, physics raycasts, and shadow hooks, or your own mod's methods) for 5 seconds. Get exact calls/frame, average `μs` per call, inclusive/self `ms/frame`, and top callers, then cleanly unhook everything with zero lasting overhead.
@@ -41,12 +42,13 @@ You do **not** need Python, DuckDB, PowerShell, or Administrator access to use `
 
 Each `F10` `.zip` typically compresses to a few hundred KB and contains:
 
+- `SUMMARY.md`: plain-English triage summary (hardware, RAM/VRAM health, FPS/hitch stats, top attributed errors, freeze/hitch stacks, and key warnings).
 - `frames.csv` and `events.jsonl`: the last 60 seconds of per-frame timings, draw/shadow/camera counts, GC collections, and timestamped error/watchdog events.
-- `status.json` and `replay_manifest.json`: hardware/memory summary, current screen/map/FPS stats, and a quick triage summary.
-- `snapshots/`: live snapshots for `errors`, `bots`, `player_state`, `mods`, `configs_changed`, `harmony`, `mipstreaming`, `shadows`, `scene`, `ui`, and `leaks`.
-- `logs/`: capped copies of `LogOutput.log`, `Player.log`, `Player-prev.log`, and the latest game `Logs/log_*/*.log` files.
+- `status.json` and `replay_manifest.json`: hardware/memory/pagefile/VRAM summary, local server mod inventory, current screen/map/FPS stats, and a quick triage summary.
+- `snapshots/`: live snapshots for `errors`, `hangs`, `session_raids`, `bots`, `player_state`, `mods`, `configs_changed`, `harmony`, `mipstreaming`, `shadows`, `scene`, `ui`, and `leaks`.
+- `logs/`: head+tail preserved, spam-collapsed copies of `LogOutput.log`, `Player.log`, `Player-prev.log`, and the latest game `Logs/log_*/*.log` files.
 
-Any mod author who receives your `.zip` can unzip it directly or feed the `.zip` straight into `.\telem.ps1 report path\to\replay.zip --print` to get a full summary report and queryable database.
+Personal paths, Windows usernames, profile IDs/names, session tokens, sensitive config values, and non-loopback server URLs/IPs are automatically redacted inside the `.zip` archive (`Flight Recorder -> Scrub Personal Paths And Profile IDs`, on by default). Any mod author who receives your `.zip` can read `SUMMARY.md`, feed a single `.zip` into `.\telem.ps1 report path\to\replay.zip --print`, or batch-triage a folder of multiple replays with `.\telem.ps1 triage path\to\replays_folder\`.
 
 ## Safe Defaults & `F12` Settings
 
@@ -57,7 +59,9 @@ All sensitive or heavy features are **off by default** so end users can run the 
 | `Control Plane -> Enable HTTP Control Plane` | `false` | Opens the loopback-only `127.0.0.1:7777` HTTP server for `status`, `caps`, `snap`, `capture`, `flush`, `watch`, and live ETW JIT symbolization, and enables `Shift+F10`. Leave `false` for zero open ports. |
 | `Control Plane -> Enable Remote Control` | `false` | Enables game/config control actions (`/action/*`: teleport, bots, weather, raid/menu control, live config/member edits), A/B benchmarks (`/bench/run` and `Ctrl+F10`), surgical Harmony probes (`/probe/run`), and Mono allocation profiling (`/alloc/run`). Turning it off live immediately aborts active runs and restores camera freeze, weather lock, and bot AI pause overrides. |
 | `Flight Recorder -> Archive Replay As Zip` | `true` | Automatically packages every `F10` (and `/capture/flush`) replay into a single shareable `<capture_id>.zip` inside `captures/` on a background thread. |
+| `Flight Recorder -> Scrub Personal Paths And Profile IDs` | `true` | Redacts Windows usernames, install root paths, profile IDs/names, session tokens, sensitive config keys, and non-loopback server URLs/IPs inside archived `.zip` bundles. |
 | `Flight Recorder -> Always Time PlayerLoop Stages` | `false` | Injects Unity `PlayerLoop` stage timers continuously (`EarlyUpdate`, `FixedUpdate`, `Update`, `PreLateUpdate`, `PostLateUpdate`). Off by default so normal play never modifies Unity's `PlayerLoop`; `capture` and `bench` attach and detach these timers automatically. |
+| `Watchdogs -> Enable Freeze And Hitch Watchdog` | `true` | Runs the native Win32 watchdog thread (`OdtHangWatch.dll`) to capture MainThread stacks on hitches (`>= 250 ms`) and multi-thread stack histograms on freezes (`>= 2,000 ms`) with live C# JIT symbol resolution on recovery. Toggleable live in `F12`. |
 | `Watchdogs -> Enable Post-Raid Static Leak Scan` | `false` | Automatically walks all loaded plugin assemblies after raid exit to find retained raid objects (`Player`, `BotOwner`, airdrops). Off by default for zero post-raid stutter; still available on demand via `snap leaks --param now=true` or `smoke`. |
 
 Even when enabled, the loopback server (`:7777`) and watch daemon (`:7778`) reject non-loopback `Host` headers, browser `Origin` headers, cross-context `Sec-Fetch-Site`, non-loopback `Referer`, CORS preflights, and non-JSON `POST` content types.
@@ -107,7 +111,7 @@ Live snapshots, ring captures, A/B frametime benchmarks, surgical Harmony probes
 
 1. Download `SPT-Telemetry-<version>.zip` from GitHub Releases.
 2. Extract it into your SPT root folder (for example `C:\Games\SPT` or `D:\Games\SPT`):
-   - `BepInEx/plugins/ODT-Telemetry/` installs the client plugin (`ODT-Telemetry.dll`, native allocation profiler `OdtAllocProf.dll`, and default `presets/*.json`).
+   - `BepInEx/plugins/ODT-Telemetry/` installs the client plugin (`ODT-Telemetry.dll`, native allocation profiler `OdtAllocProf.dll`, native freeze/hitch watchdog `OdtHangWatch.dll`, and default `presets/*.json`).
    - `SPT-Telemetry-Host/` installs the standalone host CLI (`telem.ps1`, `tools/`, `AGENTS.md`, `skills/`, `docs/`, `examples/`). When placed inside your SPT folder, `telem.ps1` auto-detects your SPT path automatically.
 3. (Modders only) Verify your host environment:
    ```powershell
@@ -176,11 +180,13 @@ Launch the game, open BepInEx **`F12` -> Telemetry -> Control Plane**, and enabl
 .\telem.ps1 snap bots
 .\telem.ps1 snap shadows
 .\telem.ps1 snap mipstreaming
+.\telem.ps1 snap hangs
+.\telem.ps1 snap session_raids
 .\telem.ps1 snap ui
 
 # 4. Measure your mod's exact C# method timings (us precision) or live Mono allocations (no Admin required)
 .\telem.ps1 probe bot_update --duration 5
-.\telem.ps1 probe physics_casts --duration 5 --callers
+.\telem.ps1 probe physics_casts --duration 5 --callers --alloc
 .\telem.ps1 probe --file examples\presets\probe_custom_mod.json --duration 5
 .\telem.ps1 alloc --duration 10 --gc-after
 
@@ -188,12 +194,13 @@ Launch the game, open BepInEx **`F12` -> Telemetry -> Control Plane**, and enabl
 #    (Run from Administrator PowerShell for --etw --presentmon; omit them for non-Admin frametime runs.
 #     Commands wait 3 s by default so you can Alt-Tab back to the game, check focus, and beep when done.)
 .\telem.ps1 capture --duration 15 --tag streets_sun --snapshots shadows,bots --print
-.\telem.ps1 bench sun_shadows.json --etw --presentmon --snapshots shadows
+.\telem.ps1 bench sun_shadows.json --tag sun_v2 --etw --presentmon --snapshots shadows
 .\telem.ps1 bench --file examples\presets\ab_config_toggle.json --etw --presentmon
 
-# 6. Turn any capture folder or shared player F10 .zip into a report, diff two runs, or query SQL
+# 6. Turn any capture folder or shared player F10 .zip into a report, batch-triage multiple zips, diff two runs, or query SQL
 .\telem.ps1 report latest --rebuild --print
 .\telem.ps1 report path\to\20261205-121608_replay.zip --print
+.\telem.ps1 triage path\to\player_replays_folder\
 .\telem.ps1 compare latest~1 latest --phases-a 0,2,4 --phases-b 0,2,4
 .\telem.ps1 sql latest "SELECT phase_name, n, ROUND(p50_dt, 2) AS p50_ms, ROUND(p95_dt, 2) AS p95_ms FROM v_phase_summary"
 

@@ -38,14 +38,14 @@ On HTTP `4xx` / `5xx` errors, `ok` is `false`, `data` is `null`, and `error` con
 
 | Method & Path | CLI Equivalent | Access | Purpose |
 |---|---|---|---|
-| `GET /status` | `.\telem.ps1 status` | HTTP | Live process PID, version, `control_plane` flags, screen, `in_raid`, map, profile, rolling FPS/p50/p95, GC/heap, pose, weather/shadows, bot counts, active capture/bench/probe |
+| `GET /status` | `.\telem.ps1 status` | HTTP | Live process PID, version, `control_plane` flags, `is_headless`, screen, `in_raid`, map, profile, rolling FPS/p50/p95, GC/heap, pose, weather/shadows, bot counts, `hang_watchdog`, active capture/bench/probe |
 | `GET /capabilities` | `.\telem.ps1 caps` | HTTP | Lists `remote_control_enabled`, registered domains, snapshot names, `domain/verb` actions, mutator prefixes, and surgical probe presets |
 | `GET /snapshot/<domain>` | `.\telem.ps1 snap <domain> [--param k=v]` | HTTP | Runs a main-thread diagnostic snapshot for `<domain>` |
-| `POST /action/<domain>/<verb>` | `.\telem.ps1 action <domain> <verb> --file -` | Remote Control | Executes a live control action with a JSON body (`403` when disabled) |
+| `POST /action/<domain>/<verb>` | `.\telem.ps1 action <domain>/<verb> --file -` | Remote Control | Executes a live control action with a JSON body (`403` when disabled; CLI accepts both `<domain> <verb>` and `<domain>/<verb>`) |
 | `POST /capture/start` | `.\telem.ps1 capture` | HTTP | Starts an in-game capture (`{"tag": "name", "enable_player_loop": true}`) |
 | `POST /capture/stop` | (internal) | HTTP | Stops active capture and writes `frames.csv` asynchronously (`409` if a benchmark is active) |
-| `POST /capture/flush` | `.\telem.ps1 flush` | HTTP | Flushes trailing ring history plus live diagnostic snapshots, debug logs, and optional shareable `.zip` archive (`{"seconds": 60, "tag": "replay", "include_diagnostics": true, "include_logs": true, "archive_zip": true}`) |
-| `POST /bench/run` | `.\telem.ps1 bench` | Remote Control | Starts a benchmark from a preset (`{"preset": "sun_shadows.json"}`) or an inline `ExperimentSpec` JSON object (`403` when disabled) |
+| `POST /capture/flush` | `.\telem.ps1 flush` | HTTP | Flushes trailing ring history plus live diagnostic snapshots, `SUMMARY.md`, head+tail debug logs, and optional privacy-scrubbed `.zip` archive (`{"seconds": 60, "tag": "replay", "include_diagnostics": true, "include_logs": true, "archive_zip": true, "scrub_zip": true}`) |
+| `POST /bench/run` | `.\telem.ps1 bench [--tag name]` | Remote Control | Starts a benchmark from a preset (`{"preset": "sun_shadows.json", "tag": "optional"}`) or an inline `ExperimentSpec` JSON object (`403` when disabled) |
 | `GET /bench/status` | (polled by CLI) | HTTP | Current phase index/name, settle vs. measure state, and `last_result` |
 | `POST /bench/abort` | (`Ctrl+C` in CLI) | HTTP | Aborts active benchmark cleanly and restores all mutated state (`{"reason": "..."}`) |
 | `POST /probe/run` | `.\telem.ps1 probe` | Remote Control | Attaches a time-boxed surgical Harmony probe from preset (`{"preset": "bot_update", "duration_sec": 5, "capture_callers": true}`) or custom `ProbeSpec` (`403` when disabled) |
@@ -62,12 +62,15 @@ On HTTP `4xx` / `5xx` errors, `ok` is `false`, `data` is `null`, and `error` con
 |---|---|---|
 | `mods` | *(none)* | Loaded BepInEx plugins (`guid`, `name`, `version`, `assembly`, `location`) + Chainloader dependency errors |
 | `configs` | `guid=<id>`, `section=<name>`, `changed_only=true` | Live BepInEx `ConfigEntry` values, defaults, types, and whether each setting differs from default |
-| `shadows` | *(none)* | Active sun/moon `Light`, `QualitySettings` shadows/cascades/distance, `TOD_Sky` weather/sun altitude, `DistantShadow` state, and full 32-layer + bounding-size-bucket shadow caster census |
-| `scene` | *(none)* | Active Unity `Camera` list (depth, cullingMask, targetTexture, HDR/MSAA), post-processing layers, active `RenderTexture` census, and detected graphics/upscaler mods |
-| `bots` | *(none)* | Spawner queue counts (`bots_loading`, `bots_delayed`), active/alive/combat/visible counts, per-bot brain/layer/role/animator culling state, and optional SAIN/BigBrain/ORBIT metadata |
-| `harmony` | `collisions_only=true`, `all=true` | Multi-mod Harmony collisions, prefix short-circuits, stacked transpilers, Mono `gshared` generic patch hazards, small JIT-inline suspects (`<=48 B` IL), and patch owner breakdown |
-| `leaks` | `now=true`, `resources=true` | Tracking state (`tracked_count`, `pending_post_raid_scan`), `last_scan` (per-assembly budgeted static + plugin-instance leak report with `plugins_scanned`, `total_assemblies`, `assemblies_truncated`, `truncated_assemblies`, `leaks[]`), and Unity resource counts/deltas (`RenderTexture`, `Texture2D`, `Material`, `Mesh`, `AudioClip`). **Note**: Avoid calling `?now=true` after a `post_raid_auto` scan has already completed if you want to preserve its results; use `?resources=true` first. |
-| `errors` | *(none)* | Deduplicated Unity + BepInEx error/exception buckets (signature, top mod frame, attributed assembly, counts, sample stack), `GCMode` flips, and `PlayerLoop.SetPlayerLoop` replacements |
+| `shadows` | `fast=true`, `include_inactive_lights=true` | Active sun/moon `Light`, `QualitySettings` shadows/cascades/distance, `TOD_Sky` weather/sun altitude, `DistantShadow` state, and full 32-layer + bounding-size-bucket shadow caster census (`fast=true` skips the per-renderer census for low-stall `F10` snapshots) |
+| `scene` | *(none)* | Active Unity `Camera` list (depth, cullingMask, `use_occlusion_culling`, targetTexture, HDR/MSAA), culling diagnostics (`cam_to_player_dist_m`, `active_terrains`, `disabler_culling_objects`), post-processing layers, active `RenderTexture` census, and detected graphics/upscaler mods |
+| `mipstreaming` | `top=15`, `include_all_1p=true` | Unity mipmap streaming budgets/VRAM, `estimated_total_gpu_mb`, DXGI `dxgi_vram` usage vs. budget, anomalies (`VRAM_OVERSUBSCRIBED`, `LOW_STREAMING_HEADROOM`, `HIGH_UPLOAD_CHURN`), camera biases, first-person weapon mips, world Texture2D census, and `TextureQuadTree` state |
+| `bots` | *(none)* | Spawner queue counts (`bots_loading`, `bots_delayed`), active/alive/combat/visible counts, per-bot brain/layer/role/animator culling state, optional SAIN/BigBrain/ORBIT metadata, and automatic `fika_observed` fallback via `GameWorld.RegisteredPlayers` on FIKA peer clients |
+| `harmony` | `collisions_only=true`, `all=true` | Multi-mod Harmony collisions, prefix short-circuits, stacked transpilers, Mono `gshared` generic patch hazards, `async_transpiler_hazards` (`IAsyncStateMachine.MoveNext` transpilers), small JIT-inline suspects (`<=48 B` IL), and patch owner breakdown |
+| `leaks` | `now=true`, `resources=true` | Tracking state (`tracked_count`, `pending_post_raid_scan`), `last_scan` (per-assembly budgeted static + plugin-instance leak report with `plugins_scanned`, `total_assemblies`, `assemblies_truncated`, `truncated_assemblies`, `truncated_fields`, `leaks[]`), and Unity resource counts/deltas (`RenderTexture`, `Texture2D`, `Material`, `Mesh`, `AudioClip`). **Note**: Avoid calling `?now=true` after a `post_raid_auto` scan has already completed if you want to preserve its results; use `?resources=true` first. |
+| `errors` | *(none)* | Deduplicated Unity + BepInEx + passive EFT NLog error/exception buckets (signature, top mod frame with `DMD<Decl::Method>` normalization, attributed assembly, `harmony_patchers`, counts, sample stack), deduplicated `GCMode` flips (`gc_flip_stacks`), and `PlayerLoop.SetPlayerLoop` replacements |
+| `hangs` | *(none)* | Native Freeze & Hitch Watchdog (`OdtHangWatch.dll`) state, hit/freeze counters, suspend latency stats, and recent hitch/freeze stack histograms with live-resolved Mono JIT symbols |
+| `session_raids` | *(none)* | Cross-raid session ledger tracking per-raid load time, exfil unload time, Mono heap, private/working-set RAM, non-streaming VRAM, Texture2D counts, and Harmony patch counts |
 | `ui` | *(none)* | Root `Canvas` inventory, `Canvas.willRenderCanvases` subscribers, and `last_capture` from `ui/capture` (`rect_transform_setters`, `ui_rebuild_hooks`, top callers) |
 
 ## Control Actions (`POST /action/<domain>/<verb>`)
@@ -107,7 +110,7 @@ On HTTP `4xx` / `5xx` errors, `ok` is `false`, `data` is `null`, and `error` con
   {"delete": "streets_lexos_sun"}
   ```
 - **`raid/freeze_cam`**: Freezes or unfreezes camera/player input via a lazy `InputManager` delivery prefix (`{"frozen": true}` or `{"enabled": false}`).
-- **`raid/ads`**: Enters or exits Aim Down Sights (`{"aiming": true}` — also accepts `"aim"` or `"enabled"`).
+- **`raid/ads`**: Enters or exits Aim Down Sights (`{"aiming": true}` - also accepts `"aim"` or `"enabled"`).
 
 ### `menu`
 
@@ -121,7 +124,7 @@ On HTTP `4xx` / `5xx` errors, `ok` is `false`, `data` is `null`, and `error` con
 
 ### `bots`
 
-- **`bots/pause_ai`**: Pauses or resumes bot AI ticks without despawning bots (`{"paused": true}` — also accepts `"enabled"`).
+- **`bots/pause_ai`**: Pauses or resumes bot AI ticks without despawning bots (`{"paused": true}` - also accepts `"enabled"`).
 - **`bots/clear`**: Despawns active bots in the raid (`{}`).
 - **`bots/spawn`**: Triggers bot spawns (`{"count": 5, "role": "assault", "difficulty": "normal"}`, `count` clamped `1..30`).
 
@@ -132,6 +135,7 @@ On HTTP `4xx` / `5xx` errors, `ok` is `false`, `data` is `null`, and `error` con
   {"duration_sec": 2.0}
   ```
 - **`watchdogs/clear_errors`**: Clears accumulated error buckets, `GCMode` flips, and `PlayerLoop` replacement logs (`{}`).
+- **`debug/hang`**: Intentionally stalls the Unity main thread for `ms` (`50..10000`, default `2500`, `mode`: `"managed"` or `"spin"`) to validate `OdtHangWatch.dll` hitch/freeze capture end-to-end on `DEV1` (`{"ms": 2500, "mode": "managed"}`).
 
 ## Declarative Mutators (Used in `ExperimentSpec`)
 
@@ -158,6 +162,7 @@ Any phase in a benchmark JSON can mutate one or more targets. All mutators recor
   "lock_weather": true,
   "weather": { "cloud_density": -1.0, "fog": 0.0, "rain": 0.0, "hour": 12.0 },
   "enable_player_loop": true,
+  "wait_distant_shadow_idle": false,
   "phases": [
     {
       "name": "Feature_Off",
@@ -203,5 +208,5 @@ Built-in presets: `bot_update`, `physics_casts`, `shadow_hooks`. Custom spec for
 
 When `.\telem.ps1 watch` is running, it exposes:
 
-- `GET http://127.0.0.1:7778/health` — returns `{"ok": true, "busy": false}`.
-- `POST http://127.0.0.1:7778/trigger` — called automatically when pressing `Shift+F10` in-game (`{"map": "...", "tag": "hotkey", "qpc_ticks": ...}`), kicking off a full coordinated capture without Alt-Tabbing.
+- `GET http://127.0.0.1:7778/health` - returns `{"ok": true, "busy": false}`.
+- `POST http://127.0.0.1:7778/trigger` - called automatically when pressing `Shift+F10` in-game (`{"map": "...", "tag": "hotkey", "qpc_ticks": ...}`), kicking off a full coordinated capture without Alt-Tabbing.

@@ -1,4 +1,4 @@
-// OdtAllocProf.c — Native Mono BDWGC allocation profiler for ODT-Telemetry.
+// OdtAllocProf.c - Native Mono BDWGC allocation profiler for ODT-Telemetry.
 //
 // Hooks Mono's built-in profiler allocation callback (`mono_profiler_set_gc_allocation_callback`)
 // strictly during a time-boxed profiling window, then detaches (`NULL`) so runtime overhead
@@ -37,6 +37,8 @@ typedef void*       (*fn_mono_profiler_create_t)(void *prof);
 typedef int32_t     (*fn_mono_profiler_enable_allocations_t)(void);
 typedef void        (*fn_mono_profiler_gc_alloc_cb_t)(void *prof, void *obj);
 typedef void        (*fn_mono_profiler_set_gc_alloc_cb_t)(void *handle, fn_mono_profiler_gc_alloc_cb_t cb);
+typedef void        (*fn_mono_profiler_method_free_cb_t)(void *prof, void *method);
+typedef void        (*fn_mono_profiler_set_method_free_cb_t)(void *handle, fn_mono_profiler_method_free_cb_t cb);
 typedef void*       (*fn_mono_object_get_class_t)(void *obj);
 typedef uint32_t    (*fn_mono_object_get_size_t)(void *obj);
 typedef const char* (*fn_mono_class_get_name_t)(void *klass);
@@ -54,6 +56,7 @@ typedef struct MonoApi {
     fn_mono_profiler_create_t           profiler_create;
     fn_mono_profiler_enable_allocations_t profiler_enable_allocations;
     fn_mono_profiler_set_gc_alloc_cb_t  profiler_set_gc_alloc_cb;
+    fn_mono_profiler_set_method_free_cb_t profiler_set_method_free_cb;
     fn_mono_object_get_class_t          object_get_class;
     fn_mono_object_get_size_t           object_get_size;
     fn_mono_class_get_name_t            class_get_name;
@@ -110,11 +113,14 @@ typedef struct WalkCtx {
 // --- Global state ---
 static MonoApi      g_api;
 static int          g_api_ready = 0;
+static int          g_method_free_registered = 0;
 static void        *g_prof_handle = NULL;
+static SRWLOCK      g_api_lock = SRWLOCK_INIT;
 static SRWLOCK      g_lock = SRWLOCK_INIT;
 static volatile LONG g_active = 0;
 static volatile LONG g_in_flight = 0;
 static volatile LONG g_run_gen = 0;
+static volatile LONG g_has_stacks = 0;
 
 static uint32_t     g_main_tid = 0;
 static uint32_t     g_sample_stride = 4096u;
@@ -122,7 +128,7 @@ static uint32_t     g_large_alloc = 1024u;
 static int32_t      g_capture_stacks = 1;
 static int64_t      g_qpc_freq = 10000000;
 static int64_t      g_start_qpc = 0;
-static int64_t      g_stop_qpc = 0;
+static volatile LONGLONG g_stop_qpc = 0;
 static int64_t      g_deadline_qpc = 0;
 
 static TypeEntry   *g_types = NULL;
@@ -300,6 +306,9 @@ static void record_stack_locked(void *klass, uint8_t is_main, uint32_t tid, cons
             e->samples = 1;
             for (uint8_t i = 0; i < w->depth; ++i) e->frames[i] = w->frames[i];
             g_stacks_used += 1;
+            if (g_stacks_used == 1u) {
+                InterlockedExchange(&g_has_stacks, 1);
+            }
             return;
         }
         idx = (idx + 1u) & mask;
@@ -308,15 +317,44 @@ static void record_stack_locked(void *klass, uint8_t is_main, uint32_t tid, cons
     g_stacks_overflow_samples += 1;
 }
 
+static void on_method_free(void *prof, void *method) {
+    (void)prof;
+    if (!method) return;
+    if (InterlockedCompareExchange(&g_has_stacks, 0, 0) == 0) return;
+
+    DWORD saved_gle = GetLastError();
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_stacks && g_stacks_used > 0u) {
+        for (uint32_t i = 0; i < STACK_CAP; ++i) {
+            StackEntry *e = &g_stacks[i];
+            if (!e->used) continue;
+            for (uint8_t f = 0; f < e->depth && f < MAX_FRAMES; ++f) {
+                if (e->frames[f] == method) {
+                    e->frames[f] = NULL;
+                }
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (saved_gle != 0) SetLastError(saved_gle);
+}
+
 static void on_gc_allocation(void *prof, void *obj) {
     (void)prof;
     if (!obj) return;
     if (InterlockedCompareExchange(&g_active, 0, 0) == 0) return;
-    if (g_tls_in_cb == TLS_OUT_OF_INDEXES || TlsGetValue(g_tls_in_cb) != NULL) return;
+    if (g_tls_in_cb == TLS_OUT_OF_INDEXES) return;
+
+    DWORD saved_gle = GetLastError();
+    if (TlsGetValue(g_tls_in_cb) != NULL) {
+        if (saved_gle != 0) SetLastError(saved_gle);
+        return;
+    }
 
     InterlockedIncrement(&g_in_flight);
     if (InterlockedCompareExchange(&g_active, 0, 0) == 0) {
         InterlockedDecrement(&g_in_flight);
+        if (saved_gle != 0) SetLastError(saved_gle);
         return;
     }
 
@@ -358,12 +396,17 @@ static void on_gc_allocation(void *prof, void *obj) {
         WalkCtx walk;
         walk.depth = 0;
         if (do_walk) {
-            // Hard wall-clock deadline safety fuse (checked only on sampled walks).
-            if (g_deadline_qpc > 0 && qpc_now() >= g_deadline_qpc) {
-                InterlockedExchange(&g_active, 0);
-                TlsSetValue(g_tls_in_cb, NULL);
-                InterlockedDecrement(&g_in_flight);
-                return;
+            // Hard wall-clock deadline safety fuse (checked on sampled walks).
+            if (g_deadline_qpc > 0) {
+                int64_t now = qpc_now();
+                if (now >= g_deadline_qpc) {
+                    InterlockedCompareExchange64(&g_stop_qpc, (LONGLONG)now, 0);
+                    InterlockedExchange(&g_active, 0);
+                    TlsSetValue(g_tls_in_cb, NULL);
+                    InterlockedDecrement(&g_in_flight);
+                    if (saved_gle != 0) SetLastError(saved_gle);
+                    return;
+                }
             }
             if (g_api.stack_walk_no_il) {
                 g_api.stack_walk_no_il(stack_walk_cb, &walk);
@@ -373,6 +416,7 @@ static void on_gc_allocation(void *prof, void *obj) {
         AcquireSRWLockExclusive(&g_lock);
         g_total_bytes += sz;
         g_total_count += 1;
+        uint64_t count_snap = g_total_count;
         if (is_main) { g_main_bytes += sz; g_main_count += 1; }
         else         { g_bg_bytes += sz;   g_bg_count += 1; }
         record_type_locked(klass, sz, is_main);
@@ -382,22 +426,43 @@ static void on_gc_allocation(void *prof, void *obj) {
             record_stack_locked(klass, is_main, tid, &walk, est_bytes, sz);
         }
         ReleaseSRWLockExclusive(&g_lock);
+
+        // Periodic deadline fuse check even when g_capture_stacks == 0 (every 2048 allocs).
+        if (!do_walk && (count_snap & 2047ULL) == 0ULL && g_deadline_qpc > 0) {
+            int64_t now = qpc_now();
+            if (now >= g_deadline_qpc) {
+                InterlockedCompareExchange64(&g_stop_qpc, (LONGLONG)now, 0);
+                InterlockedExchange(&g_active, 0);
+            }
+        }
     }
 
     TlsSetValue(g_tls_in_cb, NULL);
     InterlockedDecrement(&g_in_flight);
+    if (saved_gle != 0) SetLastError(saved_gle);
 }
 
 #ifdef ODT_ALLOC_TEST
 void OdtAlloc_TestSetApi(const MonoApi *api) {
+    AcquireSRWLockExclusive(&g_api_lock);
     g_api = *api;
     g_api_ready = 1;
     if (!g_prof_handle && g_api.profiler_create) {
         g_prof_handle = g_api.profiler_create(NULL);
     }
+    if (g_api.profiler_set_method_free_cb && g_prof_handle) {
+        g_api.profiler_set_method_free_cb(g_prof_handle, on_method_free);
+        g_method_free_registered = 1;
+    } else {
+        g_method_free_registered = 0;
+    }
+    ReleaseSRWLockExclusive(&g_api_lock);
 }
 void OdtAlloc_TestFireAlloc(void *obj) {
     on_gc_allocation(NULL, obj);
+}
+void OdtAlloc_TestFireMethodFree(void *method) {
+    on_method_free(NULL, method);
 }
 #endif
 
@@ -413,6 +478,7 @@ static int resolve_mono_api(void) {
     g_api.profiler_create            = (fn_mono_profiler_create_t)(void*)GetProcAddress(mod, "mono_profiler_create");
     g_api.profiler_enable_allocations= (fn_mono_profiler_enable_allocations_t)(void*)GetProcAddress(mod, "mono_profiler_enable_allocations");
     g_api.profiler_set_gc_alloc_cb   = (fn_mono_profiler_set_gc_alloc_cb_t)(void*)GetProcAddress(mod, "mono_profiler_set_gc_allocation_callback");
+    g_api.profiler_set_method_free_cb= (fn_mono_profiler_set_method_free_cb_t)(void*)GetProcAddress(mod, "mono_profiler_set_method_free_callback");
     g_api.object_get_class           = (fn_mono_object_get_class_t)(void*)GetProcAddress(mod, "mono_object_get_class");
     g_api.object_get_size            = (fn_mono_object_get_size_t)(void*)GetProcAddress(mod, "mono_object_get_size");
     g_api.class_get_name             = (fn_mono_class_get_name_t)(void*)GetProcAddress(mod, "mono_class_get_name");
@@ -439,6 +505,10 @@ static int resolve_mono_api(void) {
     g_prof_handle = g_api.profiler_create(NULL);
     if (!g_prof_handle) return 0;
     g_api.profiler_enable_allocations();
+    if (g_api.profiler_set_method_free_cb) {
+        g_api.profiler_set_method_free_cb(g_prof_handle, on_method_free);
+        g_method_free_registered = 1;
+    }
     g_api_ready = 1;
     return 1;
 }
@@ -452,21 +522,42 @@ static int ensure_tables(void) {
 }
 
 ODT_EXPORT int32_t OdtAlloc_Init(void) {
-    if (!resolve_mono_api()) return -1;
-    if (!ensure_tables()) return -2;
-    return 0;
+    AcquireSRWLockExclusive(&g_api_lock);
+    int32_t rc = 0;
+    if (!resolve_mono_api()) rc = -1;
+    else if (!ensure_tables()) rc = -2;
+    ReleaseSRWLockExclusive(&g_api_lock);
+    return rc;
 }
 
 ODT_EXPORT int32_t OdtAlloc_Start(uint32_t main_tid, uint32_t duration_ms, uint32_t sample_stride_bytes, uint32_t large_alloc_bytes, int32_t capture_stacks) {
-    if (InterlockedCompareExchange(&g_active, 0, 0) != 0) return -3; // already running
-    if (!resolve_mono_api()) return -1;
-    if (!ensure_tables()) return -2;
+    AcquireSRWLockExclusive(&g_api_lock);
+    if (InterlockedCompareExchange(&g_active, 0, 0) != 0) {
+        ReleaseSRWLockExclusive(&g_api_lock);
+        return -3; // already running
+    }
+    if (!resolve_mono_api()) {
+        ReleaseSRWLockExclusive(&g_api_lock);
+        return -1;
+    }
+    if (!ensure_tables()) {
+        ReleaseSRWLockExclusive(&g_api_lock);
+        return -2;
+    }
 
     // Wait for any residual in-flight callback from a prior run to drain.
     for (int i = 0; i < 2000 && InterlockedCompareExchange(&g_in_flight, 0, 0) != 0; ++i) {
         Sleep(1);
     }
-    if (InterlockedCompareExchange(&g_in_flight, 0, 0) != 0) return -4;
+    if (InterlockedCompareExchange(&g_in_flight, 0, 0) != 0) {
+        ReleaseSRWLockExclusive(&g_api_lock);
+        return -4;
+    }
+
+    if (g_api.profiler_set_method_free_cb && g_prof_handle && !g_method_free_registered) {
+        g_api.profiler_set_method_free_cb(g_prof_handle, on_method_free);
+        g_method_free_registered = 1;
+    }
 
     AcquireSRWLockExclusive(&g_lock);
     memset(g_types, 0, TYPE_CAP * sizeof(TypeEntry));
@@ -478,6 +569,7 @@ ODT_EXPORT int32_t OdtAlloc_Start(uint32_t main_tid, uint32_t duration_ms, uint3
     g_threads_used = 0;
     g_threads_overflow_bytes = 0;
     g_stacks_used = 0;
+    InterlockedExchange(&g_has_stacks, 0);
     g_stacks_overflow_bytes = 0;
     g_stacks_overflow_samples = 0;
     g_total_bytes = 0;
@@ -495,7 +587,7 @@ ODT_EXPORT int32_t OdtAlloc_Start(uint32_t main_tid, uint32_t duration_ms, uint3
     InterlockedIncrement(&g_run_gen);
 
     g_start_qpc = qpc_now();
-    g_stop_qpc = 0;
+    InterlockedExchange64(&g_stop_qpc, 0);
     // Add 1500ms slack to native deadline so C# Update() performs clean stop normally,
     // while still bounding the hook if the main thread stalls.
     uint64_t fuse_ms = (uint64_t)duration_ms + 1500ULL;
@@ -506,22 +598,24 @@ ODT_EXPORT int32_t OdtAlloc_Start(uint32_t main_tid, uint32_t duration_ms, uint3
     if (g_api.profiler_set_gc_alloc_cb && g_prof_handle) {
         g_api.profiler_set_gc_alloc_cb(g_prof_handle, on_gc_allocation);
     }
+    ReleaseSRWLockExclusive(&g_api_lock);
     return 0;
 }
 
 ODT_EXPORT int32_t OdtAlloc_Stop(void) {
+    AcquireSRWLockExclusive(&g_api_lock);
     InterlockedExchange(&g_active, 0);
     if (g_api.profiler_set_gc_alloc_cb && g_prof_handle) {
         g_api.profiler_set_gc_alloc_cb(g_prof_handle, NULL);
     }
-    if (g_stop_qpc == 0) {
-        g_stop_qpc = qpc_now();
-    }
+    InterlockedCompareExchange64(&g_stop_qpc, (LONGLONG)qpc_now(), 0);
     // Drain all in-flight callbacks before callers read tables.
     for (int i = 0; i < 2000 && InterlockedCompareExchange(&g_in_flight, 0, 0) != 0; ++i) {
         Sleep(1);
     }
-    return (InterlockedCompareExchange(&g_in_flight, 0, 0) == 0) ? 0 : -1;
+    int32_t rc = (InterlockedCompareExchange(&g_in_flight, 0, 0) == 0) ? 0 : -1;
+    ReleaseSRWLockExclusive(&g_api_lock);
+    return rc;
 }
 
 ODT_EXPORT int32_t OdtAlloc_IsActive(void) {
@@ -707,7 +801,7 @@ static const char *find_stack_owner(const StackEntry *s, void **out_owner_method
         if (!m || !g_api.method_get_class) continue;
         void *mc = g_api.method_get_class(m);
         const char *asm_nm = get_class_assembly(mc);
-        if (i == 0 && asm_nm && asm_nm[0] != '\0') {
+        if (!*out_owner_method && asm_nm && asm_nm[0] != '\0') {
             fallback_asm = asm_nm;
             *out_owner_method = m;
         }
@@ -724,14 +818,29 @@ static const char *find_stack_owner(const StackEntry *s, void **out_owner_method
 ODT_EXPORT int32_t OdtAlloc_BuildReportJson(uint32_t top_types, uint32_t top_stacks, char **out_json) {
     if (!out_json) return -1;
     *out_json = NULL;
-    if (InterlockedCompareExchange(&g_active, 0, 0) != 0) return -2; // must stop first
-    if (!g_types || !g_threads || !g_stacks) return -3;
+
+    AcquireSRWLockExclusive(&g_api_lock);
+    if (InterlockedCompareExchange(&g_active, 0, 0) != 0) {
+        ReleaseSRWLockExclusive(&g_api_lock);
+        return -2; // must stop first
+    }
+    if (InterlockedCompareExchange(&g_in_flight, 0, 0) != 0) {
+        ReleaseSRWLockExclusive(&g_api_lock);
+        return -5; // callbacks still in flight
+    }
+    if (!g_types || !g_threads || !g_stacks) {
+        ReleaseSRWLockExclusive(&g_api_lock);
+        return -3;
+    }
 
     if (top_types == 0) top_types = 40;
     if (top_stacks == 0) top_stacks = 50;
 
-    double elapsed_s = (g_stop_qpc > g_start_qpc && g_qpc_freq > 0)
-        ? (double)(g_stop_qpc - g_start_qpc) / (double)g_qpc_freq
+    AcquireSRWLockShared(&g_lock);
+
+    int64_t stop_qpc = (int64_t)InterlockedCompareExchange64(&g_stop_qpc, 0, 0);
+    double elapsed_s = (stop_qpc > g_start_qpc && g_qpc_freq > 0)
+        ? (double)(stop_qpc - g_start_qpc) / (double)g_qpc_freq
         : 0.0;
     double safe_elapsed = elapsed_s > 0.001 ? elapsed_s : 0.001;
     double total_mb = (double)g_total_bytes / (1024.0 * 1024.0);
@@ -761,6 +870,8 @@ ODT_EXPORT int32_t OdtAlloc_BuildReportJson(uint32_t top_types, uint32_t top_sta
     const StackEntry **stack_list = (const StackEntry **)malloc(STACK_CAP * sizeof(StackEntry *));
     uint32_t n_stacks = 0;
     OwnerRollup owners[256];
+    uint32_t named_owners = 0;
+    int has_other_owner = 0;
     uint32_t n_owners = 0;
     uint64_t total_stack_est = 0;
 
@@ -772,20 +883,28 @@ ODT_EXPORT int32_t OdtAlloc_BuildReportJson(uint32_t top_types, uint32_t top_sta
 
             void *om = NULL;
             const char *owner = find_stack_owner(&g_stacks[i], &om);
-            uint32_t found = n_owners;
-            for (uint32_t k = 0; k < n_owners; ++k) {
+            uint32_t found = named_owners;
+            for (uint32_t k = 0; k < named_owners; ++k) {
                 if (strcmp(owners[k].assembly, owner) == 0) { found = k; break; }
             }
-            if (found == n_owners) {
-                if (n_owners < 256) {
-                    snprintf(owners[n_owners].assembly, sizeof(owners[n_owners].assembly), "%s", owner);
-                    owners[n_owners].est_bytes = 0;
-                    owners[n_owners].main_est_bytes = 0;
-                    owners[n_owners].bg_est_bytes = 0;
-                    owners[n_owners].samples = 0;
-                    found = n_owners++;
+            if (found == named_owners) {
+                if (named_owners < 255u) {
+                    snprintf(owners[named_owners].assembly, sizeof(owners[named_owners].assembly), "%s", owner);
+                    owners[named_owners].est_bytes = 0;
+                    owners[named_owners].main_est_bytes = 0;
+                    owners[named_owners].bg_est_bytes = 0;
+                    owners[named_owners].samples = 0;
+                    found = named_owners++;
                 } else {
-                    found = 255;
+                    if (!has_other_owner) {
+                        snprintf(owners[255].assembly, sizeof(owners[255].assembly), "%s", "<other>");
+                        owners[255].est_bytes = 0;
+                        owners[255].main_est_bytes = 0;
+                        owners[255].bg_est_bytes = 0;
+                        owners[255].samples = 0;
+                        has_other_owner = 1;
+                    }
+                    found = 255u;
                 }
             }
             owners[found].est_bytes += g_stacks[i].est_bytes;
@@ -793,6 +912,7 @@ ODT_EXPORT int32_t OdtAlloc_BuildReportJson(uint32_t top_types, uint32_t top_sta
             else                     owners[found].bg_est_bytes += g_stacks[i].est_bytes;
             owners[found].samples += g_stacks[i].samples;
         }
+        n_owners = has_other_owner ? 256u : named_owners;
         qsort(stack_list, n_stacks, sizeof(StackEntry *), cmp_stack_desc);
         qsort(owners, n_owners, sizeof(OwnerRollup), cmp_owner_desc);
     }
@@ -908,8 +1028,12 @@ ODT_EXPORT int32_t OdtAlloc_BuildReportJson(uint32_t top_types, uint32_t top_sta
 
         for (uint8_t f = 0; f < s->depth; ++f) {
             if (f > 0) sb_puts(&sb, ",");
-            char *mn = (s->frames[f] && g_api.method_full_name) ? g_api.method_full_name(s->frames[f], 0) : NULL;
-            const char *fasm = (s->frames[f] && g_api.method_get_class) ? get_class_assembly(g_api.method_get_class(s->frames[f])) : "?";
+            if (!s->frames[f]) {
+                sb_json_str(&sb, "<freed-dynamic-method>");
+                continue;
+            }
+            char *mn = g_api.method_full_name ? g_api.method_full_name(s->frames[f], 0) : NULL;
+            const char *fasm = g_api.method_get_class ? get_class_assembly(g_api.method_get_class(s->frames[f])) : "?";
             char frame_buf[512];
             snprintf(frame_buf, sizeof(frame_buf), "[%s] %s", fasm, mn ? mn : "?");
             sb_json_str(&sb, frame_buf);
@@ -919,9 +1043,13 @@ ODT_EXPORT int32_t OdtAlloc_BuildReportJson(uint32_t top_types, uint32_t top_sta
     }
     sb_puts(&sb, "]}");
 
+    ReleaseSRWLockShared(&g_lock);
+
     free(type_list);
     free(thread_list);
     free(stack_list);
+
+    ReleaseSRWLockExclusive(&g_api_lock);
 
     if (sb.oom) {
         free(sb.data);

@@ -93,9 +93,10 @@ typedef struct OdtUnwindInfoHeader {
 
 // --- Data model (preallocated, zero malloc in watchdog loop) ---
 typedef struct ModEntry {
-    uint64_t base;
-    uint64_t end;
-    char     basename[MOD_NAME_LEN];
+    uint64_t      base;
+    uint64_t      end;
+    volatile LONG used_bit;
+    char          basename[MOD_NAME_LEN];
 } ModEntry;
 
 typedef struct UnwoundStack {
@@ -201,6 +202,7 @@ static uint32_t         g_reg_thread_count = 0;
 
 static ModEntry g_mods[MOD_CACHE_CAP];
 static uint32_t g_mod_count = 0;
+static uint32_t g_mod_evict_next = 0;
 
 static HangEvent *g_cur_event  = NULL;
 static HangEvent *g_ring       = NULL;
@@ -377,6 +379,9 @@ static int16_t resolve_module_for_ip(uint64_t lookup_ip, uint64_t actual_ip) {
     AcquireSRWLockShared(&g_mod_lock);
     for (uint32_t i = 0; i < g_mod_count; ++i) {
         if (lookup_ip >= g_mods[i].base && lookup_ip < g_mods[i].end) {
+            if (g_mods[i].used_bit == 0) {
+                InterlockedExchange(&g_mods[i].used_bit, 1);
+            }
             int16_t res = (actual_ip >= g_mods[i].base) ? (int16_t)i : -1;
             ReleaseSRWLockShared(&g_mod_lock);
             return res;
@@ -436,18 +441,40 @@ static int16_t resolve_module_for_ip(uint64_t lookup_ip, uint64_t actual_ip) {
     AcquireSRWLockExclusive(&g_mod_lock);
     for (uint32_t i = 0; i < g_mod_count; ++i) {
         if (g_mods[i].base == mod_base) {
-            if (mod_end > g_mods[i].end) g_mods[i].end = mod_end;
+            if (strcmp(g_mods[i].basename, utf8_name) != 0) {
+                g_mods[i].end = mod_end;
+                copy_cstr(g_mods[i].basename, sizeof(g_mods[i].basename), utf8_name);
+            } else if (mod_end > g_mods[i].end) {
+                g_mods[i].end = mod_end;
+            }
+            InterlockedExchange(&g_mods[i].used_bit, 1);
             idx = (int16_t)i;
             break;
         }
     }
-    if (idx < 0 && g_mod_count < MOD_CACHE_CAP) {
-        ModEntry *e = &g_mods[g_mod_count];
+    if (idx < 0) {
+        uint32_t slot = 0;
+        if (g_mod_count < MOD_CACHE_CAP) {
+            slot = g_mod_count;
+            g_mod_count += 1u;
+        } else {
+            // Clock / second-chance LRU eviction so hot core modules stay cached.
+            slot = g_mod_evict_next;
+            for (uint32_t step = 0; step < MOD_CACHE_CAP; ++step) {
+                uint32_t cand = (g_mod_evict_next + step) % MOD_CACHE_CAP;
+                if (InterlockedCompareExchange(&g_mods[cand].used_bit, 0, 1) == 0) {
+                    slot = cand;
+                    break;
+                }
+            }
+            g_mod_evict_next = (slot + 1u) % MOD_CACHE_CAP;
+        }
+        ModEntry *e = &g_mods[slot];
         e->base = mod_base;
         e->end = mod_end;
+        InterlockedExchange(&e->used_bit, 1);
         copy_cstr(e->basename, sizeof(e->basename), utf8_name);
-        idx = (int16_t)g_mod_count;
-        g_mod_count += 1u;
+        idx = (int16_t)slot;
     }
     ReleaseSRWLockExclusive(&g_mod_lock);
 
@@ -575,11 +602,11 @@ static int try_unwind_epilog_frame0(
         memcpy(&imm16, code + p + 1u, 2u);
         extra_pop = (uint64_t)imm16;
         matched = 1; // ret imm16
-    } else if (p + 1u < sizeof(code) && code[p] == 0xEBu) {
+    } else if (p > 0u && p + 1u < sizeof(code) && code[p] == 0xEBu) {
         int8_t rel8 = (int8_t)code[p + 1u];
         uint64_t target = (uint64_t)((int64_t)(rip + (uint64_t)p + 2ULL) + (int64_t)rel8);
         if (target < func_start || target >= func_end) matched = 1; // tail jmp rel8
-    } else if (p + 4u < sizeof(code) && code[p] == 0xE9u) {
+    } else if (p > 0u && p + 4u < sizeof(code) && code[p] == 0xE9u) {
         int32_t rel32 = 0;
         memcpy(&rel32, code + p + 1u, 4u);
         uint64_t target = (uint64_t)((int64_t)(rip + (uint64_t)p + 5ULL) + (int64_t)rel32);
@@ -618,9 +645,14 @@ static int unwind_frame_seh(
     const uint8_t *stack_buf,
     uint64_t stack_rsp,
     size_t stack_len,
-    uint64_t *out_next_rip)
+    uint64_t *out_next_rip,
+    int *out_is_machframe)
 {
-    RUNTIME_FUNCTION rf_cur = *rf_in;
+    if (out_is_machframe) *out_is_machframe = 0;
+    RUNTIME_FUNCTION rf_cur;
+    if (!rf_in || !safe_read_proc_mem((uint64_t)(uintptr_t)rf_in, &rf_cur, sizeof(rf_cur))) {
+        return 0;
+    }
     uint64_t func_start = image_base + (uint64_t)rf_cur.BeginAddress;
     uint64_t func_end   = image_base + (uint64_t)rf_cur.EndAddress;
 
@@ -816,6 +848,7 @@ static int unwind_frame_seh(
     }
 
     if (machframe_handled) {
+        if (out_is_machframe) *out_is_machframe = 1;
         *out_next_rip = mach_next_rip;
         return 1;
     }
@@ -884,11 +917,12 @@ static void unwind_offline(
         uint64_t prev_rsp = regs[ODT_REG_RSP];
         uint64_t next_rip = 0;
         int ok = 0;
+        int is_machframe = 0;
 
         if (rf != NULL) {
             have_jit_rbp = 0;
             ok = unwind_frame_seh(
-                rip, depth, rf, (uint64_t)image_base, regs, stack_buf, stack_rsp, stack_len, &next_rip);
+                rip, depth, rf, (uint64_t)image_base, regs, stack_buf, stack_rsp, stack_len, &next_rip, &is_machframe);
         } else if (mod_idx >= 0 && depth == 0u) {
             // Native leaf function in a PE image (e.g., ntdll syscall stub NtDelayExecution):
             // x64 ABI guarantees return address sits directly at [rsp].
@@ -905,6 +939,7 @@ static void unwind_offline(
             uint64_t rbp = regs[ODT_REG_RBP];
             int rbp_valid =
                 ((rbp & 7ULL) == 0ULL) &&
+                (rbp >= regs[ODT_REG_RSP]) &&
                 (rbp >= stack_rsp) &&
                 ((uint64_t)stack_len >= 16ULL) &&
                 (rbp - stack_rsp <= (uint64_t)stack_len - 16ULL) &&
@@ -932,6 +967,7 @@ static void unwind_offline(
         }
 
         if (!ok || !is_canonical_user_addr(next_rip)) break;
+        if (!is_machframe && regs[ODT_REG_RSP] <= prev_rsp) break;
         if (regs[ODT_REG_RSP] <= prev_rsp && next_rip == rip) break;
         rip = next_rip;
     }
@@ -1357,10 +1393,19 @@ static void write_event_json(JsonWriter *w, const HangEvent *ev) {
 
                 if (midx >= 0) {
                     AcquireSRWLockShared(&g_mod_lock);
-                    if ((uint32_t)midx < g_mod_count && ip >= g_mods[midx].base) {
+                    if ((uint32_t)midx < g_mod_count && ip >= g_mods[midx].base && ip <= g_mods[midx].end) {
                         copy_cstr(mod_name, sizeof(mod_name), g_mods[midx].basename);
                         rva = ip - g_mods[midx].base;
                         has_mod = 1;
+                    } else {
+                        for (uint32_t k = 0; k < g_mod_count; ++k) {
+                            if (ip >= g_mods[k].base && ip <= g_mods[k].end) {
+                                copy_cstr(mod_name, sizeof(mod_name), g_mods[k].basename);
+                                rva = ip - g_mods[k].base;
+                                has_mod = 1;
+                                break;
+                            }
+                        }
                     }
                     ReleaseSRWLockShared(&g_mod_lock);
                 }
@@ -1459,6 +1504,7 @@ static int write_unrecovered_dump(HangEvent *ev) {
     snprintf(file_utf8, sizeof(file_utf8), "%.*s\\hang_raw.json",
         (int)(DUMP_PATH_LEN - 20u), folder_utf8);
     if (MultiByteToWideChar(CP_UTF8, 0, file_utf8, -1, wfile, (int)DUMP_PATH_LEN) <= 0) {
+        RemoveDirectoryW(wfolder);
         return 0;
     }
 
@@ -1471,6 +1517,7 @@ static int write_unrecovered_dump(HangEvent *ev) {
         FILE_ATTRIBUTE_NORMAL,
         NULL);
     if (hFile == INVALID_HANDLE_VALUE) {
+        RemoveDirectoryW(wfolder);
         return 0;
     }
 
@@ -1485,6 +1532,8 @@ static int write_unrecovered_dump(HangEvent *ev) {
 
     if (jw.err) {
         ev->unrecovered_dump_path[0] = '\0';
+        DeleteFileW(wfile);
+        RemoveDirectoryW(wfolder);
         return 0;
     }
 
@@ -1716,9 +1765,9 @@ static DWORD WINAPI watchdog_thread_proc(LPVOID arg) {
                 ev->frame = episode_frame;
                 ev->recovered = 0u;
                 ev->duration_ms = age_ms;
-                if (write_unrecovered_dump(ev)) {
-                    unrecovered_dumped = 1;
-                }
+                // Mark attempted before/regardless of result so I/O failures never storm at 20 Hz.
+                unrecovered_dumped = 1;
+                (void)write_unrecovered_dump(ev);
             }
         }
     }
@@ -1732,13 +1781,17 @@ static DWORD WINAPI watchdog_thread_proc(LPVOID arg) {
 }
 
 // --- Exported C ABI ---
-static void stop_locked(void) {
+static int32_t stop_locked(void) {
     InterlockedExchange(&g_running, 0);
     if (g_stop_event) {
         SetEvent(g_stop_event);
     }
     if (g_watchdog_thread) {
-        WaitForSingleObject(g_watchdog_thread, 5000u);
+        DWORD wr = WaitForSingleObject(g_watchdog_thread, 5000u);
+        if (wr != WAIT_OBJECT_0) {
+            // Keep handles and g_watchdog_tid intact while the thread is still alive.
+            return -2;
+        }
         CloseHandle(g_watchdog_thread);
         g_watchdog_thread = NULL;
     }
@@ -1753,13 +1806,14 @@ static void stop_locked(void) {
     g_watchdog_tid = 0;
     InterlockedExchange(&g_in_stall, 0);
     InterlockedExchange(&g_watched_threads, 0);
+    return 0;
 }
 
 ODT_EXPORT int32_t OdtHang_Stop(void) {
     AcquireSRWLockExclusive(&g_api_lock);
-    stop_locked();
+    int32_t rc = stop_locked();
     ReleaseSRWLockExclusive(&g_api_lock);
-    return 0;
+    return rc;
 }
 
 ODT_EXPORT int32_t OdtHang_Start(
@@ -1772,7 +1826,10 @@ ODT_EXPORT int32_t OdtHang_Start(
 {
     AcquireSRWLockExclusive(&g_api_lock);
     // Cleanly stop any prior watchdog instance before reconfiguring.
-    stop_locked();
+    if (stop_locked() != 0) {
+        ReleaseSRWLockExclusive(&g_api_lock);
+        return -2;
+    }
     ensure_qpc_freq();
 
     if (!ensure_buffers()) {
@@ -1808,12 +1865,17 @@ ODT_EXPORT int32_t OdtHang_Start(
     g_main_handle = hMain;
     g_stop_event  = hStop;
 
-    // Reset ring buffer & stats cleanly for the new session.
+    // Reset ring buffer, module cache & stats cleanly for the new session.
     AcquireSRWLockExclusive(&g_ring_lock);
     g_ring_head = 0;
     g_ring_tail = 0;
     InterlockedExchange(&g_ring_count, 0);
     ReleaseSRWLockExclusive(&g_ring_lock);
+
+    AcquireSRWLockExclusive(&g_mod_lock);
+    g_mod_count = 0;
+    g_mod_evict_next = 0;
+    ReleaseSRWLockExclusive(&g_mod_lock);
 
     InterlockedExchange64(&g_total_hitches, 0);
     InterlockedExchange64(&g_total_freezes, 0);
@@ -1922,7 +1984,13 @@ ODT_EXPORT int32_t OdtHang_PollEventsJson(char **out_json) {
         return -4;
     }
 
+    AcquireSRWLockShared(&g_api_lock);
     int running = (InterlockedCompareExchange(&g_running, 0, 0) != 0) ? 1 : 0;
+    uint32_t main_tid  = g_main_tid;
+    uint32_t hitch_ms  = g_hitch_ms;
+    uint32_t freeze_ms = g_freeze_ms;
+    ReleaseSRWLockShared(&g_api_lock);
+
     uint64_t total_hitches  = (uint64_t)InterlockedCompareExchange64(&g_total_hitches, 0, 0);
     uint64_t total_freezes  = (uint64_t)InterlockedCompareExchange64(&g_total_freezes, 0, 0);
     uint64_t dropped_events = (uint64_t)InterlockedCompareExchange64(&g_dropped_events, 0, 0);
@@ -1931,9 +1999,9 @@ ODT_EXPORT int32_t OdtHang_PollEventsJson(char **out_json) {
         "{\"running\":%s,\"main_tid\":%u,\"hitch_ms\":%u,\"freeze_ms\":%u,"
         "\"total_hitches\":%llu,\"total_freezes\":%llu,\"dropped_events\":%llu,\"events\":[",
         running ? "true" : "false",
-        g_main_tid,
-        g_hitch_ms,
-        g_freeze_ms,
+        main_tid,
+        hitch_ms,
+        freeze_ms,
         (unsigned long long)total_hitches,
         (unsigned long long)total_freezes,
         (unsigned long long)dropped_events);
@@ -1974,7 +2042,15 @@ ODT_EXPORT int32_t OdtHang_GetStatsJson(char **out_json) {
         return -4;
     }
 
+    AcquireSRWLockShared(&g_api_lock);
     int running = (InterlockedCompareExchange(&g_running, 0, 0) != 0) ? 1 : 0;
+    uint32_t main_tid        = g_main_tid;
+    uint32_t hitch_ms        = g_hitch_ms;
+    uint32_t freeze_ms       = g_freeze_ms;
+    uint32_t poll_ms         = g_poll_ms;
+    uint32_t unrecovered_sec = g_unrecovered_sec;
+    ReleaseSRWLockShared(&g_api_lock);
+
     uint64_t total_hitches     = (uint64_t)InterlockedCompareExchange64(&g_total_hitches, 0, 0);
     uint64_t total_freezes     = (uint64_t)InterlockedCompareExchange64(&g_total_freezes, 0, 0);
     uint64_t total_samples     = (uint64_t)InterlockedCompareExchange64(&g_total_samples, 0, 0);
@@ -1989,11 +2065,11 @@ ODT_EXPORT int32_t OdtHang_GetStatsJson(char **out_json) {
         "\"total_freezes\":%llu,\"total_samples\":%llu,\"suspend_us_max\":%llu,"
         "\"unrecovered_dumps\":%llu,\"dropped_events\":%llu,\"watched_threads\":%u}",
         running ? "true" : "false",
-        g_main_tid,
-        g_hitch_ms,
-        g_freeze_ms,
-        g_poll_ms,
-        g_unrecovered_sec,
+        main_tid,
+        hitch_ms,
+        freeze_ms,
+        poll_ms,
+        unrecovered_sec,
         (unsigned long long)total_hitches,
         (unsigned long long)total_freezes,
         (unsigned long long)total_samples,
@@ -2015,12 +2091,30 @@ ODT_EXPORT void OdtHang_FreeString(char *ptr) {
 }
 
 // --- DXGI IDXGIAdapter3 VRAM query (zero extra SDK link libs; dynamic LoadLibraryW) ---
+#define ODT_DXGI_ADAPTER_FLAG_SOFTWARE 0x2u
+
 typedef struct OdtDxgiVideoMemoryInfo {
     uint64_t Budget;
     uint64_t CurrentUsage;
     uint64_t AvailableForReservation;
     uint64_t CurrentReservation;
 } OdtDxgiVideoMemoryInfo;
+
+// Verified against Windows SDK 10.0.26100.0 shared/dxgi.h (DXGI_ADAPTER_DESC1).
+typedef struct OdtDxgiAdapterDesc1 {
+    WCHAR  Description[128];
+    UINT   VendorId;
+    UINT   DeviceId;
+    UINT   SubSysId;
+    UINT   Revision;
+    SIZE_T DedicatedVideoMemory;
+    SIZE_T DedicatedSystemMemory;
+    SIZE_T SharedSystemMemory;
+    LUID   AdapterLuid;
+    UINT   Flags;
+} OdtDxgiAdapterDesc1;
+
+_Static_assert(sizeof(OdtDxgiAdapterDesc1) == 312u, "OdtDxgiAdapterDesc1 size mismatch vs x64 DXGI_ADAPTER_DESC1");
 
 typedef struct OdtDxgiFactory1Vtbl {
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, const GUID *riid, void **ppv);
@@ -2043,6 +2137,26 @@ typedef struct OdtDxgiFactory1 {
     const OdtDxgiFactory1Vtbl *lpVtbl;
 } OdtDxgiFactory1;
 
+// Verified against Windows SDK 10.0.26100.0 shared/dxgi.h (IDXGIAdapter1Vtbl, GetDesc1 at slot 10).
+typedef struct OdtDxgiAdapter1Vtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, const GUID *riid, void **ppv);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(void *This);
+    ULONG   (STDMETHODCALLTYPE *Release)(void *This);
+    void   *SetPrivateData;
+    void   *SetPrivateDataInterface;
+    void   *GetPrivateData;
+    void   *GetParent;
+    void   *EnumOutputs;
+    void   *GetDesc;
+    void   *CheckInterfaceSupport;
+    HRESULT (STDMETHODCALLTYPE *GetDesc1)(void *This, OdtDxgiAdapterDesc1 *pDesc);
+} OdtDxgiAdapter1Vtbl;
+
+typedef struct OdtDxgiAdapter1 {
+    const OdtDxgiAdapter1Vtbl *lpVtbl;
+} OdtDxgiAdapter1;
+
+// Verified against Windows SDK 10.0.26100.0 shared/dxgi1_4.h (IDXGIAdapter3Vtbl, QueryVideoMemoryInfo at slot 14).
 typedef struct OdtDxgiAdapter3Vtbl {
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, const GUID *riid, void **ppv);
     ULONG   (STDMETHODCALLTYPE *AddRef)(void *This);
@@ -2054,7 +2168,7 @@ typedef struct OdtDxgiAdapter3Vtbl {
     void   *EnumOutputs;
     void   *GetDesc;
     void   *CheckInterfaceSupport;
-    void   *GetDesc1;
+    HRESULT (STDMETHODCALLTYPE *GetDesc1)(void *This, OdtDxgiAdapterDesc1 *pDesc);
     void   *GetDesc2;
     void   *RegisterHardwareContentProtectionTeardownStatusEvent;
     void   *UnregisterHardwareContentProtectionTeardownStatus;
@@ -2098,17 +2212,47 @@ static int acquire_dxgi_adapter_locked(void) {
     HRESULT hr = pCreateFactory1(&kIID_IDXGIFactory1, (void **)&factory);
     if (FAILED(hr) || !factory) return 0;
 
-    OdtDxgiAdapter3 *adapter1 = NULL;
-    hr = factory->lpVtbl->EnumAdapters1(factory, 0u, (void **)&adapter1);
+    OdtDxgiAdapter3 *best_adapter = NULL;
+    uint64_t best_vram = 0;
+
+    for (UINT i = 0u; i < 64u; ++i) {
+        OdtDxgiAdapter1 *cand = NULL;
+        HRESULT ehr = factory->lpVtbl->EnumAdapters1(factory, i, (void **)&cand);
+        if (FAILED(ehr) || !cand) {
+            break;
+        }
+
+        OdtDxgiAdapterDesc1 desc;
+        memset(&desc, 0, sizeof(desc));
+        HRESULT dhr = cand->lpVtbl->GetDesc1(cand, &desc);
+        if (FAILED(dhr) || (desc.Flags & ODT_DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+            cand->lpVtbl->Release(cand);
+            continue;
+        }
+
+        OdtDxgiAdapter3 *cand3 = NULL;
+        HRESULT qhr = cand->lpVtbl->QueryInterface(cand, &kIID_IDXGIAdapter3, (void **)&cand3);
+        cand->lpVtbl->Release(cand);
+        if (FAILED(qhr) || !cand3) {
+            continue;
+        }
+
+        uint64_t vram = (uint64_t)desc.DedicatedVideoMemory;
+        if (!best_adapter || vram > best_vram) {
+            if (best_adapter) {
+                best_adapter->lpVtbl->Release(best_adapter);
+            }
+            best_adapter = cand3;
+            best_vram = vram;
+        } else {
+            cand3->lpVtbl->Release(cand3);
+        }
+    }
+
     factory->lpVtbl->Release(factory);
-    if (FAILED(hr) || !adapter1) return 0;
+    if (!best_adapter) return 0;
 
-    OdtDxgiAdapter3 *adapter3 = NULL;
-    hr = adapter1->lpVtbl->QueryInterface(adapter1, &kIID_IDXGIAdapter3, (void **)&adapter3);
-    adapter1->lpVtbl->Release(adapter1);
-    if (FAILED(hr) || !adapter3) return 0;
-
-    g_dxgi_adapter = adapter3;
+    g_dxgi_adapter = best_adapter;
     return 1;
 }
 

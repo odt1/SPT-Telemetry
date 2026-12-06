@@ -216,9 +216,47 @@ internal sealed class AllocProfilerRunner
         double endGcTotalMb = GC.GetTotalMemory(false) / (1024.0 * 1024.0);
         string endGcMode = GarbageCollector.GCMode.ToString();
 
+        JObject report = null;
+        if (stopRc != 0)
+        {
+            Plugin.Log?.LogError($"[ODT-Telemetry] OdtAlloc_Stop did not drain cleanly (stop_rc={stopRc}); skipping OdtAlloc_BuildReportJson.");
+            report = new JObject
+            {
+                ["error"] = $"OdtAlloc_Stop failed to drain in-flight callbacks (stop_rc={stopRc}); report skipped."
+            };
+        }
+        else
+        {
+            IntPtr jsonPtr = IntPtr.Zero;
+            try
+            {
+                int brc = OdtAlloc_BuildReportJson(_topTypes, _topStacks, out jsonPtr);
+                if (brc == 0 && jsonPtr != IntPtr.Zero)
+                {
+                    string raw = ReadUtf8Z(jsonPtr);
+                    report = JObject.Parse(raw);
+                }
+                else
+                {
+                    report = new JObject { ["error"] = $"OdtAlloc_BuildReportJson failed (rc={brc}, stop_rc={stopRc})" };
+                }
+            }
+            catch (Exception ex)
+            {
+                report = new JObject { ["error"] = $"Failed to build allocation report: {ex.Message}" };
+            }
+            finally
+            {
+                if (jsonPtr != IntPtr.Zero)
+                {
+                    try { OdtAlloc_FreeString(jsonPtr); } catch { }
+                }
+            }
+        }
+
         double? postGcMonoUsedMb = null;
         double? postGcTotalMb = null;
-        if (_gcAfter)
+        if (_gcAfter && stopRc == 0)
         {
             var prevMode = GarbageCollector.GCMode;
             try
@@ -235,33 +273,6 @@ internal sealed class AllocProfilerRunner
             finally
             {
                 try { GarbageCollector.GCMode = prevMode; } catch { }
-            }
-        }
-
-        JObject report = null;
-        IntPtr jsonPtr = IntPtr.Zero;
-        try
-        {
-            int brc = OdtAlloc_BuildReportJson(_topTypes, _topStacks, out jsonPtr);
-            if (brc == 0 && jsonPtr != IntPtr.Zero)
-            {
-                string raw = ReadUtf8Z(jsonPtr);
-                report = JObject.Parse(raw);
-            }
-            else
-            {
-                report = new JObject { ["error"] = $"OdtAlloc_BuildReportJson failed (rc={brc}, stop_rc={stopRc})" };
-            }
-        }
-        catch (Exception ex)
-        {
-            report = new JObject { ["error"] = $"Failed to build allocation report: {ex.Message}" };
-        }
-        finally
-        {
-            if (jsonPtr != IntPtr.Zero)
-            {
-                try { OdtAlloc_FreeString(jsonPtr); } catch { }
             }
         }
 

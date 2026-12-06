@@ -71,15 +71,16 @@ internal sealed class HangWatchdog
         out ulong outNonlocalUsageBytes,
         out ulong outNonlocalBudgetBytes);
 
+    private static readonly object _nativeLoadLock = new();
     private readonly object _sync = new();
     private readonly List<JObject> _recentEvents = new();
     private RingRecorder _recorder;
     private string _capturesDir;
-    private static bool _nativeLoaded;
+    private static volatile bool _nativeLoaded;
     private static bool _nativeLoadAttempted;
-    private static string _nativeLoadError;
+    private static volatile string _nativeLoadError;
 
-    private bool _running;
+    private volatile bool _running;
     private uint _mainTid;
     private int _suppressDepth;
     private long _totalHitches;
@@ -93,32 +94,36 @@ internal sealed class HangWatchdog
     internal static bool EnsureNativeLoaded()
     {
         if (_nativeLoaded) return true;
-        if (_nativeLoadAttempted) return false;
-        _nativeLoadAttempted = true;
+        lock (_nativeLoadLock)
+        {
+            if (_nativeLoaded) return true;
+            if (_nativeLoadAttempted) return false;
+            _nativeLoadAttempted = true;
 
-        try
-        {
-            string dllPath = !string.IsNullOrEmpty(Plugin.PluginDir)
-                ? Path.Combine(Plugin.PluginDir, NativeDllName)
-                : NativeDllName;
-            if (!File.Exists(dllPath))
+            try
             {
-                _nativeLoadError = $"Native DLL not found at {dllPath}";
+                string dllPath = !string.IsNullOrEmpty(Plugin.PluginDir)
+                    ? Path.Combine(Plugin.PluginDir, NativeDllName)
+                    : NativeDllName;
+                if (!File.Exists(dllPath))
+                {
+                    _nativeLoadError = $"Native DLL not found at {dllPath}";
+                    return false;
+                }
+                IntPtr h = LoadLibraryW(dllPath);
+                if (h == IntPtr.Zero)
+                {
+                    _nativeLoadError = $"LoadLibraryW({dllPath}) failed (Win32={Marshal.GetLastWin32Error()})";
+                    return false;
+                }
+                _nativeLoaded = true;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _nativeLoadError = ex.Message;
                 return false;
             }
-            IntPtr h = LoadLibraryW(dllPath);
-            if (h == IntPtr.Zero)
-            {
-                _nativeLoadError = $"LoadLibraryW({dllPath}) failed (Win32={Marshal.GetLastWin32Error()})";
-                return false;
-            }
-            _nativeLoaded = true;
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _nativeLoadError = ex.Message;
-            return false;
         }
     }
 
@@ -203,7 +208,7 @@ internal sealed class HangWatchdog
         int depth = Interlocked.Increment(ref _suppressDepth);
         if (_running && depth > 0)
         {
-            try { OdtHang_Heartbeat(Time.frameCount, (ulong)QpcClock.Now(), 1); } catch { }
+            try { OdtHang_Heartbeat(EtwEmitter.CachedFrame, (ulong)QpcClock.Now(), 1); } catch { }
         }
     }
 
@@ -217,7 +222,7 @@ internal sealed class HangWatchdog
         }
         if (_running)
         {
-            try { OdtHang_Heartbeat(Time.frameCount, (ulong)QpcClock.Now(), depth > 0 ? 1 : 0); } catch { }
+            try { OdtHang_Heartbeat(EtwEmitter.CachedFrame, (ulong)QpcClock.Now(), depth > 0 ? 1 : 0); } catch { }
         }
     }
 
@@ -345,12 +350,15 @@ internal sealed class HangWatchdog
         }
         sw.Stop();
 
-        // Send recovery heartbeat and poll immediately so the action response shows the captured event.
+        // Send recovery heartbeat and poll until the watchdog publishes the event (up to 400 ms).
         if (_running)
         {
             OdtHang_Heartbeat(Time.frameCount, (ulong)QpcClock.Now(), 0);
-            Thread.Sleep(30);
-            OdtHang_Heartbeat(Time.frameCount, (ulong)QpcClock.Now(), 0);
+            for (int waitedMs = 0; waitedMs < 400 && OdtHang_GetPendingEventCount() <= 0; waitedMs += 10)
+            {
+                Thread.Sleep(10);
+                OdtHang_Heartbeat(Time.frameCount, (ulong)QpcClock.Now(), 0);
+            }
             DrainPendingEvents();
         }
 

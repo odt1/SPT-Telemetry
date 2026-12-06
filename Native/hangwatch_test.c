@@ -558,8 +558,117 @@ int main(void) {
                 u.depth, u.jit_mask);
             return 1;
         }
+        // Reject RBP below current frame RSP (even when RBP >= stack_rsp).
+        // Frame 0: RBP = base_rsp + 0x50 (valid), saves next RBP = base_rsp + 0x20 (< new RSP = base_rsp + 0x60)
+        // Frame 1 must stop at depth 2 instead of unwinding backwards into frame 0's region.
+        fake_stack[4]  = base_rsp + 0x80ULL;
+        fake_stack[5]  = 0x0000012345679000ULL;
+        fake_stack[10] = base_rsp + 0x20ULL; // regresses below RSP=base_rsp+0x60!
+        fake_stack[11] = 0x0000012345674000ULL;
+        fctx.Rip = 0x0000012345670200ULL;
+        fctx.Rsp = base_rsp;
+        fctx.Rbp = base_rsp + 0x50ULL;
+        unwind_offline(&fctx, (const uint8_t *)fake_stack, base_rsp, sizeof(fake_stack), &u);
+        if (u.depth != 2u ||
+            u.ips[0] != 0x0000012345670200ULL ||
+            u.ips[1] != 0x0000012345674000ULL) {
+            fprintf(stderr, "FAIL[8c]: RBP below current RSP was not rejected (depth=%u)\n", u.depth);
+            return 1;
+        }
     }
-    printf("  PASS[8]: JIT RBP chain (3 frames) + leaf JIT [rsp] fallback verified\n");
+    printf("  PASS[8]: JIT RBP chain (3 frames) + leaf fallback + RBP<RSP rejection verified\n");
+
+    // -------------------------------------------------------------------------
+    // Test 9: g_mods cache eviction at 512 capacity + reset on OdtHang_Start + epilog bare-jmp guard
+    // -------------------------------------------------------------------------
+    printf("[Test 9] Module cache eviction/reset & epilog bare-jmp guard...\n");
+    {
+        // Fill g_mods with 512 synthetic entries (all used_bit=0 except slot 0),
+        // then resolve a real IP in hangwatch_test.exe and verify it evicts cleanly.
+        AcquireSRWLockExclusive(&g_mod_lock);
+        for (uint32_t i = 0; i < MOD_CACHE_CAP; ++i) {
+            g_mods[i].base = 0x0000000100000000ULL + ((uint64_t)i << 20);
+            g_mods[i].end  = g_mods[i].base + 0x10000ULL;
+            g_mods[i].used_bit = (i == 0u) ? 1 : 0;
+            snprintf(g_mods[i].basename, sizeof(g_mods[i].basename), "fake_%u.dll", i);
+        }
+        g_mod_count = MOD_CACHE_CAP;
+        g_mod_evict_next = 0;
+        ReleaseSRWLockExclusive(&g_mod_lock);
+
+        uint64_t real_ip = (uint64_t)(uintptr_t)&inner_hitch_fn;
+        int16_t midx = resolve_module_for_ip(real_ip, real_ip);
+        if (midx < 0 || midx == 0) {
+            fprintf(stderr, "FAIL[9a]: expected clock eviction into non-zero slot, got midx=%d\n", (int)midx);
+            return 1;
+        }
+        if (strcmp(g_mods[0].basename, "fake_0.dll") != 0 ||
+            strstr(g_mods[midx].basename, "hangwatch_test.exe") == NULL) {
+            fprintf(stderr, "FAIL[9a]: unexpected slot contents slot0=%s slot%d=%s\n",
+                g_mods[0].basename, (int)midx, g_mods[midx].basename);
+            return 1;
+        }
+
+        // OdtHang_Start must clear g_mod_count back to 0.
+        if (OdtHang_Start(main_tid, 150, 400, 40, 0, NULL) != 0) {
+            fprintf(stderr, "FAIL[9b]: Start failed\n");
+            return 1;
+        }
+        AcquireSRWLockShared(&g_mod_lock);
+        uint32_t after_start_cnt = g_mod_count;
+        ReleaseSRWLockShared(&g_mod_lock);
+        OdtHang_Stop();
+        if (after_start_cnt != 0u) {
+            fprintf(stderr, "FAIL[9b]: g_mod_count not cleared on Start (got %u)\n", after_start_cnt);
+            return 1;
+        }
+
+        // Epilog guard: bare E9 jmp (p == 0) must NOT match as tail call,
+        // whereas add rsp, 0x28; jmp rel32 (p > 0) MUST match.
+        uint8_t bare_jmp_code[16];
+        memset(bare_jmp_code, 0x90, sizeof(bare_jmp_code));
+        bare_jmp_code[0] = 0xE9u;
+        int32_t rel = 0x1000;
+        memcpy(bare_jmp_code + 1, &rel, 4u);
+
+        uint8_t epilog_jmp_code[16];
+        memset(epilog_jmp_code, 0x90, sizeof(epilog_jmp_code));
+        epilog_jmp_code[0] = 0x48u; epilog_jmp_code[1] = 0x83u;
+        epilog_jmp_code[2] = 0xC4u; epilog_jmp_code[3] = 0x28u; // add rsp, 0x28
+        epilog_jmp_code[4] = 0xE9u;
+        memcpy(epilog_jmp_code + 5, &rel, 4u);
+
+        uint64_t fake_stack[16];
+        memset(fake_stack, 0, sizeof(fake_stack));
+        uint64_t base_rsp = 0x0000000020000000ULL;
+        fake_stack[0] = 0x000001234567AAAAULL;
+        fake_stack[5] = 0x000001234567BBBBULL; // base_rsp + 0x28
+
+        uint64_t regs1[16];
+        memset(regs1, 0, sizeof(regs1));
+        regs1[ODT_REG_RSP] = base_rsp;
+        uint64_t next_rip = 0;
+        uint64_t bare_rip = (uint64_t)(uintptr_t)bare_jmp_code;
+        if (try_unwind_epilog_frame0(bare_rip, bare_rip, bare_rip + 16ULL, regs1,
+                (const uint8_t *)fake_stack, base_rsp, sizeof(fake_stack), &next_rip) != 0) {
+            fprintf(stderr, "FAIL[9c]: bare E9 jmp with p==0 matched as epilog tail call\n");
+            return 1;
+        }
+
+        uint64_t regs2[16];
+        memset(regs2, 0, sizeof(regs2));
+        regs2[ODT_REG_RSP] = base_rsp;
+        uint64_t ep_rip = (uint64_t)(uintptr_t)epilog_jmp_code;
+        if (try_unwind_epilog_frame0(ep_rip, ep_rip, ep_rip + 16ULL, regs2,
+                (const uint8_t *)fake_stack, base_rsp, sizeof(fake_stack), &next_rip) == 0 ||
+            next_rip != 0x000001234567BBBBULL ||
+            regs2[ODT_REG_RSP] != base_rsp + 0x30ULL) {
+            fprintf(stderr, "FAIL[9d]: epilog add rsp + E9 tail call did not match (next=0x%llx, rsp=0x%llx)\n",
+                (unsigned long long)next_rip, (unsigned long long)regs2[ODT_REG_RSP]);
+            return 1;
+        }
+    }
+    printf("  PASS[9]: clock LRU module cache eviction, Start reset, and epilog bare-jmp guard verified\n");
 
     printf("OK: all OdtHangWatch tests passed!\n");
     return 0;

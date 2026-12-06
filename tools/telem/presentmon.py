@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import subprocess
 import time
 from pathlib import Path
@@ -123,8 +124,12 @@ class PresentMonSession:
             return {"ok": False, "started": False, "warning": self.warning}
 
         # Brief check to detect immediate privilege or argument failure cleanly.
-        time.sleep(0.35)
-        rc = self.proc.poll()
+        try:
+            time.sleep(0.35)
+            rc = self.proc.poll()
+        except BaseException:
+            self.stop()
+            raise
         if rc is not None:
             try:
                 self.proc.wait(timeout=2)
@@ -186,6 +191,7 @@ class PresentMonSession:
                 except Exception:
                     try:
                         self.proc.kill()
+                        self.proc.wait(timeout=3)
                     except Exception:
                         pass
             finally:
@@ -354,7 +360,7 @@ def _parse_float(raw: str) -> float | None:
         return None
     try:
         val = float(raw)
-        if val != val:  # NaN
+        if not math.isfinite(val):
             return None
         return val
     except ValueError:
@@ -368,6 +374,8 @@ def _parse_qpc(raw: str, qpc_freq: int) -> int | None:
         if "." not in raw and "e" not in raw.lower():
             return int(raw)
         val = float(raw)
+        if not math.isfinite(val):
+            return None
         # If value looks like raw integer ticks formatted as float (large), preserve directly;
         # otherwise treat as seconds.
         if val >= 1e9:

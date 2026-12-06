@@ -171,18 +171,31 @@ def _run_xperf(
     if symbols:
         env["_NT_SYMBOL_PATH"] = symbols_path or resolve_symbols_path()
     cmd = [find_xperf_exe(), "-quiet", *args]
-    return subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=timeout,
-        creationflags=_CREATE_NO_WINDOW,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=timeout,
+            creationflags=_CREATE_NO_WINDOW,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        return subprocess.CompletedProcess(
+            cmd, returncode=127, stdout="", stderr=f"xperf executable not found: {exc}"
+        )
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(
+            cmd, returncode=124, stdout="", stderr=f"xperf timed out after {timeout}s: {exc}"
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            cmd, returncode=126, stdout="", stderr=f"Failed to execute xperf: {exc}"
+        )
 
 
 def parse_cswitch_threads(
@@ -1034,6 +1047,11 @@ def process_sym_prof(
 
     noise_count = sum(s["weight"] for s in samples if s["is_noise"])
     total_weight = sum(s["weight"] for s in samples)
+    main_tid_weights: Counter[int] = Counter()
+    for s in samples:
+        if int(s.get("tid") or 0) > 0 and s.get("thread_role") == "Main":
+            main_tid_weights[int(s["tid"])] += int(s.get("weight") or 1)
+    refined_main_tid = main_tid_weights.most_common(1)[0][0] if main_tid_weights else None
 
     return {
         "ok": True,
@@ -1044,6 +1062,7 @@ def process_sym_prof(
         "mapped_phases": mapped_phases,
         "markers_found": len(markers),
         "threads_seen": len(thread_starts),
+        "main_tid": refined_main_tid,
         "jit": jit_info,
         "butterfly_json": str(out_dir / "etw_butterfly.json") if butterfly_data else None,
     }
@@ -1225,15 +1244,43 @@ def process_etl(
     if aligned_offset:
         warnings.append(f"Auto-aligned Mono Stopwatch ticks to hardware QPC (offset={aligned_offset:+d} ticks).")
 
-    # 1. Per-thread context-switch CPU totals -> locate EFT PID and main thread.
+    # 1. Per-thread context-switch CPU totals -> locate EFT PID and initial main thread candidate.
     csw_path = out_dir / "csw_t.txt"
     r_csw = _run_xperf(["-i", str(etl), "-o", str(csw_path), "-a", "cswitch", "-thread"], symbols=False)
+    if r_csw.returncode == 127:
+        warnings.append(
+            f"xperf.exe not found ({r_csw.stderr.strip()[:200]}); skipping ETW symbolization. "
+            "Install Windows Performance Toolkit (Windows ADK) or set TELEM_XPERF_EXE."
+        )
+        return {
+            "ok": False,
+            "samples_csv": None,
+            "sample_rows": 0,
+            "total_weight": 0,
+            "noise_weight": 0,
+            "mapped_phases": 0,
+            "markers_found": 0,
+            "threads_seen": 0,
+            "jit": {
+                "candidate_addresses": 0,
+                "requested": 0,
+                "found": 0,
+                "resolved": {},
+                "patched_samples": 0,
+                "warning": None,
+            },
+            "butterfly_json": None,
+            "pid": pid,
+            "main_tid": None,
+            "threads": [],
+            "warnings": warnings,
+        }
     if r_csw.returncode != 0:
         warnings.append(f"xperf cswitch failed (rc={r_csw.returncode}): {r_csw.stderr.strip()[:200]}")
 
     csw_info = parse_cswitch_threads(csw_path, pid=pid)
     target_pid = pid if pid is not None else csw_info.get("pid")
-    main_tid = csw_info.get("main_tid")
+    csw_main_tid = csw_info.get("main_tid")
     tid_to_role = csw_info.get("tid_to_role") or {}
 
     # 2. Per-sample timestamped dumper filtered to SampledProfile provider with hardware 64-bit QPC rawdata.
@@ -1258,7 +1305,52 @@ def process_etl(
     if r_dump.returncode != 0:
         warnings.append(f"xperf dumper failed (rc={r_dump.returncode}): {r_dump.stderr.strip()[:200]}")
 
-    # 3. Main-thread butterfly HTML report (when PID and main TID are identified).
+    # 3. Parse per-sample dump (which runs classify_thread_roles()) and delete temporary etw_dump.txt immediately.
+    result: dict[str, Any] | None = None
+    try:
+        if r_dump.returncode == 0 and dump_path.is_file() and dump_path.stat().st_size > 0:
+            result = process_sym_prof(
+                dump_path,
+                out_dir,
+                client=client,
+                pid=target_pid,
+                phases=phases,
+                tid_to_role=tid_to_role,
+                qpc_freq=qpc_freq,
+                qpc_origin=qpc_origin,
+                butterfly_html_path=None,
+            )
+    finally:
+        if dump_path.is_file():
+            try:
+                dump_path.unlink()
+            except OSError:
+                pass
+
+    # 4. Run `profile -detail` ONLY as a fallback when dumper fails or produces 0 EFT rows.
+    if result is None or result["sample_rows"] == 0:
+        sym_prof_path = out_dir / "sym_prof.txt"
+        r_prof = _run_xperf(
+            ["-i", str(etl), "-symbols", "-o", str(sym_prof_path), "-a", "profile", "-detail"],
+            symbols=True,
+            symbols_path=symbols_path,
+        )
+        if r_prof.returncode != 0:
+            warnings.append(f"xperf profile -detail failed (rc={r_prof.returncode}): {r_prof.stderr.strip()[:200]}")
+        result = process_sym_prof(
+            sym_prof_path,
+            out_dir,
+            client=client,
+            pid=target_pid,
+            phases=phases,
+            tid_to_role=tid_to_role,
+            qpc_freq=qpc_freq,
+            qpc_origin=qpc_origin,
+            butterfly_html_path=None,
+        )
+
+    # 5. Main-thread butterfly HTML report using refined Main TID (falling back to cswitch main_tid).
+    main_tid = (result.get("main_tid") if isinstance(result, dict) else None) or csw_main_tid
     butterfly_html = out_dir / "butterfly_main.html"
     if target_pid is not None and main_tid is not None:
         r_bf = _run_xperf(
@@ -1284,50 +1376,13 @@ def process_etl(
         )
         if r_bf.returncode != 0:
             warnings.append(f"xperf butterfly failed (rc={r_bf.returncode}): {r_bf.stderr.strip()[:200]}")
-
-    # 4. Parse per-sample dump and delete the huge temporary etw_dump.txt immediately afterwards.
-    result: dict[str, Any] | None = None
-    try:
-        if r_dump.returncode == 0 and dump_path.is_file() and dump_path.stat().st_size > 0:
-            result = process_sym_prof(
-                dump_path,
-                out_dir,
-                client=client,
-                pid=target_pid,
-                phases=phases,
-                tid_to_role=tid_to_role,
-                qpc_freq=qpc_freq,
-                qpc_origin=qpc_origin,
-                butterfly_html_path=butterfly_html if butterfly_html.is_file() else None,
-            )
-    finally:
-        if dump_path.is_file():
-            try:
-                dump_path.unlink()
-            except OSError:
-                pass
-
-    # 5. Run `profile -detail` ONLY as a fallback when dumper fails or produces 0 EFT rows.
-    if result is None or result["sample_rows"] == 0:
-        sym_prof_path = out_dir / "sym_prof.txt"
-        r_prof = _run_xperf(
-            ["-i", str(etl), "-symbols", "-o", str(sym_prof_path), "-a", "profile", "-detail"],
-            symbols=True,
-            symbols_path=symbols_path,
-        )
-        if r_prof.returncode != 0:
-            warnings.append(f"xperf profile -detail failed (rc={r_prof.returncode}): {r_prof.stderr.strip()[:200]}")
-        result = process_sym_prof(
-            sym_prof_path,
-            out_dir,
-            client=client,
-            pid=target_pid,
-            phases=phases,
-            tid_to_role=tid_to_role,
-            qpc_freq=qpc_freq,
-            qpc_origin=qpc_origin,
-            butterfly_html_path=butterfly_html if butterfly_html.is_file() else None,
-        )
+        elif butterfly_html.is_file():
+            bf_data = parse_butterfly_html(butterfly_html)
+            if bf_data:
+                bf_json_path = out_dir / "etw_butterfly.json"
+                bf_json_path.write_text(json.dumps(bf_data, indent=2), encoding="utf-8")
+                result["butterfly_json"] = str(bf_json_path)
+                result["butterfly"] = bf_data
 
     result["pid"] = target_pid
     result["main_tid"] = main_tid

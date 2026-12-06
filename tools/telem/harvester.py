@@ -62,6 +62,13 @@ def _resolve_session_start_utc(
     return datetime.now(timezone.utc) - timedelta(hours=float(fallback_window_hours))
 
 
+def _safe_harvest_section(fn: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:
+        return {"found": False, "error": str(exc)}
+
+
 def harvest_all(
     out_dir: Path,
     *,
@@ -80,12 +87,14 @@ def harvest_all(
     summary: dict[str, Any] = {
         "harvested_at": datetime.now(timezone.utc).isoformat(),
         "spt_root": str(spt_root),
-        "bepinex_log": _harvest_bepinex_log(spt_root, logs_dir, tail_lines=tail_lines),
-        "eft_application_log": _harvest_eft_application_log(spt_root, logs_dir, tail_lines=250),
-        "unity_player_log": _harvest_unity_player_log(logs_dir, tail_lines=300),
-        "crashes": _harvest_crashes(logs_dir, include_event_log=include_event_log, session_start_utc=cutoff_utc),
-        "raid_review": harvest_raid_review(spt_root, logs_dir),
-        "modprofiler": _harvest_modprofiler(spt_root, logs_dir),
+        "bepinex_log": _safe_harvest_section(_harvest_bepinex_log, spt_root, logs_dir, tail_lines=tail_lines),
+        "eft_application_log": _safe_harvest_section(_harvest_eft_application_log, spt_root, logs_dir, tail_lines=250),
+        "unity_player_log": _safe_harvest_section(_harvest_unity_player_log, logs_dir, tail_lines=300),
+        "crashes": _safe_harvest_section(
+            _harvest_crashes, logs_dir, include_event_log=include_event_log, session_start_utc=cutoff_utc
+        ),
+        "raid_review": _safe_harvest_section(harvest_raid_review, spt_root, logs_dir),
+        "modprofiler": _safe_harvest_section(_harvest_modprofiler, spt_root, logs_dir),
     }
 
     (logs_dir / "harvest_index.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -241,26 +250,30 @@ def _harvest_crashes(
             "@{n='message';e={$_.Message}}; "
             "if ($ev) { $ev | ConvertTo-Json -Compress } else { '[]' }"
         )
-        try:
-            res = subprocess.run(
-                ["pwsh", "-NoProfile", "-Command", ps_script],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=12,
-                creationflags=_CREATE_NO_WINDOW,
-                check=False,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                parsed = json.loads(res.stdout.strip())
-                if isinstance(parsed, dict):
-                    events = [parsed]
-                elif isinstance(parsed, list):
-                    events = parsed
-        except Exception as exc:
-            event_log_note = f"Skipped Windows Event Log query: {exc}"
+        ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe")
+        if ps_exe:
+            try:
+                res = subprocess.run(
+                    [ps_exe, "-NoProfile", "-Command", ps_script],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=12,
+                    creationflags=_CREATE_NO_WINDOW,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    parsed = json.loads(res.stdout.strip())
+                    if isinstance(parsed, dict):
+                        events = [parsed]
+                    elif isinstance(parsed, list):
+                        events = parsed
+            except Exception as exc:
+                event_log_note = f"Skipped Windows Event Log query: {exc}"
+        else:
+            event_log_note = "Skipped Windows Event Log query: neither pwsh nor powershell.exe found on PATH."
 
     session_events: list[dict[str, Any]] = []
     historical_events: list[dict[str, Any]] = []
@@ -304,10 +317,48 @@ def _harvest_crashes(
     }
 
 
+def _snapshot_sqlite_db(db_src: Path, tmp_db: Path) -> None:
+    """Create a consistent WAL-safe copy of db_src at tmp_db via SQLite online backup API."""
+    src_uri = f"file:{db_src.resolve().as_posix()}?mode=ro"
+    src_conn: sqlite3.Connection | None = None
+    dst_conn: sqlite3.Connection | None = None
+    try:
+        src_conn = sqlite3.connect(src_uri, uri=True, timeout=5.0)
+        dst_conn = sqlite3.connect(str(tmp_db))
+        src_conn.backup(dst_conn)
+        return
+    except sqlite3.Error:
+        pass
+    finally:
+        if dst_conn is not None:
+            try:
+                dst_conn.close()
+            except Exception:
+                pass
+        if src_conn is not None:
+            try:
+                src_conn.close()
+            except Exception:
+                pass
+    # Fallback: copy .db and -wal only (never -shm, which can corrupt when copied mid-write).
+    if tmp_db.is_file():
+        try:
+            tmp_db.unlink()
+        except OSError:
+            pass
+    for suffix in ("", "-wal"):
+        src = db_src.parent / f"{db_src.name}{suffix}"
+        if src.is_file():
+            shutil.copy2(src, tmp_db.parent / src.name)
+
+
 def harvest_raid_review(spt_root: Path, logs_dir: Path) -> dict[str, Any]:
-    """WAL-safe copy of RaidReview SQLite database (.db + -wal + -shm) and export latest raid rows."""
-    rr_dir = Path(spt_root) / "SPT_Runtime" / "user" / "mods" / "RaidReview" / "data"
-    db_src = rr_dir / "raid_review_mod.db"
+    """WAL-safe snapshot of RaidReview SQLite database and export latest raid rows."""
+    candidates = (
+        Path(spt_root) / "SPT_Runtime" / "user" / "mods" / "RaidReview" / "data" / "raid_review_mod.db",
+        Path(spt_root) / "SPT" / "user" / "mods" / "RaidReview" / "data" / "raid_review_mod.db",
+    )
+    db_src = next((p for p in candidates if p.is_file()), candidates[0])
     if not db_src.is_file():
         return {"found": False, "source": str(db_src)}
 
@@ -319,12 +370,9 @@ def harvest_raid_review(spt_root: Path, logs_dir: Path) -> dict[str, Any]:
 
     with tempfile.TemporaryDirectory(prefix="odt_rr_") as tmp:
         tmp_dir = Path(tmp)
-        for suffix in ("", "-wal", "-shm"):
-            src = rr_dir / f"raid_review_mod.db{suffix}"
-            if src.is_file():
-                shutil.copy2(src, tmp_dir / src.name)
-
         tmp_db = tmp_dir / "raid_review_mod.db"
+        _snapshot_sqlite_db(db_src, tmp_db)
+
         conn = sqlite3.connect(str(tmp_db))
         conn.row_factory = sqlite3.Row
         try:

@@ -684,6 +684,258 @@ class TriageTests(unittest.TestCase):
             self.assertEqual(hotspots.get("OdtTelemetry.Core.HangWatchdog:SimulateManagedSleepHang"), 24)  # 12 (A) + 12 (B), NOT 36!
             self.assertEqual(hotspots.get("PerfectCullingCrossSceneSampler:method_0"), 8)
 
+    def test_h17_zip_bomb_rejection_and_h18_windows_backslash_zip_with_macosx(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_triage_zip_h17_h18_") as tmp:
+            root = Path(tmp)
+
+            # 1. H18: Windows backslash-packed zip + __MACOSX noise directory must read cleanly in-memory!
+            files = _build_replay_files(
+                capture_id="20261206-170000_woods_replay",
+                captured_at_utc="2026-12-06T17:00:00Z",
+                map_name="woods",
+                in_raid=True,
+                mono_mb=3500.0,
+                private_mb=15000.0,
+                ws_mb=12000.0,
+                errors={"total_errors": 2, "distinct_error_keys": 1, "errors": [{"source": "unity:Error", "type_or_prefix": "BackslashTest", "attributed_assembly": "TestAsm", "count": 2}]},
+            )
+            win_zip = root / "win_backslash.zip"
+            with zipfile.ZipFile(win_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("__MACOSX\\._20261206-170000_woods_replay", "junk")
+                zf.writestr("20261206-170000_woods_replay\\", "")
+                for rel, content in files.items():
+                    win_arc = "20261206-170000_woods_replay\\" + rel.replace("/", "\\")
+                    zf.writestr(win_arc, content)
+
+            res = run_triage([win_zip])
+            self.assertEqual(res["replay_count"], 1)
+            self.assertEqual(res["replays"][0]["map"], "woods")
+            self.assertEqual(res["top_errors"][0]["type_or_prefix"], "BackslashTest")
+            self.assertEqual(res["top_errors"][0]["count"], 2)
+
+            # 2. H17: Zip bomb exceeding MAX_TEXT_BYTES (32 MB) in status.json rejected cleanly!
+            bomb_json_zip = root / "bomb_json.zip"
+            with zipfile.ZipFile(bomb_json_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("frames.csv", ",".join(FRAMES_HEADER) + "\n")
+                zf.writestr("status.json", b"{" + b" " * (33 * 1024 * 1024) + b"}")
+            with self.assertRaises(ValueError):
+                run_triage([bomb_json_zip])
+
+            # 3. H17: Zip bomb exceeding MAX_STREAM_BYTES (64 MB) in frames.csv rejected cleanly!
+            bomb_csv_zip = root / "bomb_csv.zip"
+            with zipfile.ZipFile(bomb_csv_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("frames.csv", (",".join(FRAMES_HEADER) + "\n").encode("utf-8") + b"0," * (33 * 1024 * 1024))
+            with self.assertRaises(ValueError):
+                run_triage([bomb_csv_zip])
+
+    def test_h20_error_buckets_boot_epoch_dedup_mono_used_vram_and_periodic_perf(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="odt_triage_h20_") as tmp:
+            root = Path(tmp)
+
+            # 1. Mixed logdir + logless replays from SAME launch (boot_ts within +/-15s) -> ONE session,
+            #    plus PID-reused replay hours later (different boot_ts, even with higher uptime!) -> SECOND session!
+            #    Also test sibling error buckets in the same replay summing cleanly with replays_seen <= replay_count,
+            #    Mono Used preferred over Reserved, BUDGET_STARVED NOT triggering VRAM_OVERSUBSCRIBED,
+            #    and dxgi_over evidence string!
+            f_s1_log = _build_replay_files(
+                capture_id="20261206-100500_bigmap_replay",
+                captured_at_utc="2026-12-06T10:05:00Z",
+                map_name="bigmap",
+                in_raid=True,
+                mono_mb=3000.0,
+                private_mb=18000.0,
+                ws_mb=15000.0,
+                system_ram_mb=65536.0,
+                gpu_vram_mb=16000.0,
+                non_stream_mb=4000.0,
+                est_gpu_mb=7000.0,
+                mip_anomalies=["BUDGET_STARVED", "DESIRED_EXCEEDS_BUDGET"],
+                errors={
+                    "total_errors": 17,
+                    "distinct_error_keys": 2,
+                    "errors": [
+                        {"source": "unity:Exception", "type_or_prefix": "NullReferenceException", "attributed_assembly": "ModX", "top_mod_frame": "ModX:A", "count": 10},
+                        {"source": "unity:Exception", "type_or_prefix": "NullReferenceException", "attributed_assembly": "ModX", "top_mod_frame": "ModX:B", "count": 7},
+                    ],
+                },
+            )
+            st1 = json.loads(f_s1_log["status.json"])
+            st1["status"]["pid"] = 4242
+            st1["system"]["pid"] = 4242
+            st1["system"]["uptime_sec"] = 300.0  # boot_ts = 10:00:00
+            st1["system"]["app_version"] = "0.16.9.40743"
+            st1["system"]["memory"]["mono_used_mb"] = 2850.0
+            st1["system"]["memory"]["mono_heap_mb"] = 6400.0  # Reserved much higher than Used!
+            st1["system"]["memory"]["pagefile_total_mb"] = 81920.0
+            f_s1_log["status.json"] = json.dumps(st1)
+            f_s1_log["replay_manifest.json"] = json.dumps({
+                "capture_id": "20261206-100500_bigmap_replay",
+                "captured_at_utc": "2026-12-06T10:05:00Z",
+                "logs": {"eft_log_dir": "log_2026.12.06_10-00-00"},
+            })
+
+            # Second replay from SAME launch, NO eft_log_dir (logless), uptime=902s -> boot_ts = 09:59:58 (delta 2s <= 15s)
+            f_s1_nolog = _build_replay_files(
+                capture_id="20261206-101500_bigmap_replay",
+                captured_at_utc="2026-12-06T10:15:00Z",
+                map_name="bigmap",
+                in_raid=True,
+                mono_mb=3100.0,
+                private_mb=18500.0,
+                ws_mb=15500.0,
+                system_ram_mb=65536.0,
+                gpu_vram_mb=16000.0,
+                non_stream_mb=4000.0,
+                est_gpu_mb=7000.0,
+                mip_anomalies=["BUDGET_STARVED"],
+                errors={
+                    "total_errors": 20,
+                    "distinct_error_keys": 2,
+                    "errors": [
+                        {"source": "unity:Exception", "type_or_prefix": "NullReferenceException", "attributed_assembly": "ModX", "top_mod_frame": "ModX:A", "count": 12},
+                        {"source": "unity:Exception", "type_or_prefix": "NullReferenceException", "attributed_assembly": "ModX", "top_mod_frame": "ModX:B", "count": 8},
+                    ],
+                },
+            )
+            st2 = json.loads(f_s1_nolog["status.json"])
+            st2["status"]["pid"] = 4242
+            st2["system"]["pid"] = 4242
+            st2["system"]["uptime_sec"] = 902.0  # boot_ts = 09:59:58
+            st2["system"]["memory"]["mono_used_mb"] = 2950.0
+            st2["system"]["memory"]["mono_heap_mb"] = 6500.0
+            f_s1_nolog["status.json"] = json.dumps(st2)
+            f_s1_nolog["replay_manifest.json"] = json.dumps({
+                "capture_id": "20261206-101500_bigmap_replay",
+                "captured_at_utc": "2026-12-06T10:15:00Z",
+            })
+
+            # Third replay: PID 4242 reused 4 hours later with HIGHER uptime (1200s > 902s) -> DIFFERENT boot_ts -> Session 2!
+            f_s2_reuse = _build_replay_files(
+                capture_id="20261206-142000_bigmap_replay",
+                captured_at_utc="2026-12-06T14:20:00Z",
+                map_name="bigmap",
+                in_raid=True,
+                mono_mb=3200.0,
+                private_mb=24000.0,  # +6000 MB vs first replay, but DIFFERENT session -> must NOT trigger leak rec!
+                ws_mb=19000.0,
+                system_ram_mb=65536.0,
+                gpu_vram_mb=16000.0,
+                non_stream_mb=4000.0,
+                est_gpu_mb=7000.0,
+                errors={
+                    "total_errors": 5,
+                    "distinct_error_keys": 1,
+                    "errors": [
+                        {"source": "unity:Exception", "type_or_prefix": "NullReferenceException", "attributed_assembly": "ModX", "top_mod_frame": "ModX:A", "count": 5},
+                    ],
+                },
+            )
+            st3 = json.loads(f_s2_reuse["status.json"])
+            st3["status"]["pid"] = 4242
+            st3["system"]["pid"] = 4242
+            st3["system"]["uptime_sec"] = 1200.0  # boot_ts = 14:00:00 (4h later!)
+            st3["system"]["memory"]["mono_used_mb"] = 3050.0
+            st3["system"]["memory"]["mono_heap_mb"] = 6600.0
+            f_s2_reuse["status.json"] = json.dumps(st3)
+            f_s2_reuse["replay_manifest.json"] = json.dumps({
+                "capture_id": "20261206-142000_bigmap_replay",
+                "captured_at_utc": "2026-12-06T14:20:00Z",
+            })
+
+            z1 = _write_replay_zip(root / "s1_log.zip", f_s1_log)
+            z2 = _write_replay_zip(root / "s1_nolog.zip", f_s1_nolog)
+            z3 = _write_replay_zip(root / "s2_reuse.zip", f_s2_reuse)
+
+            res = run_triage([z1, z2, z3])
+            # Sibling buckets summed per replay (10+7=17, 12+8=20), deduped across mixed log/logless Session 1 -> max=20,
+            # plus Session 2 PID-reused launch (5) -> total 25!
+            top_err = res["top_errors"][0]
+            self.assertEqual(top_err["count"], 25)
+            self.assertEqual(top_err["sessions_seen"], 2)
+            self.assertEqual(top_err["replays_seen"], 3)
+            self.assertLessEqual(top_err["replays_seen"], res["replay_count"])
+
+            # Mono Used (2850 / 2950 / 3050) preferred over Reserved (6400 / 6500 / 6600)
+            self.assertEqual(res["replays"][0]["mono_heap_mb"], 2850.0)
+            self.assertEqual(res["hardware"]["eft_version"], "0.16.9.40743")
+            self.assertEqual(res["hardware"]["pagefile_mb"], 81920.0)
+
+            # BUDGET_STARVED + DESIRED_EXCEEDS_BUDGET must NOT trigger VRAM_OVERSUBSCRIBED; routes to LOW_STREAMING_HEADROOM!
+            rule_ids = {f["id"] for f in res["findings"]}
+            self.assertNotIn("VRAM_OVERSUBSCRIBED", rule_ids)
+            self.assertIn("LOW_STREAMING_HEADROOM", rule_ids)
+
+            # Cross-session RAM delta (+6000 MB) must NOT fire leak action recommendation!
+            self.assertFalse(res["growth_deltas"]["private_ram_mb"]["comparable_same_session"])
+            self.assertNotIn("Private RAM grew by", res["markdown"])
+
+            # Verify dxgi_over evidence prints `dxgi usage/budget MB`
+            f_dxgi = _build_replay_files(
+                capture_id="20261206-150000_streets_dxgi",
+                captured_at_utc="2026-12-06T15:00:00Z",
+                map_name="tarkovstreets",
+                in_raid=True,
+                mono_mb=3000.0,
+                private_mb=15000.0,
+                ws_mb=14000.0,
+                system_ram_mb=65536.0,
+                gpu_vram_mb=16000.0,
+                non_stream_mb=2000.0,
+                est_gpu_mb=6000.0,
+            )
+            mip = json.loads(f_dxgi["snapshots/mipstreaming.json"])
+            mip["dxgi_vram"] = {"local_usage_mb": 14800.0, "local_budget_mb": 14100.0}
+            f_dxgi["snapshots/mipstreaming.json"] = json.dumps(mip)
+            res_dxgi = run_triage([_write_replay_zip(root / "dxgi.zip", f_dxgi)])
+            vram_f = next(f for f in res_dxgi["findings"] if f["id"] == "VRAM_OVERSUBSCRIBED")
+            self.assertIn("dxgi 14800/14100 MB", vram_f["detail"])
+
+            # 2. O(1) periodic hitch performance on >400 distinct clustered spikes + burst frame correlation
+            spikes_400: list[dict[str, object]] = []
+            # Embedded 30s major spikes (250 ms) with multi-frame burst (error on non-peak burst frame f+5)
+            for idx in range(10):
+                t = 10.0 + idx * 30.0
+                spikes_400.append({"time_s": t, "dt_ms": 250.0, "frame": 1000 + idx * 300, "gc_gen0_delta": 0})
+                spikes_400.append({"time_s": t + 0.05, "dt_ms": 110.0, "frame": 1005 + idx * 300, "gc_gen0_delta": 0})
+            # 400 well-spaced background micro-spikes (>0.75s apart so >400 distinct clusters hit the 150 cap)
+            rng = random.Random(42)
+            t_bg = 315.0
+            for idx in range(400):
+                t_bg += rng.uniform(1.1, 2.9)
+                spikes_400.append({
+                    "time_s": round(t_bg, 3),
+                    "dt_ms": round(rng.uniform(55.0, 85.0), 1),
+                    "frame": 50000 + idx,
+                    "gc_gen0_delta": 0,
+                })
+            t0 = time.perf_counter()
+            pats = detect_periodic_hitches(
+                spikes_400,
+                median_dt_ms=16.0,
+                duration_sec=t_bg + 10.0,
+                errors_raw={"errors": [{"attributed_assembly": "BurstMod", "first_frame": 1005, "last_frame": 1006}]},
+            )
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 1.5, f"Periodic hitch detector too slow on 400+ spikes: {elapsed:.2f}s")
+            pat_30 = next((p for p in pats if abs(p["period_sec"] - 30.0) <= 0.2), None)
+            self.assertIsNotNone(pat_30, f"Expected 30s periodic pattern to be recovered from 400+ spikes; got {pats}")
+            assert pat_30 is not None
+            # Burst frame 1005 (5 frames away from peak 1000) was preserved and correlated with BurstMod!
+            self.assertEqual(pat_30["correlations"]["errors"].get("BurstMod"), 1)
+
+            # 3. Harmonic dedup must NOT drop disjoint timers (overlap == 0): 10s timer + offset 20s timer both kept!
+            disjoint_spikes: list[dict[str, object]] = []
+            for idx in range(6):
+                disjoint_spikes.append({"time_s": 5.0 + idx * 10.0, "dt_ms": 200.0, "frame": 100 + idx * 100, "gc_gen0_delta": 0})
+            for idx in range(5):
+                disjoint_spikes.append({"time_s": 10.0 + idx * 20.0, "dt_ms": 210.0, "frame": 5000 + idx * 200, "gc_gen0_delta": 0})
+            pats_disjoint = detect_periodic_hitches(disjoint_spikes, median_dt_ms=16.0, duration_sec=120.0)
+            periods = [round(p["period_sec"], 1) for p in pats_disjoint]
+            self.assertIn(10.0, periods, f"Expected 10s timer in {periods}")
+            self.assertIn(20.0, periods, f"Expected disjoint 20s timer to survive harmonic dedup in {periods}")
+
 
 if __name__ == "__main__":
     unittest.main()

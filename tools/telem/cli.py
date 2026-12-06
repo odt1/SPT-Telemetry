@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from datetime import datetime
@@ -47,10 +49,27 @@ from .presentmon import PresentMonSession, normalize_presentmon_csv
 from .report import generate_report
 from .smoke import run_smoke_suite
 from .triage import run_triage
-from .watch import check_target_foreground, is_headless_status, run_coordinated_capture, run_watch_server, wait_pre_start_delay
+from .watch import (
+    check_target_foreground,
+    is_headless_status,
+    run_coordinated_capture,
+    run_watch_server,
+    safe_snapshot_path,
+    validate_snapshot_domain,
+    wait_pre_start_delay,
+)
 
 DEFAULT_PRE_START_DELAY_SEC = 3.0
 _LATEST_ALIAS_RE = re.compile(r"^latest(?:~(\d+))?$", re.IGNORECASE)
+_ZIP_MAX_ENTRIES = 500
+_ZIP_MAX_ENTRY_BYTES = 128 * 1024 * 1024
+_ZIP_MAX_TOTAL_BYTES = 512 * 1024 * 1024
+_ZIP_CHUNK_BYTES = 65536
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 
 
 def _maybe_beep(enabled: bool, *, freq_hz: int = 880, duration_ms: int = 150) -> None:
@@ -69,53 +88,123 @@ def _find_extracted_capture_root(base_dir: Path) -> Path | None:
         return base_dir
     if not base_dir.is_dir():
         return None
-    children = [p for p in base_dir.iterdir() if p.is_dir()]
+    children = [p for p in base_dir.iterdir() if p.is_dir() and p.name != "__MACOSX"]
     if len(children) == 1 and (children[0] / "frames.csv").is_file():
         return children[0]
     return None
 
 
+def _zip_source_matches(dir_path: Path, expected: dict[str, Any]) -> bool:
+    marker = dir_path / ".zip_source.json"
+    if not marker.is_file():
+        return False
+    try:
+        actual = json.loads(marker.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return (
+        isinstance(actual, dict)
+        and actual.get("zip_name") == expected["zip_name"]
+        and actual.get("zip_size") == expected["zip_size"]
+        and actual.get("zip_mtime_ns") == expected["zip_mtime_ns"]
+    )
+
+
+def _validate_zip_entry_parts(parts: list[str], raw_filename: str) -> None:
+    if not parts:
+        raise ValueError(f"Unsafe empty zip entry path rejected: {raw_filename!r}")
+    for seg in parts:
+        if seg == ".." or ":" in seg or "\x00" in seg:
+            raise ValueError(f"Unsafe zip entry path rejected: {raw_filename!r}")
+        base = seg.rstrip(" .").split(".", 1)[0].upper()
+        if base in _WINDOWS_RESERVED_NAMES:
+            raise ValueError(f"Unsafe Windows reserved filename in zip rejected: {raw_filename!r}")
+
+
 def _extract_capture_zip(zip_path: Path) -> Path:
-    """Safely extract a shared F10 replay .zip archive into a sibling directory (with zip-slip checks)."""
+    """Safely extract a shared F10 replay .zip archive into a sibling directory (zip-slip, ADS, reserved-name, and bomb protected)."""
     resolved_zip = zip_path.resolve()
     if not zipfile.is_zipfile(resolved_zip):
         raise ValueError(f"Not a valid zip archive: {resolved_zip}")
 
+    st = resolved_zip.stat()
+    source_meta = {
+        "zip_name": resolved_zip.name,
+        "zip_size": st.st_size,
+        "zip_mtime_ns": st.st_mtime_ns,
+    }
+    sig_str = f"{source_meta['zip_name']}|{source_meta['zip_size']}|{source_meta['zip_mtime_ns']}"
+    hash8 = hashlib.sha256(sig_str.encode("utf-8")).hexdigest()[:8]
+
     preferred = resolved_zip.parent / resolved_zip.stem
-    existing_root = _find_extracted_capture_root(preferred)
-    if existing_root is not None:
-        return existing_root.resolve()
+    if preferred.is_dir() and _zip_source_matches(preferred, source_meta):
+        existing_root = _find_extracted_capture_root(preferred)
+        if existing_root is not None:
+            return existing_root.resolve()
+
+    hashed_dest = resolved_zip.parent / f"{resolved_zip.stem}_extracted_{hash8}"
+    if hashed_dest.is_dir() and _zip_source_matches(hashed_dest, source_meta):
+        existing_ext = _find_extracted_capture_root(hashed_dest)
+        if existing_ext is not None:
+            return existing_ext.resolve()
 
     if not preferred.exists():
         dest_dir = preferred
+    elif not hashed_dest.exists():
+        dest_dir = hashed_dest
     else:
-        dest_dir = resolved_zip.parent / f"{resolved_zip.stem}_extracted"
-        existing_ext = _find_extracted_capture_root(dest_dir)
-        if existing_ext is not None:
-            return existing_ext.resolve()
         suffix = 2
+        dest_dir = resolved_zip.parent / f"{resolved_zip.stem}_extracted_{hash8}_{suffix}"
         while dest_dir.exists():
-            dest_dir = resolved_zip.parent / f"{resolved_zip.stem}_extracted_{suffix}"
             suffix += 1
+            dest_dir = resolved_zip.parent / f"{resolved_zip.stem}_extracted_{hash8}_{suffix}"
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_resolved = dest_dir.resolve()
-    with zipfile.ZipFile(resolved_zip, "r") as zf:
-        for info in zf.infolist():
-            raw_name = info.filename.replace("\\", "/")
-            if not raw_name or raw_name.endswith("/"):
-                continue
-            parts = [p for p in raw_name.split("/") if p not in ("", ".")]
-            if not parts or any(p == ".." for p in parts) or ":" in parts[0]:
-                raise ValueError(f"Unsafe zip entry path rejected: {info.filename!r}")
-            target = (dest_resolved / Path(*parts)).resolve()
-            if not target.is_relative_to(dest_resolved):
-                raise ValueError(f"Zip entry escapes destination directory: {info.filename!r}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src, target.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{resolved_zip.stem}_extract_", dir=str(resolved_zip.parent)))
+    staging_resolved = staging_dir.resolve()
+    try:
+        entry_count = 0
+        total_bytes = 0
+        with zipfile.ZipFile(resolved_zip, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                raw_name = info.filename.replace("\\", "/")
+                if not raw_name or raw_name.endswith("/"):
+                    continue
+                entry_count += 1
+                if entry_count > _ZIP_MAX_ENTRIES:
+                    raise ValueError(f"Zip archive exceeds max entry count ({_ZIP_MAX_ENTRIES}): {resolved_zip.name}")
+                parts = [p for p in raw_name.split("/") if p not in ("", ".")]
+                _validate_zip_entry_parts(parts, info.filename)
+                target = (staging_resolved / Path(*parts)).resolve()
+                if not target.is_relative_to(staging_resolved):
+                    raise ValueError(f"Zip entry escapes destination directory: {info.filename!r}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                entry_bytes = 0
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    while True:
+                        chunk = src.read(_ZIP_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        entry_bytes += len(chunk)
+                        total_bytes += len(chunk)
+                        if entry_bytes > _ZIP_MAX_ENTRY_BYTES:
+                            raise ValueError(
+                                f"Zip entry exceeds max decompressed size ({_ZIP_MAX_ENTRY_BYTES} bytes): {info.filename!r}"
+                            )
+                        if total_bytes > _ZIP_MAX_TOTAL_BYTES:
+                            raise ValueError(
+                                f"Zip archive exceeds max total decompressed size ({_ZIP_MAX_TOTAL_BYTES} bytes): {resolved_zip.name}"
+                            )
+                        dst.write(chunk)
 
-    cap_root = (_find_extracted_capture_root(dest_resolved) or dest_resolved).resolve()
+        (staging_resolved / ".zip_source.json").write_text(json.dumps(source_meta, indent=2), encoding="utf-8")
+        staging_resolved.rename(dest_dir)
+    except BaseException:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    cap_root = (_find_extracted_capture_root(dest_dir.resolve()) or dest_dir.resolve()).resolve()
     print(f"[telem] Extracted zip '{resolved_zip.name}' -> {cap_root}", flush=True)
     return cap_root
 
@@ -275,21 +364,53 @@ def _require_remote_control(status_data: dict[str, Any] | None, command: str) ->
         )
 
 
+def _extract_local_symbol_cache_dir(sym_path_spec: str) -> Path:
+    """Parse semicolon-separated _NT_SYMBOL_PATH entries (srv*, cache*, or plain dir) for the local cache dir."""
+    candidates: list[Path] = []
+    for raw_entry in (sym_path_spec or "").split(";"):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        low = entry.lower()
+        if low.startswith(("srv*", "symsrv*")):
+            parts = entry.split("*")
+            start_idx = 2 if low.startswith("symsrv*") else 1
+            for seg in parts[start_idx:]:
+                s = seg.strip()
+                if not s or s.lower().startswith(("http://", "https://")):
+                    continue
+                candidates.append(Path(s))
+                break
+        elif low.startswith("cache*"):
+            parts = entry.split("*")
+            if len(parts) >= 2 and parts[1].strip():
+                candidates.append(Path(parts[1].strip()))
+        elif not low.startswith(("http://", "https://")):
+            candidates.append(Path(entry))
+
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return candidates[0] if candidates else Path(sym_path_spec)
+
+
 def _cmd_doctor(args: argparse.Namespace, client: TelemetryClient) -> int:
     spt_root = Path(args.spt_root)
     captures_dir = Path(args.captures_dir)
-    plugin_dll = spt_root / "BepInEx" / "plugins" / "ODT-Telemetry" / "ODT-Telemetry.dll"
+    plugin_dir = spt_root / "BepInEx" / "plugins" / "ODT-Telemetry"
+    plugin_dll = plugin_dir / "ODT-Telemetry.dll"
+    alloc_prof_dll = plugin_dir / "OdtAllocProf.dll"
+    hang_watch_dll = plugin_dir / "OdtHangWatch.dll"
     eft_exe = spt_root / EFT_PROCESS_NAME
 
     duck_found, duck_path, duck_ver = _probe_binary_version(find_duckdb_exe(), ["--version"])
     wpr_found, wpr_path, _ = _probe_binary_version(find_wpr_exe(), ["-help"])
-    xperf_found, xperf_path, _ = _probe_binary_version(find_xperf_exe(), ["-help"])
+    xperf_found, xperf_path, _ = _probe_binary_version(find_xperf_exe(), ["-quiet", "-help"])
     pm_exe = find_presentmon_exe()
     pm_found = pm_exe.is_file()
 
     sym_path_str = resolve_symbols_path()
-    sym_dir_str = sym_path_str.split("*")[-1] if "*" in sym_path_str else sym_path_str
-    sym_dir = Path(sym_dir_str)
+    sym_dir = _extract_local_symbol_cache_dir(sym_path_str)
     pdb_count = 0
     if sym_dir.is_dir():
         try:
@@ -330,6 +451,8 @@ def _cmd_doctor(args: argparse.Namespace, client: TelemetryClient) -> int:
             "path": str(spt_root),
             "eft_exe_found": eft_exe.is_file(),
             "plugin_dll_found": plugin_dll.is_file(),
+            "alloc_prof_dll_found": alloc_prof_dll.is_file(),
+            "hang_watch_dll_found": hang_watch_dll.is_file(),
         },
         "captures_dir": {
             "path": str(captures_dir),
@@ -373,7 +496,9 @@ def _cmd_doctor(args: argparse.Namespace, client: TelemetryClient) -> int:
     print(f"  Elevated (Admin)  : {'YES (ETW + PresentMon enabled)' if admin else 'NO (snapshots/bench/probes work; run elevated for WPR ETW + PresentMon)'}")
     print(
         f"  SPT Install       : {spt_root} "
-        f"[game={'OK' if eft_exe.is_file() else 'MISSING'}, plugin={'OK' if plugin_dll.is_file() else 'MISSING'}]"
+        f"[game={'OK' if eft_exe.is_file() else 'MISSING'}, plugin={'OK' if plugin_dll.is_file() else 'MISSING'}, "
+        f"alloc_prof={'OK' if alloc_prof_dll.is_file() else 'MISSING'}, "
+        f"hang_watch={'OK' if hang_watch_dll.is_file() else 'MISSING'}]"
     )
     print(f"  Captures Dir      : {captures_dir} ({cap_count} capture(s))")
     print(f"  WPR Profile       : {WPRP_PATH} [{'OK' if WPRP_PATH.is_file() else 'MISSING'}]")
@@ -416,13 +541,14 @@ def _cmd_caps(args: argparse.Namespace, client: TelemetryClient) -> int:
 
 
 def _cmd_snap(args: argparse.Namespace, client: TelemetryClient) -> int:
+    dom = validate_snapshot_domain(args.domain)
     params = _parse_kv_params(args.param)
-    data = client.get_snapshot(args.domain, params=params or None)
+    data = client.get_snapshot(dom, params=params or None)
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"Saved snapshot '{args.domain}' -> {out_path}")
+        print(f"Saved snapshot '{dom}' -> {out_path}")
     else:
         _print_json(data)
     return 0
@@ -459,7 +585,7 @@ def _cmd_action(args: argparse.Namespace, client: TelemetryClient) -> int:
 
 
 def _cmd_capture(args: argparse.Namespace, client: TelemetryClient) -> int:
-    snaps = [s.strip() for s in (args.snapshots or "").split(",") if s.strip()]
+    snaps = [validate_snapshot_domain(s) for s in (args.snapshots or "").split(",") if s.strip()]
     res = run_coordinated_capture(
         client,
         duration=args.duration,
@@ -480,13 +606,14 @@ def _cmd_capture(args: argparse.Namespace, client: TelemetryClient) -> int:
 
 
 def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
-    # Validate and load spec BEFORE starting WPR/PresentMon so bad paths fail immediately.
+    # Validate and load spec + snapshot names BEFORE starting WPR/PresentMon so bad inputs fail immediately.
     bench_body, bench_label = _resolve_cli_spec(
         args.preset,
         args.file,
         kind="benchmark",
         append_json_ext=True,
     )
+    snaps = [validate_snapshot_domain(s) for s in (args.snapshots or "").split(",") if s.strip()]
 
     qpc_freq = get_qpc_frequency()
     env = client.get_status_envelope()
@@ -601,7 +728,10 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
                     norm = normalize_presentmon_csv(dest_pm_csv, cap_dir / "presentmon_norm.csv", qpc_freq=qpc_freq)
                     print(f"[bench] PresentMon normalized: {norm.get('rows', 0)} presents", flush=True)
         if isinstance(pm_session.stderr_log_path, Path) and pm_session.stderr_log_path.is_file():
-            shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
+            try:
+                shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
+            except OSError as exc:
+                warnings.append(f"Could not move presentmon_stderr.log: {exc}")
 
         etl_ready_path: Path | None = None
         if wpr_active:
@@ -618,15 +748,15 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
                 print(f"[bench] WARN: {wpr_stop['warning']}", flush=True)
 
         # Optional post-bench snapshots (collected after bench + PresentMon + WPR have stopped).
-        snaps = [s.strip() for s in (args.snapshots or "").split(",") if s.strip()]
         if snaps:
             snaps_dir = cap_dir / "snapshots"
             snaps_dir.mkdir(parents=True, exist_ok=True)
             for dom in snaps:
                 try:
+                    snap_path = safe_snapshot_path(snaps_dir, dom)
                     snap_data = client.get_snapshot(dom)
-                    (snaps_dir / f"{dom}.json").write_text(json.dumps(snap_data, indent=2), encoding="utf-8")
-                except TelemetryClientError as exc:
+                    snap_path.write_text(json.dumps(snap_data, indent=2), encoding="utf-8")
+                except (TelemetryClientError, ValueError) as exc:
                     warnings.append(f"Snapshot '{dom}' failed: {exc}")
 
         _wait_for_file_ready(cap_dir / "frames.csv", timeout_sec=10.0)
@@ -682,7 +812,7 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
                 pass
         if wpr_active:
             cancel_wpr()
-        if pm_active:
+        if pm_active or getattr(pm_session, "proc", None) is not None:
             try:
                 pm_session.stop()
             except Exception:
@@ -1089,7 +1219,7 @@ def _cmd_triage(args: argparse.Namespace, _client: TelemetryClient) -> int:
 
 
 def _cmd_watch(args: argparse.Namespace, _client: TelemetryClient) -> int:
-    snaps = tuple(s.strip() for s in (args.snapshots or "").split(",") if s.strip())
+    snaps = tuple(validate_snapshot_domain(s) for s in (args.snapshots or "").split(",") if s.strip())
     return run_watch_server(
         host=DEFAULT_HOST,
         port=args.watch_port,
@@ -1136,13 +1266,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_caps.set_defaults(func=_cmd_caps)
 
     p_snap = sub.add_parser("snap", help="Fetch /snapshot/<domain>")
-    p_snap.add_argument("domain", help="Snapshot domain (mods, configs, shadows, scene, bots, harmony, leaks, errors, ui)")
+    p_snap.add_argument("domain", help="Snapshot domain (mods, configs, shadows, scene, bots, harmony, leaks, errors, ui, mipstreaming, hangs, session_raids)")
     p_snap.add_argument("--out", help="Write snapshot JSON to file")
     p_snap.add_argument("--param", action="append", help="Query parameter k=v (repeatable)")
     p_snap.set_defaults(func=_cmd_snap)
 
     p_act = sub.add_parser("action", help="Invoke POST /action/<domain>/<verb> (supports '<domain> <verb>' or '<domain>/<verb>')")
-    p_act.add_argument("domain", help="Target domain (e.g. raid, weather, bots, core, menu, ui, watchdogs) or 'domain/verb' shorthand")
+    p_act.add_argument("domain", help="Target domain (e.g. raid, weather, bots, core, menu, ui, watchdogs, debug) or 'domain/verb' shorthand")
     p_act.add_argument("verb", nargs="?", default=None, help="Action verb (omit when using 'domain/verb' shorthand)")
     p_act.add_argument("--json", help="Inline JSON request body")
     p_act.add_argument("--file", help="Path to JSON file for request body, or '-' to read JSON from stdin")

@@ -287,7 +287,7 @@ class TelemetryPipelineTests(unittest.TestCase):
                 sym_lines.append(
                     f"SampledProfile, {1000 + i}, EscapeFromTarkov.exe (12345), 1001, 0x00007ffe44201000, 2, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!CullShadowCasters, 1, Unbatched"
                 )
-            # C++ template symbol with embedded `, 5, ` — must stay intact with weight=1 (not 5!)
+            # C++ template symbol with embedded `, 5, ` - must stay intact with weight=1 (not 5!)
             sym_lines.append(f"# 2 # 0x{p0_mid + 500:016x} # 1050 # 0")
             sym_lines.append(
                 "SampledProfile, 1050, EscapeFromTarkov.exe (12345), 1001, 0x00007ffe44205000, 2, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!core::hash_set<int, 5, core::hash<int>>::insert, 1, Unbatched"
@@ -572,6 +572,7 @@ class TelemetryPipelineTests(unittest.TestCase):
                     "pwsh", "-NoProfile", "-File", str(standalone_ps1),
                     "sql", str(cap_dir), "SELECT phase_idx, n FROM v_phase_summary WHERE phase_idx IN (0, 1) ORDER BY phase_idx;", "--json",
                 ],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -593,6 +594,7 @@ class TelemetryPipelineTests(unittest.TestCase):
                         "pwsh", "-NoProfile", "-File", str(ws_ps1),
                         "sql", str(cap_dir), "SELECT COUNT(*) AS n FROM v_phase_summary;", "--json",
                     ],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -609,6 +611,7 @@ class TelemetryPipelineTests(unittest.TestCase):
                         "sql", str(cap_dir), "SELECT phase_idx, n FROM v_phase_summary WHERE phase_idx IN (0, 1) ORDER BY phase_idx;", "--json",
                     ],
                     cwd=str(WORKSPACE_ROOT),
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -1000,13 +1003,19 @@ class TelemetryPipelineTests(unittest.TestCase):
                 seen_pid.append(kw.get("pid"))  # type: ignore[arg-type]
                 return {"ok": True, "sample_rows": 0, "jit": {"found": 0, "requested": 0}, "warnings": []}
 
-            stop_ev = threading.Event()
-            stop_ev.set()  # Return immediately from recording wait loop
+            fake_clock = [0.0]
+
+            def _fast_monotonic() -> float:
+                fake_clock[0] += 1.0
+                return fake_clock[0]
+
             with (
                 mock.patch("telem.watch.PresentMonSession", _FakePm),
                 mock.patch("telem.watch.start_wpr", side_effect=_fake_start_wpr),
                 mock.patch("telem.watch.stop_wpr", side_effect=_fake_stop_wpr),
                 mock.patch("telem.watch.process_etl", side_effect=_fake_process_etl),
+                mock.patch("telem.watch.time.monotonic", side_effect=_fast_monotonic),
+                mock.patch("telem.watch.time.sleep", return_value=None),
             ):
                 run_coordinated_capture(
                     _FakeClient(),  # type: ignore[arg-type]
@@ -1015,7 +1024,7 @@ class TelemetryPipelineTests(unittest.TestCase):
                     enable_presentmon=True,
                     enable_harvest=False,
                     snapshots=("shadows",),
-                    stop_event=stop_ev,
+                    stop_event=None,
                     log=lambda _m: None,
                 )
 
@@ -1029,6 +1038,32 @@ class TelemetryPipelineTests(unittest.TestCase):
             self.assertTrue((cap_dir / "trace.etl").is_file())
             # Staging folder must be cleaned up after move.
             self.assertEqual(list(caps_root.glob("_staging_*")), [])
+
+            # Verify stop_event.set() skips heavy xperf/harvest post-processing so Ctrl+C exits promptly.
+            order.clear()
+            stop_ev = threading.Event()
+            stop_ev.set()
+            harvest_called: list[bool] = []
+            with (
+                mock.patch("telem.watch.PresentMonSession", _FakePm),
+                mock.patch("telem.watch.start_wpr", side_effect=_fake_start_wpr),
+                mock.patch("telem.watch.stop_wpr", side_effect=_fake_stop_wpr),
+                mock.patch("telem.watch.process_etl", side_effect=_fake_process_etl),
+                mock.patch("telem.watch.harvest_all", side_effect=lambda *_a, **_kw: harvest_called.append(True)),
+            ):
+                stop_res = run_coordinated_capture(
+                    _FakeClient(),  # type: ignore[arg-type]
+                    duration=1.0,
+                    enable_etw=True,
+                    enable_presentmon=True,
+                    enable_harvest=True,
+                    snapshots=("shadows",),
+                    stop_event=stop_ev,
+                    log=lambda _m: None,
+                )
+            self.assertNotIn("process_etl", order)
+            self.assertEqual(harvest_called, [])
+            self.assertTrue(any("skipped xperf" in w.lower() for w in stop_res["warnings"]))
 
             # Verify cleanup runs if capture_start fails!
             cleanup_events: list[str] = []
@@ -2460,6 +2495,448 @@ class TelemetryPipelineTests(unittest.TestCase):
         self.assertEqual(a_tri.paths, ["a.zip", "dir_b"])
         self.assertEqual(a_tri.out, "out.md")
         self.assertTrue(a_tri.json)
+
+    def test_c1_duckdb_sqli_frames_header_and_malformed_phases_manifest(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_telem_c1_") as tmp:
+            cap_dir = Path(tmp) / "20261206_sqli"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            sentinel = Path(tmp) / "pwned_marker.csv"
+
+            # Malicious CSV header attempting to break out of DuckDB `columns={...}` dict and COPY to disk.
+            sqli_col = f"evil': 'VARCHAR'}}); COPY (SELECT 1) TO '{sentinel.as_posix()}'; --"
+            header = list(FRAMES_HEADER) + [sqli_col, "dt_ms"]  # also duplicate canonical col
+            row = _make_frame_row(qpc=500_000_000_000, frame=1, time_s=0.0, phase_idx=0, is_settle=0, dt_ms=11.5)
+            with (cap_dir / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh, lineterminator="\n")
+                w.writerow(header)
+                w.writerow(row + ["payload", "99.9"])
+
+            # Non-dict manifest.json + malformed phases.json entries (NaN / bad index / bad qpc) must not crash.
+            (cap_dir / "manifest.json").write_text("[]", encoding="utf-8")
+            (cap_dir / "phases.json").write_text(
+                json.dumps({
+                    "phases": [
+                        {"Index": "not_an_int", "Name": "BadIdx"},
+                        {"Index": 0, "Name": "GoodPhase", "IsBaseline": True, "SettleSec": float("nan"), "MeasureSec": float("inf"), "SettleStartQpc": 1, "MeasureStartQpc": 2, "MeasureEndQpc": 3},
+                        {"Index": 1, "Name": "BadQpc", "MeasureStartQpc": "bad_qpc"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+
+            manifest = build_bundle(cap_dir, qpc_freq=10_000_000)
+            self.assertFalse(sentinel.exists(), "Injected SQL must never execute!")
+            self.assertEqual(manifest["measured_frames"], 1)
+            rows = query_duckdb_json(cap_dir / "capture.duckdb", "SELECT frame, dt_ms FROM frames;")
+            self.assertEqual(len(rows), 1)
+            self.assertAlmostEqual(rows[0]["dt_ms"], 11.5, delta=1e-3)
+            phases = query_duckdb_json(cap_dir / "capture.duckdb", "SELECT phase_idx, phase_name, settle_sec, measure_sec FROM phases;")
+            self.assertEqual(len(phases), 1)
+            self.assertEqual(phases[0]["phase_name"], "GoodPhase")
+            self.assertIsNone(phases[0]["settle_sec"])
+            self.assertIsNone(phases[0]["measure_sec"])
+
+    def test_c2_watch_hardening_validation_listener_and_path_confinement(self) -> None:
+        import http.client
+        import os
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from telem.watch import validate_snapshot_domain, verify_game_port_listener
+
+        # 1. Snapshot domain validator blocks traversal, ADS, slashes, spaces.
+        for bad in ("../evil", "..\\evil", "a/b", "a:b", "", "bad name"):
+            with self.assertRaises(ValueError):
+                validate_snapshot_domain(bad)
+        self.assertEqual(validate_snapshot_domain("session_raids"), "session_raids")
+
+        # 2. Live Windows TCP listener verification against a real local ThreadingHTTPServer.
+        class _DummyHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_a: object) -> None:
+                return
+
+        dummy_srv = ThreadingHTTPServer(("127.0.0.1", 0), _DummyHandler)
+        dummy_port = dummy_srv.server_address[1]
+        dummy_th = threading.Thread(target=dummy_srv.serve_forever, daemon=True)
+        dummy_th.start()
+        try:
+            # Must reject because python.exe owns dummy_port, NOT EscapeFromTarkov.exe!
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_game_port_listener(dummy_port, expected_exe="EscapeFromTarkov.exe")
+            self.assertIn("Refused trigger", str(ctx.exception))
+            # Must succeed when matching our own interpreter basename!
+            pid = verify_game_port_listener(dummy_port, expected_exe=Path(sys.executable).name)
+            self.assertEqual(pid, os.getpid())
+        finally:
+            dummy_srv.shutdown()
+            dummy_srv.server_close()
+
+        # 3. Watch HTTP POST validation: invalid JSON -> 400, oversized Content-Length -> 413,
+        #    negative/bad Content-Length -> 400, non-finite/out-of-range duration -> 400,
+        #    snapshot path traversal -> 400, and verify_game_port_listener rejection in worker.
+        with tempfile.TemporaryDirectory(prefix="odt_telem_watch_sec_") as tmp:
+            srv = create_watch_server(
+                host="127.0.0.1",
+                port=0,
+                game_port=dummy_port,
+                captures_dir=Path(tmp),
+                verify_game_listener=True,
+            )
+            wport = srv.server_address[1]
+            wth = threading.Thread(target=srv.serve_forever, daemon=True)
+            wth.start()
+
+            def _post_raw(body: bytes, *, headers: dict[str, str] | None = None) -> tuple[int, dict[str, object]]:
+                conn = http.client.HTTPConnection("127.0.0.1", wport, timeout=3)
+                try:
+                    hdrs = {"Content-Type": "application/json"}
+                    if headers:
+                        hdrs.update(headers)
+                    conn.request("POST", "/trigger", body=body, headers=hdrs)
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    return (resp.status, json.loads(raw) if raw else {})
+                finally:
+                    conn.close()
+
+            try:
+                # Invalid JSON -> 400
+                st, _ = _post_raw(b"{not-valid-json")
+                self.assertEqual(st, 400)
+
+                # Non-object JSON -> 400
+                st, _ = _post_raw(b"[1, 2, 3]")
+                self.assertEqual(st, 400)
+
+                # Oversized Content-Length -> 413
+                conn = http.client.HTTPConnection("127.0.0.1", wport, timeout=3)
+                try:
+                    conn.putrequest("POST", "/trigger")
+                    conn.putheader("Host", f"127.0.0.1:{wport}")
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Content-Length", "70000")
+                    conn.endheaders()
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 413)
+                finally:
+                    conn.close()
+
+                # Negative / non-integer Content-Length -> 400
+                for bad_cl in ("-5", "abc"):
+                    conn = http.client.HTTPConnection("127.0.0.1", wport, timeout=3)
+                    try:
+                        conn.putrequest("POST", "/trigger")
+                        conn.putheader("Host", f"127.0.0.1:{wport}")
+                        conn.putheader("Content-Type", "application/json")
+                        conn.putheader("Content-Length", bad_cl)
+                        conn.endheaders()
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 400)
+                    finally:
+                        conn.close()
+
+                # Non-finite / negative / out-of-range duration -> 400
+                for bad_dur in (b'{"duration": NaN}', b'{"duration": Infinity}', b'{"duration": -5}', b'{"duration": 9999}', b'{"duration": true}'):
+                    st, _ = _post_raw(bad_dur)
+                    self.assertEqual(st, 400, f"Expected 400 for {bad_dur!r}")
+
+                # Snapshot path traversal -> 400
+                for bad_snaps in (b'{"snapshots": ["../evil"]}', b'{"snapshots": "shadows"}', b'{"snapshots": [123]}'):
+                    st, _ = _post_raw(bad_snaps)
+                    self.assertEqual(st, 400, f"Expected 400 for {bad_snaps!r}")
+
+                # Valid POST accepted (202), but worker fails fast on verify_game_port_listener without running capture!
+                with mock.patch("telem.watch.run_coordinated_capture") as m_coord:
+                    st, _ = _post_raw(b'{"tag": "hotkey", "duration": 2.0, "snapshots": ["shadows"]}')
+                    self.assertEqual(st, 202)
+                    worker = getattr(srv, "get_active_worker")()
+                    if worker is not None:
+                        worker.join(timeout=5.0)
+                    # Wait briefly if worker hadn't updated state yet
+                    deadline = time.monotonic() + 2.0
+                    last_err = None
+                    while time.monotonic() < deadline:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{wport}/status", timeout=3) as resp:
+                            body = json.loads(resp.read().decode("utf-8"))
+                            if not body["busy"]:
+                                last_err = body["last_error"]
+                                break
+                        time.sleep(0.05)
+                    m_coord.assert_not_called()
+                    self.assertIsNotNone(last_err)
+                    self.assertIn("No TCP listener", str(last_err))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 4. Path confinement in run_coordinated_capture(confine_captures_dir=True)
+            allowed = Path(tmp) / "allowed_caps"
+            escaped = Path(tmp) / "outside_caps"
+            allowed.mkdir(parents=True, exist_ok=True)
+            escaped.mkdir(parents=True, exist_ok=True)
+
+            class _RoguePathClient:
+                def get_status_envelope(self) -> dict[str, object]:
+                    return {"ok": True, "qpc_freq": 10_000_000, "data": {"pid": 1234, "captures_dir": str(escaped)}}
+
+            with self.assertRaises(RuntimeError) as ctx:
+                run_coordinated_capture(
+                    _RoguePathClient(),  # type: ignore[arg-type]
+                    captures_dir=allowed,
+                    confine_captures_dir=True,
+                    enable_etw=False,
+                    enable_presentmon=False,
+                    enable_harvest=False,
+                    log=lambda _m: None,
+                )
+            self.assertIn("outside allowed captures root", str(ctx.exception))
+
+    def test_h17_cli_zip_ads_reserved_names_bomb_and_source_marker(self) -> None:
+        import zipfile
+        from telem.cli import _extract_capture_zip, _extract_local_symbol_cache_dir
+
+        with tempfile.TemporaryDirectory(prefix="odt_telem_zip_sec_") as tmp:
+            root = Path(tmp)
+
+            # 1. NTFS ADS ':' in any path segment rejected
+            z_ads = root / "ads.zip"
+            with zipfile.ZipFile(z_ads, "w") as zf:
+                zf.writestr("sub/frames.csv:evil", "nope")
+            with self.assertRaises(ValueError):
+                _extract_capture_zip(z_ads)
+
+            # 2. Windows reserved basenames (CON, NUL.txt, com1.json) rejected
+            for bad_name in ("CON", "sub/NUL.txt", "snapshots/com1.json", "LPT9."):
+                z_res = root / "res.zip"
+                with zipfile.ZipFile(z_res, "w") as zf:
+                    zf.writestr(bad_name, "nope")
+                with self.assertRaises(ValueError, msg=f"Should reject {bad_name}"):
+                    _extract_capture_zip(z_res)
+
+            # 3. Entry count limit (>500) rejected and staging cleaned up
+            z_many = root / "many.zip"
+            with zipfile.ZipFile(z_many, "w") as zf:
+                for i in range(505):
+                    zf.writestr(f"f_{i}.txt", "x")
+            with self.assertRaises(ValueError):
+                _extract_capture_zip(z_many)
+            self.assertEqual(list(root.glob(".many_extract_*")), [])
+
+            # 4. Existing sibling dir WITHOUT .zip_source.json is NOT reused (extracts to _extracted_<hash8>)
+            live_dir = root / "shared_cap"
+            live_dir.mkdir(parents=True, exist_ok=True)
+            (live_dir / "frames.csv").write_text("UNSCRUBBED_LIVE\n", encoding="utf-8")
+            z_clean = root / "shared_cap.zip"
+            with zipfile.ZipFile(z_clean, "w") as zf:
+                zf.writestr("frames.csv", ",".join(FRAMES_HEADER) + "\n")
+            extracted = _extract_capture_zip(z_clean)
+            self.assertNotEqual(extracted.resolve(), live_dir.resolve())
+            self.assertIn("shared_cap_extracted_", extracted.name)
+            self.assertTrue((extracted / ".zip_source.json").is_file())
+            # Calling again reuses the matching hashed extraction folder!
+            self.assertEqual(_extract_capture_zip(z_clean), extracted)
+
+            # 5. _NT_SYMBOL_PATH parser handles srv*local*upstream and cache*dir
+            self.assertEqual(
+                _extract_local_symbol_cache_dir(r"srv*C:\symbols*https://msdl.microsoft.com/download/symbols"),
+                Path(r"C:\symbols"),
+            )
+            cache_dir = root / "symcache"
+            cache_dir.mkdir()
+            self.assertEqual(
+                _extract_local_symbol_cache_dir(f"cache*{cache_dir};srv*C:\\symbols*https://msdl.microsoft.com/download/symbols"),
+                cache_dir,
+            )
+
+    def test_h19_missing_xperf_short_circuit_and_h20_butterfly_refined_main_tid(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_telem_etw_h19_") as tmp:
+            out_dir = Path(tmp)
+            etl_path = out_dir / "trace.etl"
+            etl_path.write_bytes(b"fake-etl")
+
+            # 1. H19: Missing xperf.exe -> _run_xperf returns rc=127, process_etl short-circuits cleanly after 1 call!
+            call_count = 0
+
+            def _missing_popen(*_a: object, **_kw: object) -> object:
+                nonlocal call_count
+                call_count += 1
+                raise FileNotFoundError("xperf.exe not found")
+
+            with mock.patch("telem.etw.subprocess.run", side_effect=_missing_popen):
+                res_miss = process_etl(etl_path, out_dir, pid=4242, qpc_freq=10_000_000)
+            self.assertFalse(res_miss["ok"])
+            self.assertEqual(res_miss["sample_rows"], 0)
+            self.assertEqual(call_count, 1, "Must short-circuit immediately on rc=127 instead of calling missing xperf repeatedly")
+            self.assertTrue(any("xperf.exe not found" in w for w in res_miss["warnings"]))
+
+            # 2. H20/H8: Butterfly MUST run AFTER process_sym_prof/classify_thread_roles using the REFINED Main TID!
+            #    Here cswitch ranks worker TID 2002 above WinMain TID 1001, so naive cswitch picks 2002;
+            #    dumper reveals TID 1001 has EscapeFromTarkov.exe!WinMain -> butterfly must target -tid 1001!
+            seen_calls: list[list[str]] = []
+
+            def _fake_xperf(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                seen_calls.append(list(args))
+                out_file = Path(args[args.index("-o") + 1])
+                if "cswitch" in args:
+                    out_file.write_text(
+                        "250000, EscapeFromTarkov.exe (4242), 2002\n"
+                        "120000, EscapeFromTarkov.exe (4242), 1001\n",
+                        encoding="utf-8",
+                    )
+                elif "dumper" in args:
+                    out_file.write_text(
+                        "# 1 # 0x000000746a528800 # 1000 # 0\n"
+                        "SampledProfile, 1000, EscapeFromTarkov.exe (4242), 2002, 0x00007ffe44209000, 1, UnityPlayer.dll!JobWorker, UnityPlayer.dll!LzmaDec_DecodeReal, 1, Unbatched\n"
+                        "# 2 # 0x000000746a528900 # 1010 # 0\n"
+                        "SampledProfile, 1010, EscapeFromTarkov.exe (4242), 1001, 0x00007ffe44201000, 2, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!Camera::Render, 1, Unbatched\n",
+                        encoding="utf-8",
+                    )
+                elif "stack" in args:
+                    out_file.write_text(
+                        "<html><body><a id='TblME'></a><table><tr><td>UnityPlayer.dll</td><td>10</td><td>100%</td></tr></table></body></html>",
+                        encoding="utf-8",
+                    )
+                return subprocess.CompletedProcess(args=["xperf.exe", "-quiet", *args], returncode=0, stdout="", stderr="")
+
+            with mock.patch("telem.etw._run_xperf", side_effect=_fake_xperf):
+                res_bf = process_etl(etl_path, out_dir, pid=4242, qpc_freq=10_000_000)
+
+            self.assertEqual(res_bf["main_tid"], 1001)
+            bf_call = next(c for c in seen_calls if "stack" in c)
+            self.assertEqual(bf_call[bf_call.index("-tid") + 1], "1001")
+            self.assertGreater(seen_calls.index(bf_call), seen_calls.index(next(c for c in seen_calls if "dumper" in c)))
+            self.assertTrue((out_dir / "etw_butterfly.json").is_file())
+            self.assertEqual(res_bf["butterfly"]["total_hits"], 10)
+
+    def test_m2_telemetry_client_live_loopback_http_and_error_close(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        received: list[tuple[str, str, dict[str, object] | None]] = []
+
+        class _MockTelemHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_a: object) -> None:
+                return
+
+            def _reply(self, code: int, obj: dict[str, object]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                received.append(("GET", self.path, None))
+                if self.path == "/status":
+                    self._reply(200, {"ok": True, "qpc_ticks": 123456, "qpc_freq": 10_000_000, "data": {"pid": 9999, "screen": "MainMenu"}})
+                elif self.path.startswith("/snapshot/shadows"):
+                    self._reply(200, {"ok": True, "data": {"sun": {"shadows": "Soft"}}})
+                else:
+                    self._reply(403, {"ok": False, "error": {"message": "Remote control disabled"}})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                received.append(("POST", self.path, body))
+                if self.path == "/jit/resolve":
+                    self._reply(200, {"ok": True, "data": {"Requested": len(body["addresses"]), "Found": 1, "Resolved": {body["addresses"][0]: "Mod:Func"}}})
+                else:
+                    self._reply(400, {"ok": False, "error": "Bad action"})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockTelemHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            # Even with bogus HTTP_PROXY set in env, TelemetryClient's ProxyHandler({}) bypasses proxies!
+            with mock.patch.dict("os.environ", {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}):
+                client = TelemetryClient(host="127.0.0.1", port=port, timeout=5.0)
+                st = client.get_status()
+                self.assertEqual(st["pid"], 9999)
+                self.assertEqual(client.last_qpc_ticks, 123456)
+                self.assertEqual(client.last_qpc_freq, 10_000_000)
+
+                snap = client.get_snapshot("shadows", params={"detail": "1"})
+                self.assertEqual(snap["sun"]["shadows"], "Soft")
+
+                jit = client.jit_resolve(["0x1a000100", "0x1A000100"])
+                self.assertEqual(jit["requested"], 1)
+                self.assertEqual(jit["found"], 1)
+                self.assertEqual(jit["resolved"]["0x1a000100"], "Mod:Func")
+
+                with self.assertRaises(TelemetryClientError) as ctx:
+                    client.get_snapshot("forbidden")
+                self.assertEqual(ctx.exception.status_code, 403)
+                self.assertIn("Remote control disabled", str(ctx.exception))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_m4_m6_presentmon_nonfinite_harvester_fallback_and_report_hang_main_thread(self) -> None:
+        from telem.harvester import harvest_all
+        from telem.presentmon import _parse_float, _parse_qpc
+        from telem.report import _extract_hang_event_top_symbol, _summarize_hangs
+
+        # 1. PresentMon _parse_float / _parse_qpc reject NaN and Infinity
+        self.assertIsNone(_parse_float("nan"))
+        self.assertIsNone(_parse_float("inf"))
+        self.assertIsNone(_parse_float("-inf"))
+        self.assertIsNone(_parse_qpc("inf", 10_000_000))
+        self.assertIsNone(_parse_qpc("nan", 10_000_000))
+
+        # 2. Harvester searches SPT/user/mods/RaidReview/data fallback & survives broken sections
+        with tempfile.TemporaryDirectory(prefix="odt_telem_harv_m4_") as tmp:
+            spt_root = Path(tmp) / "SPT_Inst"
+            rr_dir = spt_root / "SPT" / "user" / "mods" / "RaidReview" / "data"
+            rr_dir.mkdir(parents=True, exist_ok=True)
+            db_path = rr_dir / "raid_review_mod.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE raid (id INTEGER PRIMARY KEY, raidId TEXT, location TEXT);")
+            conn.execute("INSERT INTO raid VALUES (1, 'r_spt', 'woods');")
+            conn.commit()
+            conn.close()
+
+            out_dir = Path(tmp) / "cap_out"
+            with mock.patch("telem.harvester._harvest_bepinex_log", side_effect=PermissionError("locked")):
+                summary = harvest_all(out_dir, spt_root=spt_root, include_event_log=False)
+            self.assertIn("error", summary["bepinex_log"])
+            self.assertTrue(summary["raid_review"]["found"])
+            self.assertTrue(summary["raid_review"]["has_latest_raid"])
+
+        # 3. report.py selects role == "main" (even when threads[0] is worker) and credits each unique_stack count!
+        hang_data = {
+            "total_freezes": 1,
+            "total_hitches": 0,
+            "events": [
+                {
+                    "kind": "freeze",
+                    "duration_ms": 1800.0,
+                    "sample_count": 30,
+                    "threads": [
+                        {
+                            "role": "render",
+                            "unique_stacks": [
+                                {"count": 30, "frames": [{"module": "", "symbol": "RenderThread:Wait"}]},
+                            ],
+                        },
+                        {
+                            "role": "main",
+                            "unique_stacks": [
+                                {"count": 20, "frames": [{"module": "", "symbol": "MainMod:HotLoopA"}]},
+                                {"count": 10, "frames": [{"module": "", "symbol": "MainMod:HotLoopB"}]},
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        self.assertEqual(_extract_hang_event_top_symbol(hang_data["events"][0]), "MainMod:HotLoopA")
+        hg_sum = _summarize_hangs(hang_data)
+        by_frame = {h["frame"]: h["count"] for h in hg_sum["hotspots"]}
+        self.assertEqual(by_frame.get("MainMod:HotLoopA"), 20)
+        self.assertEqual(by_frame.get("MainMod:HotLoopB"), 10)
+        self.assertNotIn("RenderThread:Wait", by_frame)
 
 
 if __name__ == "__main__":

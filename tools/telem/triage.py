@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import csv
 import io
 import json
@@ -15,12 +16,17 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from .report import (
+    _extract_hang_event_stack_weights,
     _extract_hang_event_top_symbol,
     _format_dxgi_vram,
     _is_headless_status,
     _summarize_hangs,
     _summarize_session_raids,
 )
+
+MAX_TEXT_BYTES = 32 * 1024 * 1024
+MAX_STREAM_BYTES = 64 * 1024 * 1024
+MAX_FRAME_ROWS = 1_000_000
 
 _STAMP_RE = re.compile(r"(\d{8}-\d{6})")
 _EFT_VER_RE = re.compile(r"(\d+\.\d+\.\d+\.\d+\.\d+)")
@@ -137,6 +143,52 @@ def _percentile(sorted_vals: list[float], q: float) -> float | None:
     return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
 
 
+class _BoundedReader(io.BufferedIOBase):
+    """Byte-limited stream wrapper for safe bounded decompression/reading."""
+
+    def __init__(self, stream: Any, max_bytes: int, label: str) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._label = label
+        self._total = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return False
+
+    def flush(self) -> None:
+        return None
+
+    @property
+    def closed(self) -> bool:
+        return bool(getattr(self._stream, "closed", False))
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def _check(self, data: bytes) -> bytes:
+        self._total += len(data)
+        if self._total > self._max_bytes:
+            raise ValueError(
+                f"Stream '{self._label}' exceeds max allowed size ({self._max_bytes} bytes)"
+            )
+        return data
+
+    def read(self, size: int | None = -1) -> bytes:
+        req = 65536 if (size is None or size < 0) else min(size, 65536)
+        return self._check(self._stream.read(req))
+
+    def read1(self, size: int = -1) -> bytes:
+        req = 65536 if (size is None or size < 0) else min(size, 65536)
+        fn = getattr(self._stream, "read1", self._stream.read)
+        return self._check(fn(req))
+
+
 class _ReplayReader:
     """Read replay files directly from a directory or in-memory from a .zip archive."""
 
@@ -144,33 +196,40 @@ class _ReplayReader:
         self.path = Path(path).resolve()
         self.kind = kind
         self._zf: zipfile.ZipFile | None = None
-        self._zip_map: dict[str, str] = {}
+        self._zip_map: dict[str, zipfile.ZipInfo] = {}
 
     def __enter__(self) -> "_ReplayReader":
         if self.kind == "zip":
             self._zf = zipfile.ZipFile(self.path, "r")
-            members = [
-                info.filename.replace("\\", "/")
-                for info in self._zf.infolist()
-                if info.filename and not info.filename.endswith("/")
-            ]
-            # Strip common single top-level directory prefix if present.
+            entries: list[tuple[str, zipfile.ZipInfo]] = []
+            for info in self._zf.infolist():
+                if info.is_dir():
+                    continue
+                norm = info.filename.replace("\\", "/")
+                if not norm or norm.endswith("/"):
+                    continue
+                norm_stripped = norm.lstrip("/")
+                if not norm_stripped or norm_stripped.split("/", 1)[0] == "__MACOSX":
+                    continue
+                entries.append((norm_stripped, info))
+
+            # Strip common single top-level directory prefix if present (ignoring __MACOSX).
             prefix = ""
-            top_dirs = {m.split("/", 1)[0] for m in members if "/" in m}
-            has_root_marker = any(m.lower() in ("frames.csv", "replay_manifest.json") for m in members)
+            top_dirs = {m.split("/", 1)[0] for m, _ in entries if "/" in m}
+            has_root_marker = any(m.lower() in ("frames.csv", "replay_manifest.json") for m, _ in entries)
             if not has_root_marker and len(top_dirs) == 1:
                 cand_prefix = next(iter(top_dirs)) + "/"
                 if any(
                     m.startswith(cand_prefix) and m[len(cand_prefix) :].lower() in ("frames.csv", "replay_manifest.json")
-                    for m in members
+                    for m, _ in entries
                 ):
                     prefix = cand_prefix
 
-            for raw_name in members:
-                rel = raw_name[len(prefix) :] if prefix and raw_name.startswith(prefix) else raw_name
+            for norm_name, info in entries:
+                rel = norm_name[len(prefix) :] if prefix and norm_name.startswith(prefix) else norm_name
                 rel_norm = rel.lstrip("/")
                 if rel_norm:
-                    self._zip_map[rel_norm.lower()] = raw_name
+                    self._zip_map[rel_norm.lower()] = info
         return self
 
     def __exit__(self, *_exc: Any) -> None:
@@ -189,18 +248,38 @@ class _ReplayReader:
         if self.kind == "zip":
             if self._zf is None:
                 return None
-            member = self._zip_map.get(norm.lower())
-            if not member:
+            info = self._zip_map.get(norm.lower())
+            if info is None:
                 return None
             try:
-                return self._zf.read(member).decode("utf-8-sig", errors="replace")
+                with self._zf.open(info, "r") as fh:
+                    raw = fh.read(MAX_TEXT_BYTES + 1)
+                if len(raw) > MAX_TEXT_BYTES:
+                    raise ValueError(
+                        f"Zip entry '{info.filename}' exceeds max text size ({MAX_TEXT_BYTES} bytes)"
+                    )
+                return raw.decode("utf-8-sig", errors="replace")
+            except ValueError:
+                raise
             except Exception:
                 return None
         target = self.path / norm
         if not target.is_file():
             return None
         try:
-            return target.read_text(encoding="utf-8-sig", errors="replace")
+            if target.stat().st_size > MAX_TEXT_BYTES:
+                raise ValueError(
+                    f"File '{target.name}' exceeds max text size ({MAX_TEXT_BYTES} bytes)"
+                )
+            with target.open("rb") as fh:
+                raw = fh.read(MAX_TEXT_BYTES + 1)
+            if len(raw) > MAX_TEXT_BYTES:
+                raise ValueError(
+                    f"File '{target.name}' exceeds max text size ({MAX_TEXT_BYTES} bytes)"
+                )
+            return raw.decode("utf-8-sig", errors="replace")
+        except ValueError:
+            raise
         except OSError:
             return None
 
@@ -218,20 +297,23 @@ class _ReplayReader:
         if self.kind == "zip":
             if self._zf is None:
                 return
-            member = self._zip_map.get(norm.lower())
-            if not member:
+            info = self._zip_map.get(norm.lower())
+            if info is None:
                 return
-            with self._zf.open(member, "r") as raw_fh:
-                with io.TextIOWrapper(raw_fh, encoding="utf-8-sig", errors="replace", newline="") as txt_fh:
+            with self._zf.open(info, "r") as raw_fh:
+                bounded = _BoundedReader(raw_fh, MAX_STREAM_BYTES, info.filename)
+                with io.TextIOWrapper(bounded, encoding="utf-8-sig", errors="replace", newline="") as txt_fh:
                     for line in txt_fh:
                         yield line
             return
         target = self.path / norm
         if not target.is_file():
             return
-        with target.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
-            for line in fh:
-                yield line
+        with target.open("rb") as raw_fh:
+            bounded = _BoundedReader(raw_fh, MAX_STREAM_BYTES, target.name)
+            with io.TextIOWrapper(bounded, encoding="utf-8-sig", errors="replace", newline="") as fh:
+                for line in fh:
+                    yield line
 
 
 def _is_replay_zip(zip_path: Path) -> bool:
@@ -242,7 +324,11 @@ def _is_replay_zip(zip_path: Path) -> bool:
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
             for info in zf.infolist():
+                if info.is_dir():
+                    continue
                 norm = info.filename.replace("\\", "/").strip("/")
+                if not norm or norm.split("/", 1)[0] == "__MACOSX":
+                    continue
                 parts = norm.split("/")
                 if len(parts) <= 2 and parts[-1].lower() in ("replay_manifest.json", "frames.csv"):
                     return True
@@ -310,11 +396,7 @@ def discover_replays(paths: Sequence[str | Path]) -> list[tuple[str, Path]]:
     return items
 
 
-def _analyze_frames_csv(reader: _ReplayReader) -> dict[str, Any]:
-    """Stream frames.csv to compute frametime percentiles, hitch counts, memory/bot stats, and spike list."""
-    if not reader.exists("frames.csv"):
-        return {}
-
+def _scan_frames_csv(reader: _ReplayReader, *, skip_settle: bool) -> tuple[dict[str, Any], int]:
     dts: list[float] = []
     time_dt_rows: list[tuple[float, float, int, int]] = []
     sim_vals: list[float] = []
@@ -326,9 +408,15 @@ def _analyze_frames_csv(reader: _ReplayReader) -> dict[str, Any]:
     hitch_100 = 0
     first_t: float | None = None
     last_t: float | None = None
+    skipped_settle = 0
 
     csv_reader = csv.DictReader(reader.iter_lines("frames.csv"))
-    for row in csv_reader:
+    for row_idx, row in enumerate(csv_reader):
+        if row_idx >= MAX_FRAME_ROWS:
+            break
+        if skip_settle and (row.get("is_settle") or "").strip() == "1":
+            skipped_settle += 1
+            continue
         dt = _f(row.get("dt_ms"))
         t = _f(row.get("time_s"))
         if dt is None:
@@ -379,7 +467,7 @@ def _analyze_frames_csv(reader: _ReplayReader) -> dict[str, Any]:
             plw_vals.append(max(0.0, s_postl - main_t - optic_t - other_t))
 
     if not dts:
-        return {}
+        return ({}, skipped_settle)
 
     sorted_dts = sorted(dts)
     mean_dt = sum(dts) / len(dts)
@@ -395,29 +483,42 @@ def _analyze_frames_csv(reader: _ReplayReader) -> dict[str, Any]:
     ]
     duration_sec = max(0.0, (last_t - first_t)) if (first_t is not None and last_t is not None) else 0.0
 
-    return {
-        "frame_count": len(dts),
-        "duration_sec": round(duration_sec, 2),
-        "mean_dt_ms": round(mean_dt, 3),
-        "median_dt_ms": round(med_dt, 3),
-        "p95_dt_ms": round(p95_dt, 3),
-        "p99_dt_ms": round(p99_dt, 3),
-        "max_dt_ms": round(max_dt, 2),
-        "fps_mean": round(1000.0 / mean_dt, 1) if mean_dt > 0.01 else 0.0,
-        "fps_p50": round(1000.0 / med_dt, 1) if med_dt > 0.01 else 0.0,
-        "hitch_50_count": hitch_50,
-        "hitch_100_count": hitch_100,
-        "gc_gen0_frames": gc_frames,
-        "mono_heap_min_mb": round(min(mono_vals), 1) if mono_vals else None,
-        "mono_heap_max_mb": round(max(mono_vals), 1) if mono_vals else None,
-        "mono_heap_end_mb": round(mono_vals[-1], 1) if mono_vals else None,
-        "bots_alive_mean": round(sum(bots_vals) / len(bots_vals), 1) if bots_vals else None,
-        "bots_alive_max": max(bots_vals) if bots_vals else None,
-        "mean_sim_ms": round(sum(sim_vals) / len(sim_vals), 2) if sim_vals else None,
-        "mean_postlate_wait": round(sum(plw_vals) / len(plw_vals), 2) if plw_vals else None,
-        "spike_threshold_ms": round(spike_thresh, 2),
-        "spikes": spikes,
-    }
+    return (
+        {
+            "frame_count": len(dts),
+            "duration_sec": round(duration_sec, 2),
+            "mean_dt_ms": round(mean_dt, 3),
+            "median_dt_ms": round(med_dt, 3),
+            "p95_dt_ms": round(p95_dt, 3),
+            "p99_dt_ms": round(p99_dt, 3),
+            "max_dt_ms": round(max_dt, 2),
+            "fps_mean": round(1000.0 / mean_dt, 1) if mean_dt > 0.01 else 0.0,
+            "fps_p50": round(1000.0 / med_dt, 1) if med_dt > 0.01 else 0.0,
+            "hitch_50_count": hitch_50,
+            "hitch_100_count": hitch_100,
+            "gc_gen0_frames": gc_frames,
+            "mono_heap_min_mb": round(min(mono_vals), 1) if mono_vals else None,
+            "mono_heap_max_mb": round(max(mono_vals), 1) if mono_vals else None,
+            "mono_heap_end_mb": round(mono_vals[-1], 1) if mono_vals else None,
+            "bots_alive_mean": round(sum(bots_vals) / len(bots_vals), 1) if bots_vals else None,
+            "bots_alive_max": max(bots_vals) if bots_vals else None,
+            "mean_sim_ms": round(sum(sim_vals) / len(sim_vals), 2) if sim_vals else None,
+            "mean_postlate_wait": round(sum(plw_vals) / len(plw_vals), 2) if plw_vals else None,
+            "spike_threshold_ms": round(spike_thresh, 2),
+            "spikes": spikes,
+        },
+        skipped_settle,
+    )
+
+
+def _analyze_frames_csv(reader: _ReplayReader) -> dict[str, Any]:
+    """Stream frames.csv to compute frametime percentiles, hitch counts, memory/bot stats, and spike list."""
+    if not reader.exists("frames.csv"):
+        return {}
+    stats, skipped_settle = _scan_frames_csv(reader, skip_settle=True)
+    if not stats and skipped_settle > 0:
+        stats, _ = _scan_frames_csv(reader, skip_settle=False)
+    return stats
 
 
 def _load_events(reader: _ReplayReader) -> list[dict[str, Any]]:
@@ -488,8 +589,15 @@ def _find_periodic_chains(
     max_period_sec: float = 120.0,
     max_cv: float = 0.10,
     min_intervals: int = 3,
+    include_burst_frames: bool = False,
 ) -> list[dict[str, Any]]:
     """Detect statistically significant repeating periodic chains among spike timestamps."""
+    if len(events) > 150:
+        top_events = sorted(events, key=lambda e: (-float(e.get("dt_ms") or 0.0), float(e["time_s"])))[:150]
+        events = sorted(top_events, key=lambda e: float(e["time_s"]))
+    else:
+        events = sorted(events, key=lambda e: float(e["time_s"]))
+
     m = len(events)
     if m < min_intervals + 1:
         return []
@@ -515,7 +623,8 @@ def _find_periodic_chains(
                 target_t = times[chain[-1]] + running_p
                 best_k: int | None = None
                 best_err = search_tol + 1.0
-                for k in range(cursor + 1, m):
+                k = bisect.bisect_left(times, target_t - search_tol, cursor + 1)
+                while k < m:
                     diff = times[k] - target_t
                     if diff > search_tol:
                         break
@@ -523,12 +632,12 @@ def _find_periodic_chains(
                     if err <= search_tol and err < best_err:
                         best_err = err
                         best_k = k
+                    k += 1
                 if best_k is None:
                     break
                 chain.append(best_k)
                 cursor = best_k
-                deltas_so_far = [times[chain[x + 1]] - times[chain[x]] for x in range(len(chain) - 1)]
-                running_p = sum(deltas_so_far) / len(deltas_so_far)
+                running_p = (times[chain[-1]] - times[chain[0]]) / (len(chain) - 1)
 
             n_intervals = len(chain) - 1
             if n_intervals < min_intervals:
@@ -556,22 +665,27 @@ def _find_periodic_chains(
                 continue
 
             chain_events = [events[idx] for idx in chain]
-            candidates.append(
-                {
-                    "period_sec": round(mean_p, 3),
-                    "jitter_std_sec": round(std_p, 3),
-                    "cv_pct": round(cv * 100.0, 2),
-                    "intervals_count": n_intervals,
-                    "spike_count": len(chain),
-                    "mean_dt_ms": round(sum(float(e["dt_ms"]) for e in chain_events) / len(chain_events), 1),
-                    "max_dt_ms": round(max(float(e["dt_ms"]) for e in chain_events), 1),
-                    "gc_spike_count": sum(1 for e in chain_events if int(e.get("gc_gen0_delta") or 0) > 0),
-                    "timestamps_s": [round(float(e["time_s"]), 2) for e in chain_events],
-                    "frames": [int(e.get("frame") or 0) for e in chain_events],
-                    "expected_false": round(expected_false, 4),
-                    "_indices": set(chain),
-                }
-            )
+            burst_frames = [
+                set(e["frames"]) if isinstance(e.get("frames"), set) else {int(e.get("frame") or 0)}
+                for e in chain_events
+            ]
+            cand_entry: dict[str, Any] = {
+                "period_sec": round(mean_p, 3),
+                "jitter_std_sec": round(std_p, 3),
+                "cv_pct": round(cv * 100.0, 2),
+                "intervals_count": n_intervals,
+                "spike_count": len(chain),
+                "mean_dt_ms": round(sum(float(e["dt_ms"]) for e in chain_events) / len(chain_events), 1),
+                "max_dt_ms": round(max(float(e["dt_ms"]) for e in chain_events), 1),
+                "gc_spike_count": sum(1 for e in chain_events if int(e.get("gc_gen0_delta") or 0) > 0),
+                "timestamps_s": [round(float(e["time_s"]), 2) for e in chain_events],
+                "frames": [int(e.get("frame") or 0) for e in chain_events],
+                "expected_false": round(expected_false, 4),
+                "_indices": set(chain),
+            }
+            if include_burst_frames:
+                cand_entry["_burst_frames"] = burst_frames
+            candidates.append(cand_entry)
 
     # Prefer longer chains, tighter CV, and fundamental periods over 2x/3x harmonics.
     candidates.sort(key=lambda c: (-c["spike_count"], c["cv_pct"], c["period_sec"]))
@@ -583,10 +697,11 @@ def _find_periodic_chains(
             if overlap >= max(2, len(cand["_indices"]) // 2):
                 dup = True
                 break
-            ratio = cand["period_sec"] / max(existing["period_sec"], 0.001)
-            if abs(ratio - round(ratio)) < 0.08 and round(ratio) >= 1:
-                dup = True
-                break
+            if overlap > 0:
+                ratio = cand["period_sec"] / max(existing["period_sec"], 0.001)
+                if abs(ratio - round(ratio)) < 0.08 and round(ratio) >= 1:
+                    dup = True
+                    break
         if not dup:
             kept.append(cand)
     for k in kept:
@@ -608,13 +723,13 @@ def detect_periodic_hitches(
         return []
 
     clustered = _cluster_spikes(spikes, cluster_gap_sec=0.75)
-    patterns = _find_periodic_chains(clustered, duration_sec=duration_sec)
+    patterns = _find_periodic_chains(clustered, duration_sec=duration_sec, include_burst_frames=True)
 
     # Second pass on major spikes (>= max(100 ms, 4 * median)) to reveal periodic flushes buried in micro-hitches.
     major_thresh = max(100.0, 4.0 * max(1.0, float(median_dt_ms or 16.0)))
     major_clustered = [e for e in clustered if float(e["dt_ms"]) >= major_thresh]
     if len(major_clustered) >= 4 and len(major_clustered) < len(clustered):
-        major_patterns = _find_periodic_chains(major_clustered, duration_sec=duration_sec)
+        major_patterns = _find_periodic_chains(major_clustered, duration_sec=duration_sec, include_burst_frames=True)
         for mp in major_patterns:
             if not any(abs(mp["period_sec"] - p["period_sec"]) <= max(0.5, 0.08 * p["period_sec"]) for p in patterns):
                 mp["subset"] = f"major_spikes(>={major_thresh:.0f}ms)"
@@ -638,29 +753,40 @@ def detect_periodic_hitches(
         corr_errors: Counter[str] = Counter()
         ts_list = pat["timestamps_s"]
         frame_list = pat["frames"]
+        burst_frame_sets = pat.pop("_burst_frames", None) or [{f} for f in frame_list]
 
-        for t_s, fno in zip(ts_list, frame_list):
+        for t_s, f_set in zip(ts_list, burst_frame_sets):
+            pos_frames = [f for f in f_set if f > 0]
             for ev in ev_list:
                 et = ev.get("time_s")
                 ef = ev.get("frame")
-                if (et is not None and abs(et - t_s) <= 0.6) or (fno > 0 and ef is not None and abs(ef - fno) <= 2):
+                if (et is not None and abs(et - t_s) <= 0.6) or (
+                    ef is not None and any(abs(ef - fno) <= 2 for fno in pos_frames)
+                ):
                     corr_events[ev["kind"]] += 1
             for he in hang_events:
                 ht = _f(he.get("time_s", he.get("time_sec", he.get("TimeSec"))))
                 hf = _i(he.get("frame", he.get("Frame")))
-                if (ht is not None and abs(ht - t_s) <= 0.6) or (fno > 0 and hf is not None and abs(hf - fno) <= 2):
+                if (ht is not None and abs(ht - t_s) <= 0.6) or (
+                    hf is not None and any(abs(hf - fno) <= 2 for fno in pos_frames)
+                ):
                     fr = _extract_hang_event_top_symbol(he)
                     corr_hangs[str(fr or "hang_event")] += 1
-            if fno > 0:
+            if pos_frames:
                 for er in err_list:
                     if not isinstance(er, dict):
                         continue
                     ff = _i(er.get("first_frame"))
                     lf = _i(er.get("last_frame"))
                     if ff is not None and lf is not None:
-                        near_endpoint = abs(fno - ff) <= 2 or abs(fno - lf) <= 2
-                        short_burst = (lf - ff) <= 10 and (ff - 2) <= fno <= (lf + 2)
-                        if near_endpoint or short_burst:
+                        matched = False
+                        for fno in pos_frames:
+                            near_endpoint = abs(fno - ff) <= 2 or abs(fno - lf) <= 2
+                            short_burst = (lf - ff) <= 10 and (ff - 2) <= fno <= (lf + 2)
+                            if near_endpoint or short_burst:
+                                matched = True
+                                break
+                        if matched:
                             lbl = str(er.get("attributed_assembly") or er.get("source") or "error")
                             corr_errors[lbl] += 1
 
@@ -840,6 +966,10 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
             m_ver = _EFT_VER_RE.search(eft_log_dir)
             if m_ver:
                 eft_version = m_ver.group(1)
+        if not eft_version:
+            app_ver = sys_info.get("app_version")
+            if isinstance(app_ver, str) and app_ver.strip():
+                eft_version = app_ver.strip()
 
         # Frametime metrics (prefer frames.csv analysis; fall back to manifest.frame_stats).
         m_fs = manifest.get("frame_stats") if isinstance(manifest.get("frame_stats"), dict) else {}
@@ -851,12 +981,20 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
         max_dt = frames_stats.get("max_dt_ms") if frames_stats.get("max_dt_ms") is not None else _f(m_fs.get("max_dt_ms"))
         duration_sec = frames_stats.get("duration_sec") if frames_stats.get("duration_sec") is not None else (_f(m_fs.get("duration_sec")) or 0.0)
 
-        # Memory & VRAM metrics.
+        # Memory & VRAM metrics (prefer Mono Used over Reserved so cross-source deltas stay apples-to-apples).
         gc_status = st_inner.get("gc") if isinstance(st_inner.get("gc"), dict) else {}
-        mono_heap_mb = (
-            _f(mem_info.get("mono_heap_mb"))
-            or _f(gc_status.get("mono_heap_mb"))
-            or _f(frames_stats.get("mono_heap_end_mb"))
+        mono_heap_mb = next(
+            (
+                v
+                for v in (
+                    _f(mem_info.get("mono_used_mb")),
+                    _f(gc_status.get("mono_heap_mb")),
+                    _f(frames_stats.get("mono_heap_end_mb")),
+                    _f(mem_info.get("mono_heap_mb")),
+                )
+                if v is not None and v > 0
+            ),
+            None,
         )
         private_ram_mb = _f(mem_info.get("process_private_mb"))
         working_set_mb = _f(mem_info.get("process_working_set_mb"))
@@ -901,8 +1039,17 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
         if st_cnt is not None or ns_cnt is not None:
             tex2d_count = int(st_cnt or 0) + int(ns_cnt or 0)
         elif isinstance(leaks_raw, dict):
-            res_obj = leaks_raw.get("resources") if isinstance(leaks_raw.get("resources"), dict) else {}
-            tex2d_count = _i(res_obj.get("textures_2d"))
+            last_scan = leaks_raw.get("last_scan") if isinstance(leaks_raw.get("last_scan"), dict) else {}
+            for res_obj in (
+                leaks_raw.get("current_resources"),
+                last_scan.get("resource_counts"),
+                leaks_raw.get("resources"),
+            ):
+                if isinstance(res_obj, dict):
+                    val = _i(res_obj.get("textures_2d"))
+                    if val is not None:
+                        tex2d_count = val
+                        break
 
         # Bots alive.
         bots_alive: int | None = None
@@ -984,7 +1131,12 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
                 "gpu_vram_mb": _f(sys_info.get("gpu_vram_mb") or mip_unity.get("gpu_vram_mb")),
                 "gpu_api": sys_info.get("gpu_api"),
                 "system_ram_mb": _f(sys_info.get("system_ram_mb")),
-                "pagefile_mb": _f(mem_info.get("pagefile_mb", mem_info.get("commit_limit_mb", sys_info.get("pagefile_mb")))),
+                "pagefile_mb": _f(
+                    mem_info.get(
+                        "pagefile_total_mb",
+                        mem_info.get("pagefile_mb", mem_info.get("commit_limit_mb", sys_info.get("pagefile_mb"))),
+                    )
+                ),
                 "os": sys_info.get("os"),
                 "unity_version": sys_info.get("unity_version"),
                 "spt_version": spt_version,
@@ -1006,7 +1158,129 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
         }
 
 
-def _compute_growth_deltas(replays: list[dict[str, Any]]) -> dict[str, Any]:
+def _assign_session_keys(replays: list[dict[str, Any]]) -> list[str]:
+    """Assign each chronologically-ordered replay a stable game-launch session key.
+
+    Groups replays sharing pid whose estimated boot_ts (_sort_ts - uptime_sec) agrees within
+    +/-15.0 s, and bridges log_dir-bearing and logless replays from the same game launch while
+    keeping PID-reused launches with different boot_ts separate.
+    """
+    n = len(replays)
+    if n == 0:
+        return []
+
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    log_dirs: list[str | None] = []
+    pids: list[int | None] = []
+    uptimes: list[float | None] = []
+    boot_ts_list: list[float | None] = []
+    for r in replays:
+        ld = r.get("_eft_log_dir")
+        log_dirs.append(ld if isinstance(ld, str) and ld else None)
+        p = r.get("_pid")
+        pids.append(p if isinstance(p, int) and p > 0 else None)
+        up = _f(r.get("uptime_sec"))
+        up_valid = up if (up is not None and up >= 0.0) else None
+        uptimes.append(up_valid)
+        ts = _f(r.get("_sort_ts"))
+        if ts is not None and ts > 0.0 and up_valid is not None:
+            boot_ts_list.append(ts - up_valid)
+        else:
+            boot_ts_list.append(None)
+
+    def _comp_logdirs(x: int) -> set[str]:
+        rx = _find(x)
+        return {log_dirs[k] for k in range(n) if _find(k) == rx and log_dirs[k] is not None}
+
+    def _has_logdir_conflict(a: int, b: int) -> bool:
+        la = _comp_logdirs(a)
+        lb = _comp_logdirs(b)
+        return bool(la and lb and la.isdisjoint(lb))
+
+    # 1. Exact eft_log_dir matches belong to the same launch.
+    first_by_logdir: dict[str, int] = {}
+    for i, ld in enumerate(log_dirs):
+        if ld is not None:
+            if ld in first_by_logdir:
+                _union(first_by_logdir[ld], i)
+            else:
+                first_by_logdir[ld] = i
+
+    # 2. Group same-PID replays by boot_ts (+/-15.0s) and bridge mixed log/logless launches.
+    indices_by_pid: dict[int, list[int]] = {}
+    for i, p in enumerate(pids):
+        if p is not None:
+            indices_by_pid.setdefault(p, []).append(i)
+
+    for _pid, idxs in indices_by_pid.items():
+        boot_idxs = [i for i in idxs if boot_ts_list[i] is not None]
+        for pos_a in range(len(boot_idxs)):
+            ia = boot_idxs[pos_a]
+            ba = boot_ts_list[ia]
+            assert ba is not None
+            for pos_b in range(pos_a + 1, len(boot_idxs)):
+                ib = boot_idxs[pos_b]
+                bb = boot_ts_list[ib]
+                assert bb is not None
+                if _has_logdir_conflict(ia, ib):
+                    continue
+                if abs(ba - bb) <= 15.0:
+                    _union(ia, ib)
+
+        # Fallback for same-PID replays missing boot_ts (no uptime_sec or no timestamp).
+        last_seen: int | None = None
+        for i in idxs:
+            if boot_ts_list[i] is not None:
+                last_seen = i
+                continue
+            if last_seen is not None:
+                prev_up = uptimes[last_seen]
+                cur_up = uptimes[i]
+                up_reset = bool(prev_up is not None and cur_up is not None and cur_up < prev_up - 1.0)
+                if not up_reset and not _has_logdir_conflict(last_seen, i):
+                    _union(last_seen, i)
+            last_seen = i
+
+    comp_key: dict[int, str] = {}
+    keys: list[str] = []
+    for i in range(n):
+        root = _find(i)
+        if root not in comp_key:
+            members = [j for j in range(n) if _find(j) == root]
+            ld = next((log_dirs[j] for j in members if log_dirs[j] is not None), None)
+            p = next((pids[j] for j in members if pids[j] is not None), None)
+            bt = next((boot_ts_list[j] for j in members if boot_ts_list[j] is not None), None)
+            if p is not None and bt is not None:
+                comp_key[root] = f"pid:{p}:boot:{int(round(bt))}"
+            elif ld is not None:
+                comp_key[root] = f"logdir:{ld}"
+            elif p is not None:
+                comp_key[root] = f"pid:{p}:grp:{root}"
+            else:
+                comp_key[root] = f"cap:{replays[root]['capture_id']}"
+        keys.append(comp_key[root])
+    return keys
+
+
+def _compute_growth_deltas(
+    replays: list[dict[str, Any]],
+    session_keys: list[str] | None = None,
+) -> dict[str, Any]:
     """Compute first-to-last deltas for key RAM, VRAM, resource, and Harmony metrics."""
     metrics = (
         ("private_ram_mb", "Private RAM (MB)"),
@@ -1019,14 +1293,27 @@ def _compute_growth_deltas(replays: list[dict[str, Any]]) -> dict[str, Any]:
     )
     out: dict[str, Any] = {}
     for key, label in metrics:
-        vals = [(r["capture_id"], _f(r.get(key))) for r in replays if _f(r.get(key)) is not None]
+        vals = [
+            (idx, r["capture_id"], _f(r.get(key)))
+            for idx, r in enumerate(replays)
+            if _f(r.get(key)) is not None
+        ]
         if not vals:
             continue
-        first_id, first_v = vals[0]
-        last_id, last_v = vals[-1]
+        first_idx, first_id, first_v = vals[0]
+        last_idx, last_id, last_v = vals[-1]
         assert first_v is not None and last_v is not None
-        peak_id, peak_v = max(vals, key=lambda x: x[1] or -1e9)
+        _peak_idx, peak_id, peak_v = max(vals, key=lambda x: x[2] if x[2] is not None else -1e9)
         assert peak_v is not None
+        same_session = bool(
+            session_keys is not None
+            and first_idx != last_idx
+            and session_keys[first_idx] == session_keys[last_idx]
+        )
+        same_raid_state = bool(
+            replays[first_idx].get("in_raid") is not None
+            and replays[first_idx].get("in_raid") == replays[last_idx].get("in_raid")
+        )
         out[key] = {
             "label": label,
             "first": round(first_v, 1),
@@ -1037,11 +1324,15 @@ def _compute_growth_deltas(replays: list[dict[str, Any]]) -> dict[str, Any]:
             "last_capture": last_id,
             "peak_capture": peak_id,
             "samples": len(vals),
+            "comparable_same_session": same_session and same_raid_state,
         }
     return out
 
 
-def _evaluate_conflict_and_hazard_rules(replays: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
+def _evaluate_conflict_and_hazard_rules(
+    replays: list[dict[str, Any]],
+    session_keys: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
     """Run automated conflict/hazard rules and aggregate top errors + hang watchdogs across replays."""
     findings: list[dict[str, Any]] = []
     seen_rules: set[str] = set()
@@ -1260,16 +1551,17 @@ def _evaluate_conflict_and_hazard_rules(replays: list[dict[str, Any]]) -> tuple[
         dxgi_usage = _f(dxgi.get("usage_mb", dxgi.get("current_usage_mb", dxgi.get("local_usage_mb"))))
         dxgi_budget = _f(dxgi.get("budget_mb", dxgi.get("local_budget_mb")))
         dxgi_over = bool(dxgi_usage is not None and dxgi_budget is not None and dxgi_budget > 0 and dxgi_usage > dxgi_budget)
+        est_over = bool(gpu_vram and est_gpu and est_gpu > gpu_vram * 0.95)
+        anom_vram_over = any("VRAM_OVERSUBSCRIBED" in a for a in anoms_upper)
 
-        if (
-            any("VRAM_OVERSUBSCRIBED" in a or "BUDGET_STARVED" in a or "DESIRED_EXCEEDS_BUDGET" in a for a in anoms_upper)
-            or (gpu_vram and est_gpu and est_gpu > gpu_vram * 0.95)
-            or dxgi_over
-        ):
-            vram_over_caps.append(
-                f"{cid} (est {est_gpu:.0f}/{gpu_vram:.0f} MB)" if (est_gpu and gpu_vram) else cid
-            )
-        if any("LOW_STREAMING_HEADROOM" in a for a in anoms_upper) or (
+        if anom_vram_over or est_over or dxgi_over:
+            if dxgi_over and dxgi_usage is not None and dxgi_budget is not None:
+                vram_over_caps.append(f"{cid} (dxgi {dxgi_usage:.0f}/{dxgi_budget:.0f} MB)")
+            elif est_gpu and gpu_vram:
+                vram_over_caps.append(f"{cid} (est {est_gpu:.0f}/{gpu_vram:.0f} MB)")
+            else:
+                vram_over_caps.append(cid)
+        if any("LOW_STREAMING_HEADROOM" in a or "BUDGET_STARVED" in a for a in anoms_upper) or (
             r.get("streaming_active") is True and headroom is not None and headroom < 512.0
         ):
             low_headroom_caps.append(f"{cid} (headroom {headroom:.0f} MB)" if headroom is not None else cid)
@@ -1353,31 +1645,13 @@ def _evaluate_conflict_and_hazard_rules(replays: list[dict[str, Any]]) -> tuple[
             "Review `multi_transpiler` and `multi_bool_prefix` targets in `snapshots/harmony.json` when diagnosing mod incompatibilities.",
         )
 
-    # Assign each chronologically-ordered replay a session key so session-cumulative snapshots
-    # (errors.json, hangs.json) are deduplicated within a single game run and summed only across distinct runs.
-    session_keys: list[str] = []
-    pid_epoch: dict[int, int] = {}
-    pid_last_uptime: dict[int, float] = {}
-    for r in replays:
-        log_dir = r.get("_eft_log_dir")
-        pid = r.get("_pid")
-        up = _f(r.get("uptime_sec"))
-        if isinstance(log_dir, str) and log_dir:
-            skey = f"logdir:{log_dir}"
-        elif isinstance(pid, int) and pid > 0:
-            prev_up = pid_last_uptime.get(pid)
-            if prev_up is not None and up is not None and up < prev_up - 1.0:
-                pid_epoch[pid] = pid_epoch.get(pid, 0) + 1
-            if up is not None:
-                pid_last_uptime[pid] = up
-            skey = f"pid:{pid}:{pid_epoch.get(pid, 0)}"
-        else:
-            skey = f"cap:{r['capture_id']}"
-        session_keys.append(skey)
+    if session_keys is None:
+        session_keys = _assign_session_keys(replays)
 
-    # 8. Aggregate top recurring errors (deduplicated per game session; summed across distinct sessions).
+    # 8. Aggregate top recurring errors (sum sibling buckets within each replay, dedup per game session, sum across sessions).
     err_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for r, skey in zip(replays, session_keys):
+    for r_idx, (r, skey) in enumerate(zip(replays, session_keys)):
+        replay_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
         for e in r.get("_errors") or []:
             if not isinstance(e, dict):
                 continue
@@ -1385,39 +1659,62 @@ def _evaluate_conflict_and_hazard_rules(replays: list[dict[str, Any]]) -> tuple[
             prefix = str(e.get("type_or_prefix") or e.get("sample_message") or "").strip()
             asm = str(e.get("attributed_assembly") or "(unknown)")
             key = (src, prefix[:140], asm)
-            cnt = int(e.get("count") or 1)
-            rec = err_agg.setdefault(
-                key,
-                {
+            raw_cnt = _i(e.get("count"))
+            cnt = max(0, raw_cnt) if raw_cnt is not None else 1
+            b = replay_buckets.get(key)
+            if b is None:
+                b = {
                     "source": src,
                     "type_or_prefix": prefix[:140],
                     "attributed_assembly": asm,
                     "top_mod_frame": str(e.get("top_mod_frame") or ""),
+                    "count": 0,
+                    "dmd_targets": set(),
+                    "harmony_patchers": set(),
+                }
+                replay_buckets[key] = b
+            b["count"] += cnt
+            if not b["top_mod_frame"] and e.get("top_mod_frame"):
+                b["top_mod_frame"] = str(e.get("top_mod_frame") or "")
+            for fld in (prefix, str(e.get("top_mod_frame") or ""), str(e.get("sample_stack") or ""), asm):
+                for m_dmd in _DMD_RE.finditer(fld):
+                    b["dmd_targets"].add(m_dmd.group(1))
+            hp = e.get("harmony_patchers")
+            if isinstance(hp, list):
+                b["harmony_patchers"].update(str(x) for x in hp if x)
+            elif isinstance(hp, dict):
+                for vals in hp.values():
+                    if isinstance(vals, list):
+                        b["harmony_patchers"].update(str(x) for x in vals if x)
+                    elif vals:
+                        b["harmony_patchers"].add(str(vals))
+
+        for key, b in replay_buckets.items():
+            rec = err_agg.setdefault(
+                key,
+                {
+                    "source": b["source"],
+                    "type_or_prefix": b["type_or_prefix"],
+                    "attributed_assembly": b["attributed_assembly"],
+                    "top_mod_frame": b["top_mod_frame"],
                     "per_session_max": {},
-                    "replays_seen": 0,
+                    "replays_seen_ids": set(),
                     "dmd_targets": set(),
                     "harmony_patchers": set(),
                 },
             )
+            if not rec["top_mod_frame"] and b["top_mod_frame"]:
+                rec["top_mod_frame"] = b["top_mod_frame"]
             prev_sess_cnt = rec["per_session_max"].get(skey, 0)
-            if cnt > prev_sess_cnt:
-                rec["per_session_max"][skey] = cnt
-            rec["replays_seen"] += 1
-            for fld in (prefix, str(e.get("top_mod_frame") or ""), str(e.get("sample_stack") or ""), asm):
-                for m_dmd in _DMD_RE.finditer(fld):
-                    rec["dmd_targets"].add(m_dmd.group(1))
-            hp = e.get("harmony_patchers")
-            if isinstance(hp, list):
-                rec["harmony_patchers"].update(str(x) for x in hp if x)
-            elif isinstance(hp, dict):
-                for vals in hp.values():
-                    if isinstance(vals, list):
-                        rec["harmony_patchers"].update(str(x) for x in vals if x)
-                    elif vals:
-                        rec["harmony_patchers"].add(str(vals))
+            if b["count"] > prev_sess_cnt:
+                rec["per_session_max"][skey] = b["count"]
+            rec["replays_seen_ids"].add(r_idx)
+            rec["dmd_targets"].update(b["dmd_targets"])
+            rec["harmony_patchers"].update(b["harmony_patchers"])
 
     for rec in err_agg.values():
         rec["count"] = sum(rec["per_session_max"].values())
+        rec["replays_seen"] = len(rec["replays_seen_ids"])
         rec["sessions_seen"] = len(rec["per_session_max"])
 
     top_errors: list[dict[str, Any]] = []
@@ -1477,9 +1774,9 @@ def _evaluate_conflict_and_hazard_rules(replays: list[dict[str, Any]]) -> tuple[
             ev_map = sess_raw_events.setdefault(skey, {})
             for ev in raw_evs:
                 ev_kind = str(ev.get("kind") or ev.get("severity") or "hitch").lower()
-                sqpc = ev.get("start_qpc")
+                sqpc = _i(ev.get("start_qpc"))
                 if sqpc is not None:
-                    ekey: tuple[Any, ...] = (ev_kind, int(sqpc))
+                    ekey: tuple[Any, ...] = (ev_kind, sqpc)
                 else:
                     efr = _i(ev.get("frame", ev.get("Frame"))) or 0
                     edur = round(float(_f(ev.get("duration_ms", ev.get("stall_ms", ev.get("dt_ms")))) or 0.0), 1)
@@ -1507,14 +1804,11 @@ def _evaluate_conflict_and_hazard_rules(replays: list[dict[str, Any]]) -> tuple[
         for skey in set(sess_freeze_max.keys()):
             if skey in sess_raw_events:
                 for ev in sess_raw_events[skey].values():
-                    fr = _extract_hang_event_top_symbol(ev)
-                    if not fr:
-                        continue
-                    weight = max(1, int(ev.get("sample_count") or 1)) if isinstance(ev.get("threads"), list) else 1
-                    hotspot_counts[fr] += weight
                     d = _f(ev.get("duration_ms", ev.get("stall_ms", ev.get("dt_ms"))))
-                    if d is not None and d > hotspot_max.get(fr, -1.0):
-                        hotspot_max[fr] = d
+                    for fr, weight in _extract_hang_event_stack_weights(ev):
+                        hotspot_counts[fr] += max(1, weight)
+                        if d is not None and d > hotspot_max.get(fr, -1.0):
+                            hotspot_max[fr] = d
             elif skey in sess_preagg_hotspots:
                 for fr, (cnt, hmx) in sess_preagg_hotspots[skey].items():
                     hotspot_counts[fr] += cnt
@@ -1738,22 +2032,26 @@ def _render_triage_markdown(data: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## 6. Actionable Findings / Next Steps")
     actions: list[str] = []
+    seen_recs: set[str] = set()
     for f in findings:
         rec = f.get("recommendation")
-        if rec and rec not in actions:
+        if rec and rec not in seen_recs:
+            seen_recs.add(rec)
             actions.append(f"[{f['severity']}] {rec}")
     if periodic_all and not any("HAZARD_PROFILER_ACTIVE" == f["id"] for f in findings):
         p0 = periodic_all[0]["pattern"]
         actions.append(
             f"[HIGH] Investigate repeating ~{p0['period_sec']:.2f}s periodic hitch ({p0['max_dt_ms']:.0f} ms max) with `telem capture --duration 40` or `telem probe` to isolate the timer/flush."
         )
-    if growth.get("private_ram_mb") and float(growth["private_ram_mb"]["delta"]) >= 2048.0:
+    priv_g = growth.get("private_ram_mb")
+    if priv_g and priv_g.get("comparable_same_session") and float(priv_g["delta"]) >= 2048.0:
         actions.append(
-            f"[HIGH] Private RAM grew by +{growth['private_ram_mb']['delta']:.0f} MB across replays; run post-raid `leaks` snapshot to pinpoint static object retainers."
+            f"[HIGH] Private RAM grew by +{priv_g['delta']:.0f} MB across replays; run post-raid `leaks` snapshot to pinpoint static object retainers."
         )
-    if growth.get("mono_heap_mb") and float(growth["mono_heap_mb"]["delta"]) >= 1024.0:
+    mono_g = growth.get("mono_heap_mb")
+    if mono_g and mono_g.get("comparable_same_session") and float(mono_g["delta"]) >= 1024.0:
         actions.append(
-            f"[MEDIUM] Mono heap grew by +{growth['mono_heap_mb']['delta']:.0f} MB across replays; capture `telem alloc` and post-raid `leaks` to identify retained managed allocations."
+            f"[MEDIUM] Mono heap grew by +{mono_g['delta']:.0f} MB across replays; capture `telem alloc` and post-raid `leaks` to identify retained managed allocations."
         )
     if top_errors and not actions:
         actions.append(
@@ -1777,8 +2075,9 @@ def run_triage(paths: Sequence[str | Path]) -> dict[str, Any]:
     loaded = [_load_replay(kind, path) for kind, path in discovered]
     loaded.sort(key=lambda r: (r["_sort_ts"], r["capture_id"], r["source_path"]))
 
-    growth = _compute_growth_deltas(loaded)
-    findings, top_errors, hangs_agg = _evaluate_conflict_and_hazard_rules(loaded)
+    session_keys = _assign_session_keys(loaded)
+    growth = _compute_growth_deltas(loaded, session_keys=session_keys)
+    findings, top_errors, hangs_agg = _evaluate_conflict_and_hazard_rules(loaded, session_keys=session_keys)
 
     # Pick the richest hardware summary (prefer first replay with non-empty CPU/GPU info).
     hardware = next((r["hardware"] for r in loaded if r["hardware"].get("cpu") or r["hardware"].get("gpu")), loaded[0]["hardware"])

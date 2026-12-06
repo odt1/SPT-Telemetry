@@ -320,7 +320,7 @@ def _compute_ab_diffs(
         """
         SELECT phase_idx, dt_ms
         FROM v_frames_gpu
-        WHERE is_settle = 0 AND phase_idx >= 0
+        WHERE is_settle = 0 AND phase_idx >= 0 AND dt_ms IS NOT NULL
         ORDER BY phase_idx, frame, qpc_ticks;
         """,
     )
@@ -1356,6 +1356,95 @@ _HANG_GENERIC_WAIT_PREFIXES = (
 )
 
 
+def _select_main_hang_thread(threads: list[Any]) -> dict[str, Any] | None:
+    """Return the thread entry with role == 'main' (case-insensitive), falling back to threads[0]."""
+    first_dict: dict[str, Any] | None = None
+    for t in threads:
+        if not isinstance(t, dict):
+            continue
+        if first_dict is None:
+            first_dict = t
+        if str(t.get("role") or "").strip().lower() == "main":
+            return t
+    return first_dict
+
+
+def _extract_frames_top_symbol(frames: list[Any]) -> str | None:
+    fallback: str | None = None
+    best_non_runtime: str | None = None
+    best_non_os: str | None = None
+    for fr in frames:
+        if not isinstance(fr, dict):
+            continue
+        sym = str(fr.get("symbol") or "").strip()
+        if not sym:
+            mod = str(fr.get("module") or "").strip()
+            rva = str(fr.get("rva") or "").strip()
+            sym = f"{mod}+{rva}" if (mod and rva) else (mod or str(fr.get("ip") or "").strip())
+        if not sym:
+            continue
+        if fallback is None:
+            fallback = sym
+        mod_low = str(fr.get("module") or "").strip().lower()
+        if mod_low in _HANG_OS_WAIT_MODULES:
+            continue
+        if best_non_os is None:
+            best_non_os = sym
+        if mod_low == "mono-2.0-bdwgc.dll" or sym.startswith("(wrapper "):
+            continue
+        if best_non_runtime is None:
+            best_non_runtime = sym
+        if mod_low != "unityplayer.dll" and not sym.startswith(_HANG_GENERIC_WAIT_PREFIXES):
+            return sym
+    return best_non_runtime or best_non_os or fallback
+
+
+def _extract_hang_event_stack_weights(ev: dict[str, Any]) -> list[tuple[str, int]]:
+    """Return (top_symbol, sample_weight) pairs for a HangWatchdog event across main thread's unique_stacks."""
+    threads = ev.get("threads")
+    if isinstance(threads, list) and threads:
+        main_t = _select_main_hang_thread(threads)
+        stacks = main_t.get("unique_stacks") if isinstance(main_t, dict) else None
+        if isinstance(stacks, list) and stacks:
+            parsed: list[tuple[str, int | None]] = []
+            for st in stacks:
+                if not isinstance(st, dict):
+                    continue
+                frames = st.get("frames")
+                if not isinstance(frames, list) or not frames:
+                    continue
+                sym = _extract_frames_top_symbol(frames)
+                if not sym:
+                    continue
+                raw_cnt = st.get("count")
+                cnt: int | None = None
+                if raw_cnt is not None and not isinstance(raw_cnt, bool):
+                    try:
+                        c_val = int(raw_cnt)
+                        if c_val > 0:
+                            cnt = c_val
+                    except (TypeError, ValueError):
+                        cnt = None
+                parsed.append((sym, cnt))
+            if parsed:
+                if all(c is None for _, c in parsed):
+                    try:
+                        fallback_w = max(1, int(ev.get("sample_count") or 1))
+                    except (TypeError, ValueError):
+                        fallback_w = 1
+                    return [(parsed[0][0], fallback_w)] + [(s, 1) for s, _ in parsed[1:]]
+                return [(s, c if c is not None else 1) for s, c in parsed]
+
+    top = _extract_hang_event_top_symbol(ev)
+    if top:
+        try:
+            fallback_w = max(1, int(ev.get("sample_count") or 1)) if isinstance(threads, list) else 1
+        except (TypeError, ValueError):
+            fallback_w = 1
+        return [(top, fallback_w)]
+    return []
+
+
 def _extract_hang_event_top_symbol(ev: dict[str, Any]) -> str | None:
     """Extract the top managed/game symbol from a HangWatchdog event (flat or threads[].unique_stacks[])."""
     for key in ("top_symbol", "top_frame", "frame_name", "symbol", "method"):
@@ -1369,39 +1458,25 @@ def _extract_hang_event_top_symbol(ev: dict[str, Any]) -> str | None:
 
     threads = ev.get("threads")
     if isinstance(threads, list) and threads:
-        first_t = threads[0] if isinstance(threads[0], dict) else {}
-        stacks = first_t.get("unique_stacks")
+        main_t = _select_main_hang_thread(threads)
+        stacks = main_t.get("unique_stacks") if isinstance(main_t, dict) else None
         if isinstance(stacks, list) and stacks:
-            first_s = stacks[0] if isinstance(stacks[0], dict) else {}
-            frames = first_s.get("frames")
+            best_stack: dict[str, Any] | None = None
+            best_cnt = -1
+            for st in stacks:
+                if not isinstance(st, dict):
+                    continue
+                raw_cnt = st.get("count")
+                try:
+                    c_val = int(raw_cnt) if (raw_cnt is not None and not isinstance(raw_cnt, bool)) else 0
+                except (TypeError, ValueError):
+                    c_val = 0
+                if best_stack is None or c_val > best_cnt:
+                    best_stack = st
+                    best_cnt = c_val
+            frames = best_stack.get("frames") if isinstance(best_stack, dict) else None
             if isinstance(frames, list) and frames:
-                fallback: str | None = None
-                best_non_runtime: str | None = None
-                best_non_os: str | None = None
-                for fr in frames:
-                    if not isinstance(fr, dict):
-                        continue
-                    sym = str(fr.get("symbol") or "").strip()
-                    if not sym:
-                        mod = str(fr.get("module") or "").strip()
-                        rva = str(fr.get("rva") or "").strip()
-                        sym = f"{mod}+{rva}" if (mod and rva) else (mod or str(fr.get("ip") or "").strip())
-                    if not sym:
-                        continue
-                    if fallback is None:
-                        fallback = sym
-                    mod_low = str(fr.get("module") or "").strip().lower()
-                    if mod_low in _HANG_OS_WAIT_MODULES:
-                        continue
-                    if best_non_os is None:
-                        best_non_os = sym
-                    if mod_low == "mono-2.0-bdwgc.dll" or sym.startswith("(wrapper "):
-                        continue
-                    if best_non_runtime is None:
-                        best_non_runtime = sym
-                    if mod_low != "unityplayer.dll" and not sym.startswith(_HANG_GENERIC_WAIT_PREFIXES):
-                        return sym
-                return best_non_runtime or best_non_os or fallback
+                return _extract_frames_top_symbol(frames)
     return None
 
 
@@ -1498,14 +1573,11 @@ def _summarize_hangs(data: Any) -> dict[str, Any]:
         for e in events + freezes + hitches:
             if not isinstance(e, dict):
                 continue
-            fr = _extract_hang_event_top_symbol(e)
-            if not fr:
-                continue
-            weight = int(e.get("sample_count") or 1) if isinstance(e.get("threads"), list) else 1
-            counts[fr] += max(1, weight)
             d = _f(e.get("duration_ms", e.get("stall_ms", e.get("dt_ms"))))
-            if d is not None and d > max_by_frame.get(fr, -1.0):
-                max_by_frame[fr] = d
+            for fr, weight in _extract_hang_event_stack_weights(e):
+                counts[fr] += max(1, weight)
+                if d is not None and d > max_by_frame.get(fr, -1.0):
+                    max_by_frame[fr] = d
         for key, cnt in counts.most_common(10):
             hotspots.append({"frame": key, "count": cnt, "max_ms": max_by_frame.get(key), "total_ms": None})
 
@@ -1609,7 +1681,7 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
             f"- **Headless Simulation (`Sim ms`)**: **`{_fmt(ov.get('mean_sim_ms'))} ms`** "
             f"(Early+Fixed+Update+PreLate+PostLate; PostLateWait `{_fmt(ov.get('mean_postlate_wait'))} ms`)"
         )
-    lines.append(f"- **Bottleneck**: **{ver['classification']}** — {'; '.join(ver['reasons'])}")
+    lines.append(f"- **Bottleneck**: **{ver['classification']}** - {'; '.join(ver['reasons'])}")
     lines.append(
         f"- **Frametime**: **{ov.get('fps_p50', 0):.1f} FPS** (p50 `{_fmt(ov.get('p50_dt'))} ms`, "
         f"mean `{_fmt(ov.get('mean_dt'))} ms`, p95 `{_fmt(ov.get('p95_dt'))} ms`, "
@@ -1658,7 +1730,7 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
     if cf.get("clouds_intentional_mutation"):
         cloud_notes.append("baselines only; CloudDensity mutated in test")
     if cf.get("sun_shadows_inactive_warn"):
-        cloud_notes.append("clouds >= 0.400 — sun shadows disabled by EFT cutoff!")
+        cloud_notes.append("clouds >= 0.400 - sun shadows disabled by EFT cutoff!")
     cloud_note_s = f" [{' ; '.join(cloud_notes)}]" if cloud_notes else ""
 
     checks = [

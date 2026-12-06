@@ -23,7 +23,13 @@ from .etw import cancel_wpr, process_etl, start_wpr, stop_wpr
 from .harvester import harvest_all
 from .presentmon import PresentMonSession, normalize_presentmon_csv
 from .report import _format_dxgi_vram, _summarize_mipstreaming, generate_report
-from .watch import check_target_foreground, is_headless_status, run_coordinated_capture, wait_pre_start_delay
+from .watch import (
+    check_target_foreground,
+    is_headless_status,
+    run_coordinated_capture,
+    safe_snapshot_path,
+    wait_pre_start_delay,
+)
 
 
 def _is_admin() -> bool:
@@ -73,8 +79,18 @@ def _run_ui_capture(client: TelemetryClient, out_path: Path, *, duration_sec: fl
     emit = log or (lambda m: print(m, flush=True))
     try:
         client.post_action("ui", "capture", {"duration_sec": float(duration_sec)})
-        time.sleep(float(duration_sec) + 0.6)
-        return _safe_snapshot(client, "ui", out_path, log=emit)
+        time.sleep(float(duration_sec) + 0.4)
+        deadline = time.monotonic() + max(10.0, float(duration_sec) + 10.0)
+        snap: dict[str, Any] | None = None
+        while True:
+            snap = _safe_snapshot(client, "ui", out_path, log=emit)
+            if not isinstance(snap, dict) or not snap.get("running"):
+                break
+            if time.monotonic() >= deadline:
+                emit("[smoke] WARN: ui/capture still running after timeout; using latest snapshot.")
+                break
+            time.sleep(0.35)
+        return snap
     except Exception as exc:
         emit(f"[smoke] WARN: ui/capture failed: {exc}")
         return None
@@ -112,6 +128,8 @@ def _run_bench_stage(
     captures_root: Path,
     qpc_freq: int,
     pid: int | None,
+    is_headless: bool = False,
+    status_at_start: dict[str, Any] | None = None,
     log: Any = None,
 ) -> dict[str, Any] | None:
     emit = log or (lambda m: print(m, flush=True))
@@ -144,7 +162,10 @@ def _run_bench_stage(
 
         start_res = client.bench_run(preset)
         bench_active = True
-        cap_dir = Path(str(start_res.get("capture_dir") or "")).resolve()
+        raw_dir = str(start_res.get("capture_dir") or "").strip()
+        if not raw_dir:
+            raise RuntimeError(f"bench_run('{preset}') did not return capture_dir: {start_res}")
+        cap_dir = Path(raw_dir).resolve()
         emit(f"[smoke] Bench '{preset}' started ({start_res.get('total_phases', '?')} phases, ~{start_res.get('estimated_sec', '?')}s) -> {cap_dir.name}")
         while True:
             st = client.bench_status()
@@ -162,7 +183,10 @@ def _run_bench_stage(
                 if dest_pm.stat().st_size > 0:
                     normalize_presentmon_csv(dest_pm, cap_dir / "presentmon_norm.csv", qpc_freq=qpc_freq)
         if isinstance(pm_session.stderr_log_path, Path) and pm_session.stderr_log_path.is_file():
-            shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
+            try:
+                shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
+            except OSError as exc:
+                warnings.append(f"Could not move presentmon_stderr.log: {exc}")
 
         etl_ready: Path | None = None
         if wpr_active:
@@ -178,7 +202,7 @@ def _run_bench_stage(
                 warnings.append(wpr_stop["warning"])
 
         for dom in snapshots:
-            _safe_snapshot(client, dom, cap_dir / "snapshots" / f"{dom}.json", log=emit)
+            _safe_snapshot(client, dom, safe_snapshot_path(cap_dir / "snapshots", dom), log=emit)
 
         _wait_for_file(cap_dir / "frames.csv", timeout_sec=10.0)
         phases_path = cap_dir / "phases.json"
@@ -189,7 +213,15 @@ def _run_bench_stage(
             for w in etw_res.get("warnings") or []:
                 warnings.append(w)
 
-        build_bundle(cap_dir, qpc_freq=qpc_freq, metadata={"warnings": warnings})
+        build_bundle(
+            cap_dir,
+            qpc_freq=qpc_freq,
+            metadata={
+                "is_headless": is_headless,
+                "status_at_start": status_at_start or {},
+                "warnings": warnings,
+            },
+        )
         rep = generate_report(cap_dir, rebuild_bundle=False)
         emit(f"[smoke] Bench report ready: {rep['report_md']}")
         return {"capture_dir": str(cap_dir), "report_md": rep["report_md"], "data": rep["data"]}
@@ -204,7 +236,7 @@ def _run_bench_stage(
                 pass
         if wpr_active:
             cancel_wpr()
-        if pm_active:
+        if pm_active or getattr(pm_session, "proc", None) is not None:
             try:
                 pm_session.stop()
             except Exception:
@@ -226,6 +258,8 @@ def _run_transition_capture(
     captures_root: Path,
     qpc_freq: int,
     pid: int | None,
+    is_headless: bool = False,
+    status_at_start: dict[str, Any] | None = None,
     timeline_out: Path | None = None,
     log: Any = None,
 ) -> dict[str, Any]:
@@ -262,7 +296,10 @@ def _run_transition_capture(
 
         cap = client.capture_start(tag=tag, enable_player_loop=True)
         cap_active = True
-        cap_dir = Path(str(cap.get("directory") or "")).resolve()
+        raw_dir = str(cap.get("directory") or cap.get("Directory") or "").strip()
+        if not raw_dir:
+            raise RuntimeError(f"capture_start('{tag}') did not return capture directory: {cap}")
+        cap_dir = Path(raw_dir).resolve()
         cap_dir.mkdir(parents=True, exist_ok=True)
         emit(f"[smoke] Transition capture started: {cap_dir.name}")
 
@@ -285,6 +322,10 @@ def _run_transition_capture(
                 map_id = st.get("map")
                 in_raid = bool(st.get("in_raid"))
                 gc_info = st.get("gc") or {}
+                sys_mem = (st.get("system") or {}).get("memory") if isinstance(st.get("system"), dict) else {}
+                mono_val = (sys_mem or {}).get("mono_used_mb")
+                if mono_val is None:
+                    mono_val = gc_info.get("mono_heap_mb")
                 bots_info = st.get("bots") or {}
                 changed = (screen != last_screen) or (map_id != last_map) or (in_raid != last_in_raid) or (rtt >= 1.5)
                 if changed:
@@ -295,7 +336,7 @@ def _run_transition_capture(
                         "map": map_id,
                         "in_raid": in_raid,
                         "frame": st.get("frame"),
-                        "mono_heap_mb": gc_info.get("mono_heap_mb"),
+                        "mono_heap_mb": mono_val,
                         "gen0_count": gc_info.get("gen0_count"),
                         "bots_alive": bots_info.get("alive"),
                         "bots_loading": bots_info.get("loading"),
@@ -304,7 +345,7 @@ def _run_transition_capture(
                     stall_note = f" [STALL {rtt:.1f}s]" if rtt >= 1.5 else ""
                     emit(
                         f"[smoke] +{ev['t_s']:.1f}s screen={screen} map={map_id} in_raid={in_raid} "
-                        f"heap={gc_info.get('mono_heap_mb')}MB bots={bots_info.get('alive')}/{bots_info.get('loading')}{stall_note}"
+                        f"heap={mono_val}MB bots={bots_info.get('alive')}/{bots_info.get('loading')}{stall_note}"
                     )
                     last_screen, last_map, last_in_raid = screen, map_id, in_raid
 
@@ -335,7 +376,10 @@ def _run_transition_capture(
                 if dest_pm.stat().st_size > 0:
                     normalize_presentmon_csv(dest_pm, cap_dir / "presentmon_norm.csv", qpc_freq=qpc_freq)
         if isinstance(pm_session.stderr_log_path, Path) and pm_session.stderr_log_path.is_file():
-            shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
+            try:
+                shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
+            except OSError as exc:
+                warnings.append(f"Could not move presentmon_stderr.log: {exc}")
 
         etl_ready: Path | None = None
         if wpr_active:
@@ -357,7 +401,17 @@ def _run_transition_capture(
             for w in etw_res.get("warnings") or []:
                 warnings.append(w)
 
-        build_bundle(cap_dir, qpc_freq=qpc_freq, metadata={"tag": tag, "warnings": warnings, "transition_events": events})
+        build_bundle(
+            cap_dir,
+            qpc_freq=qpc_freq,
+            metadata={
+                "tag": tag,
+                "is_headless": is_headless,
+                "status_at_start": status_at_start or {},
+                "warnings": warnings,
+                "transition_events": events,
+            },
+        )
         rep = generate_report(cap_dir, rebuild_bundle=False)
         elapsed_sec = round((done_at - t_trigger) if done_at is not None else (time.monotonic() - t_trigger), 2)
         summary = {
@@ -382,7 +436,7 @@ def _run_transition_capture(
                 pass
         if wpr_active:
             cancel_wpr()
-        if pm_active:
+        if pm_active or getattr(pm_session, "proc", None) is not None:
             try:
                 pm_session.stop()
             except Exception:
@@ -432,6 +486,10 @@ def _record_timeline_point(
         st = client.get_status()
         perf = st.get("perf") or {}
         gc_i = st.get("gc") or {}
+        sys_mem = (st.get("system") or {}).get("memory") if isinstance(st.get("system"), dict) else {}
+        mono_val = (sys_mem or {}).get("mono_used_mb")
+        if mono_val is None:
+            mono_val = gc_i.get("mono_heap_mb")
         bots = st.get("bots") or {}
         env = st.get("environment") or {}
         row = {
@@ -442,7 +500,7 @@ def _record_timeline_point(
             "fps": perf.get("fps"),
             "p50_ms": perf.get("p50_ms"),
             "p95_ms": perf.get("p95_ms"),
-            "mono_heap_mb": gc_i.get("mono_heap_mb"),
+            "mono_heap_mb": mono_val,
             "gen0_count": gc_i.get("gen0_count"),
             "gc_mode": gc_i.get("mode"),
             "bots_alive": bots.get("alive"),
@@ -555,20 +613,24 @@ def run_smoke_suite(
         _safe_snapshot(client, "errors", snaps_dir / "menu_errors.json", log=emit)
         _safe_snapshot(client, "ui", snaps_dir / "menu_ui_before.json", log=emit)
         # Keep WPR ETW clean (no UiDiag Harmony/StackTrace hooks during ETW capture).
-        menu_res = run_coordinated_capture(
-            client,
-            duration=menu_ui_sec,
-            tag=f"{tag}_01_menu_ui",
-            pre_start_delay=0.0,
-            enable_etw=enable_etw,
-            enable_presentmon=enable_presentmon,
-            enable_harvest=False,
-            snapshots=("ui", "errors"),
-            captures_dir=captures_root,
-            spt_root=spt_root,
-            log=emit,
-        )
-        summary["stages"]["menu_ui"] = {"capture_dir": menu_res["capture_dir"], "report_md": menu_res["report_md"]}
+        try:
+            menu_res = run_coordinated_capture(
+                client,
+                duration=menu_ui_sec,
+                tag=f"{tag}_01_menu_ui",
+                pre_start_delay=0.0,
+                enable_etw=enable_etw,
+                enable_presentmon=enable_presentmon,
+                enable_harvest=False,
+                snapshots=("ui", "errors"),
+                captures_dir=captures_root,
+                spt_root=spt_root,
+                log=emit,
+            )
+            summary["stages"]["menu_ui"] = {"capture_dir": menu_res["capture_dir"], "report_md": menu_res["report_md"]}
+        except Exception as exc:
+            emit(f"[smoke] WARN: Stage 1 menu_ui capture failed: {exc}")
+            summary["stages"]["menu_ui"] = {"error": str(exc)}
         # Run time-boxed UI RectTransform/rebuild diagnostics AFTER ETW completes.
         menu_ui_snap = _run_ui_capture(client, snaps_dir / "menu_ui_diag.json", duration_sec=4.0, log=emit)
         if isinstance(menu_ui_snap, dict) and isinstance(menu_ui_snap.get("last_capture"), dict):
@@ -593,41 +655,51 @@ def run_smoke_suite(
 
         emit(f"\n=== STAGE 2: Raid Loading Profile ({location}, bots={bot_amount}) ===")
         bosses = bot_amount.strip().lower() not in ("nobots", "none", "off")
-        load_res = _run_transition_capture(
-            client,
-            tag=f"{tag}_02_raid_load",
-            trigger_fn=lambda: client.post_action(
-                "menu",
-                "start_raid",
-                {
-                    "location": location,
-                    "bot_amount": bot_amount,
-                    "difficulty": difficulty,
-                    "bosses": bosses,
-                },
-            ),
-            done_predicate=lambda st: bool(st.get("in_raid")),
-            max_sec=raid_load_max_sec,
-            post_done_sec=5.0,
-            enable_etw=enable_etw,
-            enable_presentmon=enable_presentmon,
-            captures_root=captures_root,
-            qpc_freq=qpc_freq,
-            pid=pid,
-            timeline_out=smoke_dir / "raid_load_timeline.json",
-            log=emit,
-        )
-        summary["stages"]["raid_load"] = {
-            "capture_dir": load_res["capture_dir"],
-            "report_md": load_res["report_md"],
-            "completed": load_res["completed"],
-            "transition_sec": load_res["transition_sec"],
-            "stall_count": len(load_res["stalls"]),
-            "max_stall_s": max((float(s.get("rtt_s") or 0) for s in load_res["stalls"]), default=0.0),
-        }
-        if not load_res["completed"]:
+        load_res: dict[str, Any] | None = None
+        try:
+            load_res = _run_transition_capture(
+                client,
+                tag=f"{tag}_02_raid_load",
+                trigger_fn=lambda: client.post_action(
+                    "menu",
+                    "start_raid",
+                    {
+                        "location": location,
+                        "bot_amount": bot_amount,
+                        "difficulty": difficulty,
+                        "bosses": bosses,
+                    },
+                ),
+                done_predicate=lambda st: bool(st.get("in_raid")),
+                max_sec=raid_load_max_sec,
+                post_done_sec=5.0,
+                enable_etw=enable_etw,
+                enable_presentmon=enable_presentmon,
+                captures_root=captures_root,
+                qpc_freq=qpc_freq,
+                pid=pid,
+                is_headless=headless,
+                status_at_start=status0,
+                timeline_out=smoke_dir / "raid_load_timeline.json",
+                log=emit,
+            )
+            summary["stages"]["raid_load"] = {
+                "capture_dir": load_res["capture_dir"],
+                "report_md": load_res["report_md"],
+                "completed": load_res["completed"],
+                "transition_sec": load_res["transition_sec"],
+                "stall_count": len(load_res["stalls"]),
+                "max_stall_s": max((float(s.get("rtt_s") or 0) for s in load_res["stalls"]), default=0.0),
+            }
+        except Exception as exc:
+            emit(f"[smoke] WARN: Stage 2 raid_load capture failed: {exc}")
+            summary["stages"]["raid_load"] = {"completed": False, "error": str(exc)}
+        if not load_res or not load_res.get("completed"):
             emit("[smoke] WARN: Raid did not finish loading within timeout; proceeding to harvest & summary.")
-            harvest_all(smoke_dir, spt_root=spt_root)
+            try:
+                summary["harvest"] = harvest_all(smoke_dir, spt_root=spt_root)
+            except Exception as exc:
+                emit(f"[smoke] WARN: harvest failed: {exc}")
             _write_master_report(smoke_dir, summary, [])
             return summary
 
@@ -644,7 +716,11 @@ def run_smoke_suite(
             break
         time.sleep(min(8.0, max(0.5, warmup_end - time.monotonic())))
 
-    st_now = client.get_status()
+    try:
+        st_now = client.get_status()
+    except Exception as exc:
+        emit(f"[smoke] WARN: Stage 3 status check failed: {exc}")
+        st_now = {}
     if bool(st_now.get("in_raid")):
         _safe_snapshot(client, "shadows", snaps_dir / "raid_early_shadows.json", log=emit)
         _safe_snapshot(client, "scene", snaps_dir / "raid_early_scene.json", log=emit)
@@ -669,6 +745,8 @@ def run_smoke_suite(
             captures_root=captures_root,
             qpc_freq=qpc_freq,
             pid=pid,
+            is_headless=headless,
+            status_at_start=status0,
             log=emit,
         )
         if bench_res:
@@ -710,20 +788,24 @@ def run_smoke_suite(
             if not mid_done and elapsed >= mid_target and duration_sec >= 90.0:
                 mid_done = True
                 emit(f"\n--- Mid-Raid ETW+PresentMon Window (T+{elapsed:.0f}s, {etw_window_sec:.0f}s) ---")
-                mid_res = run_coordinated_capture(
-                    client,
-                    duration=etw_window_sec,
-                    tag=f"{tag}_04_midraid_bots",
-                    pre_start_delay=0.0,
-                    enable_etw=enable_etw,
-                    enable_presentmon=enable_presentmon,
-                    enable_harvest=False,
-                    snapshots=("bots", "errors", "ui"),
-                    captures_dir=captures_root,
-                    spt_root=spt_root,
-                    log=emit,
-                )
-                summary["stages"]["midraid_bots"] = {"capture_dir": mid_res["capture_dir"], "report_md": mid_res["report_md"]}
+                try:
+                    mid_res = run_coordinated_capture(
+                        client,
+                        duration=etw_window_sec,
+                        tag=f"{tag}_04_midraid_bots",
+                        pre_start_delay=0.0,
+                        enable_etw=enable_etw,
+                        enable_presentmon=enable_presentmon,
+                        enable_harvest=False,
+                        snapshots=("bots", "errors", "ui"),
+                        captures_dir=captures_root,
+                        spt_root=spt_root,
+                        log=emit,
+                    )
+                    summary["stages"]["midraid_bots"] = {"capture_dir": mid_res["capture_dir"], "report_md": mid_res["report_md"]}
+                except Exception as exc:
+                    emit(f"[smoke] WARN: Mid-raid capture failed: {exc}")
+                    summary["stages"]["midraid_bots"] = {"error": str(exc)}
                 # Run UI rebuild diagnostics AFTER ETW window finishes so hooks stay out of the ETW trace.
                 ui_mid = _run_ui_capture(client, snaps_dir / "raid_mid_ui.json", duration_sec=4.0, log=emit)
                 if isinstance(ui_mid, dict) and isinstance(ui_mid.get("last_capture"), dict):
@@ -733,20 +815,24 @@ def run_smoke_suite(
             if not late_done and elapsed >= late_target and duration_sec >= 150.0:
                 late_done = True
                 emit(f"\n--- Late-Raid ETW+PresentMon Window (T+{elapsed:.0f}s, {etw_window_sec:.0f}s) ---")
-                late_res = run_coordinated_capture(
-                    client,
-                    duration=etw_window_sec,
-                    tag=f"{tag}_05_lateraid_bots",
-                    pre_start_delay=0.0,
-                    enable_etw=enable_etw,
-                    enable_presentmon=enable_presentmon,
-                    enable_harvest=False,
-                    snapshots=("bots", "shadows", "errors"),
-                    captures_dir=captures_root,
-                    spt_root=spt_root,
-                    log=emit,
-                )
-                summary["stages"]["lateraid_bots"] = {"capture_dir": late_res["capture_dir"], "report_md": late_res["report_md"]}
+                try:
+                    late_res = run_coordinated_capture(
+                        client,
+                        duration=etw_window_sec,
+                        tag=f"{tag}_05_lateraid_bots",
+                        pre_start_delay=0.0,
+                        enable_etw=enable_etw,
+                        enable_presentmon=enable_presentmon,
+                        enable_harvest=False,
+                        snapshots=("bots", "shadows", "errors"),
+                        captures_dir=captures_root,
+                        spt_root=spt_root,
+                        log=emit,
+                    )
+                    summary["stages"]["lateraid_bots"] = {"capture_dir": late_res["capture_dir"], "report_md": late_res["report_md"]}
+                except Exception as exc:
+                    emit(f"[smoke] WARN: Late-raid capture failed: {exc}")
+                    summary["stages"]["lateraid_bots"] = {"error": str(exc)}
                 summary["probes"]["late_bot_update"] = _run_probe(client, "bot_update", probes_dir / "late_bot_update.json", duration_sec=5.0, log=emit)
                 summary["probes"]["late_physics_casts"] = _run_probe(client, "physics_casts", probes_dir / "late_physics_casts.json", duration_sec=5.0, capture_callers=True, log=emit)
                 continue
@@ -765,29 +851,40 @@ def run_smoke_suite(
         still_in_raid = False
 
     if still_in_raid and not skip_leave:
-        unload_res = _run_transition_capture(
-            client,
-            tag=f"{tag}_06_raid_unload",
-            trigger_fn=lambda: client.post_action("menu", "leave_raid", {"exit_status": "Survived"}),
-            done_predicate=lambda st: not bool(st.get("in_raid")),
-            max_sec=90.0,
-            post_done_sec=5.0,
-            enable_etw=enable_etw,
-            enable_presentmon=enable_presentmon,
-            captures_root=captures_root,
-            qpc_freq=qpc_freq,
-            pid=pid,
-            timeline_out=smoke_dir / "raid_unload_timeline.json",
-            log=emit,
-        )
-        summary["stages"]["raid_unload"] = {
-            "capture_dir": unload_res["capture_dir"],
-            "report_md": unload_res["report_md"],
-            "completed": unload_res["completed"],
-            "transition_sec": unload_res["transition_sec"],
-            "stall_count": len(unload_res["stalls"]),
-            "max_stall_s": max((float(s.get("rtt_s") or 0) for s in unload_res["stalls"]), default=0.0),
-        }
+        try:
+            unload_res = _run_transition_capture(
+                client,
+                tag=f"{tag}_06_raid_unload",
+                trigger_fn=lambda: client.post_action("menu", "leave_raid", {"exit_status": "Survived"}),
+                done_predicate=lambda st: not bool(st.get("in_raid")),
+                max_sec=90.0,
+                post_done_sec=5.0,
+                enable_etw=enable_etw,
+                enable_presentmon=enable_presentmon,
+                captures_root=captures_root,
+                qpc_freq=qpc_freq,
+                pid=pid,
+                is_headless=headless,
+                status_at_start=status0,
+                timeline_out=smoke_dir / "raid_unload_timeline.json",
+                log=emit,
+            )
+            summary["stages"]["raid_unload"] = {
+                "capture_dir": unload_res["capture_dir"],
+                "report_md": unload_res["report_md"],
+                "completed": unload_res["completed"],
+                "transition_sec": unload_res["transition_sec"],
+                "stall_count": len(unload_res["stalls"]),
+                "max_stall_s": max((float(s.get("rtt_s") or 0) for s in unload_res["stalls"]), default=0.0),
+            }
+        except Exception as exc:
+            emit(f"[smoke] WARN: Stage 5 raid_unload capture failed: {exc}")
+            summary["stages"]["raid_unload"] = {"completed": False, "error": str(exc)}
+            try:
+                if bool(client.get_status().get("in_raid")):
+                    client.post_action("menu", "leave_raid", {"exit_status": "Survived"})
+            except Exception:
+                pass
 
     # Collect post-raid 150-mod static leak scan without clobbering an already-completed post_raid_auto scan!
     # LeakWatchdogDomain runs post_raid_auto automatically ~10-25s after !in_raid and clears _trackedTargets;
@@ -893,10 +990,17 @@ def _scan_stage_frames_heap_and_gc(cap_dir: Path | None) -> tuple[float | None, 
             st_inner = st.get("status") if isinstance(st.get("status"), dict) else st
             gc_info = st_inner.get("gc") if isinstance(st_inner.get("gc"), dict) else {}
             mem_info = (st.get("system") or {}).get("memory") if isinstance(st.get("system"), dict) else {}
-            for cand in (gc_info.get("mono_heap_mb"), (mem_info or {}).get("mono_heap_mb")):
-                if isinstance(cand, (int, float)) and cand > 0:
+            used_cands = ((mem_info or {}).get("mono_used_mb"), gc_info.get("mono_heap_mb"))
+            found_used = False
+            for cand in used_cands:
+                if isinstance(cand, (int, float)) and not isinstance(cand, bool) and cand > 0:
+                    found_used = True
                     if peak_heap is None or float(cand) > peak_heap:
                         peak_heap = float(cand)
+            if not found_used and peak_heap is None:
+                res_cand = (mem_info or {}).get("mono_heap_mb")
+                if isinstance(res_cand, (int, float)) and not isinstance(res_cand, bool) and res_cand > 0:
+                    peak_heap = float(res_cand)
             gm = _normalize_gc_mode(gc_info.get("mode") or (mem_info or {}).get("gc_mode"))
             if gm and (not gc_seq or gc_seq[-1] != gm):
                 gc_seq.append(gm)
@@ -1064,6 +1168,8 @@ def _write_master_report(smoke_dir: Path, summary: dict[str, Any], timeline: lis
             detail = f"{info['transition_sec']:.1f}s (completed={info.get('completed')}, stalls={info.get('stall_count', 0)}, max_stall={info.get('max_stall_s', 0):.1f}s)"
         elif "ab_diffs" in info and isinstance(info["ab_diffs"], list):
             detail = "; ".join(f"{d['name']}: {d['delta_median_ms']:+.2f}ms" for d in info["ab_diffs"])
+        elif info.get("error") and not info.get("capture_dir"):
+            detail = f"ERROR: {info['error']}"
         else:
             detail = Path(info.get("capture_dir", "")).name
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import math
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -105,12 +107,22 @@ def _sql_str(text: str) -> str:
     return "'" + str(text).replace("'", "''") + "'"
 
 
+def _sql_float_or_null(val: Any) -> str:
+    if val is None or isinstance(val, bool):
+        return "NULL"
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "NULL"
+    return str(num) if math.isfinite(num) else "NULL"
+
+
 def _read_csv_header(path: Path) -> list[str]:
-    with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
-        header = fh.readline().strip()
-    if not header:
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        row = next(csv.reader(fh), None)
+    if not row or not any(c.strip() for c in row):
         return []
-    return [c.strip().strip('"') for c in header.split(",") if c.strip()]
+    return [c.strip() for c in row]
 
 
 def _build_phases_table_sql(phases_path: Path) -> str:
@@ -142,20 +154,32 @@ def _build_phases_table_sql(phases_path: Path) -> str:
     for p in phase_list or []:
         if not isinstance(p, dict):
             continue
-        idx = p.get("Index", p.get("index"))
-        if idx is None:
+        raw_idx = p.get("Index", p.get("index"))
+        if raw_idx is None or isinstance(raw_idx, bool):
+            continue
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError):
             continue
         name = str(p.get("Name", p.get("name", f"Phase_{idx}")))
         is_base = 1 if bool(p.get("IsBaseline", p.get("is_baseline", p.get("baseline", False)))) else 0
         s_sec = p.get("SettleSec", p.get("settle_sec", def_settle))
         m_sec = p.get("MeasureSec", p.get("measure_sec", def_measure))
-        s_qpc = int(p.get("SettleStartQpc", p.get("settle_start_qpc", 0)) or 0)
-        ms_qpc = int(p.get("MeasureStartQpc", p.get("measure_start_qpc", 0)) or 0)
-        me_qpc = int(p.get("MeasureEndQpc", p.get("measure_end_qpc", 0)) or 0)
-        s_sql = "NULL" if s_sec is None else str(float(s_sec))
-        m_sql = "NULL" if m_sec is None else str(float(m_sec))
+        try:
+            raw_s_qpc = p.get("SettleStartQpc", p.get("settle_start_qpc", 0))
+            raw_ms_qpc = p.get("MeasureStartQpc", p.get("measure_start_qpc", 0))
+            raw_me_qpc = p.get("MeasureEndQpc", p.get("measure_end_qpc", 0))
+            if any(isinstance(v, bool) for v in (raw_s_qpc, raw_ms_qpc, raw_me_qpc)):
+                continue
+            s_qpc = int(raw_s_qpc or 0)
+            ms_qpc = int(raw_ms_qpc or 0)
+            me_qpc = int(raw_me_qpc or 0)
+        except (TypeError, ValueError):
+            continue
+        s_sql = _sql_float_or_null(s_sec)
+        m_sql = _sql_float_or_null(m_sec)
         rows_sql.append(
-            f"({int(idx)}, {_sql_str(name)}, {is_base}, {s_sql}, {m_sql}, {s_qpc}, {ms_qpc}, {me_qpc})"
+            f"({idx}, {_sql_str(name)}, {is_base}, {s_sql}, {m_sql}, {s_qpc}, {ms_qpc}, {me_qpc})"
         )
     if not rows_sql:
         return ddl
@@ -227,11 +251,19 @@ def build_bundle(
     manifest_path = capture_dir / "manifest.json"
     if manifest_path.is_file():
         try:
-            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded_manifest, dict):
+                existing_manifest = loaded_manifest
         except Exception:
             existing_manifest = {}
 
-    freq = int(qpc_freq or existing_manifest.get("qpc_freq") or get_qpc_frequency())
+    raw_freq = qpc_freq if qpc_freq else existing_manifest.get("qpc_freq")
+    try:
+        freq = int(raw_freq) if (raw_freq and not isinstance(raw_freq, bool)) else 0
+    except (TypeError, ValueError):
+        freq = 0
+    if freq <= 0:
+        freq = get_qpc_frequency()
     tol_ticks = max(1, int(round(0.050 * freq)))  # ±50 ms QPC tolerance window
 
     # Auto-normalize raw presentmon.csv if presentmon_norm.csv does not exist yet.
@@ -251,16 +283,24 @@ def build_bundle(
 
     # Inspect actual frames.csv header so legacy 56-column captures remain 100% compatible with
     # the 57-column canonical schema (missing newer columns project safe defaults).
+    # Never interpolate untrusted header strings into DuckDB SQL: only allowlisted canonical
+    # column names are emitted verbatim; unknown/duplicate headers receive safe positional names.
     csv_cols = _read_csv_header(frames_csv)
     if not csv_cols:
         csv_cols = [name for name, _ in _FRAMES_COLS]
-    csv_col_set = set(csv_cols)
-    read_col_types = ", ".join(
-        f"'{name}': '{_FRAMES_COL_MAP.get(name, 'VARCHAR')}'" for name in csv_cols
-    )
+    seen_cols: set[str] = set()
+    read_col_defs: list[str] = []
+    for idx, raw_name in enumerate(csv_cols):
+        name = raw_name.strip()
+        if name in _FRAMES_COL_MAP and name not in seen_cols:
+            read_col_defs.append(f"'{name}': '{_FRAMES_COL_MAP[name]}'")
+            seen_cols.add(name)
+        else:
+            read_col_defs.append(f"'_extra_{idx}': 'VARCHAR'")
+    read_col_types = ", ".join(read_col_defs)
     select_exprs: list[str] = []
     for name, dtype in _FRAMES_COLS:
-        if name in csv_col_set:
+        if name in seen_cols:
             select_exprs.append(f'"{name}"')
         else:
             default_expr = _FRAMES_MISSING_DEFAULTS.get(name, f"CAST(NULL AS {dtype})")

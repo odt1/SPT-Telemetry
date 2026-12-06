@@ -44,6 +44,8 @@ class TelemetryClient:
         self.base_url = f"http://{self.host}:{self.port}"
         self.last_qpc_ticks: int | None = None
         self.last_qpc_freq: int | None = None
+        # Bypass system/environment HTTP proxies for local loopback requests.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _request_envelope(
         self,
@@ -70,11 +72,17 @@ class TelemetryClient:
         eff_timeout = self.timeout if timeout is None else float(timeout)
 
         try:
-            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+            with self._opener.open(req, timeout=eff_timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 status_code = getattr(resp, "status", 200)
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            try:
+                raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             parsed = _try_json(raw)
             err_msg = _extract_error(parsed) or f"HTTP {exc.code} on {method} {path}"
             raise TelemetryClientError(

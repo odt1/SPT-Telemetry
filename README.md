@@ -133,14 +133,18 @@ dotnet build Client\Telemetry.Client.csproj -c Debug
 ```
 
 - **Debug builds** automatically deploy to `<SptPath>\BepInEx\plugins\ODT-Telemetry\` (protected by a `.spt-toolchain` marker; pass `-p:SptDeploy=false` to compile while the game is open).
-- **Release ZIP packaging**:
+- **Native DLLs (only if modifying `Native/*.c`)**: Prebuilt `Native\OdtAllocProf.dll` and `Native\OdtHangWatch.dll` are already checked in; rebuild both with MSYS2 UCRT64 `gcc` (zero `msvcrt.dll` imports):
+  ```powershell
+  & 'C:\Program Files\Git\bin\bash.exe' Native/build.sh
+  ```
+- **Release ZIP packaging** (cleans `Client\bin\Release`, verifies plugin, native DLLs, presets, and host CLI files, and writes spec-compliant `/` ZIP entries):
   ```powershell
   pwsh -NoProfile -File tools\package.ps1 -SptPath "D:\Games\SPT"
   # Writes dist/SPT-Telemetry-0.1.0-alpha.4.zip
   ```
-- **Run offline tests**:
+- **Run offline tests** (pass `-p:SptPath="D:\Games\SPT"` if your install is not at `C:\Games\SPT`):
   ```powershell
-  dotnet run --project Tests\Telemetry.Tests\Telemetry.Tests.csproj
+  dotnet run --project Tests\Telemetry.Tests\Telemetry.Tests.csproj -p:SptPath="D:\Games\SPT"
   python -W default -m unittest discover -s tools\telem\tests -v
   ```
 - **Optional global CLI install** (exposes `telem` and `spt-telem` on `PATH`):
@@ -258,16 +262,17 @@ See [`docs/DATA_SCHEMA.md`](docs/DATA_SCHEMA.md) for every column definition and
 | [`docs/HTTP_API.md`](docs/HTTP_API.md) | Complete `127.0.0.1:7777` HTTP/JSON API, snapshots, actions, mutators, and preset specs |
 | [`docs/DATA_SCHEMA.md`](docs/DATA_SCHEMA.md) | Full 57-column frame schema, DuckDB views, `report.json` format, and SQL cookbook |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Internal design: QPC clock alignment, ring buffer, A/B runner, surgical probes, and live JIT resolver |
-| [`docs/PLAYER_BUG_REPORT_MODE.md`](docs/PLAYER_BUG_REPORT_MODE.md) | Roadmap & design spec for ultra-lite player mode, PII scrubbing, freeze stack sampler, and crash black box |
+| [`docs/PLAYER_BUG_REPORT_MODE.md`](docs/PLAYER_BUG_REPORT_MODE.md) | Design spec & milestone status for 24/7 player mode (shipped M3/M6 and planned ultra-lite mode, crash black box, and M7+ diagnostics) |
 | [`examples/`](examples/) | Template A/B preset, custom probe preset, DuckDB SQL cookbook, PowerShell script, and Python parser |
 
 ## Roadmap: Next Player-Mode Milestones
 
-Today's default settings already make `SPT-Telemetry` safe to leave installed 24/7 for one-key `F10` `.zip` bug reports. Upcoming milestones documented in [`docs/PLAYER_BUG_REPORT_MODE.md`](docs/PLAYER_BUG_REPORT_MODE.md) go even further:
+Today's default settings already make `SPT-Telemetry` safe to leave installed 24/7 with automatic privacy scrubbing, plain-English `SUMMARY.md`, and the native `OdtHangWatch.dll` freeze/hitch watchdog. Upcoming milestones documented in [`docs/PLAYER_BUG_REPORT_MODE.md`](docs/PLAYER_BUG_REPORT_MODE.md) go even further:
 
-- **Ultra-lite 24/7 mode**: Optional mode disabling continuous `ProfilerRecorder` counters, camera hooks, and ETW registration for `< 0.02 ms/frame` idle overhead.
-- **Automatic privacy scrubbing & plain-English `SUMMARY.md`**: Redact Windows usernames, custom install paths, profile IDs, and sensitive config keys automatically inside the `.zip`.
-- **Freeze watchdog & crash black box**: Native hang stack sampler (`OdtHangWatch.dll`) that captures stuck Main/Render/Audio callstacks during multi-second freezes, plus a file-backed crash black box that survives hard crashes.
+- **Ultra-lite 24/7 mode (M1-M2)**: Optional mode disabling continuous `ProfilerRecorder` counters, camera hooks, and ETW registration for `< 0.02 ms/frame` idle overhead.
+- **Crash black box & next-launch crash report (M7)**: File-backed crash black box that survives hard crashes or kills and automatically bundles faulting-module and crash-dump context on the next launch.
+- **Session diff & install integrity checks (M8-M9, M12)**: Record per-session mod/config hashes to show what changed since your last clean session, verify client/server mod pairing, and flag environment or injected-overlay hazards.
+- **Deeper runtime forensics (M10-M11, M13-M15)**: Swallowed first-chance exception counters, 1 Hz memory/VRAM/TDR health timelines, offline known-issues rules, backend request timing, and a one-line "What happened?" note on `F10`.
 
 ## License
 

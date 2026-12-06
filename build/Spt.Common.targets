@@ -64,7 +64,7 @@
   <!-- Everything the build put in OutDir is the mod payload: the dll, its pdb and any content marked CopyToOutputDirectory. -->
   <Target Name="_SptCollectPayload">
     <ItemGroup>
-      <_SptPayload Include="$(OutDir)**\*" />
+      <_SptPayload Include="$(OutDir)**\*" Condition="'$(OutDir)' != '' and Exists('$(OutDir)')" />
     </ItemGroup>
   </Target>
 
@@ -86,17 +86,52 @@
           Condition="'$(SptDeploy)' == 'true' and '$(Configuration)' == 'Debug' and '$(DesignTimeBuild)' != 'true' and '$(SptDeployDir)' != ''">
     <Copy SourceFiles="@(_SptPayload)" DestinationFiles="@(_SptPayload->'$(SptDeployDir)%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true" Retries="2" RetryDelayMilliseconds="500" />
-    <WriteLinesToFile File="$(_SptDeployMarker)" Lines="Deployed by $(SptRepoRoot) from $(MSBuildProjectFullPath)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <_SptMarkerLines Include="Deployed by $(SptRepoRoot) from $(MSBuildProjectFullPath)" />
+      <_SptMarkerLines Include="@(_SptPayload->'%(RecursiveDir)%(Filename)%(Extension)')" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_SptDeployMarker)" Lines="@(_SptMarkerLines)" Overwrite="true" WriteOnlyWhenDifferent="true" />
     <Message Importance="High" Text="$(MSBuildProjectName) -> deployed to $(SptDeployDir)" />
   </Target>
 
-  <!-- dotnet build -t:SptUndeploy removes this project's folder from the install. -->
-  <Target Name="SptUndeploy" DependsOnTargets="_SptCheckDeployOwnership" Condition="'$(SptDeployDir)' != ''">
+  <!--
+    dotnet build -t:SptUndeploy removes only files deployed by this toolchain plus the marker,
+    preserving user-owned data such as captures/ and presets/poses.json.
+    Empty presets/ and $(SptDeployDir) directories are removed only when nothing remains inside them.
+  -->
+  <Target Name="SptUndeploy" DependsOnTargets="_SptCollectPayload;_SptCheckDeployOwnership" Condition="'$(SptDeployDir)' != ''">
     <PropertyGroup>
       <_SptWasDeployed>$([System.IO.File]::Exists('$(_SptDeployMarker)'))</_SptWasDeployed>
     </PropertyGroup>
-    <RemoveDir Directories="$(SptDeployDir)" Condition="'$(_SptWasDeployed)' == 'True'" />
-    <Message Importance="High" Text="Removed $(SptDeployDir)" Condition="'$(_SptWasDeployed)' == 'True'" />
+    <ReadLinesFromFile File="$(_SptDeployMarker)" Condition="'$(_SptWasDeployed)' == 'True'">
+      <Output TaskParameter="Lines" ItemName="_SptRecordedMarkerLines" />
+    </ReadLinesFromFile>
+    <ItemGroup Condition="'$(_SptWasDeployed)' == 'True'">
+      <_SptRecordedRel Include="@(_SptRecordedMarkerLines)"
+                       Condition="'%(Identity)' != '' and !$([System.String]::Copy('%(Identity)').StartsWith('Deployed by ')) and !$([System.String]::Copy('%(Identity)').StartsWith('#'))" />
+      <_SptUndeployFiles Include="@(_SptRecordedRel->'$(SptDeployDir)%(Identity)')" />
+      <_SptUndeployFiles Include="@(_SptPayload->'$(SptDeployDir)%(RecursiveDir)%(Filename)%(Extension)')" />
+      <_SptUndeployFiles Include="$(_SptDeployMarker)" />
+    </ItemGroup>
+    <RemoveDuplicates Inputs="@(_SptUndeployFiles)" Condition="'$(_SptWasDeployed)' == 'True'">
+      <Output TaskParameter="Filtered" ItemName="_SptUniqueUndeployFiles" />
+    </RemoveDuplicates>
+    <Delete Files="@(_SptUniqueUndeployFiles)" Condition="'$(_SptWasDeployed)' == 'True'" />
+    <PropertyGroup Condition="'$(_SptWasDeployed)' == 'True' and Exists('$(SptDeployDir)presets')">
+      <_SptPresetsFileCount>$([System.IO.Directory]::GetFiles('$(SptDeployDir)presets').Length)</_SptPresetsFileCount>
+      <_SptPresetsDirCount>$([System.IO.Directory]::GetDirectories('$(SptDeployDir)presets').Length)</_SptPresetsDirCount>
+    </PropertyGroup>
+    <RemoveDir Directories="$(SptDeployDir)presets"
+               Condition="'$(_SptWasDeployed)' == 'True' and Exists('$(SptDeployDir)presets') and '$(_SptPresetsFileCount)' == '0' and '$(_SptPresetsDirCount)' == '0'" />
+    <PropertyGroup Condition="'$(_SptWasDeployed)' == 'True' and Exists('$(SptDeployDir)')">
+      <_SptDeployFileCount>$([System.IO.Directory]::GetFiles('$(SptDeployDir)').Length)</_SptDeployFileCount>
+      <_SptDeployDirCount>$([System.IO.Directory]::GetDirectories('$(SptDeployDir)').Length)</_SptDeployDirCount>
+      <_SptDeployEmpty Condition="'$(_SptDeployFileCount)' == '0' and '$(_SptDeployDirCount)' == '0'">true</_SptDeployEmpty>
+    </PropertyGroup>
+    <RemoveDir Directories="$(SptDeployDir)"
+               Condition="'$(_SptWasDeployed)' == 'True' and '$(_SptDeployEmpty)' == 'true'" />
+    <Message Importance="High" Text="Removed $(SptDeployDir)" Condition="'$(_SptWasDeployed)' == 'True' and '$(_SptDeployEmpty)' == 'true'" />
+    <Message Importance="High" Text="Removed deployed files from $(SptDeployDir) (preserved user data such as captures/ or presets/poses.json)" Condition="'$(_SptWasDeployed)' == 'True' and '$(_SptDeployEmpty)' != 'true'" />
     <Message Importance="High" Text="Not deployed: $(SptDeployDir)" Condition="'$(_SptWasDeployed)' != 'True'" />
   </Target>
 

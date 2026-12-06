@@ -25,18 +25,20 @@ internal static class Program
         Console.WriteLine($"ODT-Telemetry offline self-check (root: {repoRoot})");
 
         Run("Preset JSON files parse and validate", () => TestPresets(repoRoot));
-        Run("Directory.Build.props Version maps to valid numeric BepInPlugin Version", () => TestBepInVersionNumeric(repoRoot));
+        Run("Directory.Build.props Version maps to valid numeric BepInPlugin Version and matches Python packaging", () => TestBepInVersionNumeric(repoRoot));
         Run("CSV header matches 57-column Python bundle schema", () => TestCsvHeaderMatch(repoRoot));
         Run("ETW provider GUID matches eft_cpu.wprp", () => TestEtwGuidMatch(repoRoot));
         Run("Bench phase interleaving expands flanking baselines", TestBenchExpansion);
         Run("BepInEx mutator key splitting handles colons", TestMutatorKeyParsing);
+        Run("MainThreadQueue behavioral test: Drain, depth cap (256), and Shutdown cancellation", TestMainThreadQueueBehavior);
         Run("24/7 safe end-user defaults: HTTP control plane, remote control, and post-raid leak scan are off by default", () => TestSafe247Defaults(repoRoot));
         Run("Remote control gating, live F12 toggle wiring, hotkey gating, and loopback CSRF hardening", () => TestRemoteControlAndCsrfGating(repoRoot));
         Run("F10 replay bundler covers full snapshots, error events, and debug logs", () => TestReplayBundlerWiring(repoRoot));
-        Run("PrivacyScrubber redacts PII, tokens, remote hosts/IPs while preserving versions and loopback", TestPrivacyScrubber);
+        Run("PrivacyScrubber redacts PII, tokens, remote hosts/IPs while preserving JSON schema, versions, and loopback", TestPrivacyScrubber);
         Run("Group 1: Fast F10 (no legacy FindObjectsOfType), FIKA observed bots, and Headless detection", () => TestGroup1FastF10AndFika(repoRoot));
         Run("Group 2: NLog errors, DMD Harmony attribution, async transpilers, VRAM/RAM flags, ledger, and SUMMARY.md", () => TestGroup2BlindSpots(repoRoot));
         Run("Milestone M6: Native HangWatchdog DLL staging, config defaults, suppression, and debug/hang action", () => TestMilestoneM6Watchdog(repoRoot));
+        Run("Code-review hardening invariants across Native, Core, Domains, and Packaging", () => TestCodeReviewHardening(repoRoot));
 
         Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -88,15 +90,53 @@ internal static class Program
         string stripped = Regex.Replace(raw, @"[-+].*$", "");
         Assert(Version.TryParse(stripped, out _),
             $"Version '{raw}' strips to '{stripped}', which is not a valid System.Version for [BepInPlugin]");
+
+        // Verify parity with tools/telem/__init__.py (__version__) and pyproject.toml (PEP 440 version)
+        string pyInit = File.ReadAllText(Path.Combine(modRoot, "tools", "telem", "__init__.py"), Encoding.UTF8);
+        var mPy = Regex.Match(pyInit, @"__version__\s*=\s*""([^""]+)""");
+        Assert(mPy.Success, "Missing __version__ in tools/telem/__init__.py");
+        Assert(mPy.Groups[1].Value == raw,
+            $"Version mismatch: Directory.Build.props='{raw}' vs tools/telem/__init__.py='{mPy.Groups[1].Value}'");
+
+        string pyproject = File.ReadAllText(Path.Combine(modRoot, "pyproject.toml"), Encoding.UTF8);
+        var mToml = Regex.Match(pyproject, @"(?m)^version\s*=\s*""([^""]+)""");
+        Assert(mToml.Success, "Missing version in pyproject.toml");
+        string expectedPep440 = raw
+            .Replace("-alpha.", "a", StringComparison.OrdinalIgnoreCase)
+            .Replace("-beta.", "b", StringComparison.OrdinalIgnoreCase)
+            .Replace("-rc.", "rc", StringComparison.OrdinalIgnoreCase);
+        Assert(mToml.Groups[1].Value == expectedPep440,
+            $"Version mismatch: Directory.Build.props='{raw}' (PEP440 '{expectedPep440}') vs pyproject.toml='{mToml.Groups[1].Value}'");
     }
 
     private static void TestPresets(string modRoot)
     {
         string presetsDir = Path.Combine(modRoot, "Client", "presets");
-        string[] expected = { "sun_shadows.json", "smoothie_odt.json", "enginefixes_ab.json", "derp_scoped.json", "bots_pause_ab.json" };
-        foreach (string name in expected)
+        string[] required = { "sun_shadows.json", "smoothie_odt.json", "enginefixes_ab.json", "derp_scoped.json", "bots_pause_ab.json", "mipstreaming_ab.json" };
+        var allPresetPaths = new HashSet<string>(Directory.GetFiles(presetsDir, "*.json", SearchOption.TopDirectoryOnly), StringComparer.OrdinalIgnoreCase);
+        foreach (string req in required)
         {
-            string path = Path.Combine(presetsDir, name);
+            string full = Path.Combine(presetsDir, req);
+            Assert(allPresetPaths.Contains(full), $"Missing required preset {req}");
+        }
+
+        string examplesDir = Path.Combine(modRoot, "examples", "presets");
+        if (Directory.Exists(examplesDir))
+        {
+            foreach (string exFile in Directory.GetFiles(examplesDir, "*.json", SearchOption.TopDirectoryOnly))
+            {
+                var exObj = JObject.Parse(File.ReadAllText(exFile, Encoding.UTF8));
+                Assert(!string.IsNullOrWhiteSpace(exObj.Value<string>("name")), $"examples/presets/{Path.GetFileName(exFile)}: missing name");
+                if (exObj["phases"] != null)
+                {
+                    allPresetPaths.Add(exFile);
+                }
+            }
+        }
+
+        foreach (string path in allPresetPaths)
+        {
+            string name = Path.GetFileName(path);
             Assert(File.Exists(path), $"Missing preset {name}");
             var obj = JObject.Parse(File.ReadAllText(path, Encoding.UTF8));
             Assert(!string.IsNullOrWhiteSpace(obj.Value<string>("name")), $"{name}: missing name");
@@ -399,6 +439,57 @@ internal static class Program
         Assert(PrivacyScrubber.ScrubText(stopLog, stopCtx) == stopLog,
             "Generic stopword nickname 'Bot' must not be globally redacted in plain text");
 
+        // C4: Common 4+ char nickname (e.g. "Status", "Light") must NOT corrupt JSON keys or C# member identifiers
+        var jsonNickCtx = new ScrubContext { ProfileNickname = "Status" };
+        string jsonDoc = @"{""status"": ""ok"", ""name"": ""Status"", ""nickname"": ""Bob \""Ace\"" Smith"", ""last_aggressor"": ""Status"", ""count"": 5}";
+        string jsonScrubbed = PrivacyScrubber.ScrubText(jsonDoc, jsonNickCtx, isJson: true);
+        var parsedJson = JObject.Parse(jsonScrubbed);
+        Assert(parsedJson["status"] != null, "JSON key 'status' was corrupted when nickname == 'Status'");
+        Assert(parsedJson.Value<string>("name") == "<PLAYER>", "JSON name value not scrubbed");
+        Assert(parsedJson.Value<string>("nickname") == "<PLAYER>", "JSON escaped-quote nickname not scrubbed cleanly");
+        Assert(parsedJson.Value<string>("last_aggressor") == "<PLAYER>", "JSON last_aggressor not scrubbed");
+
+        var lightCtx = new ScrubContext { ProfileNickname = "Light" };
+        string memberLog = "Changed Light.shadows on player: Light";
+        string memberScrubbed = PrivacyScrubber.ScrubText(memberLog, lightCtx, isJson: false);
+        Assert(memberScrubbed.Contains("Light.shadows"), "C# identifier Light.shadows must not be corrupted by nickname 'Light'");
+        Assert(memberScrubbed.Contains("player: <PLAYER>"), "Plain-text player: Light must still be scrubbed");
+
+        // H8: IPv6, user:pass@host, query tokens, Discord webhooks, Basic auth, snake_case, space-separated IP, trailing text, UNC, -session
+        var h8Sample = string.Join("\n", new[]
+        {
+            @"IPv6 remote: https://[2001:db8::1]:6969/api and loopback http://[::1]:6969/ok",
+            @"UserInfo remote: https://alice:s3cr3t@example.org:6969/api and loopback http://bob:pw123@127.0.0.1:6969/api?token=secret_q_tok",
+            @"Webhook: https://discord.com/api/webhooks/123456789/AbCdEfGhIjKlMnOpQrStUvWxYz",
+            @"Basic auth: Authorization: Basic dXNlcjpwYXNzMTIzNDU=",
+            @"Snake key: api_key=my_super_secret_key_99",
+            @"Cookie hdr: Cookie: session_id=abc123456789; theme=dark",
+            @"Connecting to 203.0.113.55 on port 6969",
+            @"Profile dir: C:\Users\Alice (loaded in 12ms)",
+            @"Docs link: (https://github.com/odt1/SPT-Telemetry)",
+            @"UNC path: \\MYWORKSTATION\Users\Alice\file.txt"
+        });
+        string h8Scrubbed = PrivacyScrubber.ScrubText(h8Sample, ctx);
+        Assert(!h8Scrubbed.Contains("2001:db8::1"), "Remote IPv6 address leaked");
+        Assert(!h8Scrubbed.Contains("s3cr3t") && !h8Scrubbed.Contains("pw123"), "URL userinfo password leaked");
+        Assert(!h8Scrubbed.Contains("secret_q_tok"), "URL query token leaked");
+        Assert(!h8Scrubbed.Contains("AbCdEfGhIjKlMnOpQrStUvWxYz"), "Discord webhook token leaked");
+        Assert(!h8Scrubbed.Contains("dXNlcjpwYXNzMTIzNDU="), "Basic auth token leaked");
+        Assert(!h8Scrubbed.Contains("my_super_secret_key_99"), "Snake-case api_key leaked");
+        Assert(!h8Scrubbed.Contains("abc123456789"), "Cookie header secret leaked");
+        Assert(!h8Scrubbed.Contains("203.0.113.55"), "Space-separated Connecting to IP leaked");
+        Assert(h8Scrubbed.Contains("(loaded in 12ms)"), "WindowsUserPathRegex ate trailing log text");
+        Assert(h8Scrubbed.Contains("(https://github.com/odt1/SPT-Telemetry)"), "UrlHostRegex corrupted parenthesized GitHub URL");
+        Assert(!h8Scrubbed.Contains("MYWORKSTATION"), "UNC host leaked");
+
+        string[] sessArgs = { "EscapeFromTarkov.exe", "-session=my_secret_session_id" };
+        string joinedSess = string.Join(" ", PrivacyScrubber.ScrubCommandLineArgs(sessArgs, ctx));
+        Assert(!joinedSess.Contains("my_secret_session_id"), "CLI -session= value leaked");
+        Assert(PrivacyScrubber.ScrubConfigValue("Discord Webhook", "Url", "https://discord.com/api/webhooks/1/secret") == "<REDACTED>",
+            "Section-sensitive webhook config value must be redacted");
+        Assert(!PrivacyScrubber.ScrubConfigValue("Network", "Endpoint", "http://user:pass@127.0.0.1:6969?token=xyz").Contains("pass"),
+            "Loopback config URL with credentials must not pass through unredacted");
+
         // Must preserve loopback, safe public URLs, and 4-part version strings!
         Assert(scrubbed.Contains("http://127.0.0.1:6969/client/items"), "Loopback IP should be preserved");
         Assert(scrubbed.Contains("http://localhost:7777/status"), "Localhost should be preserved");
@@ -540,5 +631,68 @@ internal static class Program
             "Plugin.cs must register hangs snapshot and debug/hang action.");
         Assert(plugin.Contains("_hangWatchdog?.BeginSuppress()") && plugin.Contains("_hangWatchdog?.EndSuppress()"),
             "Plugin.cs must suppress HangWatchdog during F10 replay capture.");
+    }
+
+    private static void TestMainThreadQueueBehavior()
+    {
+        var q = new MainThreadQueue();
+        int ran = 0;
+
+        // Enqueue from worker thread while main thread drains.
+        var t1 = q.RunAsync(() => { ran++; return 42; }, timeoutMs: 2000);
+        q.Drain(16);
+        Assert(t1.Wait(1000) && t1.Result == 42 && ran == 1, "MainThreadQueue.RunAsync + Drain did not execute expected work.");
+
+        // Depth cap (256) must reject overflow with InvalidOperationException.
+        var pending = new List<Task<int>>(256);
+        for (int i = 0; i < 256; i++)
+        {
+            pending.Add(q.RunAsync(() => i, timeoutMs: 5000));
+        }
+        var overflowTask = q.RunAsync(() => 999, timeoutMs: 5000);
+        Assert(overflowTask.IsFaulted && overflowTask.Exception?.InnerException is InvalidOperationException,
+            "MainThreadQueue did not enforce 256-item depth cap.");
+
+        // Shutdown() must cancel all pending waiters immediately and cancel subsequent calls.
+        q.Shutdown();
+        try { Task.WhenAll(pending).Wait(1000); } catch { }
+        foreach (var pt in pending)
+        {
+            Assert(pt.IsCanceled, "MainThreadQueue.Shutdown() must cancel pending tasks.");
+        }
+        var afterShutdown = q.RunAsync(() => 1, timeoutMs: 1000);
+        Assert(afterShutdown.IsCanceled, "MainThreadQueue.RunAsync() after Shutdown() must return canceled task.");
+    }
+
+    private static void TestCodeReviewHardening(string modRoot)
+    {
+        string leak = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
+        Assert(leak.Contains("LoggingRules.Insert(0,") && leak.Contains("NormalizeEchoSignature"),
+            "LeakWatchdogDomain must insert NLog rule at index 0 (before final='true' rules) and normalize echo signatures.");
+
+        string probe = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
+        Assert(probe.Contains("IsGenericMethodDefinition") && probe.Contains("Detach();"),
+            "SurgicalProbeRunner must guard closed generic methods and detach on Start() failure.");
+
+        string allocC = File.ReadAllText(Path.Combine(modRoot, "Native", "OdtAllocProf.c"), Encoding.UTF8);
+        Assert(allocC.Contains("mono_profiler_set_method_free_callback") && allocC.Contains("GetLastError"),
+            "OdtAllocProf.c must register method_free callback and preserve Win32 GetLastError.");
+
+        string hud = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "HudBanner.cs"), Encoding.UTF8);
+        string plugin = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
+        Assert(hud.Contains("class HudBannerHost") && !plugin.Contains("private void OnGUI()"),
+            "OnGUI must live on idle-disabled HudBannerHost, not always-enabled Plugin.");
+
+        string server = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "LoopbackServer.cs"), Encoding.UTF8);
+        Assert(server.Contains("ResolveConfinedPresetPath") && server.Contains("ResolveConfinedSaveDir"),
+            "LoopbackServer must confine preset and save_dir paths.");
+
+        string targets = File.ReadAllText(Path.Combine(modRoot, "build", "Spt.Common.targets"), Encoding.UTF8);
+        Assert(!targets.Contains("<RemoveDir Directories=\"$(SptDeployDir)\" Condition=\"'$(_SptWasDeployed)' == 'True'\" />"),
+            "SptUndeploy must not unconditionally delete $(SptDeployDir) and wipe user captures/.");
+
+        string telemPs1 = File.ReadAllText(Path.Combine(modRoot, "telem.ps1"), Encoding.UTF8);
+        Assert(telemPs1.Contains("ExpectingInput"),
+            "telem.ps1 must forward piped stdin ($input) when ExpectingInput is true.");
     }
 }

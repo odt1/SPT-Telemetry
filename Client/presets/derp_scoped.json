@@ -49,11 +49,20 @@
       ]
     },
     {
-      "name": "ExtClutterCull_Off",
+      "name": "ExtLodBias_Off",
+      "mutations": [
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):Reduce External LOD Bias While Scoped",
+          "value": false
+        }
+      ]
+    },
+    {
+      "name": "ExtClutterCull_On",
       "mutations": [
         {
           "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):Clamp External Clutter Layers While Scoped",
-          "value": false
+          "value": true
         }
       ]
     },
@@ -67,11 +76,11 @@
       ]
     },
     {
-      "name": "OpticCascades_Off",
+      "name": "OpticCascades_2",
       "mutations": [
         {
           "target": "bepinex:com.Shibatsu.DynamicExternalResolution:3. CPU Opt - Tier 3 (Experimental):Optic Shadow Cascades",
-          "value": 0
+          "value": 2
         }
       ]
     },
@@ -85,6 +94,10 @@
         {
           "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):External Shadow Cascades While Scoped",
           "value": 0
+        },
+        {
+          "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):Reduce External LOD Bias While Scoped",
+          "value": false
         },
         {
           "target": "bepinex:com.Shibatsu.DynamicExternalResolution:2. CPU Opt - Tier 2 (External Scoped):Clamp External Clutter Layers While Scoped",

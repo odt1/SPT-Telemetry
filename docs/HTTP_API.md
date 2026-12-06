@@ -60,10 +60,10 @@ On HTTP `4xx` / `5xx` errors, `ok` is `false`, `data` is `null`, and `error` con
 
 | Domain | Query Parameters | Returned Data |
 |---|---|---|
-| `mods` | *(none)* | Loaded BepInEx plugins (`guid`, `name`, `version`, `assembly`, `location`) + Chainloader dependency errors |
+| `mods` | *(none)* | Loaded BepInEx plugins (`guid`, `name`, `version`, `product_version`, `file_version`, `location`, `config_count`, `has_instance`). Chainloader dependency errors are reported under `harmony`. |
 | `configs` | `guid=<id>`, `section=<name>`, `changed_only=true` | Live BepInEx `ConfigEntry` values, defaults, types, and whether each setting differs from default |
 | `shadows` | `fast=true`, `include_inactive_lights=true` | Active sun/moon `Light`, `QualitySettings` shadows/cascades/distance, `TOD_Sky` weather/sun altitude, `DistantShadow` state, and full 32-layer + bounding-size-bucket shadow caster census (`fast=true` skips the per-renderer census for low-stall `F10` snapshots) |
-| `scene` | *(none)* | Active Unity `Camera` list (depth, cullingMask, `use_occlusion_culling`, targetTexture, HDR/MSAA), culling diagnostics (`cam_to_player_dist_m`, `active_terrains`, `disabler_culling_objects`), post-processing layers, active `RenderTexture` census, and detected graphics/upscaler mods |
+| `scene` | `fast=true` | Active Unity `Camera` list (depth, cullingMask, `use_occlusion_culling`, targetTexture, HDR/MSAA), culling diagnostics (`cam_to_player_dist_m`, `active_terrains`, `disabler_culling_objects`), post-processing layers/volumes, reflection probes, active `RenderTexture` census, and detected graphics/upscaler mods (`fast=true` skips full-scene `FindObjectsByType` scans for post-processing/reflection probes) |
 | `mipstreaming` | `top=15`, `include_all_1p=true` | Unity mipmap streaming budgets/VRAM, `estimated_total_gpu_mb`, DXGI `dxgi_vram` usage vs. budget, anomalies (`VRAM_OVERSUBSCRIBED`, `LOW_STREAMING_HEADROOM`, `HIGH_UPLOAD_CHURN`), camera biases, first-person weapon mips, world Texture2D census, and `TextureQuadTree` state |
 | `bots` | *(none)* | Spawner queue counts (`bots_loading`, `bots_delayed`), active/alive/combat/visible counts, per-bot brain/layer/role/animator culling state, optional SAIN/BigBrain/ORBIT metadata, and automatic `fika_observed` fallback via `GameWorld.RegisteredPlayers` on FIKA peer clients |
 | `harmony` | `collisions_only=true`, `all=true` | Multi-mod Harmony collisions, prefix short-circuits, stacked transpilers, Mono `gshared` generic patch hazards, `async_transpiler_hazards` (`IAsyncStateMachine.MoveNext` transpilers), small JIT-inline suspects (`<=48 B` IL), and patch owner breakdown |
@@ -90,7 +90,7 @@ On HTTP `4xx` / `5xx` errors, `ok` is `false`, `data` is `null`, and `error` con
   {"op": "get_member", "type": "EFT.GameWorld", "member": "MainPlayer.Location"}
   ```
 - **`core/screenshot`**: Captures a PNG screenshot to the captures folder (`{"path": "..."}` optional).
-- **`core/modprofiler`**: Interoperates with installed `maschine-ModProfiler` if present (`{"op": "status" | "reset" | "export"}`).
+- **`core/modprofiler`**: Queries or toggles `com.maschine.ModProfiler`'s `[Capture] Headless` setting in memory without writing `.cfg` (`{"headless": true | false}`, or `{}` to query current state).
 
 ### `weather`
 
@@ -102,19 +102,18 @@ On HTTP `4xx` / `5xx` errors, `ok` is `false`, `data` is `null`, and `error` con
 
 ### `raid`
 
-- **`raid/pose`**: Saves, loads (teleports + sets camera yaw/pitch), lists, or deletes named raid poses in `BepInEx/plugins/ODT-Telemetry/presets/poses.json`.
+- **`raid/pose`**: Saves, loads (teleports + sets camera yaw/pitch, with optional `"force": true` on map mismatch), directly sets `x`/`y`/`z` and/or `yaw`/`pitch`, or lists saved raid poses in `BepInEx/plugins/ODT-Telemetry/presets/poses.json` (empty body `{}` returns current pose and all `saved_poses`).
   ```json
   {"save": "streets_lexos_sun"}
   {"load": "streets_lexos_sun"}
-  {"action": "list"}
-  {"delete": "streets_lexos_sun"}
+  {}
   ```
-- **`raid/freeze_cam`**: Freezes or unfreezes camera/player input via a lazy `InputManager` delivery prefix (`{"frozen": true}` or `{"enabled": false}`).
+- **`raid/freeze_cam`**: Freezes or unfreezes camera/player input via a lazy `InputManager` delivery prefix (`{"enabled": true | false}`, or `{}` to toggle).
 - **`raid/ads`**: Enters or exits Aim Down Sights (`{"aiming": true}` - also accepts `"aim"` or `"enabled"`).
 
 ### `menu`
 
-- **`menu/state`**: Returns current `EEftScreenType`, `in_raid`, active `GameWorld` state, and available map IDs.
+- **`menu/state`**: Returns current `EEftScreenType`, `screen_controller`, `in_raid`, `in_hideout`, `map`, active profile ID/name, `raid_elapsed_s`, `game_status`, and `game_type`.
 - **`menu/start_raid`**: Launches an offline raid directly from `MainMenu` (must currently be on `MainMenu` with no active raid).
   ```json
   {"location": "tarkovstreets", "bot_amount": "AsOnline", "difficulty": "AsOnline", "bosses": true}
@@ -145,9 +144,9 @@ Any phase in a benchmark JSON can mutate one or more targets. All mutators recor
 |---|---|---|
 | `bepinex:` | `bepinex:<guid>:<section>:<key>` | Sets any loaded plugin's `ConfigEntry` with `SaveOnConfigSet = false`. Keys containing colons are supported cleanly (split on the first two colons after `bepinex:`). |
 | `unity:QualitySettings.` | `unity:QualitySettings.<prop>` | Supports `shadowCascades` (with cascade split/shader keyword safety), `shadowDistance` (with `EnvironmentManager` guard), `shadowResolution`, `shadows`, `lodBias`, `maximumLODLevel`, `pixelLightCount`, `vSyncCount`. |
-| `eft:SunLight.` | `eft:SunLight.intensity`, `eft:SunLight.shadows` (`"None"` / `"Hard"` / `"Soft"`) | Mutates the active `TOD_Sky` sun light safely. |
+| `eft:SunLight.` | `eft:SunLight.intensity`, `eft:SunLight.shadows` (`"None"` / `"Hard"` / `"Soft"` or `bool`), `eft:SunLight.shadowResolution` (`"FromQualitySettings"` / `"Low"` / `"Medium"` / `"High"` / `"VeryHigh"`) | Mutates the active `TOD_Sky` sun light safely. |
 | `eft:DistantShadow.` | `eft:DistantShadow.enabled` (`true` / `false`) | Toggles the distant shadow system. |
-| `eft:Weather.` | `eft:Weather.CloudDensity`, `eft:Weather.Fog`, `eft:Weather.Rain`, `eft:Weather.Hour` | Mutates `WeatherDebug` live during a sweep. |
+| `eft:Weather.` | `eft:Weather.CloudDensity`, `eft:Weather.Fog`, `eft:Weather.Rain`, `eft:Weather.WindMagnitude`, `eft:Weather.Hour` | Mutates `WeatherDebug` live during a sweep. |
 | `eft:Bots.` | `eft:Bots.PauseAI` (`true` / `false`) | Pauses/resumes bot AI while keeping bot models/animators alive. |
 
 ## `ExperimentSpec` JSON Schema (`POST /bench/run`)

@@ -1,29 +1,30 @@
-# TODO / Design Spec: End-User Player Bug-Reporting Mode
+# Design Spec & Roadmap: End-User Player Bug-Reporting Mode
 
-> **Status**: Planned (`TODO` — not yet implemented in `0.1.0-alpha.1`). This document defines the architecture, overhead budget, privacy-scrubbing guarantees, configuration options, and player-facing workflow for running `SPT-Telemetry` 24/7 on regular, non-technical **players'** machines as a one-key bug snapshotting and reporting tool.
+> **Status (`0.1.0-alpha.4`)**: Safe 24/7 defaults (`Enable HTTP Control Plane = false`, `Enable Remote Control = false`, `Enable Post-Raid Static Leak Scan = false`), **M3** (in-process `PrivacyScrubber`, `SUMMARY.md`, head+tail spam-collapsed logs, and automatic `.zip` bundling on `F10`), host `report <replay.zip>` / `triage`, and **M6** (native `OdtHangWatch.dll` Freeze & Hitch Watchdog) are **shipped**. Ultra-lite 24/7 mode (**M1-M2**), remaining **M4-M5** polish, and extended diagnostics (**M7-M15**) remain planned milestones.
 
 ## 1. Problem Statement
 
-Today, `SPT-Telemetry` is tuned for **mod developers**: it opens a local HTTP server (`127.0.0.1:7777`), keeps a 36,000-frame ring buffer (~6.5 MB) with 6 `ProfilerRecorder` counters and camera hooks active, runs a ~1-second post-raid static reflection scan across all loaded assemblies, and pairs with a Python + DuckDB host CLI.
+`SPT-Telemetry` now ships safe-by-default for 24/7 player use: no local HTTP port is opened unless opted in, remote control is disabled, post-raid static reflection scans stay off, `F10` writes a self-contained privacy-scrubbed `<capture_id>.zip` with `SUMMARY.md` and head+tail spam-collapsed logs, and `OdtHangWatch.dll` captures freeze/hitch stacks natively.
 
-Regular players who hit a mid-raid stutter, crash, invisible bug, or mod conflict cannot be asked to install Python, DuckDB, WPR, or run Administrator PowerShell commands. Mod authors still desperately need structured context when players report bugs ("my FPS tanked after 10 minutes on Streets" or "my raid froze when looting") instead of an incomplete screenshot or a 20 MB unredacted `LogOutput.log`.
+However, the continuous flight recorder still keeps the full 57-column, 36,000-frame ring buffer (~6.5 MB) with 6 `ProfilerRecorder` counters, 3 camera hooks, and ETW provider registration active by default, and hard crashes or silent multi-session regressions still lack a file-backed crash black box and cross-session diff history.
 
-**Goal**: Add a dedicated **`PlayerBugReporter` mode** so regular players can leave `ODT-Telemetry.dll` installed 24/7 with **imperceptible overhead**, press a single hotkey (default `F10`) whenever something goes wrong, and immediately get one clean, privacy-scrubbed `.zip` file on their Desktop ready to drag into Discord or a GitHub Issue.
+**Goal**: Complete the remaining **`PlayerBugReporter` ultra-lite mode (M1-M2)** for `< 0.02 ms/frame` idle overhead and extended crash/environment diagnostics (**M7-M15**) so regular players can leave `ODT-Telemetry.dll` installed 24/7 with imperceptible cost and press `F10` (or restart after a hard crash) to hand mod authors complete evidence.
 
-## 2. Current Overhead Audit vs. Target 24/7 Player Mode
+## 2. Shipped `0.1.0-alpha.4` Defaults vs. Target Ultra-Lite Player Mode
 
-Every subsystem in `ODT-Telemetry.dll` today has a clear cost profile. Here is what changes between `Developer` mode and the planned `PlayerBugReporter` mode:
+Every subsystem in `ODT-Telemetry.dll` has a clear cost profile. Here is what ships by default in `0.1.0-alpha.4` compared with the planned Ultra-Lite `PlayerBugReporter` mode (M1-M2):
 
-| Subsystem | Current `Developer` Default | Planned `PlayerBugReporter` Mode | 24/7 Runtime Overhead in Player Mode |
+| Subsystem | Shipped `0.1.0-alpha.4` Default | Planned Ultra-Lite Mode (M1-M2) | 24/7 Runtime Overhead in Ultra-Lite Mode |
 |---|---|---|---|
-| **Loopback HTTP Server (`127.0.0.1:7777`)** | Enabled | **Disabled** (zero open sockets / zero `HttpListener` threads) | `0.00 ms/f`, `0 B` |
-| **Flight Recorder (`RingRecorder`)** | Full 57 cols, 36k frames (~6.5 MB), 6 `ProfilerRecorder`s, 3 camera hooks | **Ultra-Lite Ring**: 7,200 frames (~60 s @ 120 FPS, `< 0.5 MB`), `dt_ms` + `gc_gen0_delta` + `mono_heap_mb` + 1 Hz coarse state (`map`, `in_raid`, `is_scoped`, `bots_alive`, `clouds`, `pos`); **zero `ProfilerRecorder`s, zero camera hooks** | `< 0.015 ms/f`, `0 B/f` alloc |
-| **`PlayerLoop` Stage Timing** | Attached on capture | **Disabled** (never modifies Unity `PlayerLoop`) | `0.00 ms/f` |
-| **Passive Watchdogs** (`Application.logMessageReceivedThreaded`, BepInEx `ILogListener`, `GCModeChanged`, `PlayerLoop.SetPlayerLoop`) | Enabled | **Enabled** (purely event-driven — only fires when an error/exception/flip actually occurs) | `~0.00 ms/f` during normal play |
-| **Post-Raid Static Leak Scan** | Enabled (~1–1.5 s reflection walk after every raid) | **Disabled by default** (opt-in toggle in `F12` for players helping hunt memory leaks) | `0 ms` post-raid |
-| **ETW `EventRegister` / `EventWriteString`** | Enabled | **Disabled** (no ETW provider registered unless user opts in) | `0.00 ms/f` |
-| **On-Demand Bug Snapshot (`F10`)** | Flushes raw `frames.csv` + `events.jsonl` | **Self-contained `.zip` exporter** (pure C# `System.IO.Compression`, zero Python/DuckDB needed) | One-shot ~50–150 ms async write only when player presses `F10` |
-| **HUD Banner (`OnGUI`)** | Drawn while capturing/flashing | Drawn **only** for 4 seconds after pressing `F10` ("Bug report saved to Desktop!"), skipped completely on all other frames | `0.00 ms/f` idle |
+| **Loopback HTTP Server (`127.0.0.1:7777`)** | **Disabled** (`Enable HTTP Control Plane = false`, `Enable Remote Control = false`; live-toggleable in `F12`) | **Disabled** (zero open sockets / zero `HttpListener` threads) | `0.00 ms/f`, `0 B` |
+| **Flight Recorder (`RingRecorder`)** | Full 57 cols, 36k frames (~6.5 MB), 6 `ProfilerRecorder`s, 3 camera hooks (`Enable Flight Recorder = true`) | **Ultra-Lite Ring**: 7,200 frames (~60 s @ 120 FPS, `< 0.5 MB`), `dt_ms` + `gc_gen0_delta` + `mono_heap_mb` + 1 Hz coarse state (`map`, `in_raid`, `is_scoped`, `bots_alive`, `clouds`, `pos`); **zero `ProfilerRecorder`s, zero camera hooks** | `< 0.015 ms/f`, `0 B/f` alloc |
+| **`PlayerLoop` Stage Timing** | **Disabled** (`Always Time PlayerLoop Stages = false`; attached only during active `capture`/`bench`) | **Disabled** (never modifies Unity `PlayerLoop`) | `0.00 ms/f` |
+| **Passive Watchdogs** (`Application.logMessageReceivedThreaded`, BepInEx `ILogListener`, EFT NLog, `GCModeChanged`, `PlayerLoop.SetPlayerLoop`) | **Enabled** (`Enable Passive Watchdogs = true`, purely event-driven) | **Enabled** (purely event-driven, only fires when an error/exception/flip actually occurs) | `~0.00 ms/f` during normal play |
+| **Freeze & Hitch Watchdog (`OdtHangWatch.dll`, M6)** | **Shipped & Enabled** (`Enable Freeze And Hitch Watchdog = true`, lock-free heartbeat ~5 ns/frame, native Win32 thread) | **Enabled** (opt-out in `F12`) | `~0.000005 ms/f`, `0 B/f` alloc |
+| **Post-Raid Static Leak Scan** | **Disabled** (`Enable Post-Raid Static Leak Scan = false`; opt-in in `F12` or on-demand via `snap leaks --param now=true`) | **Disabled by default** (opt-in toggle in `F12` for players helping hunt memory leaks) | `0 ms` post-raid |
+| **ETW `EventRegister` / `EventWriteString`** | Registered at startup | **Disabled** (no ETW provider registered unless user opts in) | `0.00 ms/f` |
+| **On-Demand Bug Snapshot (`F10`, M3)** | **Shipped**: full `frames.csv`, `events.jsonl`, `status.json`, `SUMMARY.md`, live `snapshots/*.json`, head+tail spam-collapsed `logs/`, and privacy-scrubbed `<capture_id>.zip` in `captures/` (`Archive Replay As Zip = true`, `Scrub Personal Paths And Profile IDs = true`) | Same pure-C# `.zip` exporter with optional Desktop output folder and ultra-lite `frames_lite.csv` | One-shot ~50-150 ms async write only when player presses `F10` |
+| **HUD Banner (`OnGUI`)** | Drawn only while capturing, benchmarking, probing, or flashing a 3.5 s confirmation toast | Drawn **only** for a few seconds after pressing `F10` or freeze recovery, skipped on all other frames | `0.00 ms/f` idle |
 
 **Total idle footprint in `PlayerBugReporter` mode**: `< 0.02 ms/frame` (< 0.2% at 120 FPS), `0 B/frame` steady-state managed allocations, `< 1 MB` total memory, zero open network ports, zero background polling threads.
 
@@ -84,13 +85,13 @@ Once implemented, players will receive a 4-step guide (no CLI, no Python, no Adm
 
 ### How Mod Authors Consume a Player's `.zip`
 
-- **Human triage**: Unzip and open `SUMMARY.md` first — it immediately shows hardware specs, SPT version, mod list, non-default configs, top attributed exceptions, Harmony collisions, and frametime spikes in under 10 seconds.
-- **CLI / Agent triage**: Add a planned `.\telem.ps1 import-player-report <path.zip>` command that extracts the archive into a standard capture folder, converts `frames_lite.csv` into `capture.duckdb` + `report.md`, and lets a developer or coding agent query the player's hitch with the exact same tools as a local capture.
+- **Human triage**: Unzip and open `SUMMARY.md` first: it immediately shows hardware specs, SPT version, mod list, non-default configs, top attributed exceptions, Harmony collisions, and frametime spikes in under 10 seconds.
+- **CLI / Agent triage**: Run `.\telem.ps1 report path\to\replay.zip --print` (or batch-triage multiple bundles with `.\telem.ps1 triage path\to\replays\`) to convert a player's archive into `capture.duckdb` + `report.md` and inspect hitches with the exact same tools as a local capture.
 
 ## 6. Implementation Milestones (Checklist)
 
-- [ ] **M1 — Config & Zero-Overhead Mode Switch**: Add `OperatingMode` (`PlayerBugReporter` / `Developer`) in `TelemetryConfig.cs`; gate `LoopbackServer`, `ProfilerRecorder`, camera hooks, `EtwEmitter`, and automatic post-raid leak scan in `Plugin.cs` and `RingRecorder.cs`.
-- [ ] **M2 — Ultra-Lite Ring Mode**: Add a compact `LiteFrameSample` (or lite tick path) in `RingRecorder.cs` skipping `ProfilerRecorder` reads and camera callbacks, targeting `< 0.015 ms/frame` verified via `bench` A/B with `ODT-Telemetry` overhead check.
+- [ ] **M1 - Config & Zero-Overhead Mode Switch**: Add `OperatingMode` (`PlayerBugReporter` / `Developer`) in `TelemetryConfig.cs`; gate `ProfilerRecorder`, camera hooks, and `EtwEmitter` in `Plugin.cs` and `RingRecorder.cs` (HTTP control plane, remote control, and automatic post-raid leak scan already default to `false`).
+- [ ] **M2 - Ultra-Lite Ring Mode**: Add a compact `LiteFrameSample` (or lite tick path) in `RingRecorder.cs` skipping `ProfilerRecorder` reads and camera callbacks, targeting `< 0.015 ms/frame` verified via `bench` A/B with `ODT-Telemetry` overhead check.
 - [x] **M3 - In-Process Privacy Scrubber & Zip Bundler**: Implemented `PrivacyScrubber.cs` (default-on `Scrub Personal Paths And Profile IDs` redacting Windows usernames, install root, profile IDs/nicknames, session tokens, sensitive config values, and non-loopback URLs/IPs while preserving loopback and version strings) + `ReplaySnapshotBundler.cs` (`ZipArchive`, background pure-CLR snapshot execution, `SUMMARY.md` generator, and head+tail spam-collapsed `Player.log` / `LogOutput.log` / EFT log copying with `FileShare.ReadWrite`).
 - [ ] **M4 - Auto-Freeze Trigger & HUD Toast**: Native severe-freeze capture (`captures/<ts>_hang/hang.json` + ring flush + HUD toast) is implemented via M6 (`OdtHangWatch.dll`); optional full-diagnostic bundle auto-trigger remains TODO.
 - [ ] **M5 - Host `import-player-report` Command & Dual Release Packaging**: `telem report <replay.zip>` and multi-zip `telem triage <dir|zip...>` are implemented; optional `-PlayerPackage` flag in `tools/package.ps1` remains TODO.

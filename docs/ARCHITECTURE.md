@@ -1,26 +1,36 @@
 # Architecture
 
-`SPT-Telemetry` splits responsibilities cleanly between a lightweight **in-game BepInEx client plugin** (`Client/`, compiled to `ODT-Telemetry.dll`) and a **zero-dependency Python + DuckDB host pipeline** (`tools/telem/`). Keeping heavy I/O, ETW post-processing, symbol resolution, Parquet encoding, and statistical analysis out-of-process guarantees that profiling never blocks Unity's main thread or inflates Mono heap pressure during measurement windows.
+`SPT-Telemetry` splits responsibilities cleanly between a lightweight **in-game BepInEx client plugin** (`Client/`, compiled to `ODT-Telemetry.dll`, paired with two small MSYS2 UCRT64 native helpers `OdtAllocProf.dll` and `OdtHangWatch.dll`) and a **zero-dependency Python + DuckDB host pipeline** (`tools/telem/`). Keeping heavy I/O, ETW post-processing, symbol resolution, Parquet encoding, and statistical analysis out-of-process guarantees that profiling never blocks Unity's main thread or inflates Mono heap pressure during measurement windows.
 
 ```mermaid
 flowchart LR
     subgraph Game["EscapeFromTarkov.exe (Unity 2022.3.43f1 / Mono)"]
         QPC["QpcClock (kernel32 QPC)"]
         RR["RingRecorder (36k prealloc struct ring)"]
-        DOM["8x ITelemetryDomain (2 Hz scalars + snapshots/actions)"]
+        DOM["9x ITelemetryDomain (2 Hz scalars + snapshots/actions)"]
+        LED["SessionRaidLedger (cross-raid memory/load ledger)"]
         BR["BenchRunner (flanking-baseline A/B)"]
         SP["SurgicalProbeRunner (time-boxed Harmony)"]
+        AP["AllocProfilerRunner + OdtAllocProf.dll (Mono BDWGC)"]
+        HW["HangWatchdog + OdtHangWatch.dll (Win32 stack sampler)"]
+        RSB["ReplaySnapshotBundler + PrivacyScrubber (F10 zip + SUMMARY.md)"]
         JIT["JitResolver (mono_jit_info_table_find)"]
         ETW["EtwEmitter (advapi32 EventWriteString)"]
-        HTTP["LoopbackServer (127.0.0.1:7777)"]
+        HTTP["LoopbackServer (opt-in 127.0.0.1:7777)"]
         QPC --> RR
         QPC --> ETW
         DOM --> RR
+        RR --> LED
         BR --> RR
         BR --> ETW
+        RR --> RSB
+        HW --> JIT
         HTTP --> DOM
+        HTTP --> LED
+        HTTP --> HW
         HTTP --> BR
         HTTP --> SP
+        HTTP --> AP
         HTTP --> JIT
     end
 
@@ -35,11 +45,13 @@ flowchart LR
         XPERF["xperf -quiet (offline C:\symbols PDBs)"]
         BUN["bundle.py -> Parquet + capture.duckdb"]
         REP["report.py -> report.md + report.json"]
+        TRI["triage.py -> multi-zip replay triage"]
         CLI <--> HTTP
         WPR --> XPERF
         XPERF --> CLI
         PM --> BUN
         RR --> BUN
+        RSB --> TRI
         CLI --> BUN
         BUN --> REP
     end
@@ -47,7 +59,7 @@ flowchart LR
 
 ## 1. Shared Hardware QPC Clock
 
-A subtle pitfall in Unity/Mono on Windows is that `System.Diagnostics.Stopwatch.GetTimestamp()` does **not** return raw hardware `QueryPerformanceCounter` ticks — Mono returns process-relative 100 ns ticks (`DateTime`-style monotonic offset), which cannot be joined directly against Windows ETW (`wpr`/`xperf`) or PresentMon (`--qpc_time`).
+A subtle pitfall in Unity/Mono on Windows is that `System.Diagnostics.Stopwatch.GetTimestamp()` does **not** return raw hardware `QueryPerformanceCounter` ticks: Mono returns process-relative 100 ns ticks (`DateTime`-style monotonic offset), which cannot be joined directly against Windows ETW (`wpr`/`xperf`) or PresentMon (`--qpc_time`).
 
 `SPT-Telemetry` solves this at the root in `Client/Core/QpcClock.cs`:
 
@@ -64,20 +76,26 @@ A subtle pitfall in Unity/Mono on Windows is that `System.Diagnostics.Stopwatch.
 - **Nested camera stack tracking**: Subscribes to `Camera.onPreCull`, `Camera.onPreRender`, and `Camera.onPostRender` with a fixed-size stack so nested cameras (such as `FPS Camera`, `BaseOpticCamera` during PiP scoping, and nested shadow/icon cameras) are timed cleanly without overwriting parent spans.
 - **On-demand 5-stage `PlayerLoop` timing**: Injects lightweight QPC boundary markers around `EarlyUpdate`, `FixedUpdate`, `Update`, `PreLateUpdate`, and `PostLateUpdate` only while a capture or benchmark is active (unless `EnablePlayerLoopTiming` is explicitly turned on in config), restoring the original `PlayerLoop` on stop.
 - **2 Hz world scalars**: Expensive scene/bot/weather queries run on a 2 Hz cadence via registered `ITelemetryDomain.OnTick2Hz` callbacks and stamp the latest `WorldScalars` struct onto every frame sample.
-- **Background replay, CSV flush & `.zip` archiving**: When a capture stops or `F10` / `POST /capture/flush` flushes instant replay, `RingRecorder` copies the ring slice and `ReplaySnapshotBundler` captures live domain snapshots on the main thread, then writes `frames.csv`, `status.json`, `snapshots/*.json`, `logs/` (`Player.log`, `LogOutput.log`, latest EFT `Logs/log_*/*.log`), `replay_manifest.json`, and (when `Flight Recorder -> Archive Replay As Zip` is enabled, default `true`) a shareable `<capture_id>.zip` archive in `captures/` on a background thread pool worker so the game does not stall on disk I/O.
+- **Background replay, CSV flush, `PrivacyScrubber` & `.zip` archiving**: When a capture stops or `F10` / `POST /capture/flush` flushes instant replay, `RingRecorder` copies the trailing ring slice and `ReplaySnapshotBundler` captures live domain snapshots on the main thread (using fast modes for `shadows`/`scene` and sharing one `RenderTexture` scan across `mipstreaming` and `scene`, while running pure-CLR `mods` and `harmony` snapshots off the main thread). A background thread pool worker then writes `frames.csv`, `status.json` (including sibling server mods inventory), `snapshots/*.json`, head+tail preserved and duplicate-spam-collapsed `logs/` (`Player.log`, `Player-prev.log`, `LogOutput.log`, latest EFT `Logs/log_*/*.log`), `replay_manifest.json`, `SUMMARY.md`, and (when `Flight Recorder -> Archive Replay As Zip` is enabled, default `true`) a shareable `<capture_id>.zip` archive in `captures/`. When `Flight Recorder -> Scrub Personal Paths And Profile IDs` is enabled (default `true`), `Client/Core/PrivacyScrubber.cs` redacts Windows usernames, install root paths, profile IDs/nicknames, session/bearer tokens, sensitive config values, and non-loopback server URLs/IPs (while preserving loopback addresses and version strings) as entries stream into the `.zip`.
 
-## 3. Pluggable Domain Registry (`ITelemetryDomain`)
+## 3. Pluggable Domain Registry (`ITelemetryDomain`) & Core Watchdogs
 
-`Client/Core/TelemetryRegistry.cs` decouples domain features from the HTTP transport. Eight built-in domains register snapshots, actions, mutators, and surgical probe presets at startup:
+`Client/Core/TelemetryRegistry.cs` decouples domain features from the HTTP transport. Nine built-in domains register snapshots, actions, mutators, and surgical probe presets at startup:
 
 1. **`CoreDomain`** (`mods`, `configs`, `core/*`, `bepinex:*` mutator)
 2. **`RenderShadowsDomain`** (`shadows`, `scene`, `weather/*`, `unity:QualitySettings.*` and `eft:*` mutators, `shadow_hooks` probe)
-3. **`RaidControlDomain`** (`raid/pose`, `raid/freeze_cam`, `raid/ads`, `menu/state`, `menu/leave_raid`)
-4. **`MenuAutomationDomain`** (`menu/start_raid`)
-5. **`BotsDomain`** (`bots`, `bots/pause_ai`, `bots/clear`, `bots/spawn`, `eft:Bots.PauseAI` mutator, `bot_update` and `physics_casts` probes)
-6. **`HarmonyAuditDomain`** (`harmony` collision, transpiler, `gshared` generic hazard, and small-method inline audit)
-7. **`LeakWatchdogDomain`** (`leaks`, `errors`, `watchdogs/clear_errors`, passive Unity/BepInEx error aggregation, `GCModeChanged`, `PlayerLoop.SetPlayerLoop` monitor, post-raid per-assembly budgeted static + plugin-instance leak scanner)
-8. **`UiDiagDomain`** (`ui`, `ui/capture` temporary Harmony hooks for `RectTransform` redundant setters and `LayoutRebuilder.MarkLayoutForRebuild`)
+3. **`MipStreamingDomain`** (`mipstreaming` on-demand Texture Mipmap Streaming budget/VRAM/DXGI audit, 1P weapon mips, world Texture2D census, and `TextureQuadTree` state; zero per-frame or 2 Hz cost)
+4. **`RaidControlDomain`** (`raid/pose`, `raid/freeze_cam`, `raid/ads`, `menu/state`, `menu/leave_raid`)
+5. **`MenuAutomationDomain`** (`menu/start_raid`)
+6. **`BotsDomain`** (`bots`, `bots/pause_ai`, `bots/clear`, `bots/spawn`, `eft:Bots.PauseAI` mutator, `bot_update` and `physics_casts` probes, plus automatic FIKA `ObservedPlayerView` fallback)
+7. **`HarmonyAuditDomain`** (`harmony` collision, transpiler, `IAsyncStateMachine.MoveNext` async transpiler hazard, `gshared` generic hazard, small-method inline, and Chainloader dependency error audit)
+8. **`LeakWatchdogDomain`** (`leaks`, `errors`, `watchdogs/clear_errors`, passive Unity/BepInEx/EFT NLog error aggregation with `DMD<Decl::Method>` Harmony attribution, `GCModeChanged`, `PlayerLoop.SetPlayerLoop` monitor, post-raid per-assembly budgeted static + plugin-instance leak scanner)
+9. **`UiDiagDomain`** (`ui`, `ui/capture` temporary Harmony hooks for `RectTransform` redundant setters and `LayoutRebuilder.MarkLayoutForRebuild`)
+
+Alongside those nine domains, two core runtime trackers register directly in `Plugin.Awake()`:
+
+- **`SessionRaidLedger`** (`Client/Core/SessionRaidLedger.cs`, snapshot `session_raids`): 2 Hz cross-raid progression tracker recording per-raid load time, exfil unload time, Mono heap, Win32 private/working-set RAM, non-streaming VRAM, RenderTexture MB, Texture2D counts, and Harmony patch counts across up to 32 raids in a session.
+- **`HangWatchdog` + `OdtHangWatch.dll`** (`Client/Core/HangWatchdog.cs`, `Native/OdtHangWatch.c`, snapshot `hangs`, action `debug/hang`): Native MSYS2 UCRT64 Win32 watchdog thread (never attached to Mono) fed by a lock-free `OdtHang_Heartbeat()` in `Plugin.Update()`. Samples MainThread stacks on hitches (`>= 250 ms`) and polls MainThread plus discovered Render/Audio threads every 50 ms on freezes (`>= 2,000 ms`) via brief `< 50 us` `SuspendThread` -> `GetThreadContext` + bounded stack copy -> `ResumeThread`, resolves Mono JIT/code-cave IPs via `JitResolver.ResolveBatch` on recovery, writes `captures/<ts>_hang/hang.json`, and emits an unrecovered native raw dump after `15 s` without touching Mono. Also provides `OdtHang_QueryVramInfo` (`IDXGIAdapter3`) for VRAM usage/budget reporting.
 
 All HTTP handlers marshal Unity/EFT calls onto the Unity main thread through `MainThreadQueue` (`Client/Core/MainThreadQueue.cs`) with explicit timeouts, so background `HttpListener` threads never touch Unity objects off-thread. For safe end-user defaults, `LoopbackServer` stays stopped unless `Control Plane -> Enable HTTP Control Plane` is enabled in BepInEx `F12`, and all mutating/instrumenting endpoints (`/action/*`, `/bench/run`, `/probe/run`, `/alloc/run`) plus the `Ctrl+F10` benchmark hotkey additionally require `Control Plane -> Enable Remote Control` (both toggleable live in `F12`, with loopback `Host`/`Origin`/`Sec-Fetch-Site`/`Referer`/`Content-Type` CSRF checks).
 
@@ -122,4 +140,12 @@ Automatic post-raid scanning (`Enable Post-Raid Static Leak Scan`) is **disabled
 - **Phase 1**: Live `BaseUnityPlugin` instance fields (zero `.cctor` trigger risk).
 - **Phase 2**: Static reference-holding fields across every loaded plugin assembly and companion DLL under `BepInEx/plugins/`, pre-filtering primitive/config/unloaded-interop types before calling `FieldInfo.GetValue(null)`.
 
-To prevent a single mod with a huge static cache from starving the rest of a 150-mod load order, graph traversal uses **three-tier node budgeting**: `6,000` nodes/field, `12,000` nodes/assembly, and `350,000` nodes globally — reporting `plugins_scanned`, `total_assemblies`, `assemblies_truncated`, and `truncated_assemblies` alongside exact retaining `(plugin_assembly, scope, type, field, hit_count, sample_target_types)` entries and Unity `Resources` count deltas.
+To prevent a single mod with a huge static cache from starving the rest of a 150-mod load order, graph traversal uses **three-tier node budgeting**: `6,000` nodes/field, `12,000` nodes/assembly, and `350,000` nodes globally, reporting `plugins_scanned`, `total_assemblies`, `assemblies_truncated`, `truncated_assemblies`, and `truncated_fields` alongside exact retaining `(plugin_assembly, scope, type, field, hit_count, sample_target_types)` entries and Unity `Resources` count deltas.
+
+## 8. Time-Boxed Native Mono Allocation Profiler (`AllocProfilerRunner` + `OdtAllocProf.dll`)
+
+`Client/Core/AllocProfilerRunner.cs` paired with `Native/OdtAllocProf.c` (compiled to UCRT64 `OdtAllocProf.dll`, zero `msvcrt.dll` imports) hooks Mono's BDWGC allocation callback (`mono_profiler_set_gc_allocation_callback`) strictly for the requested window (`POST /alloc/run` or `.\telem.ps1 alloc`) and detaches (`NULL`) immediately on completion, early stop, or shutdown so idle overhead is `0.00%`. It records exact per-type and per-thread allocated bytes, byte-weighted 12-frame managed call stacks, owner-assembly rollups, and optional post-GC retention deltas (`--gc-after`) without requiring Administrator rights.
+
+## 9. Multi-Replay Host Triage (`tools/telem/triage.py`)
+
+`tools/telem/triage.py` (`.\telem.ps1 triage <dir_or_zip...>`) ingests folders of player-submitted `F10` `.zip` bundles or extracted replay directories chronologically without requiring `capture.duckdb` to exist first. It produces a Markdown or JSON triage report covering per-capture frametime/hitch trends, cross-raid RAM/VRAM/Mono heap growth (using `session_raids.json` and `status.json`), periodic hitch interval detection, known mod conflict rules, Harmony collision/async-transpiler hazards, deduplicated exception attribution, and native `hangs.json` freeze/hitch stack summaries.

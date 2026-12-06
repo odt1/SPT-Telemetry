@@ -22,3 +22,8 @@ package-dir = { "" = "tools" }
 where = ["tools"]
 include = ["telem*"]
 exclude = ["telem.tests*"]
+
+# Editable installs (`pip install -e .`) resolve tools/eft_cpu.wprp via telem/__init__.py;
+# data-files ensures source/wheel distributions also carry the WPR profile.
+[tool.setuptools.data-files]
+"share/spt-telemetry" = ["tools/eft_cpu.wprp"]

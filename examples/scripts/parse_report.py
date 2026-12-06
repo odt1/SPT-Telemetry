@@ -25,7 +25,7 @@ _CONFOUND_WARN_KEYS = (
     ("camera_turn_warn", lambda c: f"Camera turn max={c.get('max_cam_turn_deg')} deg"),
     ("clouds_crossed_0_4", lambda c: f"Clouds crossed 0.4 ({c.get('cloud_min')}..{c.get('cloud_max')})"),
     ("clouds_range_warn", lambda c: f"Cloud range={c.get('cloud_range')} ({c.get('cloud_min')}..{c.get('cloud_max')})"),
-    ("sun_shadows_inactive_clouds", lambda c: f"Sun shadows inactive (clouds >= 0.4, mean shadow casters={c.get('mean_shadow_casters')})"),
+    ("sun_shadows_inactive_warn", lambda c: f"Sun shadows inactive (clouds >= 0.4, mean shadow casters={c.get('mean_shadow_casters')})"),
     ("gc_warn", lambda c: f"Mono GC collections: {c.get('gc_frames')} frames ({c.get('gc_gen0_total')} gen0)"),
     ("bots_swing_warn", lambda c: f"Bot count swing: {c.get('bots_min')}..{c.get('bots_max')} (delta={c.get('bots_swing')})"),
     ("baseline_drift_warn", lambda c: f"Baseline drift spread={(c.get('baseline_stability') or {}).get('spread_ms')} ms"),
@@ -60,7 +60,7 @@ def main() -> int:
     verdict = report.get("verdict") or {}
     reasons = "; ".join(verdict.get("reasons") or [])
     print(f"Capture       : {report.get('capture_id') or cap_dir.name}")
-    print(f"Verdict       : {verdict.get('classification', 'unknown')} — {reasons}")
+    print(f"Verdict       : {verdict.get('classification', 'unknown')} - {reasons}")
 
     confounds = report.get("confounds") or {}
     active_warnings = [fmt(confounds) for key, fmt in _CONFOUND_WARN_KEYS if confounds.get(key)]

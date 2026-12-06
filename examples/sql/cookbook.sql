@@ -80,15 +80,24 @@ ORDER BY samples DESC
 LIMIT 20;
 
 -- 5. Top 20 resolved C# / JIT hotspots only across all thread roles
+WITH role_totals AS (
+    SELECT
+        thread_role,
+        module,
+        symbol,
+        SUM(samples) AS total_samples,
+        ROUND(100.0 * SUM(samples) / NULLIF(SUM(SUM(samples)) OVER (PARTITION BY thread_role), 0), 2) AS pct_of_role
+    FROM v_etw_hotspots
+    GROUP BY thread_role, module, symbol
+)
 SELECT
     thread_role,
     module,
     symbol,
-    SUM(samples) AS total_samples,
-    ROUND(SUM(pct_role), 2) AS sum_pct_role
-FROM v_etw_hotspots
+    total_samples,
+    pct_of_role
+FROM role_totals
 WHERE module IN ('MonoJIT', 'NativeCave', 'DynamicCode')
-GROUP BY thread_role, module, symbol
 ORDER BY total_samples DESC
 LIMIT 20;
 

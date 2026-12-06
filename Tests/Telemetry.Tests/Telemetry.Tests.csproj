@@ -9,9 +9,15 @@
 
   <ItemGroup>
     <Compile Include="..\..\Client\Core\PrivacyScrubber.cs" Link="PrivacyScrubber.cs" />
+    <Compile Include="..\..\Client\Core\MainThreadQueue.cs" Link="MainThreadQueue.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <Reference Include="$(SptRoot)EscapeFromTarkov_Data\Managed\Newtonsoft.Json.dll" />
   </ItemGroup>
+
+  <Target Name="SptValidateTestReferences" BeforeTargets="BeforeBuild">
+    <Error Condition="!Exists('$(SptRoot)EscapeFromTarkov_Data\Managed\Newtonsoft.Json.dll')"
+           Text="Newtonsoft.Json.dll not found at '$(SptRoot)EscapeFromTarkov_Data\Managed\Newtonsoft.Json.dll'. Pass -p:SptPath=&quot;D:\Games\SPT&quot;, set SPT_PATH, or create $(SptRepoRoot)Spt.User.props." />
+  </Target>
 </Project>

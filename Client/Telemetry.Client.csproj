@@ -15,4 +15,9 @@
     <None Include="..\Native\OdtAllocProf.dll" CopyToOutputDirectory="PreserveNewest" Link="OdtAllocProf.dll" Condition="Exists('..\Native\OdtAllocProf.dll')" />
     <None Include="..\Native\OdtHangWatch.dll" CopyToOutputDirectory="PreserveNewest" Link="OdtHangWatch.dll" Condition="Exists('..\Native\OdtHangWatch.dll')" />
   </ItemGroup>
+
+  <Target Name="SptValidateNativeDlls" BeforeTargets="BeforeBuild" Condition="'$(Configuration)' == 'Release'">
+    <Error Condition="!Exists('..\Native\OdtAllocProf.dll') or !Exists('..\Native\OdtHangWatch.dll')"
+           Text="Release builds require Native\OdtAllocProf.dll and Native\OdtHangWatch.dll. Build them first with Native/build.sh (MSYS2 UCRT64 gcc)." />
+  </Target>
 </Project>

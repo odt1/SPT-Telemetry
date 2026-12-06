@@ -18,7 +18,7 @@ Without PDB symbols, `wpr`/`xperf` shows `UnityPlayer.dll!0x...` for native C++ 
    & $symchk "$env:SystemRoot\System32\ntdll.dll" /s "srv*C:\symbols*https://msdl.microsoft.com/download/symbols"
    & $symchk "$env:SystemRoot\System32\d3d11.dll" /s "srv*C:\symbols*https://msdl.microsoft.com/download/symbols"
    ```
-3. Verify with `.\telem.ps1 doctor` — `Offline Symbols` should report cached PDBs. If your cache lives elsewhere, set `$env:TELEM_SYMBOLS_PATH = "srv*D:\MySymbols"`.
+3. Verify with `.\telem.ps1 doctor` - `Offline Symbols` should report cached PDBs. If your cache lives elsewhere, set `$env:TELEM_SYMBOLS_PATH = "srv*D:\MySymbols"`.
 
 `SPT-Telemetry` always passes `srv*C:\symbols` (without an `https://` upstream) to `xperf -quiet -symbols`, guaranteeing offline post-processing never hangs waiting on remote symbol servers.
 
@@ -28,8 +28,8 @@ Best when playing normally and hunting intermittent stutters, hitches, or quick 
 
 1. **Instant Hitch Replay (`F10`)**:
    - Play normally; the zero-alloc ring buffer continuously holds the last 5 minutes (36,000 frames).
-   - Right after a stutter, press `F10`. The HUD banner confirms the flush path.
-   - Later, run `.\telem.ps1 report latest --rebuild --print` to inspect GC frames, camera spikes, and `PlayerLoop` stage outliers.
+   - Right after a stutter, freeze, or bug, press `F10`. The HUD banner confirms the save: `ODT-Telemetry` flushes the trailing 60 seconds (`Flight Recorder -> Replay Flush Seconds`) along with `SUMMARY.md`, live domain `snapshots/*.json`, head+tail spam-collapsed `logs/`, and a privacy-scrubbed `<capture_id>.zip` archive in `captures/`.
+   - Later, open `SUMMARY.md`, run `.\telem.ps1 report latest --rebuild --print` (or `.\telem.ps1 report path\to\replay.zip --print`) to inspect GC frames, camera spikes, and `PlayerLoop` stage outliers, or batch-triage multiple replays with `.\telem.ps1 triage path\to\replays_folder\`.
 2. **Zero-Alt-Tab Deep Capture (`Shift+F10`)**:
    - Enable `Control Plane -> Enable HTTP Control Plane` in BepInEx `F12` (disabled by default for end users).
    - Open an **Administrator PowerShell** once before launching the game and run:
@@ -39,7 +39,7 @@ Best when playing normally and hunting intermittent stutters, hitches, or quick 
    - Play in fullscreen/borderless. Whenever you encounter a slow spot, press `Shift+F10`. The watch daemon runs WPR + PresentMon + frame capture + live JIT resolve + DuckDB bundling while you never leave the game.
 3. **One-Key A/B Benchmark (`Ctrl+F10`)**:
    - Enable `Control Plane -> Enable Remote Control` in BepInEx `F12` (disabled by default for end users).
-   - Set `DefaultBenchPreset` in `F12` (defaults to `sun_shadows.json`, or drop your own `.json` into `BepInEx/plugins/ODT-Telemetry/presets/`).
+   - Set `Hotkeys -> Default Benchmark Preset` in `F12` (defaults to `sun_shadows.json`, or drop your own `.json` into `BepInEx/plugins/ODT-Telemetry/presets/`).
    - Stand still in raid and press `Ctrl+F10` (press again to abort cleanly and restore all settings).
 
 ## 3. Scripted PowerShell Workflow (Repeatable Mod Optimization)
@@ -112,11 +112,11 @@ When working with an AI coding agent in your mod repository:
 
 - **Harmony audit**: `.\telem.ps1 snap harmony --param collisions_only=true --out harmony.json` catches multi-mod prefix short-circuits, stacked transpilers, Mono `gshared` generic traps, and small inlined target methods.
 - **Passive watchdogs**: `.\telem.ps1 snap errors` shows deduplicated exceptions attributed to plugin assemblies, plus any mod flipping `GarbageCollector.GCMode` or replacing Unity's `PlayerLoop`.
-- **Post-raid leak scan**: Play a raid and extract/leave normally. Wait ~15 seconds on `MainMenu` for `post_raid_auto` to finish, then run:
+- **Post-raid leak scan**: `Watchdogs -> Enable Post-Raid Static Leak Scan` defaults to **`false`** so normal play has zero post-raid stutter. To audit leaks after leaving a raid, either enable `Enable Post-Raid Static Leak Scan` in BepInEx `F12` before the raid (wait ~10-15 s on `MainMenu` for `post_raid_auto`, then run `.\telem.ps1 snap leaks --param resources=true`), or leave auto-scan off and trigger an on-demand scan ~10 s after returning to `MainMenu`:
   ```powershell
-  .\telem.ps1 snap leaks --param resources=true
+  .\telem.ps1 snap leaks --param now=true --param resources=true
   ```
-  Verify `plugins_scanned == total_assemblies` (every loaded plugin assembly scanned under per-assembly node budgeting) and inspect `leaks[]` for any mod retaining `Player`, `BotOwner`, `GameWorld`, or airdrop references after raid unload.
+  Verify `plugins_scanned == total_assemblies` (every loaded plugin assembly scanned under per-assembly node budgeting) and inspect `leaks[]` for any mod retaining `Player`, `BotOwner`, `GameWorld`, or airdrop references after raid unload. (Avoid calling `--param now=true` after a `post_raid_auto` scan has already completed if you want to preserve its results.)
 
 ### Staged 10-Minute Systems Smoke Suite (`smoke`)
 
@@ -128,8 +128,8 @@ From `MainMenu` in an **Administrator PowerShell**, run:
 
 This single command orchestrates six segmented WPR ETW + PresentMon stages end-to-end:
 
-1. **Stage 1 (`01_menu_ui`)**: Main Menu ETW+PresentMon capture followed by UI rebuild diagnostics (after ETW stops so hooks do not pollute the trace) + pre-raid `mods`, `harmony`, `errors` snapshots.
+1. **Stage 1 (`01_menu_ui`)**: Captures pre-raid `harmony`, `errors`, and `ui` snapshots, runs a Main Menu ETW+PresentMon capture (`ui` and `errors` snapshots), and then runs `ui/capture` rebuild diagnostics (after ETW stops so hooks do not pollute the trace).
 2. **Stage 2 (`02_raid_load`)**: Triggers `menu/start_raid`, profiles the entire scene-load transition with stall survival, and records `raid_load_timeline.json`.
-3. **Stage 3 (`03_bots_pause_ab` + probes)**: Post-spawn warmup, early snapshots, `bots_pause_ab.json` A/B sweep, and early `bot_update` + `physics_casts` surgical probes.
-4. **Stage 4 (`04_midraid_bots`, `05_lateraid_bots`, `timeline.jsonl`)**: Endurance loop tracking Mono heap OLS slope (`MB/min`), Gen0 GCs, bot count & FPS trajectory, plus mid-raid and late-raid ETW+PresentMon windows and late probes.
-5. **Stage 5 (`06_raid_unload` + post-raid audit)**: Calls `menu/leave_raid`, profiles unload stalls, waits for `post_raid_auto` without overwriting it, captures `leaks` + `errors` + `harmony`, harvests logs/WER/RaidReview, and writes `smoke_summary.md` and `smoke_summary.json`.
+3. **Stage 3 (`03_bots_pause_ab` + probes)**: Post-spawn warmup, early snapshots (`shadows`, `scene`, `bots`, `mipstreaming`, and `leaks?resources=true`), early `ui/capture`, `bots_pause_ab.json` A/B sweep, and early `bot_update`, `physics_casts`, and `early_shadow_hooks` (`shadow_hooks`) surgical probes.
+4. **Stage 4 (`04_midraid_bots`, `05_lateraid_bots`, `timeline.jsonl`)**: Endurance loop tracking Mono heap OLS slope (`MB/min`), Gen0 GCs, bot count & FPS trajectory, plus mid-raid and late-raid ETW+PresentMon windows and late `bot_update` + `physics_casts` probes.
+5. **Stage 5 (`06_raid_unload` + post-raid audit)**: Calls `menu/leave_raid`, profiles unload stalls, collects `post_raid_auto` without overwriting it (or waits 10 s and runs on-demand `leaks?now=true` when auto-scan is disabled), captures `leaks`, `errors`, `harmony`, and `mipstreaming`, harvests logs/WER/RaidReview, and writes `smoke_summary.md` and `smoke_summary.json`.

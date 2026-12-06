@@ -25,7 +25,6 @@ internal sealed class RaidControlDomain : ITelemetryDomain
 
     private static volatile bool _freezeInput;
     private Harmony _inputHarmony;
-    private bool _inputPatchAttempted;
     private bool _wasInRaid;
 
     public string Name => "raid";
@@ -145,7 +144,6 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             }
             _inputHarmony = null;
         }
-        _inputPatchAttempted = false;
     }
 
     // -------------------------------------------------------------------------
@@ -223,10 +221,9 @@ internal sealed class RaidControlDomain : ITelemetryDomain
     // Lazy Input Freeze Harmony Patch (verified ModProfiler GameInputBlocker pattern)
     // -------------------------------------------------------------------------
 
-    private void EnsureInputBlockerInstalled()
+    private Exception EnsureInputBlockerInstalled()
     {
-        if (_inputPatchAttempted) return;
-        _inputPatchAttempted = true;
+        if (_inputHarmony != null) return null;
 
         try
         {
@@ -239,10 +236,12 @@ internal sealed class RaidControlDomain : ITelemetryDomain
                 prefix: new HarmonyMethod(AccessTools.Method(typeof(RaidControlDomain), nameof(InputDeliverPrefix))));
             _inputHarmony = harmony;
             Plugin.Log?.LogDebug($"[ODT-Telemetry] Input blocker installed on InputManager.{target.Name}");
+            return null;
         }
         catch (Exception ex)
         {
             Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed installing InputManager freeze patch: {ex.Message}");
+            return ex;
         }
     }
 
@@ -354,11 +353,22 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         float? yaw = body?.Value<float?>("yaw");
         float? pitch = body?.Value<float?>("pitch");
 
+        if (x.HasValue) ValidateFiniteFloat(x.Value, "x");
+        if (y.HasValue) ValidateFiniteFloat(y.Value, "y");
+        if (z.HasValue) ValidateFiniteFloat(z.Value, "z");
+        if (yaw.HasValue) ValidateFiniteFloat(yaw.Value, "yaw");
+        if (pitch.HasValue) ValidateFiniteFloat(pitch.Value, "pitch");
+
         if (!string.IsNullOrWhiteSpace(saveName))
         {
             if (player == null) throw new InvalidOperationException("Cannot save pose: MainPlayer is not active.");
             Vector3 pos = player.Position;
             Vector2 rot = player.Rotation;
+            ValidateFiniteFloat(pos.x, "x");
+            ValidateFiniteFloat(pos.y, "y");
+            ValidateFiniteFloat(pos.z, "z");
+            ValidateFiniteFloat(rot.x, "yaw");
+            ValidateFiniteFloat(rot.y, "pitch");
             var pose = new SavedPose
             {
                 Map = currentMap,
@@ -392,6 +402,12 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             {
                 throw new KeyNotFoundException($"Saved pose '{loadName}' not found in {PosesFilePath}.");
             }
+
+            ValidateFiniteFloat(pose.X, "pose.x");
+            ValidateFiniteFloat(pose.Y, "pose.y");
+            ValidateFiniteFloat(pose.Z, "pose.z");
+            ValidateFiniteFloat(pose.Yaw, "pose.yaw");
+            ValidateFiniteFloat(pose.Pitch, "pose.pitch");
 
             bool mapMismatch = !string.IsNullOrEmpty(pose.Map) &&
                 !string.Equals(pose.Map, currentMap, StringComparison.OrdinalIgnoreCase);
@@ -508,17 +524,31 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         };
     }
 
+    private static void ValidateFiniteFloat(float value, string name)
+    {
+        if (float.IsNaN(value) || float.IsInfinity(value))
+        {
+            throw new ArgumentException($"Pose parameter '{name}' must be a finite number (got {value}).");
+        }
+    }
+
     private object ActionFreezeCam(JObject body)
     {
         bool wasEnabled = _freezeInput;
         bool enabled = body?.Value<bool?>("enabled") ?? !_freezeInput;
         if (enabled)
         {
-            EnsureInputBlockerInstalled();
+            Exception patchError = EnsureInputBlockerInstalled();
+            if (_inputHarmony == null)
+            {
+                _freezeInput = false;
+                throw new InvalidOperationException(
+                    $"Cannot enable freeze_cam: InputManager freeze patch failed ({patchError?.Message ?? "unknown error"}).");
+            }
         }
         _freezeInput = enabled;
 
-        EventBus.Emit("freeze_cam", "raid", new { enabled, was_enabled = wasEnabled, patched = _inputHarmony != null });
+        EventBus.Emit("freeze_cam", "raid", new { enabled = _freezeInput, was_enabled = wasEnabled, patched = _inputHarmony != null });
         return new
         {
             enabled = _freezeInput,
@@ -562,6 +592,11 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         }
         else if (player.HandsController is IFirearmHandsController ifc)
         {
+            if (aimIndex.HasValue)
+            {
+                throw new InvalidOperationException(
+                    $"Cannot apply aim_index ({aimIndex.Value}): HandsController ({player.HandsController.GetType().Name}) does not support ChangeAimingMode (requires Player.FirearmController).");
+            }
             ifc.SetAim(aiming);
         }
         else
@@ -588,7 +623,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         bool inHideout = gw is HideoutGameWorld;
         Player player = gw != null ? gw.MainPlayer : null;
-        bool inRaid = gw != null && !inHideout && player != null;
+        bool inRaid = IsGameWorldInRaid(gw);
 
         string map = (gw != null && !string.IsNullOrEmpty(gw.LocationId))
             ? gw.LocationId

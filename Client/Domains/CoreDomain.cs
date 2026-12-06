@@ -13,8 +13,10 @@ using BepInEx.Configuration;
 using HarmonyLib;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using OdtTelemetry.Config;
 using OdtTelemetry.Core;
 using UnityEngine;
+using UnityEngine.Rendering.PostProcessing;
 using UnityEngine.SceneManagement;
 
 namespace OdtTelemetry.Domains;
@@ -161,14 +163,17 @@ internal sealed class CoreDomain : ITelemetryDomain
         }
 
         // Fallback for sections or keys that themselves contain ':'
-        foreach (var kv in config)
+        var configDict = (IDictionary<ConfigDefinition, ConfigEntryBase>)config;
+        foreach (var def in config.Keys)
         {
-            string combined = $"{kv.Key.Section}:{kv.Key.Key}";
+            string combined = $"{def.Section}:{def.Key}";
             if (string.Equals(combined, sectionAndKey, StringComparison.Ordinal) ||
                 string.Equals(combined, sectionAndKey, StringComparison.OrdinalIgnoreCase))
             {
-                entry = kv.Value;
-                return;
+                if (configDict.TryGetValue(def, out entry) && entry != null)
+                {
+                    return;
+                }
             }
         }
 
@@ -197,19 +202,22 @@ internal sealed class CoreDomain : ITelemetryDomain
         entry = null;
         if (config == null) return false;
 
+        var configDict = (IDictionary<ConfigDefinition, ConfigEntryBase>)config;
         var def = new ConfigDefinition(section, key);
-        if (((IDictionary<ConfigDefinition, ConfigEntryBase>)config).TryGetValue(def, out entry))
+        if (configDict.TryGetValue(def, out entry))
         {
             return true;
         }
 
-        foreach (var kv in config)
+        foreach (var candidateDef in config.Keys)
         {
-            if (string.Equals(kv.Key.Section, section, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(kv.Key.Key, key, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(candidateDef.Section, section, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(candidateDef.Key, key, StringComparison.OrdinalIgnoreCase))
             {
-                entry = kv.Value;
-                return true;
+                if (configDict.TryGetValue(candidateDef, out entry) && entry != null)
+                {
+                    return true;
+                }
             }
         }
         return false;
@@ -388,6 +396,7 @@ internal sealed class CoreDomain : ITelemetryDomain
             }
         }
 
+        bool scrub = TelemetryConfig.ScrubPersonalInfo != null && TelemetryConfig.ScrubPersonalInfo.Value;
         var entries = new List<object>();
         foreach (var kv in plugins.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
         {
@@ -401,12 +410,11 @@ internal sealed class CoreDomain : ITelemetryDomain
             var cfg = kv.Value?.Instance?.Config;
             if (cfg == null) continue;
 
+            var cfgDict = (IDictionary<ConfigDefinition, ConfigEntryBase>)cfg;
             string pluginName = kv.Value?.Metadata?.Name ?? guid;
-            foreach (var entryKv in cfg)
+            foreach (var def in cfg.Keys)
             {
-                var def = entryKv.Key;
-                var entry = entryKv.Value;
-                if (entry == null) continue;
+                if (!cfgDict.TryGetValue(def, out var entry) || entry == null) continue;
 
                 if (!string.IsNullOrEmpty(sectionFilter) &&
                     def.Section.IndexOf(sectionFilter, StringComparison.OrdinalIgnoreCase) < 0)
@@ -419,6 +427,17 @@ internal sealed class CoreDomain : ITelemetryDomain
                 bool changed = !AreConfigValuesEqual(val, defVal, entry.SettingType);
                 if (changedOnly && !changed) continue;
 
+                object safeVal = ToJsonSafeValue(val, entry.SettingType);
+                object safeDefVal = ToJsonSafeValue(defVal, entry.SettingType);
+                if (scrub)
+                {
+                    bool sensitive = PrivacyScrubber.IsSensitiveConfigKey(def.Key)
+                        || IsSensitiveConfigSection(def.Section);
+                    string keyOrSection = PrivacyScrubber.IsSensitiveConfigKey(def.Key) ? def.Key : def.Section;
+                    safeVal = ScrubJsonSafeConfigValue(keyOrSection, sensitive, safeVal);
+                    safeDefVal = ScrubJsonSafeConfigValue(keyOrSection, sensitive, safeDefVal);
+                }
+
                 entries.Add(new
                 {
                     guid,
@@ -426,8 +445,8 @@ internal sealed class CoreDomain : ITelemetryDomain
                     section = def.Section,
                     key = def.Key,
                     type = entry.SettingType?.Name,
-                    value = ToJsonSafeValue(val, entry.SettingType),
-                    default_value = ToJsonSafeValue(defVal, entry.SettingType),
+                    value = safeVal,
+                    default_value = safeDefVal,
                     changed,
                     target = $"bepinex:{guid}:{def.Section}:{def.Key}"
                 });
@@ -440,6 +459,32 @@ internal sealed class CoreDomain : ITelemetryDomain
             filters = new { guid = guidFilter, section = sectionFilter, changed_only = changedOnly },
             entries
         };
+    }
+
+    private static bool IsSensitiveConfigSection(string section)
+    {
+        if (string.IsNullOrWhiteSpace(section)) return false;
+        if (PrivacyScrubber.IsSensitiveConfigKey(section)) return true;
+        string normalized = section.Replace(" ", string.Empty).Replace("-", string.Empty).Replace("_", string.Empty);
+        return normalized.IndexOf("password", StringComparison.OrdinalIgnoreCase) >= 0
+            || normalized.IndexOf("secret", StringComparison.OrdinalIgnoreCase) >= 0
+            || normalized.IndexOf("token", StringComparison.OrdinalIgnoreCase) >= 0
+            || normalized.IndexOf("apikey", StringComparison.OrdinalIgnoreCase) >= 0
+            || normalized.IndexOf("webhook", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static object ScrubJsonSafeConfigValue(string keyOrSection, bool forceSensitive, object safeVal)
+    {
+        if (safeVal == null || safeVal is bool) return safeVal;
+        string str = safeVal as string;
+        if (forceSensitive)
+        {
+            string raw = str ?? safeVal.ToString();
+            if (string.IsNullOrEmpty(raw)) return safeVal;
+            string scrubKey = PrivacyScrubber.IsSensitiveConfigKey(keyOrSection) ? keyOrSection : "secret";
+            return PrivacyScrubber.ScrubConfigValue(scrubKey, raw);
+        }
+        return str != null ? PrivacyScrubber.ScrubConfigValue(keyOrSection, str) : safeVal;
     }
 
     private static bool AreConfigValuesEqual(object a, object b, Type type)
@@ -496,7 +541,10 @@ internal sealed class CoreDomain : ITelemetryDomain
         if (persist)
         {
             entry.BoxedValue = newValue;
-            config.Save();
+            if (!config.SaveOnConfigSet)
+            {
+                config.Save();
+            }
         }
         else
         {
@@ -1178,6 +1226,28 @@ internal sealed class CoreDomain : ITelemetryDomain
         return null;
     }
 
+    private static bool IsCloningUnityAssetProperty(object instance, string propName)
+    {
+        if (instance == null) return false;
+        if (instance is Renderer &&
+            (string.Equals(propName, "material", StringComparison.Ordinal) ||
+             string.Equals(propName, "materials", StringComparison.Ordinal)))
+        {
+            return true;
+        }
+        if (instance is MeshFilter &&
+            string.Equals(propName, "mesh", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        if (instance is PostProcessVolume &&
+            string.Equals(propName, "profile", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        return false;
+    }
+
     private static Dictionary<string, object> SummarizeObjectMembers(object instance, Type type)
     {
         var dict = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -1195,6 +1265,11 @@ internal sealed class CoreDomain : ITelemetryDomain
             if (dict.Count >= 96) break;
             if (!p.CanRead || p.GetIndexParameters().Length != 0) continue;
             if (dict.ContainsKey(p.Name)) continue;
+            if (IsCloningUnityAssetProperty(instance, p.Name))
+            {
+                dict[p.Name] = "<skipped: clones asset; inspect shared*>";
+                continue;
+            }
             try { dict[p.Name] = ToJsonSafeValue(p.GetValue(instance), p.PropertyType); }
             catch (Exception ex) { dict[p.Name] = $"<error: {ex.Message}>"; }
         }

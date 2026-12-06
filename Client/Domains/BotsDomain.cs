@@ -21,6 +21,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
 
     private static volatile bool _aiPaused;
     private static Harmony _pauseHarmony;
+    private bool _wasInRaid;
 
     private readonly Plane[] _frustumPlanes = new Plane[6];
 
@@ -53,6 +54,14 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         scalars.AnimatorsActive = 0;
 
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
+        if (_wasInRaid && !inRaid && _aiPaused)
+        {
+            SetAiPaused(false);
+            Plugin.Log?.LogInfo("[ODT-Telemetry] Automatically cleared PauseAI on raid exit.");
+        }
+        _wasInRaid = inRaid;
+
         if (gw != null && gw._allPlayersEverExisted != null)
         {
             int ragdolls = 0;
@@ -102,7 +111,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         if (!hasBotsController)
         {
             // FIKA peer-client fallback: remote bots/players exist as IPlayer (ObservedPlayerView) in GameWorld.RegisteredPlayers.
-            var registered = gw?.RegisteredPlayers;
+            var registered = gw != null ? gw.RegisteredPlayers : null;
             if (registered == null || registered.Count == 0) return;
 
             int obsAlive = 0;
@@ -112,12 +121,27 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             for (int i = 0; i < registered.Count; i++)
             {
                 IPlayer ip = registered[i];
-                if (ip == null || ip.IsYourPlayer || ReferenceEquals(ip, mainPlayer)) continue;
-                var hc = ip.HealthController;
-                if (hc != null && !hc.IsAlive) continue;
+                if (ip == null || (ip is UnityEngine.Object uo && uo == null)) continue;
+                if (ReferenceEquals(ip, mainPlayer)) continue;
+                bool isYourPlayer = false;
+                try { isYourPlayer = ip.IsYourPlayer; }
+                catch { continue; }
+                if (isYourPlayer) continue;
+
+                bool isAlive = true;
+                try
+                {
+                    var hc = ip.HealthController;
+                    if (hc != null) isAlive = hc.IsAlive;
+                }
+                catch { continue; }
+                if (!isAlive) continue;
+
+                Vector3 pos;
+                try { pos = ip.Position; }
+                catch { continue; }
 
                 obsAlive++;
-                Vector3 pos = ip.Position;
                 if (hasRefPos)
                 {
                     float sqrDist = (pos - refPos).sqrMagnitude;
@@ -212,6 +236,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
 
     public void OnShutdown()
     {
+        _wasInRaid = false;
         SetAiPaused(false);
     }
 
@@ -266,19 +291,21 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         }
 
         var queued = botsController.Bots._botsToAdd;
-        int queuedCount = 0;
+        var queuedSet = new HashSet<BotOwner>();
         if (queued != null && queued.Count > 0)
         {
             for (int i = 0; i < queued.Count; i++)
             {
                 var b = queued[i];
-                if (b != null && seen.Add(b))
+                if (b != null)
                 {
-                    snapshot.Add(b);
-                    queuedCount++;
+                    queuedSet.Add(b);
+                    if (seen.Add(b))
+                    {
+                        snapshot.Add(b);
+                    }
                 }
             }
-            queued.Clear();
         }
 
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
@@ -286,6 +313,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         if (botGame is UnityEngine.Object botGameObj && botGameObj == null) botGame = null;
 
         int cleared = 0;
+        int queuedCleared = 0;
         int failed = 0;
         for (int i = 0; i < snapshot.Count; i++)
         {
@@ -335,18 +363,26 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                     }
                 }
 
+                if (queuedSet.Contains(bot))
+                {
+                    queued?.Remove(bot);
+                    queuedCleared++;
+                }
+
                 cleared++;
             }
             catch (Exception ex)
             {
                 failed++;
-                Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed to clear bot {bot.Id}: {ex.Message}");
+                int botId = -1;
+                try { if (bot != null) botId = bot.Id; } catch { }
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed to clear bot {botId}: {ex.Message}");
             }
         }
 
         int remaining = botsController.Bots.Count + (botsController.Bots._botsToAdd?.Count ?? 0);
-        EventBus.Emit("bots_clear", "bots", new { cleared, queued_cleared = queuedCount, failed, active_remaining = remaining });
-        return new { cleared, queued_cleared = queuedCount, failed, active_remaining = remaining };
+        EventBus.Emit("bots_clear", "bots", new { cleared, queued_cleared = queuedCleared, failed, active_remaining = remaining });
+        return new { cleared, queued_cleared = queuedCleared, failed, active_remaining = remaining };
     }
 
     private object ActionSpawnBots(JObject body)
@@ -417,10 +453,34 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         var botSetCheck = botsController?.Bots?._botOwners;
         if (botsController == null || botSetCheck == null || botSetCheck.Count == 0)
         {
-            var registered = gw?.RegisteredPlayers;
+            var registered = gw != null ? gw.RegisteredPlayers : null;
             if (registered != null && registered.Count > 0)
             {
-                return BuildObservedPlayersSnapshot(gw, registered, botsController != null);
+                Player localPlayer = gw != null ? gw.MainPlayer : null;
+                bool hasRemotePlayer = false;
+                if (botsController != null)
+                {
+                    for (int i = 0; i < registered.Count; i++)
+                    {
+                        IPlayer ip = registered[i];
+                        if (ip == null || (ip is UnityEngine.Object uo && uo == null)) continue;
+                        if (ReferenceEquals(ip, localPlayer)) continue;
+                        try
+                        {
+                            if (!ip.IsYourPlayer)
+                            {
+                                hasRemotePlayer = true;
+                                break;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                if (botsController == null || hasRemotePlayer)
+                {
+                    return BuildObservedPlayersSnapshot(gw, registered, botsController != null);
+                }
             }
 
             if (botsController == null)
@@ -656,7 +716,12 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         for (int i = 0; i < registered.Count; i++)
         {
             IPlayer ip = registered[i];
-            if (ip == null || ip.IsYourPlayer || ReferenceEquals(ip, mainPlayer)) continue;
+            if (ip == null || (ip is UnityEngine.Object uo && uo == null)) continue;
+            if (ReferenceEquals(ip, mainPlayer)) continue;
+            bool isYourPlayer = false;
+            try { isYourPlayer = ip.IsYourPlayer; }
+            catch { continue; }
+            if (isYourPlayer) continue;
 
             bool isAlive = true;
             try
@@ -687,20 +752,32 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             string role = null;
             try
             {
-                nick = ip.Profile?.Nickname;
+                nick = (ip as EFT.NextObservedPlayer.ObservedPlayerView)?.NickName;
+            }
+            catch { }
+            try
+            {
+                if (string.IsNullOrEmpty(nick)) nick = ip.Profile?.Nickname;
                 role = ip.Profile?.Info?.Settings?.Role.ToString();
             }
             catch { }
 
+            int ipId = -1;
+            string ipProfileId = null;
+            string ipSide = null;
+            try { ipId = ip.Id; } catch { }
+            try { ipProfileId = ip.ProfileId; } catch { }
+            try { ipSide = ip.Side.ToString(); } catch { }
+
             rows.Add(new
             {
-                id = ip.Id,
-                profile_id = ip.ProfileId,
-                name = nick ?? ip.GetType().Name,
+                id = ipId,
+                profile_id = ipProfileId,
+                name = !string.IsNullOrEmpty(nick) ? nick : ip.GetType().Name,
                 player_type = ip.GetType().Name,
                 is_ai = isAi,
                 role,
-                side = ip.Side.ToString(),
+                side = ipSide,
                 alive = isAlive,
                 pos = new { x = Math.Round(pos.x, 2), y = Math.Round(pos.y, 2), z = Math.Round(pos.z, 2) },
                 distance_m = dist >= 0f ? Math.Round(dist, 2) : -1.0,

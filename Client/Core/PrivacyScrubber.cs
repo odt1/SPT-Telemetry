@@ -10,57 +10,97 @@ internal sealed class ScrubContext
     public string GameRootDir { get; set; }
     public string ProfileId { get; set; }
     public string ProfileNickname { get; set; }
+    public string MachineName { get; set; }
 }
 
 // Pure-C# privacy redactor for shareable replay bundles (.zip) and launch arguments.
 // Zero Unity dependencies so it can be unit-tested directly by Telemetry.Tests.
 internal static class PrivacyScrubber
 {
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+
     private static readonly Regex WindowsUserPathRegex = new(
-        @"(?<prefix>[A-Za-z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/))(?<user>[^\\/\r\n""'<>|]+)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        @"(?:(?<drive>[A-Za-z]:)|(?<uncslash>\\\\\\\\|\\\\)(?<unchost>[^\\/\r\n""'<>|(),;\[\]:*?\s]+))(?<mid>(?:\\\\|\\|/)Users(?:\\\\|\\|/))(?<user>[^\s\\/\r\n""'<>|(),;\[\]:*?]+(?: [^\s\\/\r\n""'<>|(),;\[\]:*?]+){0,2}(?=(?:\\\\|\\|/))|[^\\/\r\n""'<>|(),;\[\]:*?\s]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
 
     private static readonly Regex PhpSessIdRegex = new(
         @"(?<prefix>\bPHPSESSID\s*[=:]\s*)(?<val>[A-Za-z0-9._\-]{6,})",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
 
     private static readonly Regex AuthHeaderRegex = new(
-        @"(?<prefix>(?:\bAuthorization|\bX-Api-Key|\bApiKey|\bAccessToken|\bRefreshToken|\bSessionToken|\bSessionId|\bPassword|\bPasswd|\bSecret|\bWebhookUrl)\s*""?\s*[:=]\s*""?(?:Bearer\s+)?)(?<val>[A-Za-z0-9._\-+/=:?&#]{6,})",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        @"(?<prefix>(?<![?&])(?:\bAuthorization|\bX-Api-Key|\bApiKey|\bapi_key|\bAccessToken|\baccess_token|\bRefreshToken|\brefresh_token|\bSessionToken|\bsession_token|\bSessionId|\bsession_id|\bAuthToken|\bauth_token|\bPassword|\bPasswd|\bSecret|\bWebhookUrl|\bwebhook_url)\s*""?\s*[:=]\s*""?(?:(?:Bearer|Basic)\s+)?)(?<val>[A-Za-z0-9._\-+/=:?&#]{6,})",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex JsonCookieHeaderRegex = new(
+        @"(?<prefix>""(?:Set-Cookie|Cookie)""\s*:\s*"")(?<val>(?:\\.|[^""\\\r\n])+)""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex PlainCookieHeaderRegex = new(
+        @"(?<prefix>(?:^|(?<=[\r\n\s""]))(?:Set-Cookie|Cookie)\s*:\s*)(?<val>[^\r\n""{}]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
 
     private static readonly Regex CliTokenRegex = new(
         @"(?<prefix>(?:-token|--token|-session|--session)[=\s]+""?)(?<val>[^""\s,}]+)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
 
     private static readonly Regex JsonBackendUrlRegex = new(
         @"(?<prefix>""?(?:BackendUrl|ServerUrl|HostUrl|RemoteUrl|MatchmakerUrl|WebhookUrl)""?\s*[:=]\s*""?)(?<url>https?://[^""'\s,}]+)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
 
     private static readonly Regex UrlHostRegex = new(
-        @"(?<scheme>(?:https?|wss?|udp|tcp)://)(?<host>[^/\s""'<>:,}]+)(?<port>:\d{2,5})?",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        @"(?<scheme>(?:https?|wss?|udp|tcp)://)(?:(?<userinfo>[^/\s""'<>?#)\]}@;]+)@)?(?<host>\[[0-9A-Fa-f:.]+\]|[^/\s""'<>:,}?#)\]\[;]+)(?<port>:\d{2,5})?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex UrlQuerySecretRegex = new(
+        @"(?<prefix>[?&](?:token|api_key|apikey|key|auth|auth_token|access_token|refresh_token|sig|secret|password|session|session_id|session_token)=)(?<val>[^&\s""'<>#)\]}]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex DiscordWebhookPathRegex = new(
+        @"(?<prefix>/api/(?:v\d+/)?webhooks/\d+/)(?<token>[^/\s""'<>?#)\]}]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
 
     private static readonly Regex IpWithPortRegex = new(
         @"(?<![\d.])(?<ip>(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?<port>:\d{2,5})\b",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled,
+        RegexTimeout);
 
     private static readonly Regex ContextIpRegex = new(
-        @"(?<prefix>\b(?:ip|host|endpoint|peer|remote|server|client|address|connect(?:ing|ed)?\s+to)\s*""?\s*[:=]\s*""?)(?<ip>(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![\d.])",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        @"(?<prefix>\b(?:(?:ip|host|endpoint|peer|remote|server|client|address)\s*""?\s*[:=]\s*""?|connect(?:ing|ed)?\s+to(?:\s*[:=]\s*|\s+)""?))(?<ip>(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![\d.])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
 
     private static readonly Regex JsonProfileIdRegex = new(
         @"(?<prefix>""(?:profile_id|profileId|aid|account_id|accountId)""\s*:\s*"")(?<val>[A-Za-z0-9_\-]{12,})""",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
 
     private static readonly Regex JsonPlayerNameRegex = new(
-        @"(?<prefix>""(?:profile_name|nickname)""\s*:\s*"")(?<val>[^""\r\n]{1,64})""",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        @"(?<prefix>""(?:profile_name|nickname|last_aggressor)""\s*:\s*"")(?<val>(?:\\.|[^""\\\r\n])+)""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
 
     private static readonly HashSet<string> GenericNicknameStopwords = new(StringComparer.OrdinalIgnoreCase)
     {
         "bot", "scav", "usec", "bear", "pmc", "player", "main", "true", "false", "null", "none",
         "error", "info", "warn", "debug", "test", "user", "admin", "default", "system", "unity",
         "client", "server", "local", "game", "raid", "boss", "sniper", "raider", "rogue"
+    };
+
+    private static readonly HashSet<string> GenericMachineStopwords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "desktop", "laptop", "workstation", "computer", "host", "localhost", "windows", "win10",
+        "win11", "home", "gaming", "main", "system", "server", "client", "default", "local",
+        "admin", "user", "test", "unity", "tarkov"
     };
 
     private static readonly HashSet<string> SafePublicDomains = new(StringComparer.OrdinalIgnoreCase)
@@ -117,15 +157,28 @@ internal static class PrivacyScrubber
         return false;
     }
 
+    internal static bool IsSensitiveConfigKey(string section, string key)
+    {
+        if (IsSensitiveConfigKey(key)) return true;
+        if (string.IsNullOrWhiteSpace(section)) return false;
+        if (IsSensitiveConfigKey(section)) return true;
+        return IsSensitiveConfigKey(section + key);
+    }
+
     internal static string ScrubConfigValue(string key, string value)
+        => ScrubConfigValue(null, key, value);
+
+    internal static string ScrubConfigValue(string section, string key, string value)
     {
         if (string.IsNullOrEmpty(value)) return value;
-        if (IsSensitiveConfigKey(key))
+        if (IsSensitiveConfigKey(section, key))
         {
             if (string.Equals(value, "true", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(value, "false", StringComparison.OrdinalIgnoreCase) ||
-                value.IndexOf("127.0.0.1", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                value.IndexOf("localhost", StringComparison.OrdinalIgnoreCase) >= 0)
+                string.Equals(value, "false", StringComparison.OrdinalIgnoreCase))
+            {
+                return value;
+            }
+            if (IsCleanLoopbackConfigValue(value))
             {
                 return value;
             }
@@ -161,7 +214,9 @@ internal static class PrivacyScrubber
             }
 
             if (arg.StartsWith("-token=", StringComparison.OrdinalIgnoreCase) ||
-                arg.StartsWith("--token=", StringComparison.OrdinalIgnoreCase))
+                arg.StartsWith("--token=", StringComparison.OrdinalIgnoreCase) ||
+                arg.StartsWith("-session=", StringComparison.OrdinalIgnoreCase) ||
+                arg.StartsWith("--session=", StringComparison.OrdinalIgnoreCase))
             {
                 int eq = arg.IndexOf('=');
                 result[i] = arg.Substring(0, eq + 1) + "<REDACTED>";
@@ -181,7 +236,7 @@ internal static class PrivacyScrubber
         return result;
     }
 
-    internal static string ScrubText(string text, ScrubContext ctx)
+    internal static string ScrubText(string text, ScrubContext ctx, bool isJson = false)
     {
         if (string.IsNullOrEmpty(text)) return text;
 
@@ -204,54 +259,72 @@ internal static class PrivacyScrubber
             }
         }
 
-        // 2. Any remaining C:\Users\<name> paths
-        s = WindowsUserPathRegex.Replace(s, "${prefix}<USER>");
+        // 2. Any remaining C:\Users\<name> and UNC \\HOST\Users\<name> paths
+        s = SafeReplace(s, WindowsUserPathRegex, m =>
+        {
+            if (m.Groups["unchost"].Success)
+            {
+                return m.Groups["uncslash"].Value + "<HOST>" + m.Groups["mid"].Value + "<USER>";
+            }
+            return m.Groups["drive"].Value + m.Groups["mid"].Value + "<USER>";
+        });
 
         // 3. Session cookies, tokens, auth headers, CLI tokens
-        s = PhpSessIdRegex.Replace(s, "${prefix}<REDACTED>");
-        s = AuthHeaderRegex.Replace(s, "${prefix}<REDACTED>");
-        s = CliTokenRegex.Replace(s, "${prefix}<REDACTED>");
+        s = SafeReplace(s, PhpSessIdRegex, "${prefix}<REDACTED>");
+        s = SafeReplace(s, AuthHeaderRegex, "${prefix}<REDACTED>");
+        s = SafeReplace(s, JsonCookieHeaderRegex, "${prefix}<REDACTED>\"");
+        s = SafeReplace(s, PlainCookieHeaderRegex, "${prefix}<REDACTED>");
+        s = SafeReplace(s, CliTokenRegex, "${prefix}<REDACTED>");
 
         // 4. Backend/server URLs in config or EFT launch args
-        s = JsonBackendUrlRegex.Replace(s, m =>
+        s = SafeReplace(s, JsonBackendUrlRegex, m =>
         {
             string url = m.Groups["url"].Value;
             if (IsLoopbackUrl(url)) return m.Value;
             return m.Groups["prefix"].Value + ScrubUrlHost(url);
         });
 
-        // 5. Generic non-loopback URLs (preserve loopback & known public doc/GitHub domains)
-        s = UrlHostRegex.Replace(s, m =>
+        // 5. Generic non-loopback URLs (preserve loopback & known public doc/GitHub domains, always scrub userinfo/secrets)
+        s = SafeReplace(s, UrlHostRegex, m =>
         {
             string host = m.Groups["host"].Value;
-            if (IsLoopbackHost(host) || IsSafePublicHost(host)) return m.Value;
+            bool hasUserInfo = m.Groups["userinfo"].Success;
+            if (IsLoopbackHost(host) || IsSafePublicHost(host))
+            {
+                return hasUserInfo
+                    ? m.Groups["scheme"].Value + "<REDACTED>@" + host + m.Groups["port"].Value
+                    : m.Value;
+            }
             return m.Groups["scheme"].Value + "<REMOTE_HOST>" + m.Groups["port"].Value;
         });
 
+        s = SafeReplace(s, UrlQuerySecretRegex, "${prefix}<REDACTED>");
+        s = SafeReplace(s, DiscordWebhookPathRegex, "${prefix}<REDACTED>");
+
         // 6. IPv4:port and keyword-prefixed IPv4 (avoids touching version numbers like 0.16.9.40743)
-        s = IpWithPortRegex.Replace(s, m =>
+        s = SafeReplace(s, IpWithPortRegex, m =>
         {
             string ip = m.Groups["ip"].Value;
             if (IsLoopbackOrWildcardIp(ip)) return m.Value;
             return "<REMOTE_IP>" + m.Groups["port"].Value;
         });
 
-        s = ContextIpRegex.Replace(s, m =>
+        s = SafeReplace(s, ContextIpRegex, m =>
         {
             string ip = m.Groups["ip"].Value;
             if (IsLoopbackOrWildcardIp(ip)) return m.Value;
             return m.Groups["prefix"].Value + "<REMOTE_IP>";
         });
 
-        // 7. Structured JSON profile_id / nickname fields
-        s = JsonProfileIdRegex.Replace(s, m =>
+        // 7. Structured JSON profile_id / nickname / last_aggressor fields
+        s = SafeReplace(s, JsonProfileIdRegex, m =>
         {
             string val = m.Groups["val"].Value;
             if (string.Equals(val, "<PROFILE_ID>", StringComparison.Ordinal)) return m.Value;
             return m.Groups["prefix"].Value + "<PROFILE_ID>\"";
         });
 
-        s = JsonPlayerNameRegex.Replace(s, m =>
+        s = SafeReplace(s, JsonPlayerNameRegex, m =>
         {
             string val = m.Groups["val"].Value;
             if (string.Equals(val, "<PLAYER>", StringComparison.Ordinal)) return m.Value;
@@ -261,32 +334,64 @@ internal static class PrivacyScrubber
         if (ctx != null && !string.IsNullOrWhiteSpace(ctx.ProfileNickname))
         {
             string nick = ctx.ProfileNickname.Trim();
-            // Always scrub exact match inside JSON `"name": "<nick>"`
-            s = ReplaceIgnoreCase(s, "\"name\": \"" + nick + "\"", "\"name\": \"<PLAYER>\"");
-            s = ReplaceIgnoreCase(s, "\"name\":\"" + nick + "\"", "\"name\":\"<PLAYER>\"");
+            string jsonEscapedNick = nick.Replace("\\", "\\\\").Replace("\"", "\\\"");
 
-            // Also scrub plain-text player nickname occurrences in mod logs (e.g., "player: DEV1", "MainPlayer (DEV1)"),
-            // guarding against short/generic nicknames or hyphenated mod identifiers like "ODT-Telemetry".
+            // Always scrub exact match inside JSON `"name": "<nick>"` (including JSON-escaped quotes).
+            s = SafeReplaceDynamic(
+                s,
+                @"(?<prefix>""name""\s*:\s*"")" + Regex.Escape(jsonEscapedNick) + @"""",
+                "${prefix}<PLAYER>\"",
+                RegexOptions.IgnoreCase);
+            if (!string.Equals(jsonEscapedNick, nick, StringComparison.Ordinal))
+            {
+                s = SafeReplaceDynamic(
+                    s,
+                    @"(?<prefix>""name""\s*:\s*"")" + Regex.Escape(nick) + @"""",
+                    "${prefix}<PLAYER>\"",
+                    RegexOptions.IgnoreCase);
+            }
+
+            // Scrub plain-text player nickname occurrences in mod logs (e.g., "player: DEV1", "MainPlayer (DEV1)"),
+            // guarding against short/generic nicknames, hyphenated mod identifiers, C# member accesses (Light.shadows),
+            // and JSON keys ("<nick>":). Never run uncontextualized whole-word replacement when isJson is true.
             if (nick.Length >= 3 && !GenericNicknameStopwords.Contains(nick) &&
                 s.IndexOf(nick, StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 string escaped = Regex.Escape(nick);
-                if (nick.Length >= 4)
+                if (!isJson && nick.Length >= 4)
                 {
-                    s = Regex.Replace(
+                    s = SafeReplaceDynamic(
                         s,
-                        @"(?<![A-Za-z0-9_\-])" + escaped + @"(?![A-Za-z0-9_\-])",
+                        @"(?<![A-Za-z0-9_\-.])" + escaped + @"(?![A-Za-z0-9_\-]|\.[A-Za-z_]|""\s*:)",
                         "<PLAYER>",
                         RegexOptions.IgnoreCase);
                 }
                 else
                 {
-                    s = Regex.Replace(
+                    s = SafeReplaceDynamic(
                         s,
-                        @"(?<prefix>\b(?:player|mainplayer|nickname|profile|account)\s*(?:[:=]\s*|\(\s*))" + escaped + @"(?![A-Za-z0-9_\-])",
+                        @"(?<prefix>\b(?:player|mainplayer|nickname|profile|account)\s*(?:[:=]\s*|\(\s*))" + escaped + @"(?![A-Za-z0-9_\-]|\.[A-Za-z_]|""\s*:)",
                         "${prefix}<PLAYER>",
                         RegexOptions.IgnoreCase);
                 }
+            }
+        }
+
+        // 8. Local Windows MachineName (when >= 4 chars and not a generic word)
+        if (ctx != null && !string.IsNullOrWhiteSpace(ctx.MachineName))
+        {
+            string machine = ctx.MachineName.Trim();
+            if (machine.Length >= 4 &&
+                !GenericNicknameStopwords.Contains(machine) &&
+                !GenericMachineStopwords.Contains(machine) &&
+                s.IndexOf(machine, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string escapedMachine = Regex.Escape(machine);
+                s = SafeReplaceDynamic(
+                    s,
+                    @"(?<![A-Za-z0-9_\-.])" + escapedMachine + @"(?![A-Za-z0-9_\-]|\.[A-Za-z_]|""\s*:)",
+                    "<HOST>",
+                    RegexOptions.IgnoreCase);
             }
         }
 
@@ -303,6 +408,42 @@ internal static class PrivacyScrubber
             || relativePath.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
             || relativePath.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase)
             || relativePath.EndsWith(".csv", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string SafeReplace(string input, Regex regex, string replacement)
+    {
+        try { return regex.Replace(input, replacement); }
+        catch (RegexMatchTimeoutException) { return input; }
+    }
+
+    private static string SafeReplace(string input, Regex regex, MatchEvaluator evaluator)
+    {
+        try { return regex.Replace(input, evaluator); }
+        catch (RegexMatchTimeoutException) { return input; }
+    }
+
+    private static string SafeReplace(string input, Regex regex, MatchEvaluator evaluator, int count)
+    {
+        try { return regex.Replace(input, evaluator, count); }
+        catch (RegexMatchTimeoutException) { return input; }
+    }
+
+    private static string SafeReplaceDynamic(string input, string pattern, string replacement, RegexOptions options)
+    {
+        try { return Regex.Replace(input, pattern, replacement, options, RegexTimeout); }
+        catch (RegexMatchTimeoutException) { return input; }
+    }
+
+    private static bool SafeIsMatch(Regex regex, string input)
+    {
+        try { return regex.IsMatch(input); }
+        catch (RegexMatchTimeoutException) { return false; }
+    }
+
+    private static Match SafeMatch(Regex regex, string input)
+    {
+        try { return regex.Match(input); }
+        catch (RegexMatchTimeoutException) { return Match.Empty; }
     }
 
     private static string ReplacePathVariants(string text, string rawPath, string replacement)
@@ -339,25 +480,76 @@ internal static class PrivacyScrubber
         return sb.ToString();
     }
 
+    private static bool IsCleanLoopbackConfigValue(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        string trimmed = value.Trim();
+
+        if (IsLoopbackHost(trimmed))
+        {
+            return true;
+        }
+
+        string toParse = trimmed;
+        if (trimmed.IndexOf("://", StringComparison.Ordinal) < 0)
+        {
+            if (trimmed.IndexOfAny(new[] { '/', '?', '#', '@', ' ', '\t', '\r', '\n' }) >= 0)
+            {
+                return false;
+            }
+            toParse = "http://" + trimmed;
+        }
+
+        if (!Uri.TryCreate(toParse, UriKind.Absolute, out Uri uri)) return false;
+        if (!string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(uri.Scheme, "ws", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(uri.Scheme, "wss", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(uri.Scheme, "tcp", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(uri.Scheme, "udp", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
+        if (string.IsNullOrEmpty(uri.Host) || !IsLoopbackHost(uri.Host)) return false;
+        if (!string.IsNullOrEmpty(uri.Query) &&
+            (SafeIsMatch(UrlQuerySecretRegex, uri.Query) || SafeIsMatch(PhpSessIdRegex, uri.Query)))
+        {
+            return false;
+        }
+        if (!string.IsNullOrEmpty(uri.AbsolutePath) && SafeIsMatch(DiscordWebhookPathRegex, uri.AbsolutePath))
+        {
+            return false;
+        }
+        return true;
+    }
+
     private static bool IsLoopbackUrl(string url)
     {
-        var m = UrlHostRegex.Match(url);
-        return m.Success && IsLoopbackHost(m.Groups["host"].Value);
+        var m = SafeMatch(UrlHostRegex, url);
+        return m.Success && !m.Groups["userinfo"].Success && IsLoopbackHost(m.Groups["host"].Value);
     }
 
     private static string ScrubUrlHost(string url)
     {
-        return UrlHostRegex.Replace(url, m =>
+        return SafeReplace(url, UrlHostRegex, m =>
         {
             string host = m.Groups["host"].Value;
-            if (IsLoopbackHost(host)) return m.Value;
+            bool hasUserInfo = m.Groups["userinfo"].Success;
+            if (IsLoopbackHost(host))
+            {
+                return hasUserInfo
+                    ? m.Groups["scheme"].Value + "<REDACTED>@" + host + m.Groups["port"].Value
+                    : m.Value;
+            }
             return m.Groups["scheme"].Value + "<REMOTE_HOST>" + m.Groups["port"].Value;
         }, 1);
     }
 
     private static bool IsLoopbackHost(string host)
     {
-        if (string.IsNullOrEmpty(host)) return true;
+        if (string.IsNullOrWhiteSpace(host)) return false;
         string h = host.Trim().Trim('[', ']');
         return string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase)
             || string.Equals(h, "127.0.0.1", StringComparison.Ordinal)

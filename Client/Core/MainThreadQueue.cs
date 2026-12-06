@@ -7,8 +7,24 @@ namespace OdtTelemetry.Core;
 
 internal sealed class MainThreadQueue
 {
-    private readonly ConcurrentQueue<Action> _queue = new();
+    private const int MaxQueueDepth = 256;
+
+    private readonly struct QueueItem
+    {
+        public readonly Action Run;
+        public readonly Action Cancel;
+
+        public QueueItem(Action run, Action cancel)
+        {
+            Run = run;
+            Cancel = cancel;
+        }
+    }
+
+    private readonly ConcurrentQueue<QueueItem> _queue = new();
     private volatile int _mainThreadId = -1;
+    private volatile bool _disposed;
+    private int _queuedCount;
 
     internal void BindMainThread()
     {
@@ -19,13 +35,30 @@ internal sealed class MainThreadQueue
 
     internal void Post(Action work)
     {
-        if (work == null) return;
-        _queue.Enqueue(work);
+        if (work == null || _disposed) return;
+
+        int depth = Interlocked.Increment(ref _queuedCount);
+        if (depth > MaxQueueDepth)
+        {
+            Interlocked.Decrement(ref _queuedCount);
+            throw new InvalidOperationException($"MainThreadQueue depth limit ({MaxQueueDepth}) exceeded.");
+        }
+
+        _queue.Enqueue(new QueueItem(work, null));
+        if (_disposed)
+        {
+            CancelAllQueued();
+        }
     }
 
     internal Task<T> RunAsync<T>(Func<T> work, int timeoutMs = 15000)
     {
         if (work == null) throw new ArgumentNullException(nameof(work));
+        if (_disposed)
+        {
+            return Task.FromCanceled<T>(new CancellationToken(canceled: true));
+        }
+
         if (IsMainThread)
         {
             try
@@ -38,19 +71,39 @@ internal sealed class MainThreadQueue
             }
         }
 
-        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _queue.Enqueue(() =>
+        int depth = Interlocked.Increment(ref _queuedCount);
+        if (depth > MaxQueueDepth)
         {
-            if (tcs.Task.IsCompleted) return;
-            try
+            Interlocked.Decrement(ref _queuedCount);
+            return Task.FromException<T>(
+                new InvalidOperationException($"MainThreadQueue depth limit ({MaxQueueDepth}) exceeded."));
+        }
+
+        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _queue.Enqueue(new QueueItem(
+            run: () =>
             {
-                tcs.TrySetResult(work());
-            }
-            catch (Exception ex)
-            {
-                tcs.TrySetException(ex);
-            }
-        });
+                if (tcs.Task.IsCompleted) return;
+                if (_disposed)
+                {
+                    tcs.TrySetCanceled();
+                    return;
+                }
+                try
+                {
+                    tcs.TrySetResult(work());
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            },
+            cancel: () => tcs.TrySetCanceled()));
+
+        if (_disposed)
+        {
+            CancelAllQueued();
+        }
 
         if (timeoutMs <= 0) return tcs.Task;
 
@@ -83,18 +136,49 @@ internal sealed class MainThreadQueue
 
     internal void Drain(int maxItems = 64)
     {
-        int processed = 0;
-        while (processed < maxItems && _queue.TryDequeue(out var action))
+        if (_disposed)
         {
+            CancelAllQueued();
+            return;
+        }
+
+        int processed = 0;
+        while (processed < maxItems && _queue.TryDequeue(out var item))
+        {
+            Interlocked.Decrement(ref _queuedCount);
             processed++;
+            if (_disposed)
+            {
+                try { item.Cancel?.Invoke(); } catch { }
+                continue;
+            }
             try
             {
-                action();
+                item.Run?.Invoke();
             }
             catch (Exception ex)
             {
                 Plugin.Log?.LogError($"[ODT-Telemetry] MainThreadQueue unhandled exception: {ex}");
             }
+        }
+    }
+
+    internal void Shutdown()
+    {
+        _disposed = true;
+        CancelAllQueued();
+    }
+
+    private void CancelAllQueued()
+    {
+        while (_queue.TryDequeue(out var item))
+        {
+            Interlocked.Decrement(ref _queuedCount);
+            try
+            {
+                item.Cancel?.Invoke();
+            }
+            catch { }
         }
     }
 }

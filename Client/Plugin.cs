@@ -25,6 +25,21 @@ public sealed class Plugin : BaseUnityPlugin
     internal static string PluginDir { get; private set; }
     internal static string CapturesDir { get; private set; }
 
+    private static readonly int CurrentPid = ResolveCurrentPid();
+
+    private static int ResolveCurrentPid()
+    {
+        try
+        {
+            using var proc = Process.GetCurrentProcess();
+            return proc.Id;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     private MainThreadQueue _mainThread;
     private TelemetryRegistry _registry;
     private RingRecorder _recorder;
@@ -34,6 +49,7 @@ public sealed class Plugin : BaseUnityPlugin
     private SessionRaidLedger _raidLedger;
     private HangWatchdog _hangWatchdog;
     private LoopbackServer _server;
+    private HudBannerHost _hudBannerHost;
     private RenderShadowsDomain _renderShadows;
     private RaidControlDomain _raidControl;
     private BotsDomain _bots;
@@ -42,6 +58,7 @@ public sealed class Plugin : BaseUnityPlugin
     private volatile bool _controlPlaneConfigDirty;
     private volatile bool _remoteControlDisabledPending;
     private volatile bool _hangConfigDirty;
+    private volatile bool _recorderConfigDirty;
     private float _nextLedgerTickAt;
     private readonly Dictionary<string, float> _lastUpdateErrAt = new(StringComparer.Ordinal);
 
@@ -88,7 +105,10 @@ public sealed class Plugin : BaseUnityPlugin
 
         _probes = new SurgicalProbeRunner();
         _alloc = new AllocProfilerRunner();
-        _bench = new BenchRunner(_registry, _recorder, _probes);
+        _bench = new BenchRunner(_registry, _recorder, _probes, () => _alloc != null && _alloc.IsRunning);
+
+        _hudBannerHost = gameObject.AddComponent<HudBannerHost>();
+        _hudBannerHost.enabled = false;
 
         _raidLedger = new SessionRaidLedger();
         _raidLedger.Initialize();
@@ -120,6 +140,8 @@ public sealed class Plugin : BaseUnityPlugin
         TelemetryConfig.HitchSampleThresholdMs.SettingChanged += OnHangConfigSettingChanged;
         TelemetryConfig.FreezeCaptureThresholdMs.SettingChanged += OnHangConfigSettingChanged;
         TelemetryConfig.FreezeUnrecoveredDumpSec.SettingChanged += OnHangConfigSettingChanged;
+        TelemetryConfig.EnablePlayerLoopTiming.SettingChanged += OnRecorderConfigSettingChanged;
+        TelemetryConfig.EnableFlightRecorder.SettingChanged += OnRecorderConfigSettingChanged;
 
         SyncHttpServerState();
 
@@ -137,6 +159,11 @@ public sealed class Plugin : BaseUnityPlugin
     private void OnHangConfigSettingChanged(object sender, EventArgs e)
     {
         _hangConfigDirty = true;
+    }
+
+    private void OnRecorderConfigSettingChanged(object sender, EventArgs e)
+    {
+        _recorderConfigDirty = true;
     }
 
     private void OnRemoteControlSettingChanged(object sender, EventArgs e)
@@ -160,6 +187,17 @@ public sealed class Plugin : BaseUnityPlugin
         {
             Log?.LogWarning($"[ODT-Telemetry] Invalid Listen Port {port}; falling back to 7777.");
             return 7777;
+        }
+        return port;
+    }
+
+    private int ResolveConfiguredHostWatchPort()
+    {
+        int port = TelemetryConfig.HostWatchPort.Value;
+        if (port < 1 || port > 65535)
+        {
+            Log?.LogWarning($"[ODT-Telemetry] Invalid Host Watch Port {port}; falling back to 7778.");
+            return 7778;
         }
         return port;
     }
@@ -203,6 +241,14 @@ public sealed class Plugin : BaseUnityPlugin
         {
             _hangConfigDirty = false;
             _hangWatchdog?.ApplyConfig();
+        }
+
+        if (_recorderConfigDirty)
+        {
+            _recorderConfigDirty = false;
+            _recorder?.SetAlwaysTimeLoop(
+                TelemetryConfig.EnablePlayerLoopTiming.Value,
+                TelemetryConfig.EnableFlightRecorder.Value);
         }
 
         if (_remoteControlDisabledPending)
@@ -276,6 +322,15 @@ public sealed class Plugin : BaseUnityPlugin
             }
             catch (Exception ex) { LogUpdateError("SessionRaidLedger", ex); }
         }
+
+        if (_hudBannerHost != null)
+        {
+            bool wantHud = HudBanner.ShouldRenderHost(TelemetryConfig.ShowHudBanner.Value);
+            if (_hudBannerHost.enabled != wantHud)
+            {
+                _hudBannerHost.enabled = wantHud;
+            }
+        }
     }
 
     private void LogUpdateError(string stage, Exception ex)
@@ -286,11 +341,6 @@ public sealed class Plugin : BaseUnityPlugin
             _lastUpdateErrAt[stage] = now;
             Log?.LogError($"[ODT-Telemetry] Update.{stage} error: {ex}");
         }
-    }
-
-    private void OnGUI()
-    {
-        HudBanner.DrawIfActive(TelemetryConfig.ShowHudBanner.Value);
     }
 
     private void OnDestroy()
@@ -309,14 +359,27 @@ public sealed class Plugin : BaseUnityPlugin
             TelemetryConfig.FreezeCaptureThresholdMs.SettingChanged -= OnHangConfigSettingChanged;
         if (TelemetryConfig.FreezeUnrecoveredDumpSec != null)
             TelemetryConfig.FreezeUnrecoveredDumpSec.SettingChanged -= OnHangConfigSettingChanged;
+        if (TelemetryConfig.EnablePlayerLoopTiming != null)
+            TelemetryConfig.EnablePlayerLoopTiming.SettingChanged -= OnRecorderConfigSettingChanged;
+        if (TelemetryConfig.EnableFlightRecorder != null)
+            TelemetryConfig.EnableFlightRecorder.SettingChanged -= OnRecorderConfigSettingChanged;
+
+        if (_hudBannerHost != null)
+        {
+            _hudBannerHost.enabled = false;
+            try { Destroy(_hudBannerHost); } catch { }
+            _hudBannerHost = null;
+        }
 
         try { _server?.Stop(); } catch { }
+        try { _mainThread?.Shutdown(); } catch { }
         try { _hangWatchdog?.Shutdown(); } catch { }
         try { _raidLedger?.Shutdown(); } catch { }
         try { _bench?.Shutdown(); } catch { }
         try { _probes?.Shutdown(); } catch { }
         try { _alloc?.Shutdown(); } catch { }
         try { _recorder?.Shutdown(); } catch { }
+        try { ReplaySnapshotBundler.WaitForPendingWrites(3000); } catch { }
         try { _registry?.ShutdownAll(); } catch { }
         try { EventBus.Shutdown(); } catch { }
         try { EtwEmitter.Shutdown(); } catch { }
@@ -350,7 +413,7 @@ public sealed class Plugin : BaseUnityPlugin
                 if (TelemetryConfig.EnableHttpControlPlane.Value && _server != null && _server.IsRunning)
                 {
                     LoopbackServer.TriggerHostWatchAsync(
-                        TelemetryConfig.HostWatchPort.Value,
+                        ResolveConfiguredHostWatchPort(),
                         _recorder.LatestScalars.MapId,
                         "hotkey");
                 }
@@ -371,7 +434,7 @@ public sealed class Plugin : BaseUnityPlugin
                 _hangWatchdog?.BeginSuppress();
                 try
                 {
-                    handle = _recorder.FlushReplaySnapshot(CapturesDir, seconds, "replay", out frames, flashHud: false);
+                    handle = _recorder.FlushReplaySnapshot(CapturesDir, seconds, "replay", out frames, flashHud: false, deferEventsWrite: true);
                     payload = ReplaySnapshotBundler.CaptureOnMainThread(
                         _registry,
                         BuildStatus,
@@ -470,7 +533,7 @@ public sealed class Plugin : BaseUnityPlugin
         return new
         {
             version = ModInfo.DisplayVersion,
-            pid = Process.GetCurrentProcess().Id,
+            pid = CurrentPid,
             frame = Time.frameCount,
             qpc_ticks = QpcClock.Now(),
             qpc_freq = QpcClock.Frequency,

@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using HarmonyLib;
 using Newtonsoft.Json;
 using UnityEngine;
@@ -100,6 +101,7 @@ internal sealed class SurgicalProbeRunner
     private readonly List<string> _warnings = new();
     private object _lastResult;
     private string _saveDir;
+    private volatile Task _lastWriteTask;
 
     internal bool IsRunning => _activeSession != null;
     internal object LastResult => _lastResult;
@@ -127,98 +129,107 @@ internal sealed class SurgicalProbeRunner
             throw new InvalidOperationException($"No methods resolved for probe '{spec.Name}'. Warnings: {string.Join("; ", _warnings)}");
         }
 
-        _harmony = new Harmony(ProbeHarmonyId);
-        var prefix = new HarmonyMethod(typeof(SurgicalProbeRunner), nameof(ProbePrefix));
-        var finalizer = new HarmonyMethod(typeof(SurgicalProbeRunner), nameof(ProbeFinalizer));
-
-        // Seed generic-definition + parameter-signature map from ALL already-patched Harmony methods
-        // to prevent Mono gshared closed-generic trampoline collisions with other mods or sibling targets.
-        var seenGenericBodies = new Dictionary<string, MethodBase>(StringComparer.Ordinal);
+        int patchedCount = 0;
         try
         {
-            foreach (var existing in Harmony.GetAllPatchedMethods())
-            {
-                if (existing == null) continue;
-                string existingKey = GetGenericBodyKey(existing);
-                if (existingKey != null && !seenGenericBodies.ContainsKey(existingKey))
-                {
-                    seenGenericBodies[existingKey] = existing;
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            _warnings.Add($"Could not seed gshared guard from Harmony.GetAllPatchedMethods: {ex.Message}");
-        }
+            _harmony = new Harmony(ProbeHarmonyId);
+            var prefix = new HarmonyMethod(typeof(SurgicalProbeRunner), nameof(ProbePrefix));
+            var finalizer = new HarmonyMethod(typeof(SurgicalProbeRunner), nameof(ProbeFinalizer));
 
-        var buckets = new List<MethodBucket>(resolvedMethods.Count);
-        var bucketByMethod = new Dictionary<MethodBase, MethodBucket>(resolvedMethods.Count);
-        int patchedCount = 0;
-
-        foreach (var (method, label) in resolvedMethods)
-        {
-            var decl = method.DeclaringType;
-            string gKey = GetGenericBodyKey(method);
-            if (gKey != null)
-            {
-                if (seenGenericBodies.TryGetValue(gKey, out var conflict) && !Equals(conflict, method))
-                {
-                    _warnings.Add(
-                        $"Skipped gshared sibling '{decl?.FullName}.{method.Name}' (conflicts with '{conflict.DeclaringType?.FullName}.{conflict.Name}') to prevent Mono trampoline collision.");
-                    continue;
-                }
-                seenGenericBodies[gKey] = method;
-            }
-
-            int ilSize = 0;
-            try { ilSize = method.GetMethodBody()?.GetILAsByteArray()?.Length ?? 0; } catch { }
-            bool maybeInlined = ilSize > 0 && ilSize <= 48 && !method.IsVirtual;
-
-            var bucket = new MethodBucket
-            {
-                Index = buckets.Count,
-                Label = label,
-                Assembly = decl?.Assembly?.GetName()?.Name ?? "?",
-                FullName = $"{decl?.FullName}.{method.Name}",
-                IlSize = ilSize,
-                MaybeInlined = maybeInlined
-            };
-
+            // Seed generic-definition + parameter-signature map from ALL already-patched Harmony methods
+            // to prevent Mono gshared closed-generic trampoline collisions with other mods or sibling targets.
+            var seenGenericBodies = new Dictionary<string, MethodBase>(StringComparer.Ordinal);
             try
             {
-                _harmony.Patch(method, prefix: prefix, finalizer: finalizer);
-                _patchedMethods.Add(method);
-                buckets.Add(bucket);
-                bucketByMethod[method] = bucket;
-                patchedCount++;
+                foreach (var existing in Harmony.GetAllPatchedMethods())
+                {
+                    if (existing == null) continue;
+                    string existingKey = GetGenericBodyKey(existing);
+                    if (existingKey != null && !seenGenericBodies.ContainsKey(existingKey))
+                    {
+                        seenGenericBodies[existingKey] = existing;
+                    }
+                }
             }
             catch (Exception ex)
             {
-                _warnings.Add($"Failed to patch {bucket.FullName}: {ex.Message}");
+                _warnings.Add($"Could not seed gshared guard from Harmony.GetAllPatchedMethods: {ex.Message}");
             }
-        }
 
-        if (patchedCount == 0)
+            var buckets = new List<MethodBucket>(resolvedMethods.Count);
+            var bucketByMethod = new Dictionary<MethodBase, MethodBucket>(resolvedMethods.Count);
+
+            foreach (var (method, label) in resolvedMethods)
+            {
+                var decl = method.DeclaringType;
+                string gKey = GetGenericBodyKey(method);
+                if (gKey != null)
+                {
+                    if (seenGenericBodies.TryGetValue(gKey, out var conflict) && !Equals(conflict, method))
+                    {
+                        _warnings.Add(
+                            $"Skipped gshared sibling '{decl?.FullName}.{method.Name}' (conflicts with '{conflict.DeclaringType?.FullName}.{conflict.Name}') to prevent Mono trampoline collision.");
+                        continue;
+                    }
+                    seenGenericBodies[gKey] = method;
+                }
+
+                int ilSize = 0;
+                try { ilSize = method.GetMethodBody()?.GetILAsByteArray()?.Length ?? 0; } catch { }
+                bool maybeInlined = ilSize > 0 && ilSize <= 48 && !method.IsVirtual;
+
+                var bucket = new MethodBucket
+                {
+                    Index = buckets.Count,
+                    Label = label,
+                    Assembly = decl?.Assembly?.GetName()?.Name ?? "?",
+                    FullName = $"{decl?.FullName}.{method.Name}",
+                    IlSize = ilSize,
+                    MaybeInlined = maybeInlined
+                };
+
+                try
+                {
+                    _harmony.Patch(method, prefix: prefix, finalizer: finalizer);
+                    _patchedMethods.Add(method);
+                    buckets.Add(bucket);
+                    bucketByMethod[method] = bucket;
+                    patchedCount++;
+                }
+                catch (Exception ex)
+                {
+                    _warnings.Add($"Failed to patch {bucket.FullName}: {ex.Message}");
+                }
+            }
+
+            if (patchedCount == 0)
+            {
+                throw new InvalidOperationException($"Probe '{spec.Name}' could not patch any target. Warnings: {string.Join("; ", _warnings)}");
+            }
+
+            int generation = Interlocked.Increment(ref _generationCounter);
+            var session = new ProbeSession(
+                generation,
+                bucketByMethod,
+                buckets.ToArray(),
+                mainThreadId,
+                spec.CaptureCallers,
+                Math.Max(0, spec.MaxStackWalks));
+
+            _session = session;
+            _startAt = Time.realtimeSinceStartup;
+            _endAt = _startAt + effectiveDuration;
+            _startFrame = Time.frameCount;
+            _ticks = 0;
+            _activeSession = session;
+        }
+        catch
         {
+            _activeSession = null;
+            _session = null;
             Detach();
-            throw new InvalidOperationException($"Probe '{spec.Name}' could not patch any target. Warnings: {string.Join("; ", _warnings)}");
+            throw;
         }
-
-        int generation = Interlocked.Increment(ref _generationCounter);
-        var session = new ProbeSession(
-            generation,
-            bucketByMethod,
-            buckets.ToArray(),
-            mainThreadId,
-            spec.CaptureCallers,
-            Math.Max(0, spec.MaxStackWalks));
-
-        _session = session;
-        _startAt = Time.realtimeSinceStartup;
-        _endAt = _startAt + effectiveDuration;
-        _startFrame = Time.frameCount;
-        _ticks = 0;
-        _activeSession = session;
 
         EtwEmitter.Emit("ProbeStart", spec.Name);
         EventBus.Emit("probe_start", "probe", new { name = spec.Name, patched = patchedCount, duration_sec = effectiveDuration });
@@ -265,6 +276,11 @@ internal sealed class SurgicalProbeRunner
         else
         {
             Detach();
+        }
+        var writeTask = _lastWriteTask;
+        if (writeTask != null)
+        {
+            try { writeTask.Wait(1500); } catch { }
         }
     }
 
@@ -320,19 +336,30 @@ internal sealed class SurgicalProbeRunner
 
         if (!string.IsNullOrEmpty(_saveDir))
         {
-            try
+            string saveDirSnap = _saveDir;
+            string specNameSnap = _spec?.Name;
+            object resultSnap = _lastResult;
+            _lastWriteTask = Task.Run(() =>
             {
-                string probesDir = Path.Combine(_saveDir, "probes");
-                Directory.CreateDirectory(probesDir);
-                string file = Path.Combine(probesDir, $"probe_{RingRecorder.SanitizeToken(_spec?.Name)}_{DateTime.Now:HHmmss}.json");
-                string tmpFile = file + ".tmp";
-                File.WriteAllText(tmpFile, JsonConvert.SerializeObject(_lastResult, Formatting.Indented), new UTF8Encoding(false));
-                RingRecorder.ReplaceFileAtomic(tmpFile, file);
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed writing probe result: {ex.Message}");
-            }
+                string tmpFile = null;
+                try
+                {
+                    string probesDir = Path.Combine(saveDirSnap, "probes");
+                    Directory.CreateDirectory(probesDir);
+                    string file = Path.Combine(probesDir, $"probe_{RingRecorder.SanitizeToken(specNameSnap)}_{DateTime.Now:HHmmss}.json");
+                    tmpFile = file + ".tmp";
+                    File.WriteAllText(tmpFile, JsonConvert.SerializeObject(resultSnap, Formatting.Indented), new UTF8Encoding(false));
+                    RingRecorder.ReplaceFileAtomic(tmpFile, file);
+                }
+                catch (Exception ex)
+                {
+                    if (!string.IsNullOrEmpty(tmpFile))
+                    {
+                        try { if (File.Exists(tmpFile)) File.Delete(tmpFile); } catch { }
+                    }
+                    Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed writing probe result: {ex.Message}");
+                }
+            });
         }
 
         EventBus.Emit("probe_stop", "probe", new { name = _spec?.Name, frames, methods = rows.Length });
@@ -386,6 +413,11 @@ internal sealed class SurgicalProbeRunner
                 _warnings.Add($"Type not found: {spec.Assembly}:{spec.Type}");
                 continue;
             }
+            if (IsForbiddenProbeType(type, out string forbiddenReason))
+            {
+                _warnings.Add($"Skipped forbidden probe target '{type.FullName}': {forbiddenReason}.");
+                continue;
+            }
 
             IEnumerable<MethodBase> matches;
             if (spec.ParameterTypes != null && spec.ParameterTypes.Length > 0)
@@ -412,6 +444,11 @@ internal sealed class SurgicalProbeRunner
             foreach (var m in matches)
             {
                 any = true;
+                if (IsForbiddenProbeType(m.DeclaringType, out string declForbiddenReason))
+                {
+                    _warnings.Add($"Skipped forbidden probe target '{m.DeclaringType?.FullName}.{m.Name}': {declForbiddenReason}.");
+                    continue;
+                }
                 bool isExternOrIcall = m.GetMethodBody() == null ||
                     (m.GetMethodImplementationFlags() & MethodImplAttributes.InternalCall) != 0;
                 if (isExternOrIcall)
@@ -429,37 +466,121 @@ internal sealed class SurgicalProbeRunner
         return list;
     }
 
+    private static bool IsForbiddenProbeType(Type type, out string reason)
+    {
+        reason = null;
+        if (type == null) return false;
+
+        var asm = type.Assembly;
+        if (asm == OwnAssembly)
+        {
+            reason = "belongs to ODT-Telemetry itself (re-entrancy hazard)";
+            return true;
+        }
+        if (asm == HarmonyAssembly)
+        {
+            reason = "belongs to HarmonyLib (patcher re-entrancy hazard)";
+            return true;
+        }
+
+        string asmName = asm?.GetName()?.Name ?? string.Empty;
+        string fullName = type.FullName ?? type.Name ?? string.Empty;
+        if (asmName.StartsWith("MonoMod", StringComparison.OrdinalIgnoreCase) ||
+            fullName.StartsWith("MonoMod.", StringComparison.Ordinal) ||
+            fullName.StartsWith("HarmonyLib.", StringComparison.Ordinal))
+        {
+            reason = "belongs to MonoMod/HarmonyLib runtime";
+            return true;
+        }
+
+        if (type == typeof(QpcClock))
+        {
+            reason = "QpcClock is used inside the probe hook";
+            return true;
+        }
+        if (type == typeof(Thread))
+        {
+            reason = "System.Threading.Thread is used inside the probe hook";
+            return true;
+        }
+        if (type == typeof(UnityEngine.Time))
+        {
+            reason = "UnityEngine.Time is used inside the probe hook";
+            return true;
+        }
+
+        for (Type cur = type; cur != null; cur = cur.DeclaringType)
+        {
+            if (cur == typeof(Dictionary<,>) ||
+                (cur.IsGenericType && cur.GetGenericTypeDefinition() == typeof(Dictionary<,>)))
+            {
+                reason = "Dictionary<,> is used inside the probe hook";
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static string GetGenericBodyKey(MethodBase method)
     {
         var decl = method?.DeclaringType;
-        if (decl == null || !decl.IsGenericType) return null;
+        if (decl == null) return null;
 
-        var genDef = decl.GetGenericTypeDefinition();
-        string defName = genDef.FullName ?? genDef.Name;
+        bool declIsGeneric = decl.IsGenericType;
+        var mi = method as MethodInfo;
+        bool methodIsClosedGeneric = mi != null && mi.IsGenericMethod && !mi.IsGenericMethodDefinition;
+        if (!declIsGeneric && !methodIsClosedGeneric) return null;
+
+        string defTypeName;
+        string typeArgShape = string.Empty;
+        Type genTypeDef = null;
+        if (declIsGeneric)
+        {
+            genTypeDef = decl.GetGenericTypeDefinition();
+            defTypeName = genTypeDef.FullName ?? genTypeDef.Name;
+            typeArgShape = FormatCanonicalGenericArgs(decl.GetGenericArguments());
+        }
+        else
+        {
+            defTypeName = decl.FullName ?? decl.Name;
+        }
+
+        string methodArgShape = methodIsClosedGeneric
+            ? FormatCanonicalGenericArgs(mi.GetGenericArguments())
+            : string.Empty;
 
         MethodBase openMethod = null;
         try
         {
-            int token = method.MetadataToken;
-            const BindingFlags allDeclared = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-            var genMethods = genDef.GetMethods(allDeclared);
-            for (int i = 0; i < genMethods.Length; i++)
+            if (methodIsClosedGeneric)
             {
-                if (genMethods[i].MetadataToken == token)
-                {
-                    openMethod = genMethods[i];
-                    break;
-                }
+                openMethod = mi.GetGenericMethodDefinition();
             }
-            if (openMethod == null)
+
+            if (declIsGeneric && genTypeDef != null)
             {
-                var genCtors = genDef.GetConstructors(allDeclared);
-                for (int i = 0; i < genCtors.Length; i++)
+                int token = (openMethod ?? method).MetadataToken;
+                const BindingFlags allDeclared = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+                var genMethods = genTypeDef.GetMethods(allDeclared);
+                for (int i = 0; i < genMethods.Length; i++)
                 {
-                    if (genCtors[i].MetadataToken == token)
+                    if (genMethods[i].MetadataToken == token)
                     {
-                        openMethod = genCtors[i];
+                        openMethod = genMethods[i];
                         break;
+                    }
+                }
+                if (openMethod == null)
+                {
+                    var genCtors = genTypeDef.GetConstructors(allDeclared);
+                    for (int i = 0; i < genCtors.Length; i++)
+                    {
+                        if (genCtors[i].MetadataToken == token)
+                        {
+                            openMethod = genCtors[i];
+                            break;
+                        }
                     }
                 }
             }
@@ -471,13 +592,8 @@ internal sealed class SurgicalProbeRunner
         try { ps = sigSource.GetParameters(); }
         catch { ps = Array.Empty<ParameterInfo>(); }
 
-        if (ps.Length == 0)
-        {
-            return $"{defName}::{method.Name}()";
-        }
-
-        var sb = new StringBuilder(defName.Length + method.Name.Length + ps.Length * 24);
-        sb.Append(defName).Append("::").Append(method.Name).Append('(');
+        var sb = new StringBuilder(defTypeName.Length + typeArgShape.Length + method.Name.Length + methodArgShape.Length + ps.Length * 24 + 8);
+        sb.Append(defTypeName).Append(typeArgShape).Append("::").Append(method.Name).Append(methodArgShape).Append('(');
         for (int i = 0; i < ps.Length; i++)
         {
             if (i > 0) sb.Append(',');
@@ -487,10 +603,42 @@ internal sealed class SurgicalProbeRunner
         return sb.ToString();
     }
 
+    private static string FormatCanonicalGenericArgs(Type[] args)
+    {
+        if (args == null || args.Length == 0) return string.Empty;
+        var sb = new StringBuilder(args.Length * 16 + 2);
+        sb.Append('<');
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append(FormatCanonicalGenericArg(args[i]));
+        }
+        sb.Append('>');
+        return sb.ToString();
+    }
+
+    private static string FormatCanonicalGenericArg(Type t)
+    {
+        if (t == null) return "?";
+        if (t.IsGenericParameter) return "__Canon";
+        if (!t.IsValueType) return "__Canon";
+        if (t.IsGenericType)
+        {
+            var def = t.GetGenericTypeDefinition();
+            return (def.FullName ?? def.Name) + FormatCanonicalGenericArgs(t.GetGenericArguments());
+        }
+        return t.FullName ?? t.Name;
+    }
+
     private static string FormatParamType(Type pt)
     {
         if (pt == null) return "?";
-        if (pt.IsGenericParameter) return $"!{pt.GenericParameterPosition}";
+        if (pt.IsGenericParameter)
+        {
+            return pt.DeclaringMethod != null
+                ? $"!!{pt.GenericParameterPosition}"
+                : $"!{pt.GenericParameterPosition}";
+        }
         if (pt.IsByRef) return FormatParamType(pt.GetElementType()) + "&";
         if (pt.IsArray) return FormatParamType(pt.GetElementType()) + "[]";
         if (pt.IsGenericType)
@@ -613,110 +761,159 @@ internal sealed class SurgicalProbeRunner
     private static void ProbePrefix(MethodBase __originalMethod, out bool __state)
     {
         __state = false;
+        if (_inProbe) return;
         var session = _activeSession;
-        if (session == null || _inProbe || __originalMethod == null) return;
-        if (!session.BucketByMethod.TryGetValue(__originalMethod, out var bucket)) return;
+        if (session == null || __originalMethod == null) return;
 
-        var stack = _tlsStack ??= new StackFrameSlot[MaxStackDepth];
-        if (_tlsDepth >= MaxStackDepth) return;
-
-        if (Thread.CurrentThread.ManagedThreadId == session.MainThreadId)
+        _inProbe = true;
+        try
         {
-            bucket.ActiveDepth++;
+            if (!session.BucketByMethod.TryGetValue(__originalMethod, out var bucket)) return;
+
+            var stack = _tlsStack ??= new StackFrameSlot[MaxStackDepth];
+            if (_tlsDepth >= MaxStackDepth) return;
+
+            if (Thread.CurrentThread.ManagedThreadId == session.MainThreadId)
+            {
+                bucket.ActiveDepth++;
+            }
+
+            stack[_tlsDepth++] = new StackFrameSlot
+            {
+                Generation = session.Generation,
+                BucketIndex = bucket.Index,
+                Method = __originalMethod,
+                StartQpc = QpcClock.Now(),
+                ChildTicks = 0
+            };
+            __state = true;
         }
-
-        stack[_tlsDepth++] = new StackFrameSlot
+        finally
         {
-            Generation = session.Generation,
-            BucketIndex = bucket.Index,
-            Method = __originalMethod,
-            StartQpc = QpcClock.Now(),
-            ChildTicks = 0
-        };
-        __state = true;
+            _inProbe = false;
+        }
     }
 
     private static void ProbeFinalizer(MethodBase __originalMethod, bool __state)
     {
         if (!__state || _inProbe || _tlsDepth <= 0) return;
-        long endQpc = QpcClock.Now();
-        var stack = _tlsStack;
-        int topIdx = _tlsDepth - 1;
-        if (!ReferenceEquals(stack[topIdx].Method, __originalMethod) &&
-            !Equals(stack[topIdx].Method, __originalMethod))
+
+        _inProbe = true;
+        try
         {
-            return;
-        }
+            long endQpc = QpcClock.Now();
+            var stack = _tlsStack;
+            if (stack == null) return;
+            var session = _activeSession;
 
-        var slot = stack[topIdx];
-        stack[topIdx] = default;
-        _tlsDepth = topIdx;
-
-        var session = _activeSession;
-        if (session == null || session.Generation != slot.Generation) return;
-        if (slot.BucketIndex < 0 || slot.BucketIndex >= session.Buckets.Length) return;
-
-        long elapsed = Math.Max(0, endQpc - slot.StartQpc);
-        long self = Math.Max(0, elapsed - slot.ChildTicks);
-
-        if (_tlsDepth > 0 && stack[_tlsDepth - 1].Generation == slot.Generation)
-        {
-            stack[_tlsDepth - 1].ChildTicks += elapsed;
-        }
-
-        var bucket = session.Buckets[slot.BucketIndex];
-
-        if (Thread.CurrentThread.ManagedThreadId != session.MainThreadId)
-        {
-            Interlocked.Increment(ref bucket.OffThreadCalls);
-            return;
-        }
-
-        if (bucket.ActiveDepth > 0) bucket.ActiveDepth--;
-        bool isOutermost = bucket.ActiveDepth == 0;
-
-        bucket.Calls++;
-        bucket.SelfTicks += self;
-
-        if (isOutermost)
-        {
-            bucket.InclusiveTicks += elapsed;
-
-            int frame = Time.frameCount;
-            if (bucket.LastFrame != frame)
+            int topIdx = _tlsDepth - 1;
+            int matchIdx = -1;
+            for (int i = topIdx; i >= 0; i--)
             {
-                if (bucket.FrameTicks > bucket.MaxFrameTicks) bucket.MaxFrameTicks = bucket.FrameTicks;
-                bucket.LastFrame = frame;
-                bucket.FrameTicks = elapsed;
-            }
-            else
-            {
-                bucket.FrameTicks += elapsed;
-            }
-            if (bucket.FrameTicks > bucket.MaxFrameTicks) bucket.MaxFrameTicks = bucket.FrameTicks;
-        }
-
-        if (session.CaptureCallers && Volatile.Read(ref session.StackWalks) < session.MaxStackWalks)
-        {
-            int walkIdx = Interlocked.Increment(ref session.StackWalks);
-            if (walkIdx <= session.MaxStackWalks)
-            {
-                _inProbe = true;
-                try
+                if ((ReferenceEquals(stack[i].Method, __originalMethod) || Equals(stack[i].Method, __originalMethod)) &&
+                    (session == null || stack[i].Generation == session.Generation))
                 {
+                    matchIdx = i;
+                    break;
+                }
+            }
+            if (matchIdx < 0 && session != null)
+            {
+                for (int i = topIdx; i >= 0; i--)
+                {
+                    if (ReferenceEquals(stack[i].Method, __originalMethod) || Equals(stack[i].Method, __originalMethod))
+                    {
+                        matchIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (matchIdx < 0) return;
+
+            bool isMainThread = session != null && Thread.CurrentThread.ManagedThreadId == session.MainThreadId;
+            for (int i = topIdx; i > matchIdx; i--)
+            {
+                var orphan = stack[i];
+                if (isMainThread && session != null && orphan.Generation == session.Generation &&
+                    orphan.BucketIndex >= 0 && orphan.BucketIndex < session.Buckets.Length)
+                {
+                    var orphanBucket = session.Buckets[orphan.BucketIndex];
+                    if (orphanBucket.ActiveDepth > 0) orphanBucket.ActiveDepth--;
+                }
+                stack[i] = default;
+            }
+
+            var slot = stack[matchIdx];
+            stack[matchIdx] = default;
+            _tlsDepth = matchIdx;
+
+            if (session == null || session.Generation != slot.Generation) return;
+            if (slot.BucketIndex < 0 || slot.BucketIndex >= session.Buckets.Length) return;
+
+            long elapsed = Math.Max(0, endQpc - slot.StartQpc);
+            long self = Math.Max(0, elapsed - slot.ChildTicks);
+
+            if (_tlsDepth > 0 && stack[_tlsDepth - 1].Generation == slot.Generation)
+            {
+                stack[_tlsDepth - 1].ChildTicks += elapsed;
+            }
+
+            var bucket = session.Buckets[slot.BucketIndex];
+
+            if (!isMainThread)
+            {
+                Interlocked.Increment(ref bucket.OffThreadCalls);
+                return;
+            }
+
+            if (bucket.ActiveDepth > 0) bucket.ActiveDepth--;
+            bool isOutermost = bucket.ActiveDepth == 0;
+
+            bucket.Calls++;
+            bucket.SelfTicks += self;
+
+            if (isOutermost)
+            {
+                bucket.InclusiveTicks += elapsed;
+
+                int frame = Time.frameCount;
+                if (bucket.LastFrame != frame)
+                {
+                    if (bucket.FrameTicks > bucket.MaxFrameTicks) bucket.MaxFrameTicks = bucket.FrameTicks;
+                    bucket.LastFrame = frame;
+                    bucket.FrameTicks = elapsed;
+                }
+                else
+                {
+                    bucket.FrameTicks += elapsed;
+                }
+                if (bucket.FrameTicks > bucket.MaxFrameTicks) bucket.MaxFrameTicks = bucket.FrameTicks;
+            }
+
+            if (session.CaptureCallers && Volatile.Read(ref session.StackWalks) < session.MaxStackWalks)
+            {
+                int walkIdx = Interlocked.Increment(ref session.StackWalks);
+                if (walkIdx <= session.MaxStackWalks)
+                {
+                    long walkStartQpc = QpcClock.Now();
                     string caller = FindCaller();
                     bucket.Callers.TryGetValue(caller, out long prev);
                     bucket.Callers[caller] = prev + 1;
+                    long walkTicks = Math.Max(0, QpcClock.Now() - walkStartQpc);
+                    if (_tlsDepth > 0 && stack[_tlsDepth - 1].Generation == slot.Generation)
+                    {
+                        stack[_tlsDepth - 1].ChildTicks += walkTicks;
+                    }
                 }
-                finally
+                else
                 {
-                    _inProbe = false;
+                    Interlocked.Decrement(ref session.StackWalks);
                 }
             }
-            else
-            {
-                Interlocked.Decrement(ref session.StackWalks);
-            }
+        }
+        finally
+        {
+            _inProbe = false;
         }
     }
 

@@ -116,13 +116,14 @@ internal sealed class UiDiagDomain : ITelemetryDomain
         if (!_active) return;
         Detach();
         ClearScratch();
-        HudBanner.SetPersistent(null);
+        HudBanner.SetPersistent("ui", null);
     }
 
     public void OnShutdown()
     {
         Detach();
         ClearScratch();
+        HudBanner.SetPersistent("ui", null);
     }
 
     internal void TickUpdate()
@@ -220,7 +221,7 @@ internal sealed class UiDiagDomain : ITelemetryDomain
 
             EtwEmitter.Emit("UiCaptureStart", $"{durationSec:0.0}s");
             EventBus.Emit("ui_capture_start", "ui", new { duration_sec = durationSec });
-            HudBanner.SetPersistent($"UI DIAG ({durationSec:0.0}s)");
+            HudBanner.SetPersistent("ui", $"UI DIAG ({durationSec:0.0}s)");
         }
         catch (Exception ex)
         {
@@ -325,13 +326,13 @@ internal sealed class UiDiagDomain : ITelemetryDomain
                 redundant = totalRedundant,
                 rebuilds = rebuildCalls
             });
-            HudBanner.SetPersistent(null);
+            HudBanner.SetPersistent("ui", null);
             HudBanner.Flash($"UI Diag DONE: {totalCalls} setters ({redundantPct:0}% red), {rebuildCalls} rebuilds", 3.5f);
         }
         catch (Exception ex)
         {
             Plugin.Log?.LogError($"[ODT-Telemetry] Failed summarizing UI capture: {ex}");
-            HudBanner.SetPersistent(null);
+            HudBanner.SetPersistent("ui", null);
         }
         finally
         {

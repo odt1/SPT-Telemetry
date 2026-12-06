@@ -53,7 +53,7 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
         if (Singleton<GameWorld>.Instantiated)
         {
             var gw = Singleton<GameWorld>.Instance;
-            if (gw != null && gw is not HideoutGameWorld && gw.MainPlayer != null)
+            if (RaidControlDomain.IsGameWorldInRaid(gw))
             {
                 throw new InvalidOperationException("Already in an active raid. Call menu/leave_raid first.");
             }
@@ -123,9 +123,15 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             throw new ArgumentException("menu/start_raid requires 'location' (e.g. 'tarkovstreets', 'bigmap', 'factory4_day', 'woods', 'shoreline', 'interchange', 'rezervbase', 'lighthouse', 'laboratory', 'sandbox').");
         }
 
-        var location = ResolveLocation(session.LocationSettings, locationQuery);
+        bool allowLocked = body?.Value<bool?>("allow_locked") ?? false;
+        var location = ResolveLocation(session.LocationSettings, locationQuery, allowLocked, out var blockedMatch);
         if (location == null)
         {
+            if (blockedMatch != null)
+            {
+                throw new InvalidOperationException(
+                    $"Location '{blockedMatch.Id}' is disabled or locked (enabled={blockedMatch.Enabled}, locked={blockedMatch.Locked}). Pass '\"allow_locked\": true' to override.");
+            }
             var available = session.LocationSettings.locations.Values
                 .Where(l => l != null && !l.IsHideout && l.Enabled && !l.Locked && !string.IsNullOrEmpty(l.Id))
                 .Select(l => l.Id)
@@ -143,6 +149,10 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
         bool? randomWeather = body?.Value<bool?>("random_weather");
         bool? randomTime = body?.Value<bool?>("random_time");
         int? hourOfDay = body?.Value<int?>("hour_of_day");
+        if (hourOfDay.HasValue && (hourOfDay.Value < -1 || hourOfDay.Value > 23))
+        {
+            throw new ArgumentOutOfRangeException("hour_of_day", hourOfDay.Value, "hour_of_day must be in range -1..23 (-1 uses default).");
+        }
 
         var rs = app._raidSettings;
         rs.SelectedLocation = location;
@@ -205,35 +215,50 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
         };
     }
 
-    private static LocationSettings.Location ResolveLocation(LocationSettings settings, string query)
+    private static LocationSettings.Location ResolveLocation(
+        LocationSettings settings,
+        string query,
+        bool allowLocked,
+        out LocationSettings.Location blockedMatch)
     {
+        blockedMatch = null;
         var values = settings.locations.Values;
         string trimmed = query.Trim();
         string lookup = LocationAliases.TryGetValue(trimmed, out string canonical) ? canonical : trimmed;
 
         // 1. Exact Id match (case-insensitive; prefer enabled/unlocked if multiple match)
-        LocationSettings.Location exactIdFallback = null;
+        LocationSettings.Location exactIdBlocked = null;
         foreach (var loc in values)
         {
             if (loc != null && !loc.IsHideout && string.Equals(loc.Id, lookup, StringComparison.OrdinalIgnoreCase))
             {
                 if (loc.Enabled && !loc.Locked) return loc;
-                exactIdFallback ??= loc;
+                exactIdBlocked ??= loc;
             }
         }
-        if (exactIdFallback != null)
+        if (exactIdBlocked != null)
         {
-            return exactIdFallback;
+            if (allowLocked) return exactIdBlocked;
+            blockedMatch = exactIdBlocked;
+            return null;
         }
 
-        // 2. Exact Name match (case-insensitive, playable maps only)
+        // 2. Exact Name match (case-insensitive; reject disabled/locked unless allowLocked)
+        LocationSettings.Location exactNameBlocked = null;
         foreach (var loc in values)
         {
-            if (loc != null && !loc.IsHideout && loc.Enabled && !loc.Locked &&
+            if (loc != null && !loc.IsHideout &&
                 string.Equals(loc.Name, trimmed, StringComparison.OrdinalIgnoreCase))
             {
-                return loc;
+                if (loc.Enabled && !loc.Locked) return loc;
+                exactNameBlocked ??= loc;
             }
+        }
+        if (exactNameBlocked != null)
+        {
+            if (allowLocked) return exactNameBlocked;
+            blockedMatch = exactNameBlocked;
+            return null;
         }
 
         // 3. Fallback substring match on Id or Name (playable maps only: excludes develop, privatearea, suburbs, terminal, town)

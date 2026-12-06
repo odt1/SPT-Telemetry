@@ -29,8 +29,8 @@ internal sealed class SessionRaidEntry
     public double EndWorkingSetMb { get; set; }
     public double StartNonStreamingMb { get; set; }
     public double EndNonStreamingMb { get; set; }
-    public double StartRtMb { get; set; }
-    public double EndRtMb { get; set; }
+    public double? StartRtMb { get; set; }
+    public double? EndRtMb { get; set; }
     public int StartTex2dCount { get; set; }
     public int EndTex2dCount { get; set; }
     public int HarmonyPatchedCount { get; set; }
@@ -52,8 +52,8 @@ internal sealed class SessionRaidEntry
         end_working_set_mb = Math.Round(EndWorkingSetMb, 2),
         start_non_streaming_mb = Math.Round(StartNonStreamingMb, 2),
         end_non_streaming_mb = Math.Round(EndNonStreamingMb, 2),
-        start_rt_mb = Math.Round(StartRtMb, 2),
-        end_rt_mb = Math.Round(EndRtMb, 2),
+        start_rt_mb = StartRtMb.HasValue ? Math.Round(StartRtMb.Value, 2) : (double?)null,
+        end_rt_mb = EndRtMb.HasValue ? Math.Round(EndRtMb.Value, 2) : (double?)null,
         start_tex2d_count = StartTex2dCount,
         end_tex2d_count = EndTex2dCount,
         harmony_patched_count = HarmonyPatchedCount
@@ -130,13 +130,20 @@ internal sealed class SessionRaidLedger
         if (string.IsNullOrEmpty(scene.name)) return;
         string name = scene.name;
 
-        // First non-menu additive/single map scene starts load timer.
+        // First non-menu/non-hideout additive/single map scene starts load timer.
         bool isMenu = name.IndexOf("Menu", StringComparison.OrdinalIgnoreCase) >= 0
             || name.IndexOf("CommonUI", StringComparison.OrdinalIgnoreCase) >= 0
             || name.IndexOf("EnvironmentUI", StringComparison.OrdinalIgnoreCase) >= 0
             || name.IndexOf("Preloader", StringComparison.OrdinalIgnoreCase) >= 0;
 
-        if (!isMenu && !_wasInRaid && _loadSignalAt < 0f)
+        bool isHideout = name.IndexOf("bunker_2", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("Hideout", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        if (isMenu)
+        {
+            _loadSignalAt = -1f;
+        }
+        else if (!isHideout && !_wasInRaid && _loadSignalAt < 0f)
         {
             _loadSignalAt = Time.realtimeSinceStartup;
         }
@@ -291,7 +298,7 @@ internal sealed class SessionRaidLedger
         public double PrivateMb;
         public double WorkingSetMb;
         public double NonStreamingMb;
-        public double RtMb;
+        public double? RtMb;
         public int Tex2dCount;
         public int HarmonyPatchedCount;
     }
@@ -318,8 +325,8 @@ internal sealed class SessionRaidLedger
         }
         catch { }
 
-        // Use cached shared RT list if running inside F10 bundle; avoid expensive full RT scan on raid transitions.
-        snap.RtMb = 0.0;
+        // Use cached shared RT list if running inside F10 bundle; leave null otherwise to avoid bogus 0.0 deltas.
+        snap.RtMb = null;
         try
         {
             var sharedRts = Domains.RenderShadowsDomain.SharedRenderTexturesForBundle;

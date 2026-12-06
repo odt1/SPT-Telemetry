@@ -68,6 +68,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
     private bool _weatherLocked;
     private bool _hourModifiedWhileLocked;
     private SavedWeatherState _savedWeatherLock;
+    private bool _wasInRaid;
 
     // Optional SunLight.intensity override guard against TOD_Sky.LateUpdate per-frame overwrite
     private float? _sunIntensityOverride;
@@ -91,6 +92,31 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
     public void OnTick2Hz(ref WorldScalars scalars)
     {
+        GameWorld gwForState = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        bool inRaid = RaidControlDomain.IsGameWorldInRaid(gwForState);
+        if (_wasInRaid && !inRaid)
+        {
+            _weatherLocked = false;
+            _savedWeatherLock = null;
+            _hourModifiedWhileLocked = false;
+            ClearSunIntensityOverride();
+        }
+        _wasInRaid = inRaid;
+
+        if (_weatherLocked && _savedWeatherLock != null &&
+            !ReferenceEquals(_savedWeatherLock.Controller, null) &&
+            _savedWeatherLock.Controller == null)
+        {
+            _weatherLocked = false;
+            _savedWeatherLock = null;
+            _hourModifiedWhileLocked = false;
+        }
+
+        if (_sunIntensityOverride.HasValue && GetSunLight() == null)
+        {
+            ClearSunIntensityOverride();
+        }
+
         scalars.SunAltDeg = 0f;
         scalars.SunIntensity = 0f;
         scalars.SunShadowsMode = -1;
@@ -162,6 +188,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
     public void OnShutdown()
     {
+        _wasInRaid = false;
         ClearRemoteOverrides();
     }
 
@@ -171,16 +198,21 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
     private void SetSunIntensityOverride(float? value)
     {
-        _sunIntensityOverride = value;
         if (value.HasValue)
         {
+            var sun = GetSunLight();
+            if (sun == null)
+            {
+                ClearSunIntensityOverride();
+                throw new InvalidOperationException("TOD_Sky / TODSkyProvider sun light is not available (not in raid/scene).");
+            }
+            _sunIntensityOverride = value;
             if (!_preCullHooked)
             {
                 Camera.onPreCull += OnPreCullApplySunIntensity;
                 _preCullHooked = true;
             }
-            var sun = GetSunLight();
-            if (sun != null) sun.intensity = value.Value;
+            sun.intensity = value.Value;
         }
         else
         {
@@ -680,7 +712,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             ? sky.Components.LightSource
             : todFallback?.LightObject;
         var envMgr = EnvironmentManager.Instance;
-        var ds = FindDistantShadow();
+        var ds = FindDistantShadow(allowSceneFallback: !fastMode);
 
         // 1. Directional sun/moon light state
         object sunState = null;
@@ -903,8 +935,8 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     inactive_lights_count = includeInactiveLights ? inactiveLightsCount : (int?)null,
                     inactive_default_mask_count = includeInactiveLights ? inactiveDefaultMaskCount : (int?)null,
                     combined_active_shadow_mask = $"0x{combinedActiveShadowMask:X8}",
-                    combined_all_shadow_mask = $"0x{combinedAllShadowMask:X8}",
-                    combined_all_lights_mask = $"0x{combinedAllLightsMask:X8}",
+                    combined_all_shadow_mask = includeInactiveLights ? $"0x{combinedAllShadowMask:X8}" : null,
+                    combined_all_lights_mask = includeInactiveLights ? $"0x{combinedAllLightsMask:X8}" : null,
                     inactive_default_mask_lights = inactiveDefaultMaskLights,
                     local_shadow_casting_count = localShadowLights.Count,
                     local_shadow_lights = localShadowLights.Select(x => x.Info).ToArray()
@@ -1457,7 +1489,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             if (Singleton<IComponentSystem<DisablerCullingObjectBase>>.Instantiated)
             {
                 var dcoSys = Singleton<IComponentSystem<DisablerCullingObjectBase>>.Instance;
-                if (dcoSys != null)
+                if (dcoSys != null && !(dcoSys is UnityEngine.Object dcoSysObj && dcoSysObj == null))
                 {
                     if (!_dcoComponentsFieldResolved)
                     {
@@ -1727,14 +1759,16 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         return wc;
     }
 
-    private static DistantShadow FindDistantShadow()
+    private static DistantShadow FindDistantShadow(bool allowSceneFallback = true)
     {
         if (CameraManager.Exist && CameraManager.Instance != null && CameraManager.Instance.Camera != null)
         {
             var ds = CameraManager.Instance.Camera.GetComponentInChildren<DistantShadow>(true);
             if (ds != null) return ds;
         }
-        return UnityEngine.Object.FindFirstObjectByType<DistantShadow>(FindObjectsInactive.Include);
+        return allowSceneFallback
+            ? UnityEngine.Object.FindFirstObjectByType<DistantShadow>(FindObjectsInactive.Include)
+            : null;
     }
 
     private static void SetDistantShadowEnabledSafe(DistantShadow ds, bool enable)
@@ -1882,6 +1916,12 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
     private static void RestoreWeatherState(SavedWeatherState s, bool restoreHour, bool restoreLockCurrentTime = false)
     {
+        if (!ReferenceEquals(s.Controller, null) && s.Controller == null)
+        {
+            // Saved WeatherController was destroyed on raid exit; never apply stale Raid 1 state to Raid 2.
+            return;
+        }
+
         var wc = s.Controller != null ? s.Controller : WeatherController.Instance;
         if (wc == null || wc.WeatherDebug == null) return;
 
@@ -1924,11 +1964,12 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                             curTime.GameDateTime.Reset(s.PrevTodGameDateTime);
                         }
                     }
-                    ForceSunRecalculateNextFrame();
                 }
                 catch { }
             }
         }
+
+        ForceSunRecalculateNextFrame();
     }
 
     private static Vector3 GetReferencePosition()

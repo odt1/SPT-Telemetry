@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using BepInEx;
 using Comfort.Common;
@@ -118,6 +119,9 @@ internal static class ReplaySnapshotBundler
         uint cb);
 
     private static readonly UTF8Encoding Utf8NoBom = new(false);
+    private static readonly SemaphoreSlim WriteGate = new(2, 2);
+    private static readonly object PendingWritesSync = new();
+    private static readonly List<Task> PendingWrites = new();
     private static readonly JsonSerializerSettings SafeJsonSettings = new()
     {
         ReferenceLoopHandling = ReferenceLoopHandling.Ignore
@@ -257,6 +261,20 @@ internal static class ReplaySnapshotBundler
         var writeSw = Stopwatch.StartNew();
 
         RingRecorder.WriteFramesCsv(handle.FramesCsvPath, frames ?? Array.Empty<FrameSample>());
+
+        string[] pendingEventLines = handle.PendingEventLines;
+        if (pendingEventLines != null)
+        {
+            handle.PendingEventLines = null;
+            try
+            {
+                EventBus.WriteLinesAtomic(handle.EventsJsonlPath, pendingEventLines);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed writing replay events.jsonl: {ex.Message}");
+            }
+        }
 
         var snapshotManifest = new List<object>();
         var serializedByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -491,21 +509,43 @@ internal static class ReplaySnapshotBundler
 
                     if (scrubText && PrivacyScrubber.IsScrubbableFileExtension(relPath))
                     {
-                        string content;
-                        using (var srcStream = new FileStream(fullFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                        using (var reader = new StreamReader(srcStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
-                        {
-                            content = reader.ReadToEnd();
-                        }
+                        bool isJsonFile = relPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                            || relPath.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase);
+                        bool isLineStreamable = relPath.EndsWith(".log", StringComparison.OrdinalIgnoreCase)
+                            || relPath.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                            || relPath.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)
+                            || relPath.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase);
 
-                        if (relPath.EndsWith("configs_changed.json", StringComparison.OrdinalIgnoreCase))
+                        if (isLineStreamable)
                         {
-                            content = ScrubSensitiveConfigJson(content);
+                            using var srcStream = new FileStream(fullFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                            using var reader = new StreamReader(srcStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 16384);
+                            using var writer = new StreamWriter(entryStream, Utf8NoBom, bufferSize: 16384, leaveOpen: true);
+                            writer.NewLine = "\n";
+                            string line;
+                            while ((line = reader.ReadLine()) != null)
+                            {
+                                writer.WriteLine(PrivacyScrubber.ScrubText(line, scrubCtx, isJson: isJsonFile));
+                            }
                         }
+                        else
+                        {
+                            string content;
+                            using (var srcStream = new FileStream(fullFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                            using (var reader = new StreamReader(srcStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                            {
+                                content = reader.ReadToEnd();
+                            }
 
-                        string scrubbed = PrivacyScrubber.ScrubText(content, scrubCtx);
-                        byte[] bytesOut = Utf8NoBom.GetBytes(scrubbed);
-                        entryStream.Write(bytesOut, 0, bytesOut.Length);
+                            if (relPath.EndsWith("configs_changed.json", StringComparison.OrdinalIgnoreCase))
+                            {
+                                content = ScrubSensitiveConfigJson(content);
+                            }
+
+                            string scrubbed = PrivacyScrubber.ScrubText(content, scrubCtx, isJson: isJsonFile);
+                            using var writer = new StreamWriter(entryStream, Utf8NoBom, bufferSize: 16384, leaveOpen: true);
+                            writer.Write(scrubbed);
+                        }
                     }
                     else
                     {
@@ -515,11 +555,7 @@ internal static class ReplaySnapshotBundler
                 }
             }
 
-            if (File.Exists(zipPath))
-            {
-                File.Delete(zipPath);
-            }
-            File.Move(tmpPath, zipPath);
+            RingRecorder.ReplaceFileAtomic(tmpPath, zipPath);
 
             zipSw.Stop();
             long bytes = new FileInfo(zipPath).Length;
@@ -550,8 +586,9 @@ internal static class ReplaySnapshotBundler
 
     internal static Task WriteAllAsync(CaptureHandle handle, FrameSample[] frames, ReplayDiagnosticPayload payload)
     {
-        return Task.Run(() =>
+        Task task = Task.Run(() =>
         {
+            WriteGate.Wait();
             try
             {
                 WriteAllSync(handle, frames, payload);
@@ -560,7 +597,47 @@ internal static class ReplaySnapshotBundler
             {
                 Plugin.Log?.LogError($"[ODT-Telemetry] Failed writing replay bundle ({handle?.Directory}): {ex.Message}");
             }
+            finally
+            {
+                WriteGate.Release();
+            }
         });
+
+        lock (PendingWritesSync)
+        {
+            PendingWrites.Add(task);
+        }
+        _ = task.ContinueWith(
+            t =>
+            {
+                lock (PendingWritesSync)
+                {
+                    PendingWrites.Remove(t);
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        return task;
+    }
+
+    internal static void WaitForPendingWrites(int timeoutMs)
+    {
+        Task[] snapshot;
+        lock (PendingWritesSync)
+        {
+            if (PendingWrites.Count == 0) return;
+            snapshot = PendingWrites.ToArray();
+        }
+        try
+        {
+            Task.WaitAll(snapshot, Math.Max(0, timeoutMs));
+        }
+        catch
+        {
+            // Individual write tasks log their own errors; avoid throwing during shutdown.
+        }
     }
 
     private static void CaptureCustomSnapshot(ReplayDiagnosticPayload payload, string key, string fileName, Func<object> factory)
@@ -645,9 +722,11 @@ internal static class ReplaySnapshotBundler
         string gameRoot = null;
         string profileId = null;
         string profileName = null;
+        string machineName = null;
 
         try { userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); } catch { }
         try { gameRoot = BepInEx.Paths.GameRootPath; } catch { }
+        try { machineName = Environment.MachineName; } catch { }
         try
         {
             if (TarkovApplication.Exist(out var app) && app?.Session?.Profile != null)
@@ -669,7 +748,8 @@ internal static class ReplaySnapshotBundler
             UserProfileDir = userProfile,
             GameRootDir = gameRoot,
             ProfileId = profileId,
-            ProfileNickname = profileName
+            ProfileNickname = profileName,
+            MachineName = machineName
         };
     }
 
@@ -685,14 +765,30 @@ internal static class ReplaySnapshotBundler
             for (int i = 0; i < entries.Count; i++)
             {
                 if (entries[i] is not JObject e) continue;
+                string section = e.Value<string>("section");
                 string key = e.Value<string>("key");
-                if (!PrivacyScrubber.IsSensitiveConfigKey(key)) continue;
-                string val = e["value"]?.ToString();
-                string scrubbed = PrivacyScrubber.ScrubConfigValue(key, val);
-                if (!string.Equals(val, scrubbed, StringComparison.Ordinal))
+                if (!PrivacyScrubber.IsSensitiveConfigKey(section, key)) continue;
+
+                if (e["value"] != null && e["value"].Type != JTokenType.Null)
                 {
-                    e["value"] = scrubbed;
-                    changed = true;
+                    string val = e["value"].ToString();
+                    string scrubbed = PrivacyScrubber.ScrubConfigValue(section, key, val);
+                    if (!string.Equals(val, scrubbed, StringComparison.Ordinal))
+                    {
+                        e["value"] = scrubbed;
+                        changed = true;
+                    }
+                }
+
+                if (e["default_value"] != null && e["default_value"].Type != JTokenType.Null)
+                {
+                    string defVal = e["default_value"].ToString();
+                    string scrubbedDef = PrivacyScrubber.ScrubConfigValue(section, key, defVal);
+                    if (!string.Equals(defVal, scrubbedDef, StringComparison.Ordinal))
+                    {
+                        e["default_value"] = scrubbedDef;
+                        changed = true;
+                    }
                 }
             }
             return changed ? root.ToString(Formatting.Indented) : rawJson;
@@ -1099,12 +1195,13 @@ internal static class ReplaySnapshotBundler
             return new { kind, found = false, source = srcPath };
         }
 
+        string tmpPath = null;
         try
         {
             var fi = new FileInfo(srcPath);
             string destDir = Path.GetDirectoryName(destPath);
             if (!string.IsNullOrEmpty(destDir)) Directory.CreateDirectory(destDir);
-            string tmpPath = destPath + ".tmp";
+            tmpPath = destPath + ".tmp";
 
             bool truncated = false;
             long originalBytes;
@@ -1181,6 +1278,10 @@ internal static class ReplaySnapshotBundler
         }
         catch (Exception ex)
         {
+            if (!string.IsNullOrEmpty(tmpPath))
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
             return new
             {
                 kind,
@@ -1720,7 +1821,15 @@ internal static class ReplaySnapshotBundler
         string dir = Path.GetDirectoryName(destPath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         string tmpPath = destPath + ".tmp";
-        File.WriteAllText(tmpPath, content ?? string.Empty, Utf8NoBom);
-        RingRecorder.ReplaceFileAtomic(tmpPath, destPath);
+        try
+        {
+            File.WriteAllText(tmpPath, content ?? string.Empty, Utf8NoBom);
+            RingRecorder.ReplaceFileAtomic(tmpPath, destPath);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
     }
 }

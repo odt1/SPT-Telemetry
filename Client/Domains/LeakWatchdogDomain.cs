@@ -34,6 +34,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private const string WatchdogHarmonyId = "com.odt.telemetry.watchdogs";
     private const int MaxErrorKeys = 512;
     private const int MaxGcFlips = 100;
+    private const int MaxGcFlipStacks = 128;
     private const int MaxPlayerLoopReplacements = 50;
     private const int MaxVisitedNodesGlobal = 350_000;
     private const int MaxVisitedNodesPerAssembly = 12_000;
@@ -70,10 +71,11 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private const int RecentEchoRingSize = 8;
     private static readonly long UnityNlogDedupeWindowTicks = QpcClock.Frequency / 4; // 250 ms
     private readonly object _errorLock = new();
+    private readonly object _nlogLock = new();
     private readonly Dictionary<ErrorKey, ErrorBucket> _errors = new();
     private readonly (string Signature, long Qpc)[] _recentUnityErrorSigs = new (string, long)[RecentEchoRingSize];
     private int _recentUnityErrorSigCursor;
-    private readonly (string Signature, long Qpc, ErrorKey Key)[] _recentNlogDefaultSigs = new (string, long, ErrorKey)[RecentEchoRingSize];
+    private readonly (string Signature, long Qpc, ErrorKey Key, bool Dropped)[] _recentNlogDefaultSigs = new (string, long, ErrorKey, bool)[RecentEchoRingSize];
     private int _recentNlogDefaultSigCursor;
     private long _totalErrors;
     private int _droppedDistinctKeys;
@@ -86,6 +88,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private TelemetryLogListener _logListener;
     private TelemetryNLogTarget _nlogTarget;
     private NLog.Config.LoggingConfiguration _nlogAttachedConfig;
+    private volatile bool _nlogAttachedOnce;
     private bool _watchdogsInstalled;
     private GarbageCollector.Mode _lastGcMode = GarbageCollector.Mode.Enabled;
 
@@ -139,7 +142,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             }
         }
 
-        if (_watchdogsInstalled)
+        if (_watchdogsInstalled && !_nlogAttachedOnce)
         {
             EnsureNLogTargetAttached();
         }
@@ -244,7 +247,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
         try
         {
-            _nlogTarget = new TelemetryNLogTarget(this) { Name = "OdtTelemetryPassiveErrorTarget" };
+            lock (_nlogLock)
+            {
+                _nlogTarget = new TelemetryNLogTarget(this) { Name = "OdtTelemetryPassiveErrorTarget" };
+                _nlogAttachedConfig = null;
+                _nlogAttachedOnce = false;
+            }
             NLog.LogManager.ConfigurationChanged += OnNLogConfigurationChanged;
             EnsureNLogTargetAttached();
         }
@@ -255,7 +263,10 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
         try
         {
-            _lastGcMode = GarbageCollector.GCMode;
+            lock (_errorLock)
+            {
+                _lastGcMode = GarbageCollector.GCMode;
+            }
             GarbageCollector.GCModeChanged += OnGcModeChanged;
         }
         catch (Exception ex)
@@ -336,10 +347,9 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             string stack = stackTrace ?? string.Empty;
 
             string typeOrPrefix = ExtractErrorSignature(msg);
+            string echoSig = NormalizeEchoSignature(msg);
             string topModFrame = ExtractTopFrameFromText(stack);
-            long nowQpc = QpcClock.Now();
-            RecordUnityErrorAndRetractNlogEcho(typeOrPrefix, nowQpc);
-            RecordError(source, typeOrPrefix, topModFrame, fallbackAttributedAsm: null, msg, stack);
+            RecordError(source, typeOrPrefix, topModFrame, fallbackAttributedAsm: null, msg, stack, EchoRole.Unity, echoSig);
         }
         catch { }
         finally
@@ -395,47 +405,68 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
     private void EnsureNLogTargetAttached()
     {
-        if (_nlogTarget == null) return;
         try
         {
-            var cfg = NLog.LogManager.Configuration;
-            if (cfg == null || ReferenceEquals(cfg, _nlogAttachedConfig)) return;
-
-            if (cfg.FindTargetByName(_nlogTarget.Name) == null)
+            lock (_nlogLock)
             {
-                cfg.AddTarget(_nlogTarget.Name, _nlogTarget);
-                cfg.LoggingRules.Add(new NLog.Config.LoggingRule("*", NLog.LogLevel.Error, _nlogTarget));
-                NLog.LogManager.ReconfigExistingLoggers();
+                var target = _nlogTarget;
+                if (target == null) return;
+
+                var cfg = NLog.LogManager.Configuration;
+                if (cfg == null) return;
+                if (ReferenceEquals(cfg, _nlogAttachedConfig))
+                {
+                    _nlogAttachedOnce = true;
+                    return;
+                }
+
+                if (cfg.FindTargetByName(target.Name) == null)
+                {
+                    cfg.AddTarget(target.Name, target);
+                    lock (cfg.LoggingRules)
+                    {
+                        cfg.LoggingRules.Insert(0, new NLog.Config.LoggingRule("*", NLog.LogLevel.Error, target));
+                    }
+                    NLog.LogManager.ReconfigExistingLoggers();
+                }
+                _nlogAttachedConfig = cfg;
+                _nlogAttachedOnce = true;
             }
-            _nlogAttachedConfig = cfg;
         }
         catch { }
     }
 
     private void DetachNLogTarget()
     {
-        var target = _nlogTarget;
-        _nlogTarget = null;
-        _nlogAttachedConfig = null;
-        if (target == null) return;
-
-        try
+        TelemetryNLogTarget target;
+        lock (_nlogLock)
         {
-            var cfg = NLog.LogManager.Configuration;
-            if (cfg != null)
+            target = _nlogTarget;
+            _nlogTarget = null;
+            _nlogAttachedConfig = null;
+            _nlogAttachedOnce = false;
+            if (target == null) return;
+
+            try
             {
-                for (int i = cfg.LoggingRules.Count - 1; i >= 0; i--)
+                var cfg = NLog.LogManager.Configuration;
+                if (cfg != null)
                 {
-                    if (cfg.LoggingRules[i].Targets.Contains(target))
+                    lock (cfg.LoggingRules)
                     {
-                        cfg.LoggingRules.RemoveAt(i);
+                        for (int i = cfg.LoggingRules.Count - 1; i >= 0; i--)
+                        {
+                            if (cfg.LoggingRules[i].Targets.Contains(target))
+                            {
+                                cfg.LoggingRules.RemoveAt(i);
+                            }
+                        }
                     }
+                    cfg.RemoveTarget(target.Name);
                 }
-                cfg.RemoveTarget(target.Name);
-                NLog.LogManager.ReconfigExistingLoggers();
             }
+            catch { }
         }
-        catch { }
         try { target.Dispose(); } catch { }
     }
 
@@ -475,16 +506,9 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             string typeOrPrefix = ExtractErrorSignature(msg);
             bool isUnityMirrorLogger = string.Equals(loggerName, "Default", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(loggerName, "Unity", StringComparison.OrdinalIgnoreCase);
-            if (isUnityMirrorLogger)
-            {
-                long nowQpc = QpcClock.Now();
-                if (TryConsumeRecentUnityErrorSig(typeOrPrefix, nowQpc))
-                {
-                    return;
-                }
-                RecordRecentNlogDefaultSig(typeOrPrefix, nowQpc, new ErrorKey(source, typeOrPrefix, topFrame));
-            }
-            RecordError(source, typeOrPrefix, topFrame, fallbackAttributedAsm: loggerName, msg, stack);
+            EchoRole echoRole = isUnityMirrorLogger ? EchoRole.NlogUnityMirror : EchoRole.None;
+            string echoSig = isUnityMirrorLogger ? NormalizeEchoSignature(msg) : null;
+            RecordError(source, typeOrPrefix, topFrame, fallbackAttributedAsm: loggerName, msg, stack, echoRole, echoSig);
         }
         catch { }
         finally
@@ -493,74 +517,162 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         }
     }
 
+    private enum EchoRole
+    {
+        None,
+        Unity,
+        NlogUnityMirror
+    }
+
+    private static string NormalizeEchoSignature(string sig)
+    {
+        if (string.IsNullOrWhiteSpace(sig)) return string.Empty;
+        int nl = sig.IndexOfAny(new[] { '\r', '\n' });
+        string s = (nl >= 0 ? sig.Substring(0, nl) : sig).Trim();
+
+        // Strip leading "[<digits>] " frame prefixes emitted by EFT AbstractLogger on Debug.LogError.
+        if (s.Length > 2 && s[0] == '[')
+        {
+            int close = s.IndexOf(']');
+            if (close > 1)
+            {
+                bool allDigits = true;
+                for (int i = 1; i < close; i++)
+                {
+                    if (!char.IsDigit(s[i]))
+                    {
+                        allDigits = false;
+                        break;
+                    }
+                }
+                if (allDigits)
+                {
+                    s = s.Substring(close + 1).TrimStart();
+                }
+            }
+        }
+
+        // Strip namespace/enclosing prefix before the first ':' on exception type names
+        // (e.g. "System.NullReferenceException: ..." -> "NullReferenceException: ...").
+        int colon = s.IndexOf(':');
+        if (colon > 0)
+        {
+            string head = s.Substring(0, colon);
+            bool hasWhitespace = false;
+            for (int i = 0; i < head.Length; i++)
+            {
+                if (char.IsWhiteSpace(head[i]))
+                {
+                    hasWhitespace = true;
+                    break;
+                }
+            }
+            if (!hasWhitespace)
+            {
+                int sep = head.LastIndexOfAny(new[] { '.', '+' });
+                if (sep >= 0 && sep + 1 < head.Length)
+                {
+                    s = head.Substring(sep + 1) + s.Substring(colon);
+                }
+            }
+        }
+
+        return Truncate(s, 96);
+    }
+
+    // Caller must hold _errorLock.
     private void RecordUnityErrorAndRetractNlogEcho(string signature, long nowQpc)
     {
         if (string.IsNullOrEmpty(signature)) return;
-        lock (_errorLock)
+        _recentUnityErrorSigs[_recentUnityErrorSigCursor] = (signature, nowQpc);
+        _recentUnityErrorSigCursor = (_recentUnityErrorSigCursor + 1) % RecentEchoRingSize;
+
+        // EFT's Unity-to-NLog bridge often fires nlog:Default ~0.1 ms BEFORE Application.logMessageReceivedThreaded.
+        // If an identical nlog:Default/Unity signature arrived within 250 ms, retract that duplicate echo so only
+        // the richer unity:* entry (which carries Unity's stack trace) is counted.
+        for (int i = 0; i < RecentEchoRingSize; i++)
         {
-            _recentUnityErrorSigs[_recentUnityErrorSigCursor] = (signature, nowQpc);
-            _recentUnityErrorSigCursor = (_recentUnityErrorSigCursor + 1) % RecentEchoRingSize;
+            var entry = _recentNlogDefaultSigs[i];
+            if (entry.Signature == null) continue;
+            if (nowQpc - entry.Qpc > UnityNlogDedupeWindowTicks) continue;
+            if (!string.Equals(entry.Signature, signature, StringComparison.Ordinal)) continue;
 
-            // EFT's Unity-to-NLog bridge often fires nlog:Default ~0.1 ms BEFORE Application.logMessageReceivedThreaded.
-            // If an identical nlog:Default/Unity signature arrived within 250 ms, retract that duplicate echo so only
-            // the richer unity:* entry (which carries Unity's stack trace) is counted.
-            for (int i = 0; i < RecentEchoRingSize; i++)
+            _recentNlogDefaultSigs[i] = default;
+            if (entry.Dropped)
             {
-                var entry = _recentNlogDefaultSigs[i];
-                if (entry.Signature == null) continue;
-                if (nowQpc - entry.Qpc > UnityNlogDedupeWindowTicks) continue;
-                if (!string.Equals(entry.Signature, signature, StringComparison.Ordinal)) continue;
-
-                _recentNlogDefaultSigs[i] = default;
-                if (_errors.TryGetValue(entry.Key, out var bucket))
-                {
-                    bucket.Count--;
-                    if (_totalErrors > 0) _totalErrors--;
-                    if (bucket.Count <= 0)
-                    {
-                        _errors.Remove(entry.Key);
-                    }
-                }
-                break;
+                if (_totalErrors > 0) _totalErrors--;
+                if (_droppedDistinctKeys > 0) _droppedDistinctKeys--;
             }
+            else if (_errors.TryGetValue(entry.Key, out var bucket))
+            {
+                bucket.Count--;
+                if (_totalErrors > 0) _totalErrors--;
+                if (bucket.Count <= 0)
+                {
+                    _errors.Remove(entry.Key);
+                }
+            }
+            break;
         }
     }
 
-    private bool TryConsumeRecentUnityErrorSig(string signature, long nowQpc)
+    // Caller must hold _errorLock.
+    private bool TryConsumeRecentUnityErrorSigLocked(string signature, long nowQpc)
     {
         if (string.IsNullOrEmpty(signature)) return false;
-        lock (_errorLock)
+        for (int i = 0; i < RecentEchoRingSize; i++)
         {
-            for (int i = 0; i < RecentEchoRingSize; i++)
-            {
-                var entry = _recentUnityErrorSigs[i];
-                if (entry.Signature == null) continue;
-                if (nowQpc - entry.Qpc > UnityNlogDedupeWindowTicks) continue;
-                if (!string.Equals(entry.Signature, signature, StringComparison.Ordinal)) continue;
+            var entry = _recentUnityErrorSigs[i];
+            if (entry.Signature == null) continue;
+            if (nowQpc - entry.Qpc > UnityNlogDedupeWindowTicks) continue;
+            if (!string.Equals(entry.Signature, signature, StringComparison.Ordinal)) continue;
 
-                _recentUnityErrorSigs[i] = default;
-                return true;
-            }
+            _recentUnityErrorSigs[i] = default;
+            return true;
         }
         return false;
     }
 
-    private void RecordRecentNlogDefaultSig(string signature, long nowQpc, ErrorKey key)
+    // Caller must hold _errorLock.
+    private void RecordRecentNlogDefaultSigLocked(string signature, long nowQpc, ErrorKey key, bool dropped)
     {
         if (string.IsNullOrEmpty(signature)) return;
-        lock (_errorLock)
-        {
-            _recentNlogDefaultSigs[_recentNlogDefaultSigCursor] = (signature, nowQpc, key);
-            _recentNlogDefaultSigCursor = (_recentNlogDefaultSigCursor + 1) % RecentEchoRingSize;
-        }
+        _recentNlogDefaultSigs[_recentNlogDefaultSigCursor] = (signature, nowQpc, key, dropped);
+        _recentNlogDefaultSigCursor = (_recentNlogDefaultSigCursor + 1) % RecentEchoRingSize;
     }
 
-    private void RecordError(string source, string typeOrPrefix, string topModFrame, string fallbackAttributedAsm, string message, string stack)
+    private void RecordError(
+        string source,
+        string typeOrPrefix,
+        string topModFrame,
+        string fallbackAttributedAsm,
+        string message,
+        string stack,
+        EchoRole echoRole = EchoRole.None,
+        string echoSig = null)
     {
-        long qpc = QpcClock.Now();
         int frame = GetSafeFrameCount();
-
         var key = new ErrorKey(source, typeOrPrefix, topModFrame);
+
+        bool needsMetadata;
+        lock (_errorLock)
+        {
+            needsMetadata = !_errors.ContainsKey(key) && _errors.Count < MaxErrorKeys;
+        }
+
+        string preAttributedAsm = null;
+        string[] preHarmonyPatchers = null;
+        if (needsMetadata)
+        {
+            preHarmonyPatchers = ResolveHarmonyPatchersForStack(topModFrame, stack);
+            preAttributedAsm = ComputeAttributedAssembly(topModFrame, fallbackAttributedAsm, out bool matchedPluginNamespace);
+            if (!matchedPluginNamespace && preHarmonyPatchers != null && preHarmonyPatchers.Length > 0)
+            {
+                preAttributedAsm = "Harmony:" + string.Join(",", preHarmonyPatchers);
+            }
+        }
+
+        long qpc = QpcClock.Now();
         bool shouldEmit = false;
         long emitCount = 0;
         string emitAttributedAsm = null;
@@ -568,6 +680,19 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
         lock (_errorLock)
         {
+            if (echoRole == EchoRole.Unity)
+            {
+                RecordUnityErrorAndRetractNlogEcho(echoSig, qpc);
+            }
+            else if (echoRole == EchoRole.NlogUnityMirror)
+            {
+                if (TryConsumeRecentUnityErrorSigLocked(echoSig, qpc))
+                {
+                    return;
+                }
+            }
+
+            bool dropped = false;
             _totalErrors++;
             if (_errors.TryGetValue(key, out var bucket))
             {
@@ -586,13 +711,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             }
             else if (_errors.Count < MaxErrorKeys)
             {
-                string attributedAsm = ComputeAttributedAssembly(topModFrame, fallbackAttributedAsm);
-                string[] harmonyPatchers = ResolveHarmonyPatchersForStack(topModFrame, stack);
-                if ((string.IsNullOrEmpty(attributedAsm) || attributedAsm == "(unknown)" || attributedAsm == "Assembly-CSharp") &&
-                    harmonyPatchers != null && harmonyPatchers.Length > 0)
-                {
-                    attributedAsm = "Harmony:" + string.Join(",", harmonyPatchers);
-                }
+                string attributedAsm = preAttributedAsm ?? ComputeAttributedAssembly(topModFrame, fallbackAttributedAsm, out _);
+                string[] harmonyPatchers = preHarmonyPatchers;
                 _errors[key] = new ErrorBucket
                 {
                     Count = 1,
@@ -614,6 +734,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             else
             {
                 _droppedDistinctKeys++;
+                dropped = true;
+            }
+
+            if (echoRole == EchoRole.NlogUnityMirror)
+            {
+                RecordRecentNlogDefaultSigLocked(echoSig, qpc, key, dropped);
             }
         }
 
@@ -642,22 +768,30 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         _inGcHook = true;
         try
         {
-            var prev = _lastGcMode;
-            _lastGcMode = newMode;
-
             long qpc = QpcClock.Now();
             int frame = GetSafeFrameCount();
             var info = CaptureManagedCaller(skipOwnCheck: false, out _);
 
+            GarbageCollector.Mode prev;
             int stackId;
             lock (_errorLock)
             {
+                prev = _lastGcMode;
+                _lastGcMode = newMode;
+
                 string stackKey = info.CompactStack ?? string.Empty;
                 if (!_gcFlipStackIndex.TryGetValue(stackKey, out stackId))
                 {
-                    stackId = _gcFlipStacks.Count;
-                    _gcFlipStacks.Add(stackKey);
-                    _gcFlipStackIndex[stackKey] = stackId;
+                    if (_gcFlipStacks.Count < MaxGcFlipStacks)
+                    {
+                        stackId = _gcFlipStacks.Count;
+                        _gcFlipStacks.Add(stackKey);
+                        _gcFlipStackIndex[stackKey] = stackId;
+                    }
+                    else
+                    {
+                        stackId = -1;
+                    }
                 }
 
                 var record = new
@@ -830,7 +964,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
     // --- All-Mod Static & Plugin-Instance Leak Scanner ---
 
-    private object RunLeakScan(string reason, bool clearAfterScan, out ResourceSnapshot capturedResources)
+    private object RunLeakScan(string reason, bool clearAfterScan, out ResourceSnapshot capturedResources, bool includeUninitialized = false)
     {
         var sw = Stopwatch.StartNew();
         int trackedTotal = _trackedTargets.Count;
@@ -862,6 +996,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         int pluginsScanned = 0;
         int totalAssemblies = 0;
         int totalNodesVisited = 0;
+        int skippedUninitializedTypes = 0;
         bool globalTruncated = false;
         var truncatedAssemblies = new HashSet<string>(StringComparer.Ordinal);
         var truncatedFields = new HashSet<string>(StringComparer.Ordinal);
@@ -1031,8 +1166,18 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     var type = types[ti];
                     if (type == null || type.ContainsGenericParameters || type.IsInterface) continue;
 
-                    // Never touch optional unreferenced interop types (Fika, Interop, Emf) whose dependency is not loaded.
+                    // Never touch optional unreferenced interop types (Fika, Interop, Emf, Compat, Bridge, Integration) whose dependency is not loaded.
                     if (IsUnloadedOptionalInteropType(type, pluginAsmName, loadedAsmNames)) continue;
+
+                    // Skip types with explicit non-BeforeFieldInit static constructors unless explicitly requested
+                    // so post-raid leak scanning does not forcibly execute dormant .cctors.
+                    if (!includeUninitialized &&
+                        (type.Attributes & TypeAttributes.BeforeFieldInit) == 0 &&
+                        type.TypeInitializer != null)
+                    {
+                        skippedUninitializedTypes++;
+                        continue;
+                    }
 
                     FieldInfo[] staticFields;
                     try { staticFields = type.GetFields(allDeclared | BindingFlags.Static); }
@@ -1139,6 +1284,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             truncated_assemblies = truncatedAssemblies.OrderBy(s => s, StringComparer.Ordinal).ToArray(),
             truncated_fields = truncatedFields.OrderBy(s => s, StringComparer.Ordinal).ToArray(),
             nodes_visited = totalNodesVisited,
+            skipped_uninitialized_types = skippedUninitializedTypes,
             scan_truncated = scanTruncated,
             global_truncated = globalTruncated,
             leaks,
@@ -1444,7 +1590,10 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         var visiting = new HashSet<Type>();
         bool sawCycle = false;
         bool result = CanContainManagedRefCore(t, visiting, ref sawCycle);
-        CanContainRefCache[t] = result;
+        if (!sawCycle || result)
+        {
+            CanContainRefCache[t] = result;
+        }
         return result;
     }
 
@@ -1599,7 +1748,11 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             return true;
         }
 
-        if (fullName.IndexOf("Interop", StringComparison.OrdinalIgnoreCase) >= 0 &&
+        if ((fullName.IndexOf("Interop", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             ContainsIdentifierToken(fullName, "Compat") ||
+             ContainsIdentifierToken(fullName, "Compatibility") ||
+             ContainsIdentifierToken(fullName, "Bridge") ||
+             ContainsIdentifierToken(fullName, "Integration")) &&
             !MatchesAnyLoadedDependencyToken(fullName, selfAsmName, loadedAsmNames))
         {
             return true;
@@ -1658,7 +1811,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
     private static string StripInteropSuffix(string seg)
     {
-        string[] suffixes = { "Interop", "Bridge", "Compat", "Integration", "Helper" };
+        string[] suffixes = { "Interop", "Bridge", "Compatibility", "Compat", "Integration", "Helper" };
         string cur = seg;
         for (int i = 0; i < suffixes.Length; i++)
         {
@@ -1695,13 +1848,14 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         bool inRaid = IsInRaid(out _);
         bool runNow = IsTruthy(query, "now");
         bool includeResources = IsTruthy(query, "resources");
+        bool includeUninitialized = IsTruthy(query, "include_uninitialized");
         bool autoScanEnabled = TelemetryConfig.EnablePostRaidLeakScan != null && TelemetryConfig.EnablePostRaidLeakScan.Value;
 
         ResourceSnapshot currentResources = default;
         if (runNow)
         {
-            bool clearAfter = !inRaid && (_postRaidScanDone || !autoScanEnabled);
-            _lastLeakScan = RunLeakScan("on_demand", clearAfterScan: clearAfter, out currentResources);
+            bool clearAfter = !inRaid;
+            _lastLeakScan = RunLeakScan("on_demand", clearAfterScan: clearAfter, out currentResources, includeUninitialized: includeUninitialized);
             if (!inRaid)
             {
                 _postRaidScanDone = true;
@@ -1793,6 +1947,10 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         lock (_errorLock)
         {
             _errors.Clear();
+            Array.Clear(_recentUnityErrorSigs, 0, _recentUnityErrorSigs.Length);
+            _recentUnityErrorSigCursor = 0;
+            Array.Clear(_recentNlogDefaultSigs, 0, _recentNlogDefaultSigs.Length);
+            _recentNlogDefaultSigCursor = 0;
             _totalErrors = 0;
             _droppedDistinctKeys = 0;
             _gcFlips.Clear();
@@ -2006,7 +2164,23 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
         int dmdIdx = line.IndexOf("DMD<", StringComparison.Ordinal);
         if (dmdIdx < 0) return false;
-        int closeIdx = line.IndexOf('>', dmdIdx + 4);
+        int depth = 1;
+        int closeIdx = -1;
+        for (int i = dmdIdx + 4; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (c == '\r' || c == '\n') break;
+            if (c == '<') depth++;
+            else if (c == '>')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    closeIdx = i;
+                    break;
+                }
+            }
+        }
         if (closeIdx <= dmdIdx + 4) return false;
 
         string inside = line.Substring(dmdIdx + 4, closeIdx - (dmdIdx + 4)).Trim();
@@ -2071,6 +2245,16 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         }
     }
 
+    private static bool IsLoggingWrapperFrame(string head)
+    {
+        return head.StartsWith("UnityEngine.Debug", StringComparison.Ordinal)
+            || head.StartsWith("UnityEngine.Logger", StringComparison.Ordinal)
+            || head.StartsWith("UnityEngine.DebugLogHandler", StringComparison.Ordinal)
+            || head.StartsWith("BepInEx.", StringComparison.Ordinal)
+            || head.StartsWith("OdtTelemetry.", StringComparison.Ordinal)
+            || head.StartsWith("System.", StringComparison.Ordinal);
+    }
+
     private static string ExtractTopFrameFromText(string stackTrace)
     {
         if (string.IsNullOrWhiteSpace(stackTrace)) return "(no-stack)";
@@ -2083,8 +2267,10 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             if (line.Length == 0) continue;
             if (line.StartsWith("at ", StringComparison.Ordinal)) line = line.Substring(3).Trim();
 
-            if (TryParseDmdFrame(line, out _, out _, out string dmdNorm))
+            if (TryParseDmdFrame(line, out string dmdDecl, out _, out string dmdNorm))
             {
+                if (fallbackFrame == null) fallbackFrame = dmdNorm;
+                if (IsLoggingWrapperFrame(dmdDecl)) continue;
                 return Truncate(dmdNorm, 160);
             }
 
@@ -2103,12 +2289,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
             if (fallbackFrame == null) fallbackFrame = head;
 
-            if (head.StartsWith("UnityEngine.Debug", StringComparison.Ordinal) ||
-                head.StartsWith("UnityEngine.Logger", StringComparison.Ordinal) ||
-                head.StartsWith("UnityEngine.DebugLogHandler", StringComparison.Ordinal) ||
-                head.StartsWith("BepInEx.", StringComparison.Ordinal) ||
-                head.StartsWith("OdtTelemetry.", StringComparison.Ordinal) ||
-                head.StartsWith("System.", StringComparison.Ordinal))
+            if (IsLoggingWrapperFrame(head))
             {
                 continue;
             }
@@ -2124,13 +2305,14 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         return "(no-stack)";
     }
 
-    private static string ComputeAttributedAssembly(string topModFrame, string fallbackAttributedAsm)
+    private static string ComputeAttributedAssembly(string topModFrame, string fallbackAttributedAsm, out bool matchedPluginNamespace)
     {
+        matchedPluginNamespace = false;
         if (!string.IsNullOrEmpty(topModFrame) &&
             topModFrame != "(no-stack)" &&
             topModFrame != "(bepinex-log)")
         {
-            string guessed = GuessAssemblyFromFrame(topModFrame);
+            string guessed = GuessAssemblyFromFrame(topModFrame, out matchedPluginNamespace);
             if (!string.IsNullOrEmpty(guessed) && guessed != "(unknown)")
             {
                 return guessed;
@@ -2165,8 +2347,9 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         catch { }
     }
 
-    private static string GuessAssemblyFromFrame(string frameHead)
+    private static string GuessAssemblyFromFrame(string frameHead, out bool matchedPluginNamespace)
     {
+        matchedPluginNamespace = false;
         if (string.IsNullOrEmpty(frameHead)) return "(unknown)";
         if (TryParseDmdFrame(frameHead, out string dmdDecl, out _, out _))
         {
@@ -2193,6 +2376,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             if (string.Equals(pNs, rootNs, StringComparison.OrdinalIgnoreCase) ||
                 typePart.StartsWith(pNs + ".", StringComparison.OrdinalIgnoreCase))
             {
+                matchedPluginNamespace = true;
                 return table[i].AssemblyName;
             }
         }

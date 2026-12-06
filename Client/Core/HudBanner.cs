@@ -62,9 +62,27 @@ internal static class HudBanner
         }
     }
 
+    internal static bool ShouldRenderHost(bool enabled)
+    {
+        if (!enabled) return false;
+        long now = QpcClock.Now();
+        lock (Sync)
+        {
+            if (!string.IsNullOrEmpty(_flashText))
+            {
+                if (now <= _flashUntilQpc) return true;
+                _flashText = null;
+                _stateVersion++;
+            }
+            return PersistentBySource.Count > 0;
+        }
+    }
+
     internal static void DrawIfActive(bool enabled)
     {
         if (!enabled) return;
+        var ev = Event.current;
+        if (ev == null || ev.type != EventType.Repaint) return;
 
         long now = QpcClock.Now();
         string line;
@@ -149,5 +167,20 @@ internal static class HudBanner
             if (!string.IsNullOrEmpty(kv.Value)) return kv.Value;
         }
         return null;
+    }
+}
+
+// Dedicated IMGUI host enabled only while a persistent banner or flash message is active,
+// ensuring zero OnGUI overhead per frame when idle.
+internal sealed class HudBannerHost : MonoBehaviour
+{
+    private void Awake()
+    {
+        useGUILayout = false;
+    }
+
+    private void OnGUI()
+    {
+        HudBanner.DrawIfActive(Config.TelemetryConfig.ShowHudBanner == null || Config.TelemetryConfig.ShowHudBanner.Value);
     }
 }

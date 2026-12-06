@@ -106,7 +106,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 
         if (streamingActive && discardUnused)
             anomalies.Add("DISCARD_UNUSED_MIPS_ON");
-        if (streamingActive && nonStreamingMb + 512.0 > budgetMb)
+        if (streamingActive && nonStreamingMb >= budgetMb)
             anomalies.Add($"BUDGET_STARVED_BY_NON_STREAMING:nonStream={nonStreamingMb:F0}MB,budget={budgetMb:F0}MB");
         if (streamingActive && desiredTexMb > budgetMb + 1.0)
             anomalies.Add($"DESIRED_EXCEEDS_BUDGET:desired={desiredTexMb:F0}MB,budget={budgetMb:F0}MB");
@@ -182,21 +182,26 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         ulong uploadCount = Texture.streamingMipmapUploadCount;
         ulong pendingCount = Texture.streamingTexturePendingLoadCount;
         float nowRt = Time.realtimeSinceStartup;
-        double uploadRatePerSec = 0.0;
-        if (_prevUploadSampleAt >= 0f && nowRt > _prevUploadSampleAt + 0.25f && uploadCount >= _prevUploadCount)
+        double? uploadRatePerSec = null;
+        if (_prevUploadSampleAt < 0f)
         {
-            uploadRatePerSec = (uploadCount - _prevUploadCount) / (nowRt - _prevUploadSampleAt);
+            _prevUploadCount = uploadCount;
+            _prevUploadSampleAt = nowRt;
         }
-        else if (nowRt > 15f)
+        else if (nowRt > _prevUploadSampleAt + 0.25f)
         {
-            uploadRatePerSec = uploadCount / nowRt;
+            if (uploadCount >= _prevUploadCount)
+            {
+                uploadRatePerSec = (uploadCount - _prevUploadCount) / (nowRt - _prevUploadSampleAt);
+            }
+            _prevUploadCount = uploadCount;
+            _prevUploadSampleAt = nowRt;
         }
-        _prevUploadCount = uploadCount;
-        _prevUploadSampleAt = nowRt;
 
-        if (streamingActive && (uploadRatePerSec >= 60.0 || pendingCount >= 128))
+        if (streamingActive && ((uploadRatePerSec.HasValue && uploadRatePerSec.Value >= 60.0) || pendingCount >= 128))
         {
-            anomalies.Add($"HIGH_UPLOAD_CHURN:rate={uploadRatePerSec:F1}/s,pending={pendingCount}");
+            string rateText = uploadRatePerSec.HasValue ? $"{uploadRatePerSec.Value:F1}/s" : "n/a";
+            anomalies.Add($"HIGH_UPLOAD_CHURN:rate={rateText},pending={pendingCount}");
         }
 
         return new
@@ -234,7 +239,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 streaming_texture_count = Texture.streamingTextureCount,
                 non_streaming_texture_count = Texture.nonStreamingTextureCount,
                 upload_count = uploadCount,
-                upload_rate_per_sec = Math.Round(uploadRatePerSec, 2),
+                upload_rate_per_sec = uploadRatePerSec.HasValue ? Math.Round(uploadRatePerSec.Value, 2) : (double?)null,
                 pending_load_count = pendingCount,
                 loading_count = Texture.streamingTextureLoadingCount
             },
@@ -557,23 +562,6 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         };
     }
 
-    private static double GetRenderTextureColorBytesPerPixel(RenderTextureFormat format)
-    {
-        return format switch
-        {
-            RenderTextureFormat.R8 => 1.0,
-            RenderTextureFormat.RGB565 or RenderTextureFormat.ARGB4444 or RenderTextureFormat.ARGB1555
-                or RenderTextureFormat.RHalf or RenderTextureFormat.RInt or RenderTextureFormat.RG16 => 2.0,
-            RenderTextureFormat.ARGB32 or RenderTextureFormat.BGRA32 or RenderTextureFormat.Default
-                or RenderTextureFormat.RGB111110Float or RenderTextureFormat.ARGB2101010
-                or RenderTextureFormat.RFloat or RenderTextureFormat.RGHalf or RenderTextureFormat.Depth
-                or RenderTextureFormat.Shadowmap => 4.0,
-            RenderTextureFormat.ARGBHalf or RenderTextureFormat.DefaultHDR or RenderTextureFormat.RGFloat => 8.0,
-            RenderTextureFormat.ARGBFloat => 16.0,
-            _ => 4.0
-        };
-    }
-
     private static long Estimate2DMipChainBytes(int width, int height, TextureFormat format, int mipCount, int startMip = 0)
     {
         if (width <= 0 || height <= 0) return 0;
@@ -719,14 +707,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             RenderTexture rt = rts[i];
             if (rt == null || !rt.IsCreated()) continue;
             createdRtCount++;
-            double colorBpp = GetRenderTextureColorBytesPerPixel(rt.format);
-            double depthBpp = rt.depth > 0 ? Math.Ceiling(rt.depth / 8.0) : 0.0;
-            int aa = Math.Max(1, rt.antiAliasing);
-            int slices = Math.Max(1, rt.volumeDepth);
-            if (rt.dimension == TextureDimension.Cube) slices *= 6;
-            double bytes = (double)rt.width * rt.height * slices * (colorBpp + depthBpp) * aa;
-            if (rt.useMipMap) bytes *= 1.333;
-            rtEstBytes += (long)bytes;
+            rtEstBytes += UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(rt);
         }
 
         degraded.Sort((a, b) => b.Score.CompareTo(a.Score));

@@ -21,6 +21,7 @@ internal sealed class TelemetryEvent
 internal static class EventBus
 {
     private const int RingSize = 4096;
+    private const int CaptureFlushIntervalLines = 50;
     private static readonly object Sync = new();
     private static readonly (long QpcTicks, string JsonLine)[] Ring = new (long, string)[RingSize];
     private static readonly JsonSerializerSettings SafeJsonSettings = new()
@@ -34,6 +35,7 @@ internal static class EventBus
     private static readonly double InvFreq = 1.0 / QpcClock.Frequency;
 
     private static StreamWriter _activeCaptureWriter;
+    private static int _captureLinesSinceFlush;
 
     internal static void Initialize(long startQpc)
     {
@@ -86,6 +88,11 @@ internal static class EventBus
                 try
                 {
                     _activeCaptureWriter.WriteLine(jsonLine);
+                    if (++_captureLinesSinceFlush >= CaptureFlushIntervalLines)
+                    {
+                        _activeCaptureWriter.Flush();
+                        _captureLinesSinceFlush = 0;
+                    }
                 }
                 catch
                 {
@@ -102,10 +109,8 @@ internal static class EventBus
             EndCaptureStreamLocked();
             string dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            _activeCaptureWriter = new StreamWriter(path, append: false, new UTF8Encoding(false))
-            {
-                AutoFlush = true
-            };
+            _activeCaptureWriter = new StreamWriter(path, append: false, new UTF8Encoding(false), 16384);
+            _captureLinesSinceFlush = 0;
         }
     }
 
@@ -119,44 +124,73 @@ internal static class EventBus
 
     private static void EndCaptureStreamLocked()
     {
+        _captureLinesSinceFlush = 0;
         if (_activeCaptureWriter == null) return;
         try { _activeCaptureWriter.Flush(); } catch { }
         try { _activeCaptureWriter.Dispose(); } catch { }
         _activeCaptureWriter = null;
     }
 
-    internal static List<string> SnapshotLinesSince(long minQpcTicks)
+    internal static string[] SnapshotLinesSince(long minQpcTicks)
     {
-        var list = new List<string>();
         lock (Sync)
         {
+            if (_count == 0) return Array.Empty<string>();
             int start = (_head - _count + RingSize) % RingSize;
+            int matchCount = 0;
             for (int i = 0; i < _count; i++)
             {
                 var entry = Ring[(start + i) % RingSize];
                 if (entry.JsonLine != null && entry.QpcTicks >= minQpcTicks)
                 {
-                    list.Add(entry.JsonLine);
+                    matchCount++;
                 }
             }
+            if (matchCount == 0) return Array.Empty<string>();
+            var result = new string[matchCount];
+            int dst = 0;
+            for (int i = 0; i < _count; i++)
+            {
+                var entry = Ring[(start + i) % RingSize];
+                if (entry.JsonLine != null && entry.QpcTicks >= minQpcTicks)
+                {
+                    result[dst++] = entry.JsonLine;
+                }
+            }
+            return result;
         }
-        return list;
+    }
+
+    internal static void WriteLinesAtomic(string path, string[] lines)
+    {
+        string dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmpPath = path + ".tmp";
+        try
+        {
+            using (var sw = new StreamWriter(tmpPath, append: false, new UTF8Encoding(false)))
+            {
+                if (lines != null)
+                {
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        sw.WriteLine(lines[i]);
+                    }
+                }
+            }
+            RingRecorder.ReplaceFileAtomic(tmpPath, path);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
     }
 
     internal static void WriteEventsJsonl(string path, long minQpcTicks)
     {
-        var lines = SnapshotLinesSince(minQpcTicks);
-        string dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        string tmpPath = path + ".tmp";
-        using (var sw = new StreamWriter(tmpPath, append: false, new UTF8Encoding(false)))
-        {
-            for (int i = 0; i < lines.Count; i++)
-            {
-                sw.WriteLine(lines[i]);
-            }
-        }
-        RingRecorder.ReplaceFileAtomic(tmpPath, path);
+        string[] lines = SnapshotLinesSince(minQpcTicks);
+        WriteLinesAtomic(path, lines);
     }
 
     internal static void Shutdown()

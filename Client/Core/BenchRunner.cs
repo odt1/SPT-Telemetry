@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace OdtTelemetry.Core;
 
@@ -63,6 +64,7 @@ internal sealed class BenchRunner
     private readonly TelemetryRegistry _registry;
     private readonly RingRecorder _recorder;
     private readonly SurgicalProbeRunner _probes;
+    private readonly Func<bool> _isAllocRunning;
 
     private bool _running;
     private volatile bool _writing;
@@ -79,6 +81,11 @@ internal sealed class BenchRunner
     private float _distantShadowWaitDeadline;
     private float _phaseEndsAt;
     private string _lastAbortReason;
+    private bool _startedInRaid;
+    private string _startedMapId;
+    private string _startedSceneName;
+    private volatile bool _sceneUnloadedAbortPending;
+    private bool _sceneHooked;
 
     private readonly Stack<(IMutatorHandler Handler, string Target, object Saved)> _activeUndo = new();
     private bool _weFrozeCam;
@@ -91,11 +98,16 @@ internal sealed class BenchRunner
     internal object LastResult => _lastResult;
     internal Task CurrentWriteTask => _writeTask;
 
-    internal BenchRunner(TelemetryRegistry registry, RingRecorder recorder, SurgicalProbeRunner probes = null)
+    internal BenchRunner(
+        TelemetryRegistry registry,
+        RingRecorder recorder,
+        SurgicalProbeRunner probes = null,
+        Func<bool> isAllocRunning = null)
     {
         _registry = registry;
         _recorder = recorder;
         _probes = probes;
+        _isAllocRunning = isAllocRunning;
     }
 
     internal static List<BenchPhaseSpec> ExpandPhases(ExperimentSpec spec)
@@ -148,9 +160,20 @@ internal sealed class BenchRunner
     {
         if (_running || _writing) throw new InvalidOperationException("A benchmark is already running or finalizing.");
         if (_probes != null && _probes.IsRunning) throw new InvalidOperationException("Cannot start a benchmark while a surgical probe is running.");
+        if (_isAllocRunning != null && _isAllocRunning()) throw new InvalidOperationException("Cannot start a benchmark while an allocation profiler run is active.");
         if (_recorder.IsCapturing) throw new InvalidOperationException("Stop active capture before starting a benchmark.");
         if (spec == null || spec.Phases == null || spec.Phases.Count == 0)
             throw new ArgumentException("ExperimentSpec must include at least one phase.");
+
+        ValidateFiniteTiming(spec.SettleSec, "settle_sec");
+        ValidateFiniteTiming(spec.MeasureSec, "measure_sec");
+        for (int i = 0; i < spec.Phases.Count; i++)
+        {
+            var p = spec.Phases[i];
+            if (p == null) continue;
+            if (p.SettleSec.HasValue) ValidateFiniteTiming(p.SettleSec.Value, $"phases[{i}].settle_sec");
+            if (p.MeasureSec.HasValue) ValidateFiniteTiming(p.MeasureSec.Value, $"phases[{i}].measure_sec");
+        }
 
         var expanded = ExpandPhases(spec);
 
@@ -193,92 +216,121 @@ internal sealed class BenchRunner
             ? tagOverride.Trim()
             : $"bench_{spec.Name}";
         _capture = _recorder.StartCapture(capturesRoot, captureTag, spec.EnablePlayerLoop);
-        _lastCaptureId = _capture.Id;
-        _lastCaptureDir = _capture.Directory;
-        _running = true;
-        _phaseCursor = -1;
-
-        _weFrozeCam = false;
-        if (spec.FreezeCam && _registry.TryGetAction("raid", "freeze_cam", out var freezeAct))
+        try
         {
-            try
+            _lastCaptureId = _capture.Id;
+            _lastCaptureDir = _capture.Directory;
+            _running = true;
+            _phaseCursor = -1;
+            _startedInRaid = _recorder.LatestScalars.InRaid;
+            _startedMapId = _recorder.LatestScalars.MapId;
+            _startedSceneName = SceneManager.GetActiveScene().name;
+            _sceneUnloadedAbortPending = false;
+            HookSceneUnloaded(true);
+            _weFrozeCam = false;
+            if (spec.FreezeCam && _registry.TryGetAction("raid", "freeze_cam", out var freezeAct))
             {
-                object res = freezeAct(new JObject { ["enabled"] = true });
-                bool? wasEnabled = ReadReturnedBool(res, "was_enabled");
-                bool? isEnabled = ReadReturnedBool(res, "enabled");
-                _weFrozeCam = (isEnabled ?? true) && !(wasEnabled ?? false);
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[ODT-Telemetry] Bench freeze_cam failed: {ex.Message}");
-            }
-        }
-
-        _weLockedWeather = false;
-        _savedLockedWeatherValues = null;
-        _appliedInitialWeather = false;
-        bool wantWeatherControl = spec.LockWeather || (spec.Weather != null && spec.Weather.HasValues);
-        if (wantWeatherControl && _registry.TryGetAction("weather", "lock", out var lockWeatherAct))
-        {
-            try
-            {
-                object res = lockWeatherAct(new JObject { ["locked"] = true });
-                bool? wasLocked = ReadReturnedBool(res, "was_locked");
-                bool? isLocked = ReadReturnedBool(res, "locked");
-                _weLockedWeather = (isLocked ?? true) && !(wasLocked ?? false);
-
-                if (spec.Weather != null && spec.Weather.HasValues)
+                try
                 {
-                    if (!_weLockedWeather)
-                    {
-                        // User already had weather locked before bench; snapshot current locked values to restore on Finish.
-                        _savedLockedWeatherValues = SnapshotReturnedWeather(res, spec.Weather);
-                    }
-                    if (_registry.TryGetAction("weather", "set", out var setWeatherAct))
-                    {
-                        setWeatherAct(spec.Weather);
-                        _appliedInitialWeather = true;
-                    }
+                    object res = freezeAct(new JObject { ["enabled"] = true });
+                    bool? wasEnabled = ReadReturnedBool(res, "was_enabled");
+                    bool? isEnabled = ReadReturnedBool(res, "enabled");
+                    _weFrozeCam = (isEnabled ?? true) && !(wasEnabled ?? false);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log?.LogWarning($"[ODT-Telemetry] Bench freeze_cam failed: {ex.Message}");
                 }
             }
-            catch (Exception ex)
+
+            _weLockedWeather = false;
+            _savedLockedWeatherValues = null;
+            _appliedInitialWeather = false;
+            bool hasExplicitWeather = spec.Weather != null && spec.Weather.HasValues;
+            bool wantWeatherControl = spec.LockWeather || hasExplicitWeather;
+            if (wantWeatherControl && _registry.TryGetAction("weather", "lock", out var lockWeatherAct))
             {
-                Plugin.Log?.LogWarning($"[ODT-Telemetry] Bench weather lock/set failed: {ex.Message}");
+                object lockRes = null;
+                try
+                {
+                    lockRes = lockWeatherAct(new JObject { ["locked"] = true });
+                    bool? wasLocked = ReadReturnedBool(lockRes, "was_locked");
+                    bool? isLocked = ReadReturnedBool(lockRes, "locked");
+                    _weLockedWeather = (isLocked ?? true) && !(wasLocked ?? false);
+                }
+                catch (Exception ex)
+                {
+                    if (hasExplicitWeather) throw;
+                    Plugin.Log?.LogWarning($"[ODT-Telemetry] Bench weather lock failed: {ex.Message}");
+                }
+
+                if (hasExplicitWeather)
+                {
+                    if (!_weLockedWeather && lockRes != null)
+                    {
+                        // User already had weather locked before bench; snapshot current locked values to restore on Finish.
+                        _savedLockedWeatherValues = SnapshotReturnedWeather(lockRes, spec.Weather);
+                    }
+                    if (!_registry.TryGetAction("weather", "set", out var setWeatherAct))
+                    {
+                        throw new InvalidOperationException("Benchmark requested weather preset, but 'weather/set' action is unavailable.");
+                    }
+                    // Do not swallow weather/set failures: allow rollback via outer catch.
+                    setWeatherAct(spec.Weather);
+                    _appliedInitialWeather = true;
+                }
             }
-        }
+            else if (hasExplicitWeather)
+            {
+                if (!_registry.TryGetAction("weather", "set", out var setWeatherAct))
+                {
+                    throw new InvalidOperationException("Benchmark requested weather preset, but 'weather/set' action is unavailable.");
+                }
+                setWeatherAct(spec.Weather);
+                _appliedInitialWeather = true;
+            }
 
-        if (spec.WaitDistantShadowIdle && _recorder.LatestScalars.DistantShadowRemaining > 0)
-        {
-            _waitingDistantShadow = true;
-            _distantShadowWaitDeadline = Time.realtimeSinceStartup + 5.0f;
-            _recorder.SetPhase(-1, isSettle: true);
-            HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [WAITING DistantShadow]");
-        }
-        else
-        {
-            _waitingDistantShadow = false;
-            AdvancePhase();
-        }
+            if (spec.WaitDistantShadowIdle && _recorder.LatestScalars.DistantShadowRemaining > 0)
+            {
+                _waitingDistantShadow = true;
+                _distantShadowWaitDeadline = Time.realtimeSinceStartup + 5.0f;
+                _recorder.SetPhase(-1, isSettle: true);
+                HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [WAITING DistantShadow]");
+            }
+            else
+            {
+                _waitingDistantShadow = false;
+                AdvancePhase();
+            }
 
-        if (!_running)
-        {
-            throw new InvalidOperationException($"Benchmark aborted on initial phase: {_lastAbortReason ?? "unknown"}");
-        }
+            if (!_running)
+            {
+                throw new InvalidOperationException($"Benchmark aborted on initial phase: {_lastAbortReason ?? "unknown"}");
+            }
 
-        double estSec = 0.0;
-        for (int i = 0; i < _expanded.Count; i++)
-        {
-            estSec += ResolvePhaseSettleSec(_expanded[i], i) + ResolvePhaseMeasureSec(_expanded[i]);
-        }
+            double estSec = 0.0;
+            for (int i = 0; i < _expanded.Count; i++)
+            {
+                estSec += ResolvePhaseSettleSec(_expanded[i], i) + ResolvePhaseMeasureSec(_expanded[i]);
+            }
 
-        return new
+            return new
+            {
+                status = "running",
+                capture_id = _capture.Id,
+                capture_dir = _capture.Directory,
+                total_phases = _expanded.Count,
+                estimated_sec = Math.Round(estSec, 1)
+            };
+        }
+        catch (Exception ex)
         {
-            status = "running",
-            capture_id = _capture.Id,
-            capture_dir = _capture.Directory,
-            total_phases = _expanded.Count,
-            estimated_sec = Math.Round(estSec, 1)
-        };
+            if (_running)
+            {
+                try { Finish(aborted: true, reason: $"start_error:{ex.Message}"); } catch { }
+            }
+            throw;
+        }
     }
 
     internal object StartFromPresetFile(string presetPath, string capturesRoot, string tagOverride = null)
@@ -296,47 +348,64 @@ internal sealed class BenchRunner
     internal void Tick()
     {
         if (!_running) return;
-        float now = Time.realtimeSinceStartup;
-
-        if (_waitingDistantShadow)
+        try
         {
-            int rem = _recorder.LatestScalars.DistantShadowRemaining;
-            if (rem <= 0 || now >= _distantShadowWaitDeadline)
+            if (_sceneUnloadedAbortPending || (_startedInRaid && !_recorder.LatestScalars.InRaid))
             {
-                _waitingDistantShadow = false;
-                AdvancePhase();
+                Abort("raid_ended");
+                return;
             }
-            return;
-        }
 
-        if (now < _phaseEndsAt) return;
+            float now = Time.realtimeSinceStartup;
 
-        if (_inSettle)
-        {
-            // Transition settle -> measure
-            _inSettle = false;
-            var rec = _executed[_phaseCursor];
-            rec.MeasureStartQpc = QpcClock.Now();
-            _recorder.SetPhase(_phaseCursor, isSettle: false);
-            EtwEmitter.Emit("PhaseMeasureStart", rec.Name, _phaseCursor, isSettle: false);
-            EventBus.Emit("bench_phase_measure", "bench", new { index = _phaseCursor, name = rec.Name });
-            _phaseEndsAt = now + Math.Max(0.1f, rec.MeasureSec);
-            HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {rec.Name} (MEAS)");
-        }
-        else
-        {
-            // Finish current phase and move to next
-            _executed[_phaseCursor].MeasureEndQpc = QpcClock.Now();
-            EtwEmitter.Emit("PhaseEnd", _executed[_phaseCursor].Name, _phaseCursor, isSettle: false);
-            RestoreActiveMutations();
-
-            if (_phaseCursor + 1 >= _expanded.Count)
+            if (_waitingDistantShadow)
             {
-                Finish(aborted: false, reason: null);
+                int rem = _recorder.LatestScalars.DistantShadowRemaining;
+                if (rem <= 0 || now >= _distantShadowWaitDeadline)
+                {
+                    _waitingDistantShadow = false;
+                    AdvancePhase();
+                }
+                return;
+            }
+
+            if (now < _phaseEndsAt) return;
+
+            if (_inSettle)
+            {
+                // Transition settle -> measure
+                _inSettle = false;
+                var rec = _executed[_phaseCursor];
+                rec.MeasureStartQpc = QpcClock.Now();
+                _recorder.SetPhase(_phaseCursor, isSettle: false);
+                EtwEmitter.Emit("PhaseMeasureStart", rec.Name, _phaseCursor, isSettle: false);
+                EventBus.Emit("bench_phase_measure", "bench", new { index = _phaseCursor, name = rec.Name });
+                _phaseEndsAt = now + Math.Max(0.1f, rec.MeasureSec);
+                HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {rec.Name} (MEAS)");
             }
             else
             {
-                AdvancePhase();
+                // Finish current phase and move to next
+                _executed[_phaseCursor].MeasureEndQpc = QpcClock.Now();
+                EtwEmitter.Emit("PhaseEnd", _executed[_phaseCursor].Name, _phaseCursor, isSettle: false);
+                RestoreActiveMutations();
+
+                if (_phaseCursor + 1 >= _expanded.Count)
+                {
+                    Finish(aborted: false, reason: null);
+                }
+                else
+                {
+                    AdvancePhase();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log?.LogError($"[ODT-Telemetry] BenchRunner.Tick error: {ex}");
+            if (_running)
+            {
+                try { Finish(aborted: true, reason: $"tick_error:{ex.Message}"); } catch { }
             }
         }
     }
@@ -396,6 +465,7 @@ internal sealed class BenchRunner
 
     internal void Shutdown()
     {
+        HookSceneUnloaded(false);
         if (_running)
         {
             if (!_inSettle && _phaseCursor >= 0 && _phaseCursor < _executed.Count && _executed[_phaseCursor].MeasureEndQpc == 0)
@@ -407,6 +477,33 @@ internal sealed class BenchRunner
         else if (_writeTask != null)
         {
             try { _writeTask.Wait(3000); } catch { }
+        }
+    }
+
+    private void HookSceneUnloaded(bool on)
+    {
+        if (on == _sceneHooked) return;
+        if (on)
+        {
+            SceneManager.sceneUnloaded += OnSceneUnloaded;
+            _sceneHooked = true;
+        }
+        else
+        {
+            try { SceneManager.sceneUnloaded -= OnSceneUnloaded; } catch { }
+            _sceneHooked = false;
+        }
+    }
+
+    private void OnSceneUnloaded(Scene scene)
+    {
+        if (!_running || string.IsNullOrEmpty(scene.name)) return;
+        if ((!string.IsNullOrEmpty(_startedSceneName) &&
+             string.Equals(scene.name, _startedSceneName, StringComparison.OrdinalIgnoreCase)) ||
+            (_startedInRaid && !string.IsNullOrEmpty(_startedMapId) &&
+             scene.name.IndexOf(_startedMapId, StringComparison.OrdinalIgnoreCase) >= 0))
+        {
+            _sceneUnloadedAbortPending = true;
         }
     }
 
@@ -500,6 +597,8 @@ internal sealed class BenchRunner
     {
         _running = false;
         _waitingDistantShadow = false;
+        _sceneUnloadedAbortPending = false;
+        HookSceneUnloaded(false);
         _lastAbortReason = aborted ? reason : null;
         RestoreActiveMutations();
 
@@ -567,10 +666,11 @@ internal sealed class BenchRunner
                 Plugin.Log?.LogError($"[ODT-Telemetry] Failed writing bench frames.csv: {ex.Message}");
             }
 
+            string tmpPath = null;
             try
             {
                 string phasesPath = Path.Combine(cap.Directory, "phases.json");
-                string tmpPath = phasesPath + ".tmp";
+                tmpPath = phasesPath + ".tmp";
                 string json = JsonConvert.SerializeObject(new
                 {
                     experiment = specSnap,
@@ -583,6 +683,10 @@ internal sealed class BenchRunner
             }
             catch (Exception ex)
             {
+                if (!string.IsNullOrEmpty(tmpPath))
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
                 Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed writing phases.json: {ex.Message}");
             }
         }
@@ -616,10 +720,20 @@ internal sealed class BenchRunner
         return resultObj;
     }
 
+    private static void ValidateFiniteTiming(float value, string fieldName)
+    {
+        if (float.IsNaN(value) || float.IsInfinity(value))
+        {
+            throw new ArgumentException($"Benchmark timing '{fieldName}' must be a finite number.");
+        }
+    }
+
     private float ResolvePhaseSettleSec(BenchPhaseSpec phase, int cursor)
     {
-        float val = phase?.SettleSec ?? _spec?.SettleSec ?? 0.6f;
-        if (val < 0f) val = 0f;
+        float raw = phase?.SettleSec ?? _spec?.SettleSec ?? 0.6f;
+        float val = (float.IsNaN(raw) || float.IsInfinity(raw))
+            ? 0.6f
+            : Math.Clamp(raw, 0f, 60f);
         // When spec.Weather changed clouds/time before Phase 0, give TOD_Sky >= 1.3 s to settle on Low shadows.
         if (cursor == 0 && _appliedInitialWeather && val < 1.3f)
         {
@@ -630,8 +744,10 @@ internal sealed class BenchRunner
 
     private float ResolvePhaseMeasureSec(BenchPhaseSpec phase)
     {
-        float val = phase?.MeasureSec ?? _spec?.MeasureSec ?? 2.0f;
-        return Math.Max(0.1f, val);
+        float raw = phase?.MeasureSec ?? _spec?.MeasureSec ?? 2.0f;
+        return (float.IsNaN(raw) || float.IsInfinity(raw))
+            ? 2.0f
+            : Math.Clamp(raw, 0.1f, 300f);
     }
 
     private static JObject SnapshotReturnedWeather(object lockResult, JObject requestedWeather)

@@ -55,13 +55,17 @@ internal static class TelemetryConfig
             SectionServer,
             "Listen Port",
             7777,
-            "Loopback HTTP port on 127.0.0.1 used when 'Enable HTTP Control Plane' is enabled.");
+            new ConfigDescription(
+                "Loopback HTTP port on 127.0.0.1 used when 'Enable HTTP Control Plane' is enabled.",
+                new AcceptableValueRange<int>(1, 65535)));
 
         HostWatchPort = config.Bind(
             SectionServer,
             "Host Watch Port",
             7778,
-            "Loopback port where the host `telem watch` daemon listens for in-game deep-capture triggers.");
+            new ConfigDescription(
+                "Loopback port where the host `telem watch` daemon listens for in-game deep-capture triggers.",
+                new AcceptableValueRange<int>(1, 65535)));
 
         EnableFlightRecorder = config.Bind(
             SectionRecorder,

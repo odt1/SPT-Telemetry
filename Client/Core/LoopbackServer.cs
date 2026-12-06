@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -17,6 +18,10 @@ namespace OdtTelemetry.Core;
 internal sealed class LoopbackServer
 {
     private const int MaxRequestBodyBytes = 4 * 1024 * 1024; // 4 MB
+    private const int MaxConcurrentRequests = 12;
+    private const int BodyReadTimeoutMs = 5000;
+    private const int MaxJitResolveAddresses = 8192;
+    private const int MaxEtwDetailLength = 1024;
     private static readonly JsonSerializerSettings ResponseJsonSettings = new()
     {
         ReferenceLoopHandling = ReferenceLoopHandling.Ignore
@@ -32,7 +37,13 @@ internal sealed class LoopbackServer
         public RemoteControlDisabledException(string message) : base(message) { }
     }
 
+    private sealed class RequestTimeoutException : Exception
+    {
+        public RequestTimeoutException(string message) : base(message) { }
+    }
+
     private readonly object _lifecycleLock = new();
+    private readonly SemaphoreSlim _requestGate = new(MaxConcurrentRequests, MaxConcurrentRequests);
     private int _port;
     private readonly MainThreadQueue _mainThread;
     private readonly TelemetryRegistry _registry;
@@ -50,7 +61,22 @@ internal sealed class LoopbackServer
     private Task _loopTask;
 
     internal int Port => Volatile.Read(ref _port);
-    internal bool IsRunning => _listener != null && _listener.IsListening;
+    internal bool IsRunning
+    {
+        get
+        {
+            var listener = Volatile.Read(ref _listener);
+            if (listener == null) return false;
+            try
+            {
+                return listener.IsListening;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+    }
     private bool RemoteControlEnabled => _isRemoteControlEnabled == null || _isRemoteControlEnabled();
 
     internal LoopbackServer(
@@ -91,23 +117,38 @@ internal sealed class LoopbackServer
                 StopLocked();
             }
 
-            _port = port;
+            CancellationTokenSource cts = null;
+            HttpListener listener = null;
             try
             {
-                var cts = new CancellationTokenSource();
-                var listener = new HttpListener();
-                listener.Prefixes.Add($"http://127.0.0.1:{_port}/");
+                cts = new CancellationTokenSource();
+                listener = new HttpListener();
+                listener.Prefixes.Add($"http://127.0.0.1:{port}/");
                 listener.Start();
-                _cts = cts;
-                _listener = listener;
+                Volatile.Write(ref _port, port);
+                var activeListener = listener;
                 var token = cts.Token;
-                _loopTask = Task.Run(() => AcceptLoopAsync(listener, token));
+                _cts = cts;
+                cts = null;
+                Volatile.Write(ref _listener, activeListener);
+                listener = null;
+                _loopTask = Task.Run(() => AcceptLoopAsync(activeListener, token));
                 Plugin.Log?.LogInfo(
-                    $"[ODT-Telemetry] Control plane listening on http://127.0.0.1:{_port}/ (remote_control={(RemoteControlEnabled ? "on" : "off")})");
+                    $"[ODT-Telemetry] Control plane listening on http://127.0.0.1:{port}/ (remote_control={(RemoteControlEnabled ? "on" : "off")})");
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogError($"[ODT-Telemetry] Failed to start loopback server on port {_port}: {ex}");
+                Plugin.Log?.LogError($"[ODT-Telemetry] Failed to start loopback server on port {port}: {ex}");
+                if (listener != null)
+                {
+                    try { listener.Stop(); } catch { }
+                    try { listener.Close(); } catch { }
+                }
+                if (cts != null)
+                {
+                    try { cts.Cancel(); } catch { }
+                    try { cts.Dispose(); } catch { }
+                }
                 StopLocked();
             }
         }
@@ -127,16 +168,16 @@ internal sealed class LoopbackServer
         var cts = Interlocked.Exchange(ref _cts, null);
         var loopTask = Interlocked.Exchange(ref _loopTask, null);
 
-        // Stop listener first so GetContextAsync() unblocks immediately.
+        // Cancel token BEFORE stopping/closing listener so AcceptLoopAsync observes cancellation immediately.
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+
         if (listener != null)
         {
             try { listener.Stop(); } catch { }
             try { listener.Close(); } catch { }
-        }
-
-        if (cts != null)
-        {
-            try { cts.Cancel(); } catch { }
         }
 
         if (loopTask != null)
@@ -152,6 +193,13 @@ internal sealed class LoopbackServer
 
     internal static void TriggerHostWatchAsync(int hostWatchPort, string mapId, string tag = "hotkey")
     {
+        if (hostWatchPort < 1 || hostWatchPort > 65535)
+        {
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] Invalid host watch port {hostWatchPort}; ignoring trigger.");
+            HudBanner.Flash($"Invalid host watch port ({hostWatchPort})", 3.0f);
+            return;
+        }
+
         Task.Run(() =>
         {
             try
@@ -160,6 +208,7 @@ internal sealed class LoopbackServer
                 req.Method = "POST";
                 req.ContentType = "application/json";
                 req.Timeout = 2500;
+                req.ReadWriteTimeout = 2500;
                 string payload = JsonConvert.SerializeObject(new
                 {
                     map = mapId ?? "unknown",
@@ -181,7 +230,7 @@ internal sealed class LoopbackServer
 
     private async Task AcceptLoopAsync(HttpListener listener, CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested && listener.IsListening)
+        while (!ct.IsCancellationRequested)
         {
             HttpListenerContext ctx;
             try
@@ -192,6 +241,7 @@ internal sealed class LoopbackServer
             catch (HttpListenerException) { break; }
             catch (Exception ex)
             {
+                if (ct.IsCancellationRequested) break;
                 Plugin.Log?.LogDebug($"[ODT-Telemetry] AcceptLoop note: {ex.Message}");
                 continue;
             }
@@ -203,356 +253,394 @@ internal sealed class LoopbackServer
 
     private async Task HandleContextAsync(HttpListenerContext ctx)
     {
-        int statusCode = 200;
-        object payload;
+        if (!_requestGate.Wait(0))
+        {
+            await WriteJsonResponseAsync(ctx, 503, new { error = "Too many concurrent requests.", code = "server_busy" }).ConfigureAwait(false);
+            return;
+        }
 
         try
         {
-            string method = ctx.Request.HttpMethod.ToUpperInvariant();
-            string path = (ctx.Request.Url?.AbsolutePath ?? "/").TrimEnd('/');
-            if (string.IsNullOrEmpty(path)) path = "/";
+            int statusCode = 200;
+            object payload;
 
-            if (!TryValidateRequestSecurity(ctx.Request, method, Port, out int secStatus, out string secError))
+            try
             {
-                statusCode = secStatus;
-                payload = new { error = secError, code = "request_rejected" };
-            }
-            else
-            {
-                var query = ParseQuery(ctx.Request.QueryString);
-                JObject body = method == "POST" ? ReadBodyJson(ctx.Request) : new JObject();
-                bool remoteEnabled = RemoteControlEnabled;
+                string method = ctx.Request.HttpMethod.ToUpperInvariant();
+                string path = (ctx.Request.Url?.AbsolutePath ?? "/").TrimEnd('/');
+                if (string.IsNullOrEmpty(path)) path = "/";
 
-                if (method == "GET" && path == "/status")
+                if (!TryValidateRequestSecurity(ctx.Request, method, Port, out int secStatus, out string secError))
                 {
-                    payload = await _mainThread.RunAsync(_statusProvider).ConfigureAwait(false);
-                }
-                else if (method == "GET" && path == "/capabilities")
-                {
-                    payload = await _mainThread.RunAsync(() => _registry.GetCapabilities(RemoteControlEnabled)).ConfigureAwait(false);
-                }
-                else if (method == "GET" && path.StartsWith("/snapshot/", StringComparison.OrdinalIgnoreCase))
-                {
-                    string domain = Uri.UnescapeDataString(path.Substring("/snapshot/".Length));
-                    if (!_registry.TryGetSnapshot(domain, out var handler))
-                    {
-                        statusCode = 404;
-                        payload = new { error = $"Unknown snapshot domain '{domain}'" };
-                    }
-                    else
-                    {
-                        payload = await _mainThread.RunAsync(() => handler(query), timeoutMs: 30000).ConfigureAwait(false);
-                    }
-                }
-                else if (method == "POST" && path.StartsWith("/action/", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!remoteEnabled)
-                    {
-                        statusCode = 403;
-                        payload = BuildRemoteControlDisabledPayload(method, path);
-                    }
-                    else
-                    {
-                        string rest = path.Substring("/action/".Length);
-                        int slash = rest.IndexOf('/');
-                        if (slash <= 0 || slash >= rest.Length - 1)
-                        {
-                            statusCode = 400;
-                            payload = new { error = "Action path must be /action/<domain>/<verb>" };
-                        }
-                        else
-                        {
-                            string domain = Uri.UnescapeDataString(rest.Substring(0, slash));
-                            string verb = Uri.UnescapeDataString(rest.Substring(slash + 1));
-                            if (!_registry.TryGetAction(domain, verb, out var handler))
-                            {
-                                statusCode = 404;
-                                payload = new { error = $"Unknown action '{domain}/{verb}'" };
-                            }
-                            else
-                            {
-                                payload = await _mainThread.RunAsync(() =>
-                                {
-                                    EnsureRemoteControlEnabled(method, path);
-                                    return handler(body);
-                                }, timeoutMs: 30000).ConfigureAwait(false);
-                            }
-                        }
-                    }
-                }
-                else if (method == "POST" && path == "/capture/start")
-                {
-                    string tag = body.Value<string>("tag") ?? "capture";
-                    bool playerLoop = body.Value<bool?>("enable_player_loop") ?? true;
-                    payload = await _mainThread.RunAsync(() => _recorder.StartCapture(_capturesRoot, tag, playerLoop)).ConfigureAwait(false);
-                }
-                else if (method == "POST" && path == "/capture/stop")
-                {
-                    var stopResult = await _mainThread.RunAsync(() =>
-                    {
-                        if (_bench.IsRunning)
-                        {
-                            return (Conflict: true, Handle: (CaptureHandle)null, Snapshot: (FrameSample[])null);
-                        }
-                        var h = _recorder.StopCaptureSnapshot(out var snap);
-                        return (Conflict: false, Handle: h, Snapshot: snap);
-                    }).ConfigureAwait(false);
-
-                    if (stopResult.Conflict)
-                    {
-                        statusCode = 409;
-                        payload = new { error = "Benchmark is active; use POST /bench/abort instead." };
-                    }
-                    else
-                    {
-                        await Task.Run(() => RingRecorder.WriteFramesCsv(stopResult.Handle.FramesCsvPath, stopResult.Snapshot)).ConfigureAwait(false);
-                        payload = stopResult.Handle;
-                    }
-                }
-                else if (method == "POST" && path == "/capture/flush")
-                {
-                    float seconds = body.Value<float?>("seconds") ?? 60f;
-                    string tag = body.Value<string>("tag") ?? "replay";
-                    bool includeDiag = body.Value<bool?>("include_diagnostics") ?? Config.TelemetryConfig.ReplayIncludeDiagnostics.Value;
-                    bool includeLogs = body.Value<bool?>("include_logs") ?? Config.TelemetryConfig.ReplayIncludeDebugLogs.Value;
-                    bool archiveZip = body.Value<bool?>("archive_zip") ?? Config.TelemetryConfig.ReplayArchiveZip.Value;
-                    bool scrubZip = body.Value<bool?>("scrub_zip") ?? Config.TelemetryConfig.ScrubPersonalInfo.Value;
-                    var flushResult = await _mainThread.RunAsync(() =>
-                    {
-                        _hangWatchdog?.BeginSuppress();
-                        try
-                        {
-                            var h = _recorder.FlushReplaySnapshot(_capturesRoot, seconds, tag, out var snap, flashHud: true);
-                            var diag = ReplaySnapshotBundler.CaptureOnMainThread(
-                                _registry,
-                                _statusProvider,
-                                h,
-                                includeDiag,
-                                includeLogs,
-                                archiveZip,
-                                scrubZip);
-                            return (Handle: h, Snapshot: snap, Diag: diag);
-                        }
-                        finally
-                        {
-                            _hangWatchdog?.EndSuppress();
-                        }
-                    }, timeoutMs: 30000).ConfigureAwait(false);
-
-                    await ReplaySnapshotBundler.WriteAllAsync(flushResult.Handle, flushResult.Snapshot, flushResult.Diag).ConfigureAwait(false);
-                    payload = flushResult.Handle;
-                }
-                else if (method == "POST" && path == "/bench/run")
-                {
-                    if (!remoteEnabled)
-                    {
-                        statusCode = 403;
-                        payload = BuildRemoteControlDisabledPayload(method, path);
-                    }
-                    else
-                    {
-                        string preset = body.Value<string>("preset");
-                        string tagOverride = body.Value<string>("tag");
-                        if (!string.IsNullOrEmpty(preset))
-                        {
-                            string presetPath = Path.IsPathRooted(preset)
-                                ? preset
-                                : Path.Combine(Plugin.PluginDir, "presets", preset);
-                            payload = await _mainThread.RunAsync(() =>
-                            {
-                                EnsureRemoteControlEnabled(method, path);
-                                return _bench.StartFromPresetFile(presetPath, _capturesRoot, tagOverride);
-                            }).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            var spec = body.ToObject<ExperimentSpec>();
-                            payload = await _mainThread.RunAsync(() =>
-                            {
-                                EnsureRemoteControlEnabled(method, path);
-                                return _bench.Start(spec, _capturesRoot, tagOverride);
-                            }).ConfigureAwait(false);
-                        }
-                    }
-                }
-                else if (method == "POST" && path == "/bench/abort")
-                {
-                    string reason = body.Value<string>("reason") ?? "http_abort";
-                    var abortResult = await _mainThread.RunAsync(() =>
-                    {
-                        object res = _bench.Abort(reason);
-                        return (Result: res, WriteTask: _bench.CurrentWriteTask);
-                    }).ConfigureAwait(false);
-
-                    if (abortResult.WriteTask != null)
-                    {
-                        await abortResult.WriteTask.ConfigureAwait(false);
-                    }
-                    payload = abortResult.Result;
-                }
-                else if (method == "GET" && path == "/bench/status")
-                {
-                    payload = await _mainThread.RunAsync(() => _bench.GetStatus()).ConfigureAwait(false);
-                }
-                else if (method == "POST" && path == "/probe/run")
-                {
-                    if (!remoteEnabled)
-                    {
-                        statusCode = 403;
-                        payload = BuildRemoteControlDisabledPayload(method, path);
-                    }
-                    else
-                    {
-                        string preset = body.Value<string>("preset");
-                        string explicitSaveDir = body.Value<string>("save_dir");
-                        var probeResult = await _mainThread.RunAsync(() =>
-                        {
-                            EnsureRemoteControlEnabled(method, path);
-                            if (_bench.IsRunning)
-                            {
-                                return (Conflict: true, Data: (object)null);
-                            }
-
-                            ProbeSpec spec;
-                            if (!string.IsNullOrEmpty(preset))
-                            {
-                                if (!_registry.TryCreateProbePreset(preset, out spec))
-                                    throw new ArgumentException($"Unknown probe preset '{preset}'");
-                                float? dur = body.Value<float?>("duration_sec");
-                                if (dur.HasValue) spec.DurationSec = dur.Value;
-                                bool? callers = body.Value<bool?>("capture_callers");
-                                if (callers.HasValue) spec.CaptureCallers = callers.Value;
-                                int? maxWalks = body.Value<int?>("max_stack_walks");
-                                if (maxWalks.HasValue) spec.MaxStackWalks = maxWalks.Value;
-                            }
-                            else
-                            {
-                                spec = body.ToObject<ProbeSpec>();
-                            }
-
-                            if (spec != null && spec.CaptureCallers && spec.MaxStackWalks <= 0)
-                            {
-                                spec.MaxStackWalks = 4000;
-                            }
-
-                            string saveDir = explicitSaveDir ?? _recorder.ActiveCapture?.Directory;
-                            return (Conflict: false, Data: _probes.Start(spec, saveDir));
-                        }).ConfigureAwait(false);
-
-                        if (probeResult.Conflict)
-                        {
-                            statusCode = 409;
-                            payload = new { error = "Benchmark is active; wait for it to finish or abort before starting a probe." };
-                        }
-                        else
-                        {
-                            payload = probeResult.Data;
-                        }
-                    }
-                }
-                else if (method == "GET" && path == "/probe/status")
-                {
-                    payload = await _mainThread.RunAsync(() => _probes.GetStatus()).ConfigureAwait(false);
-                }
-                else if (method == "POST" && path == "/alloc/run")
-                {
-                    if (!remoteEnabled)
-                    {
-                        statusCode = 403;
-                        payload = BuildRemoteControlDisabledPayload(method, path);
-                    }
-                    else
-                    {
-                        float dur = body.Value<float?>("duration_sec") ?? 5.0f;
-                        uint stride = body.Value<uint?>("sample_stride_bytes") ?? 4096u;
-                        uint large = body.Value<uint?>("large_alloc_bytes") ?? 1024u;
-                        bool stacks = body.Value<bool?>("capture_stacks") ?? true;
-                        uint topTypes = body.Value<uint?>("top_types") ?? 40u;
-                        uint topStacks = body.Value<uint?>("top_stacks") ?? 50u;
-                        bool gcAfter = body.Value<bool?>("gc_after") ?? false;
-                        string explicitSaveDir = body.Value<string>("save_dir");
-
-                        var allocResult = await _mainThread.RunAsync(() =>
-                        {
-                            EnsureRemoteControlEnabled(method, path);
-                            if (_bench.IsRunning)
-                                return (Conflict: true, Msg: "Benchmark is active; wait for it to finish or abort first.", Data: (object)null);
-                            if (_alloc.IsRunning)
-                                return (Conflict: true, Msg: "An allocation profiler run is already active.", Data: (object)null);
-
-                            string saveDir = explicitSaveDir ?? _recorder.ActiveCapture?.Directory;
-                            return (Conflict: false, Msg: (string)null,
-                                Data: _alloc.Start(dur, stride, large, stacks, topTypes, topStacks, gcAfter, saveDir));
-                        }).ConfigureAwait(false);
-
-                        if (allocResult.Conflict)
-                        {
-                            statusCode = 409;
-                            payload = new { error = allocResult.Msg };
-                        }
-                        else
-                        {
-                            payload = allocResult.Data;
-                        }
-                    }
-                }
-                else if (method == "GET" && path == "/alloc/status")
-                {
-                    payload = await _mainThread.RunAsync(() => _alloc.GetStatus()).ConfigureAwait(false);
-                }
-                else if (method == "POST" && path == "/alloc/stop")
-                {
-                    payload = await _mainThread.RunAsync(() => _alloc.StopEarly()).ConfigureAwait(false);
-                }
-                else if (method == "POST" && path == "/jit/resolve")
-                {
-                    var addrs = body["addresses"]?.ToObject<List<string>>() ?? new List<string>();
-                    bool sig = body.Value<bool?>("signature") ?? false;
-                    payload = await _mainThread.RunAsync(() => JitResolver.ResolveBatch(addrs, sig), timeoutMs: 30000).ConfigureAwait(false);
-                }
-                else if (method == "POST" && path == "/etw/marker")
-                {
-                    string kind = body.Value<string>("kind") ?? "CustomMarker";
-                    string detail = body.Value<string>("detail") ?? string.Empty;
-                    int phaseIdx = body.Value<int?>("phase_idx") ?? _recorder.ActivePhaseIdx;
-                    bool isSettle = body.Value<bool?>("is_settle") ?? _recorder.ActiveIsSettle;
-                    EtwEmitter.Emit(kind, detail, phaseIdx, isSettle);
-                    EventBus.Emit(kind, "etw", new { detail, phase_idx = phaseIdx, is_settle = isSettle });
-                    payload = new { emitted = true, etw_registered = EtwEmitter.IsRegistered };
+                    statusCode = secStatus;
+                    payload = new { error = secError, code = "request_rejected" };
                 }
                 else
                 {
-                    statusCode = 404;
-                    payload = new { error = $"Not found: {method} {path}" };
+                    var query = ParseQuery(ctx.Request.QueryString);
+                    bool remoteEnabled = RemoteControlEnabled;
+
+                    if (method == "GET" && path == "/status")
+                    {
+                        payload = await _mainThread.RunAsync(_statusProvider).ConfigureAwait(false);
+                    }
+                    else if (method == "GET" && path == "/capabilities")
+                    {
+                        payload = await _mainThread.RunAsync(() => _registry.GetCapabilities(RemoteControlEnabled)).ConfigureAwait(false);
+                    }
+                    else if (method == "GET" && path.StartsWith("/snapshot/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string domain = Uri.UnescapeDataString(path.Substring("/snapshot/".Length));
+                        if (!_registry.TryGetSnapshot(domain, out var handler))
+                        {
+                            statusCode = 404;
+                            payload = new { error = $"Unknown snapshot domain '{domain}'" };
+                        }
+                        else
+                        {
+                            payload = await _mainThread.RunAsync(() => handler(query), timeoutMs: 30000).ConfigureAwait(false);
+                        }
+                    }
+                    else if (method == "POST" && path.StartsWith("/action/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!remoteEnabled)
+                        {
+                            statusCode = 403;
+                            payload = BuildRemoteControlDisabledPayload(method, path);
+                        }
+                        else
+                        {
+                            string rest = path.Substring("/action/".Length);
+                            int slash = rest.IndexOf('/');
+                            if (slash <= 0 || slash >= rest.Length - 1)
+                            {
+                                statusCode = 400;
+                                payload = new { error = "Action path must be /action/<domain>/<verb>" };
+                            }
+                            else
+                            {
+                                string domain = Uri.UnescapeDataString(rest.Substring(0, slash));
+                                string verb = Uri.UnescapeDataString(rest.Substring(slash + 1));
+                                if (!_registry.TryGetAction(domain, verb, out var handler))
+                                {
+                                    statusCode = 404;
+                                    payload = new { error = $"Unknown action '{domain}/{verb}'" };
+                                }
+                                else
+                                {
+                                    JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                                    payload = await _mainThread.RunAsync(() =>
+                                    {
+                                        EnsureRemoteControlEnabled(method, path);
+                                        return handler(body);
+                                    }, timeoutMs: 30000).ConfigureAwait(false);
+                                }
+                            }
+                        }
+                    }
+                    else if (method == "POST" && path == "/capture/start")
+                    {
+                        JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                        string tag = body.Value<string>("tag") ?? "capture";
+                        bool playerLoop = body.Value<bool?>("enable_player_loop") ?? true;
+                        payload = await _mainThread.RunAsync(() => _recorder.StartCapture(_capturesRoot, tag, playerLoop)).ConfigureAwait(false);
+                    }
+                    else if (method == "POST" && path == "/capture/stop")
+                    {
+                        var stopResult = await _mainThread.RunAsync(() =>
+                        {
+                            if (_bench.IsRunning)
+                            {
+                                return (Conflict: true, Handle: (CaptureHandle)null, Snapshot: (FrameSample[])null);
+                            }
+                            var h = _recorder.StopCaptureSnapshot(out var snap);
+                            return (Conflict: false, Handle: h, Snapshot: snap);
+                        }).ConfigureAwait(false);
+
+                        if (stopResult.Conflict)
+                        {
+                            statusCode = 409;
+                            payload = new { error = "Benchmark is active; use POST /bench/abort instead." };
+                        }
+                        else
+                        {
+                            await Task.Run(() => RingRecorder.WriteFramesCsv(stopResult.Handle.FramesCsvPath, stopResult.Snapshot)).ConfigureAwait(false);
+                            payload = stopResult.Handle;
+                        }
+                    }
+                    else if (method == "POST" && path == "/capture/flush")
+                    {
+                        JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                        float seconds = body.Value<float?>("seconds") ?? 60f;
+                        string tag = body.Value<string>("tag") ?? "replay";
+                        bool includeDiag = body.Value<bool?>("include_diagnostics") ?? Config.TelemetryConfig.ReplayIncludeDiagnostics.Value;
+                        bool includeLogs = body.Value<bool?>("include_logs") ?? Config.TelemetryConfig.ReplayIncludeDebugLogs.Value;
+                        bool archiveZip = body.Value<bool?>("archive_zip") ?? Config.TelemetryConfig.ReplayArchiveZip.Value;
+                        bool scrubZip = body.Value<bool?>("scrub_zip") ?? Config.TelemetryConfig.ScrubPersonalInfo.Value;
+                        var flushResult = await _mainThread.RunAsync(() =>
+                        {
+                            _hangWatchdog?.BeginSuppress();
+                            try
+                            {
+                                var h = _recorder.FlushReplaySnapshot(_capturesRoot, seconds, tag, out var snap, flashHud: true, deferEventsWrite: true);
+                                var diag = ReplaySnapshotBundler.CaptureOnMainThread(
+                                    _registry,
+                                    _statusProvider,
+                                    h,
+                                    includeDiag,
+                                    includeLogs,
+                                    archiveZip,
+                                    scrubZip);
+                                return (Handle: h, Snapshot: snap, Diag: diag);
+                            }
+                            finally
+                            {
+                                _hangWatchdog?.EndSuppress();
+                            }
+                        }, timeoutMs: 30000).ConfigureAwait(false);
+
+                        await ReplaySnapshotBundler.WriteAllAsync(flushResult.Handle, flushResult.Snapshot, flushResult.Diag).ConfigureAwait(false);
+                        payload = flushResult.Handle;
+                    }
+                    else if (method == "POST" && path == "/bench/run")
+                    {
+                        if (!remoteEnabled)
+                        {
+                            statusCode = 403;
+                            payload = BuildRemoteControlDisabledPayload(method, path);
+                        }
+                        else
+                        {
+                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            string preset = body.Value<string>("preset");
+                            string tagOverride = body.Value<string>("tag");
+                            if (!string.IsNullOrEmpty(preset))
+                            {
+                                string presetsRoot = Path.GetFullPath(Path.Combine(Plugin.PluginDir, "presets"));
+                                string presetPath = ResolveConfinedPresetPath(preset, presetsRoot);
+                                payload = await _mainThread.RunAsync(() =>
+                                {
+                                    EnsureRemoteControlEnabled(method, path);
+                                    return _bench.StartFromPresetFile(presetPath, _capturesRoot, tagOverride);
+                                }).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                var spec = body.ToObject<ExperimentSpec>();
+                                payload = await _mainThread.RunAsync(() =>
+                                {
+                                    EnsureRemoteControlEnabled(method, path);
+                                    return _bench.Start(spec, _capturesRoot, tagOverride);
+                                }).ConfigureAwait(false);
+                            }
+                        }
+                    }
+                    else if (method == "POST" && path == "/bench/abort")
+                    {
+                        JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                        string reason = body.Value<string>("reason") ?? "http_abort";
+                        var abortResult = await _mainThread.RunAsync(() =>
+                        {
+                            object res = _bench.Abort(reason);
+                            return (Result: res, WriteTask: _bench.CurrentWriteTask);
+                        }).ConfigureAwait(false);
+
+                        if (abortResult.WriteTask != null)
+                        {
+                            await abortResult.WriteTask.ConfigureAwait(false);
+                        }
+                        payload = abortResult.Result;
+                    }
+                    else if (method == "GET" && path == "/bench/status")
+                    {
+                        payload = await _mainThread.RunAsync(() => _bench.GetStatus()).ConfigureAwait(false);
+                    }
+                    else if (method == "POST" && path == "/probe/run")
+                    {
+                        if (!remoteEnabled)
+                        {
+                            statusCode = 403;
+                            payload = BuildRemoteControlDisabledPayload(method, path);
+                        }
+                        else
+                        {
+                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            string preset = body.Value<string>("preset");
+                            string explicitSaveDir = ResolveConfinedSaveDir(body.Value<string>("save_dir"), _capturesRoot);
+                            var probeResult = await _mainThread.RunAsync(() =>
+                            {
+                                EnsureRemoteControlEnabled(method, path);
+                                if (_bench.IsRunning)
+                                {
+                                    return (Conflict: true, Data: (object)null);
+                                }
+
+                                ProbeSpec spec;
+                                if (!string.IsNullOrEmpty(preset))
+                                {
+                                    if (!_registry.TryCreateProbePreset(preset, out spec))
+                                        throw new ArgumentException($"Unknown probe preset '{preset}'");
+                                    float? dur = body.Value<float?>("duration_sec");
+                                    if (dur.HasValue) spec.DurationSec = dur.Value;
+                                    bool? callers = body.Value<bool?>("capture_callers");
+                                    if (callers.HasValue) spec.CaptureCallers = callers.Value;
+                                    int? maxWalks = body.Value<int?>("max_stack_walks");
+                                    if (maxWalks.HasValue) spec.MaxStackWalks = maxWalks.Value;
+                                }
+                                else
+                                {
+                                    spec = body.ToObject<ProbeSpec>();
+                                }
+
+                                if (spec != null && spec.CaptureCallers && spec.MaxStackWalks <= 0)
+                                {
+                                    spec.MaxStackWalks = 4000;
+                                }
+
+                                string saveDir = explicitSaveDir ?? _recorder.ActiveCapture?.Directory;
+                                return (Conflict: false, Data: _probes.Start(spec, saveDir));
+                            }).ConfigureAwait(false);
+
+                            if (probeResult.Conflict)
+                            {
+                                statusCode = 409;
+                                payload = new { error = "Benchmark is active; wait for it to finish or abort before starting a probe." };
+                            }
+                            else
+                            {
+                                payload = probeResult.Data;
+                            }
+                        }
+                    }
+                    else if (method == "GET" && path == "/probe/status")
+                    {
+                        payload = await _mainThread.RunAsync(() => _probes.GetStatus()).ConfigureAwait(false);
+                    }
+                    else if (method == "POST" && path == "/alloc/run")
+                    {
+                        if (!remoteEnabled)
+                        {
+                            statusCode = 403;
+                            payload = BuildRemoteControlDisabledPayload(method, path);
+                        }
+                        else
+                        {
+                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            float dur = body.Value<float?>("duration_sec") ?? 5.0f;
+                            uint stride = body.Value<uint?>("sample_stride_bytes") ?? 4096u;
+                            uint large = body.Value<uint?>("large_alloc_bytes") ?? 1024u;
+                            bool stacks = body.Value<bool?>("capture_stacks") ?? true;
+                            uint topTypes = body.Value<uint?>("top_types") ?? 40u;
+                            uint topStacks = body.Value<uint?>("top_stacks") ?? 50u;
+                            bool gcAfter = body.Value<bool?>("gc_after") ?? false;
+                            string explicitSaveDir = ResolveConfinedSaveDir(body.Value<string>("save_dir"), _capturesRoot);
+
+                            var allocResult = await _mainThread.RunAsync(() =>
+                            {
+                                EnsureRemoteControlEnabled(method, path);
+                                if (_bench.IsRunning)
+                                    return (Conflict: true, Msg: "Benchmark is active; wait for it to finish or abort first.", Data: (object)null);
+                                if (_alloc.IsRunning)
+                                    return (Conflict: true, Msg: "An allocation profiler run is already active.", Data: (object)null);
+
+                                string saveDir = explicitSaveDir ?? _recorder.ActiveCapture?.Directory;
+                                return (Conflict: false, Msg: (string)null,
+                                    Data: _alloc.Start(dur, stride, large, stacks, topTypes, topStacks, gcAfter, saveDir));
+                            }).ConfigureAwait(false);
+
+                            if (allocResult.Conflict)
+                            {
+                                statusCode = 409;
+                                payload = new { error = allocResult.Msg };
+                            }
+                            else
+                            {
+                                payload = allocResult.Data;
+                            }
+                        }
+                    }
+                    else if (method == "GET" && path == "/alloc/status")
+                    {
+                        payload = await _mainThread.RunAsync(() => _alloc.GetStatus()).ConfigureAwait(false);
+                    }
+                    else if (method == "POST" && path == "/alloc/stop")
+                    {
+                        payload = await _mainThread.RunAsync(() => _alloc.StopEarly()).ConfigureAwait(false);
+                    }
+                    else if (method == "POST" && path == "/jit/resolve")
+                    {
+                        JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                        var addrs = body["addresses"]?.ToObject<List<string>>() ?? new List<string>();
+                        if (addrs.Count > MaxJitResolveAddresses)
+                        {
+                            throw new ArgumentException($"Too many addresses in /jit/resolve request ({addrs.Count} > {MaxJitResolveAddresses}).");
+                        }
+                        bool sig = body.Value<bool?>("signature") ?? false;
+                        payload = await _mainThread.RunAsync(() => JitResolver.ResolveBatch(addrs, sig), timeoutMs: 30000).ConfigureAwait(false);
+                    }
+                    else if (method == "POST" && path == "/etw/marker")
+                    {
+                        JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                        string kind = body.Value<string>("kind") ?? "CustomMarker";
+                        string detail = body.Value<string>("detail") ?? string.Empty;
+                        if (detail.Length > MaxEtwDetailLength)
+                        {
+                            detail = detail.Substring(0, MaxEtwDetailLength);
+                        }
+                        int phaseIdx = body.Value<int?>("phase_idx") ?? _recorder.ActivePhaseIdx;
+                        bool isSettle = body.Value<bool?>("is_settle") ?? _recorder.ActiveIsSettle;
+                        EtwEmitter.Emit(kind, detail, phaseIdx, isSettle);
+                        EventBus.Emit(kind, "etw", new { detail, phase_idx = phaseIdx, is_settle = isSettle });
+                        payload = new { emitted = true, etw_registered = EtwEmitter.IsRegistered };
+                    }
+                    else
+                    {
+                        statusCode = 404;
+                        payload = new { error = $"Not found: {method} {path}" };
+                    }
                 }
             }
-        }
-        catch (RemoteControlDisabledException ex)
-        {
-            statusCode = 403;
-            payload = new { error = ex.Message, code = "remote_control_disabled" };
-        }
-        catch (UnsupportedMediaTypeException ex)
-        {
-            statusCode = 415;
-            payload = new { error = ex.Message, code = "unsupported_media_type" };
-        }
-        catch (JsonException ex)
-        {
-            statusCode = 400;
-            payload = new { error = ex.Message, exception = ex.GetType().FullName };
-        }
-        catch (ArgumentException ex)
-        {
-            statusCode = 400;
-            payload = new { error = ex.Message, exception = ex.GetType().FullName };
-        }
-        catch (Exception ex)
-        {
-            statusCode = 500;
-            payload = new { error = ex.Message, exception = ex.GetType().FullName };
-        }
+            catch (RemoteControlDisabledException ex)
+            {
+                statusCode = 403;
+                payload = new { error = ex.Message, code = "remote_control_disabled" };
+            }
+            catch (UnsupportedMediaTypeException ex)
+            {
+                statusCode = 415;
+                payload = new { error = ex.Message, code = "unsupported_media_type" };
+            }
+            catch (RequestTimeoutException ex)
+            {
+                statusCode = 408;
+                payload = new { error = ex.Message, code = "request_timeout" };
+            }
+            catch (JsonException ex)
+            {
+                statusCode = 400;
+                payload = new { error = ex.Message, exception = ex.GetType().FullName };
+            }
+            catch (ArgumentException ex)
+            {
+                statusCode = 400;
+                payload = new { error = ex.Message, exception = ex.GetType().FullName };
+            }
+            catch (Exception ex)
+            {
+                statusCode = 500;
+                payload = new { error = ex.Message, exception = ex.GetType().FullName };
+            }
 
+            await WriteJsonResponseAsync(ctx, statusCode, payload).ConfigureAwait(false);
+        }
+        finally
+        {
+            _requestGate.Release();
+        }
+    }
+
+    private static async Task WriteJsonResponseAsync(HttpListenerContext ctx, int statusCode, object payload)
+    {
         var envelope = new
         {
             ok = statusCode >= 200 && statusCode < 300,
@@ -567,6 +655,10 @@ internal sealed class LoopbackServer
         {
             byte[] bytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(envelope, Formatting.None, ResponseJsonSettings));
             ctx.Response.StatusCode = statusCode;
+            if (statusCode >= 400)
+            {
+                ctx.Response.KeepAlive = false;
+            }
             ctx.Response.ContentType = "application/json; charset=utf-8";
             ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
             ctx.Response.Headers["Cache-Control"] = "no-store";
@@ -619,7 +711,7 @@ internal sealed class LoopbackServer
         out int statusCode,
         out string error)
     {
-        if (req.RemoteEndPoint?.Address != null && !IPAddress.IsLoopback(req.RemoteEndPoint.Address))
+        if (req.RemoteEndPoint?.Address == null || !IPAddress.IsLoopback(req.RemoteEndPoint.Address))
         {
             statusCode = 403;
             error = "Only loopback requests (127.0.0.1 / ::1) are allowed.";
@@ -646,12 +738,15 @@ internal sealed class LoopbackServer
         }
 
         string secFetchSite = req.Headers["Sec-Fetch-Site"];
-        if (!string.IsNullOrWhiteSpace(secFetchSite) &&
-            !string.Equals(secFetchSite.Trim(), "none", StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrWhiteSpace(secFetchSite))
         {
-            statusCode = 403;
-            error = $"Browser fetch requests with Sec-Fetch-Site '{secFetchSite.Trim()}' are blocked by the loopback control plane.";
-            return false;
+            string site = secFetchSite.Trim();
+            if (method == "POST" || !string.Equals(site, "none", StringComparison.OrdinalIgnoreCase))
+            {
+                statusCode = 403;
+                error = $"Browser fetch requests with Sec-Fetch-Site '{site}' are blocked by the loopback control plane.";
+                return false;
+            }
         }
 
         string referer = req.Headers["Referer"];
@@ -672,11 +767,12 @@ internal sealed class LoopbackServer
         if (method == "POST")
         {
             string mediaType = ExtractMediaType(req.ContentType);
-            if (!string.IsNullOrEmpty(mediaType) &&
-                !string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase))
             {
                 statusCode = 415;
-                error = $"POST requests must use Content-Type: application/json (got '{mediaType}').";
+                error = string.IsNullOrEmpty(mediaType)
+                    ? "POST requests must specify Content-Type: application/json."
+                    : $"POST requests must use Content-Type: application/json (got '{mediaType}').";
                 return false;
             }
         }
@@ -684,6 +780,66 @@ internal sealed class LoopbackServer
         statusCode = 200;
         error = null;
         return true;
+    }
+
+    internal static string ResolveConfinedPresetPath(string preset, string presetsRoot)
+    {
+        if (string.IsNullOrWhiteSpace(preset))
+            throw new ArgumentException("Preset path must not be empty.");
+
+        string trimmed = preset.Trim();
+        if (trimmed.IndexOf('\0') >= 0 ||
+            trimmed.StartsWith("\\\\", StringComparison.Ordinal) ||
+            trimmed.StartsWith("//", StringComparison.Ordinal) ||
+            trimmed.IndexOf(':') >= 0 ||
+            Path.IsPathRooted(trimmed))
+        {
+            throw new ArgumentException("Preset must be a relative path inside the presets directory.");
+        }
+
+        string rootFull = Path.GetFullPath(presetsRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string rootPrefix = rootFull + Path.DirectorySeparatorChar;
+        string candidateFull = Path.GetFullPath(Path.Combine(rootFull, trimmed));
+
+        if (!candidateFull.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) ||
+            candidateFull.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Preset path escapes the presets directory.");
+        }
+
+        return candidateFull;
+    }
+
+    internal static string ResolveConfinedSaveDir(string saveDir, string capturesRoot)
+    {
+        if (string.IsNullOrWhiteSpace(saveDir)) return null;
+
+        string trimmed = saveDir.Trim();
+        if (trimmed.IndexOf('\0') >= 0 ||
+            trimmed.StartsWith("\\\\", StringComparison.Ordinal) ||
+            trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            throw new ArgumentException("save_dir must be a local path inside the captures directory.");
+        }
+
+        string rootFull = Path.GetFullPath(capturesRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string rootPrefix = rootFull + Path.DirectorySeparatorChar;
+
+        string candidateFull = (Path.IsPathRooted(trimmed)
+            ? Path.GetFullPath(trimmed)
+            : Path.GetFullPath(Path.Combine(rootFull, trimmed)))
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        if (candidateFull.StartsWith("\\\\", StringComparison.Ordinal) ||
+            (!string.Equals(candidateFull, rootFull, StringComparison.OrdinalIgnoreCase) &&
+             !candidateFull.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException("save_dir must reside inside the telemetry captures directory.");
+        }
+
+        return candidateFull;
     }
 
     internal static bool IsAllowedLoopbackHost(string hostHeader, int expectedPort)
@@ -727,10 +883,15 @@ internal sealed class LoopbackServer
 
         if (portPart != null)
         {
-            if (!int.TryParse(portPart, out int parsedPort) || parsedPort != expectedPort)
+            if (!int.TryParse(portPart, NumberStyles.None, CultureInfo.InvariantCulture, out int parsedPort) ||
+                parsedPort != expectedPort)
             {
                 return false;
             }
+        }
+        else if (expectedPort != 80)
+        {
+            return false;
         }
         return true;
     }
@@ -777,33 +938,56 @@ internal sealed class LoopbackServer
         return Encoding.UTF8;
     }
 
-    private static JObject ReadBodyJson(HttpListenerRequest req)
+    private static async Task<JObject> ReadBodyJsonAsync(HttpListenerRequest req)
     {
         if (!req.HasEntityBody) return new JObject();
         if (req.ContentLength64 > MaxRequestBodyBytes)
         {
             throw new ArgumentException($"Request body exceeds maximum allowed size of {MaxRequestBodyBytes} bytes.");
         }
-
-        using var ms = new MemoryStream();
-        byte[] buffer = new byte[8192];
-        int total = 0;
-        int read;
-        while ((read = req.InputStream.Read(buffer, 0, buffer.Length)) > 0)
-        {
-            total += read;
-            if (total > MaxRequestBodyBytes)
-            {
-                throw new ArgumentException($"Request body exceeds maximum allowed size of {MaxRequestBodyBytes} bytes.");
-            }
-            ms.Write(buffer, 0, read);
-        }
-
-        if (total == 0) return new JObject();
         if (!string.Equals(ExtractMediaType(req.ContentType), "application/json", StringComparison.OrdinalIgnoreCase))
         {
             throw new UnsupportedMediaTypeException("POST requests with a non-empty body must specify Content-Type: application/json.");
         }
+
+        using var readCts = new CancellationTokenSource(BodyReadTimeoutMs);
+        using var delayCts = new CancellationTokenSource();
+        using var ms = new MemoryStream();
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        var stream = req.InputStream;
+        Task delayTask = Task.Delay(BodyReadTimeoutMs, delayCts.Token);
+
+        try
+        {
+            while (true)
+            {
+                Task<int> readTask = stream.ReadAsync(buffer, 0, buffer.Length, readCts.Token);
+                Task winner = await Task.WhenAny(readTask, delayTask).ConfigureAwait(false);
+                if (winner != readTask)
+                {
+                    readCts.Cancel();
+                    _ = readTask.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                    throw new RequestTimeoutException($"Request body read timed out after {BodyReadTimeoutMs} ms.");
+                }
+
+                int read = await readTask.ConfigureAwait(false);
+                if (read <= 0) break;
+
+                total += read;
+                if (total > MaxRequestBodyBytes)
+                {
+                    throw new ArgumentException($"Request body exceeds maximum allowed size of {MaxRequestBodyBytes} bytes.");
+                }
+                ms.Write(buffer, 0, read);
+            }
+        }
+        finally
+        {
+            delayCts.Cancel();
+        }
+
+        if (total == 0) return new JObject();
         Encoding encoding = ResolveRequestEncoding(req);
         string text = encoding.GetString(ms.GetBuffer(), 0, total);
         if (string.IsNullOrWhiteSpace(text)) return new JObject();

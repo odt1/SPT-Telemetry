@@ -135,7 +135,7 @@ internal static class ReplaySnapshotBundler
         ("leaks", "leaks.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("mipstreaming", "mipstreaming.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("shadows", "shadows.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
-        ("scene", "scene.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
+        ("scene", "scene.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
         ("ui", "ui.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false)
     };
 
@@ -1433,12 +1433,22 @@ internal static class ReplaySnapshotBundler
                 double privMb = mem?.Value<double?>("process_private_mb") ?? 0.0;
                 double wsMb = mem?.Value<double?>("process_working_set_mb") ?? 0.0;
                 double commitChargeMb = mem?.Value<double?>("commit_charge_mb") ?? 0.0;
+                double sysAvailMb = mem?.Value<double?>("system_ram_avail_mb") ?? -1.0;
+                double memLoadPct = mem?.Value<double?>("system_memory_load_pct") ?? -1.0;
 
-                if (sysRamMb > 0.0 && (commitChargeMb > sysRamMb * 0.95 || privMb > sysRamMb * 0.85))
+                bool hasPhysPressure = (sysAvailMb >= 0.0 && sysAvailMb < 6144.0)
+                    || (memLoadPct >= 0.0 && memLoadPct >= 88.0);
+                bool hasPhysTelemetry = sysAvailMb >= 0.0 || memLoadPct >= 0.0;
+
+                if (sysRamMb > 0.0 && (privMb > sysRamMb * 0.85 || (commitChargeMb > sysRamMb * 0.95 && (!hasPhysTelemetry || hasPhysPressure))))
                 {
                     ramCommitExceedsPhysical = true;
                 }
-                if (privMb > 4096.0 && wsMb > 0.0 && wsMb < privMb * 0.65)
+
+                bool trimPressure = hasPhysTelemetry
+                    ? ((sysAvailMb >= 0.0 && sysAvailMb < 6144.0) || memLoadPct >= 80.0 || (sysRamMb > 0.0 && privMb > sysRamMb * 0.70))
+                    : (sysRamMb <= 0.0 || privMb > sysRamMb * 0.70);
+                if (privMb > 4096.0 && wsMb > 0.0 && wsMb < privMb * 0.65 && trimPressure)
                 {
                     workingSetTrimmed = true;
                 }

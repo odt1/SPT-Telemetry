@@ -1345,7 +1345,15 @@ def _summarize_mipstreaming(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-_HANG_OS_WAIT_MODULES = {"ntdll.dll", "kernelbase.dll", "kernel32.dll", "win32u.dll"}
+_HANG_OS_WAIT_MODULES = {"ntdll.dll", "kernelbase.dll", "kernel32.dll", "win32u.dll", "ucrtbase.dll"}
+_HANG_GENERIC_WAIT_PREFIXES = (
+    "System.Threading.Thread:Sleep",
+    "System.Threading.WaitHandle:",
+    "System.Threading.Monitor:Enter",
+    "System.Threading.Monitor:Wait",
+    "System.Threading.Monitor:ObjWait",
+    "System.Threading.Monitor:ReliableEnter",
+)
 
 
 def _extract_hang_event_top_symbol(ev: dict[str, Any]) -> str | None:
@@ -1367,7 +1375,9 @@ def _extract_hang_event_top_symbol(ev: dict[str, Any]) -> str | None:
             first_s = stacks[0] if isinstance(stacks[0], dict) else {}
             frames = first_s.get("frames")
             if isinstance(frames, list) and frames:
-                fallback = None
+                fallback: str | None = None
+                best_non_runtime: str | None = None
+                best_non_os: str | None = None
                 for fr in frames:
                     if not isinstance(fr, dict):
                         continue
@@ -1381,9 +1391,17 @@ def _extract_hang_event_top_symbol(ev: dict[str, Any]) -> str | None:
                     if fallback is None:
                         fallback = sym
                     mod_low = str(fr.get("module") or "").strip().lower()
-                    if mod_low not in _HANG_OS_WAIT_MODULES:
+                    if mod_low in _HANG_OS_WAIT_MODULES:
+                        continue
+                    if best_non_os is None:
+                        best_non_os = sym
+                    if mod_low == "mono-2.0-bdwgc.dll" or sym.startswith("(wrapper "):
+                        continue
+                    if best_non_runtime is None:
+                        best_non_runtime = sym
+                    if mod_low != "unityplayer.dll" and not sym.startswith(_HANG_GENERIC_WAIT_PREFIXES):
                         return sym
-                return fallback
+                return best_non_runtime or best_non_os or fallback
     return None
 
 

@@ -538,6 +538,25 @@ internal sealed class HangWatchdog
         }
     }
 
+    private static bool IsOsWaitModule(string mod)
+    {
+        return mod.Equals("ntdll.dll", StringComparison.OrdinalIgnoreCase)
+            || mod.Equals("KERNELBASE.dll", StringComparison.OrdinalIgnoreCase)
+            || mod.Equals("kernel32.dll", StringComparison.OrdinalIgnoreCase)
+            || mod.Equals("win32u.dll", StringComparison.OrdinalIgnoreCase)
+            || mod.Equals("ucrtbase.dll", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsGenericManagedWaitHelper(string sym)
+    {
+        return sym.StartsWith("System.Threading.Thread:Sleep", StringComparison.Ordinal)
+            || sym.StartsWith("System.Threading.WaitHandle:", StringComparison.Ordinal)
+            || sym.StartsWith("System.Threading.Monitor:Enter", StringComparison.Ordinal)
+            || sym.StartsWith("System.Threading.Monitor:Wait", StringComparison.Ordinal)
+            || sym.StartsWith("System.Threading.Monitor:ObjWait", StringComparison.Ordinal)
+            || sym.StartsWith("System.Threading.Monitor:ReliableEnter", StringComparison.Ordinal);
+    }
+
     private static string ExtractTopSymbol(JObject ev)
     {
         var threads = ev["threads"] as JArray;
@@ -547,28 +566,47 @@ internal sealed class HangWatchdog
         var frames = (firstStacks[0] as JObject)?["frames"] as JArray;
         if (frames == null || frames.Count == 0) return "(no-stack)";
 
-        // Prefer the first managed/game frame over ntdll/KERNELBASE wait frames when summarizing.
+        // Tiered preference:
+        // 1. First real managed/game caller (skip OS waits, mono-2.0-bdwgc, UnityPlayer, Mono wrappers, Thread.Sleep/Monitor waits)
+        // 2. First non-OS, non-Mono-runtime, non-wrapper frame (e.g., UnityPlayer.dll native hang or Thread.Sleep if top)
+        // 3. First non-OS frame (e.g., mono-2.0-bdwgc.dll GC pause with no managed frames)
+        // 4. Leaf frame 0
         string fallback = (frames[0] as JObject)?.Value<string>("symbol") ?? "(no-stack)";
+        string bestNonRuntime = null;
+        string bestNonOs = null;
+
         for (int i = 0; i < frames.Count; i++)
         {
             if (frames[i] is not JObject f) continue;
             string mod = f.Value<string>("module") ?? string.Empty;
             string sym = f.Value<string>("symbol");
             if (string.IsNullOrEmpty(sym)) continue;
-            if (!mod.Equals("ntdll.dll", StringComparison.OrdinalIgnoreCase) &&
-                !mod.Equals("KERNELBASE.dll", StringComparison.OrdinalIgnoreCase) &&
-                !mod.Equals("kernel32.dll", StringComparison.OrdinalIgnoreCase) &&
-                !mod.Equals("win32u.dll", StringComparison.OrdinalIgnoreCase))
+            if (IsOsWaitModule(mod)) continue;
+
+            if (bestNonOs == null) bestNonOs = sym;
+
+            bool isMonoRuntime = mod.Equals("mono-2.0-bdwgc.dll", StringComparison.OrdinalIgnoreCase);
+            bool isWrapper = sym.StartsWith("(wrapper ", StringComparison.Ordinal);
+            if (isMonoRuntime || isWrapper) continue;
+
+            if (bestNonRuntime == null) bestNonRuntime = sym;
+
+            bool isUnityPlayer = mod.Equals("UnityPlayer.dll", StringComparison.OrdinalIgnoreCase);
+            if (!isUnityPlayer && !IsGenericManagedWaitHelper(sym))
             {
                 return sym;
             }
         }
-        return fallback;
+
+        return bestNonRuntime ?? bestNonOs ?? fallback;
     }
 
     private void WriteFreezeCaptureAsync(JObject ev)
     {
         if (string.IsNullOrEmpty(_capturesDir) || _recorder == null) return;
+        // Skip spawning standalone *_hang folders during initial game bootstrap while plugins/scenes initialize
+        // (the freeze is still recorded inside hangs.json and EventBus).
+        if (Time.frameCount < 30) return;
         float now = Time.realtimeSinceStartup;
         if (now - _lastFreezeDumpAt < 5f) return;
         _lastFreezeDumpAt = now;

@@ -860,6 +860,10 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
         )
         private_ram_mb = _f(mem_info.get("process_private_mb"))
         working_set_mb = _f(mem_info.get("process_working_set_mb"))
+        sys_ram_avail_mb = _f(mem_info.get("system_ram_avail_mb"))
+        sys_mem_load_pct = _f(mem_info.get("system_memory_load_pct"))
+        commit_charge_mb = _f(mem_info.get("commit_charge_mb"))
+        proc_pid = _i(sys_info.get("pid")) or _i(st_inner.get("pid"))
 
         mip_mem = mip_raw.get("memory") if isinstance(mip_raw, dict) and isinstance(mip_raw.get("memory"), dict) else {}
         mip_unity = mip_raw.get("unity") if isinstance(mip_raw, dict) and isinstance(mip_raw.get("unity"), dict) else {}
@@ -952,6 +956,9 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
             "mono_heap_mb": round(mono_heap_mb, 1) if mono_heap_mb is not None else None,
             "private_ram_mb": round(private_ram_mb, 1) if private_ram_mb is not None else None,
             "working_set_mb": round(working_set_mb, 1) if working_set_mb is not None else None,
+            "system_ram_avail_mb": round(sys_ram_avail_mb, 1) if sys_ram_avail_mb is not None else None,
+            "system_memory_load_pct": round(sys_mem_load_pct, 1) if sys_mem_load_pct is not None else None,
+            "commit_charge_mb": round(commit_charge_mb, 1) if commit_charge_mb is not None else None,
             "non_streaming_vram_mb": round(non_stream_mb, 1) if non_stream_mb is not None else None,
             "current_texture_mb": round(cur_tex_mb, 1) if cur_tex_mb is not None else None,
             "estimated_total_gpu_mb": round(est_gpu_mb, 1) if est_gpu_mb is not None else None,
@@ -993,6 +1000,9 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
             "_configs": configs_raw.get("entries") if isinstance(configs_raw, dict) and isinstance(configs_raw.get("entries"), list) else [],
             "_harmony": harmony_summary,
             "_errors": errors_raw.get("errors") if isinstance(errors_raw, dict) and isinstance(errors_raw.get("errors"), list) else [],
+            "_hangs_raw": hangs_raw,
+            "_pid": proc_pid,
+            "_eft_log_dir": eft_log_dir.strip() if isinstance(eft_log_dir, str) and eft_log_dir.strip() else None,
         }
 
 
@@ -1215,13 +1225,35 @@ def _evaluate_conflict_and_hazard_rules(replays: list[dict[str, Any]]) -> tuple[
         gpu_vram = _f(hw.get("gpu_vram_mb"))
         priv = _f(r.get("private_ram_mb"))
         ws = _f(r.get("working_set_mb"))
+        sys_avail = _f(r.get("system_ram_avail_mb"))
+        mem_load = _f(r.get("system_memory_load_pct"))
+        commit_charge = _f(r.get("commit_charge_mb"))
         est_gpu = _f(r.get("estimated_total_gpu_mb"))
         headroom = _f(r.get("streaming_headroom_mb"))
         anoms_upper = [a.upper() for a in (r.get("mip_anomalies") or [])]
 
-        if sys_ram and priv and priv >= sys_ram * 0.95:
-            ram_exceed_caps.append(f"{cid} ({priv:.0f}/{sys_ram:.0f} MB)")
-        if priv and ws and priv >= 4096.0 and ws < priv * 0.65:
+        has_phys_telemetry = (sys_avail is not None) or (mem_load is not None)
+        has_phys_pressure = bool(
+            (sys_avail is not None and sys_avail < 6144.0)
+            or (mem_load is not None and mem_load >= 88.0)
+        )
+        if sys_ram and (
+            (priv and priv >= sys_ram * 0.85)
+            or (commit_charge and commit_charge >= sys_ram * 0.95 and (not has_phys_telemetry or has_phys_pressure))
+        ):
+            shown_mb = priv if (priv and priv >= sys_ram * 0.85) else (commit_charge or priv or 0.0)
+            ram_exceed_caps.append(f"{cid} ({shown_mb:.0f}/{sys_ram:.0f} MB)")
+
+        trim_pressure = (
+            bool(
+                (sys_avail is not None and sys_avail < 6144.0)
+                or (mem_load is not None and mem_load >= 80.0)
+                or (sys_ram and priv and priv > sys_ram * 0.70)
+            )
+            if has_phys_telemetry
+            else (not sys_ram or (priv is not None and priv > sys_ram * 0.70))
+        )
+        if priv and ws and priv >= 4096.0 and ws < priv * 0.65 and trim_pressure:
             ws_trim_caps.append(f"{cid} (WS {ws:.0f} vs Private {priv:.0f} MB)")
 
         dxgi = r.get("dxgi_vram") if isinstance(r.get("dxgi_vram"), dict) else {}
@@ -1321,9 +1353,31 @@ def _evaluate_conflict_and_hazard_rules(replays: list[dict[str, Any]]) -> tuple[
             "Review `multi_transpiler` and `multi_bool_prefix` targets in `snapshots/harmony.json` when diagnosing mod incompatibilities.",
         )
 
-    # 8. Aggregate top recurring errors (including DMD<...> and harmony_patchers).
-    err_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
+    # Assign each chronologically-ordered replay a session key so session-cumulative snapshots
+    # (errors.json, hangs.json) are deduplicated within a single game run and summed only across distinct runs.
+    session_keys: list[str] = []
+    pid_epoch: dict[int, int] = {}
+    pid_last_uptime: dict[int, float] = {}
     for r in replays:
+        log_dir = r.get("_eft_log_dir")
+        pid = r.get("_pid")
+        up = _f(r.get("uptime_sec"))
+        if isinstance(log_dir, str) and log_dir:
+            skey = f"logdir:{log_dir}"
+        elif isinstance(pid, int) and pid > 0:
+            prev_up = pid_last_uptime.get(pid)
+            if prev_up is not None and up is not None and up < prev_up - 1.0:
+                pid_epoch[pid] = pid_epoch.get(pid, 0) + 1
+            if up is not None:
+                pid_last_uptime[pid] = up
+            skey = f"pid:{pid}:{pid_epoch.get(pid, 0)}"
+        else:
+            skey = f"cap:{r['capture_id']}"
+        session_keys.append(skey)
+
+    # 8. Aggregate top recurring errors (deduplicated per game session; summed across distinct sessions).
+    err_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for r, skey in zip(replays, session_keys):
         for e in r.get("_errors") or []:
             if not isinstance(e, dict):
                 continue
@@ -1339,13 +1393,15 @@ def _evaluate_conflict_and_hazard_rules(replays: list[dict[str, Any]]) -> tuple[
                     "type_or_prefix": prefix[:140],
                     "attributed_assembly": asm,
                     "top_mod_frame": str(e.get("top_mod_frame") or ""),
-                    "count": 0,
+                    "per_session_max": {},
                     "replays_seen": 0,
                     "dmd_targets": set(),
                     "harmony_patchers": set(),
                 },
             )
-            rec["count"] += cnt
+            prev_sess_cnt = rec["per_session_max"].get(skey, 0)
+            if cnt > prev_sess_cnt:
+                rec["per_session_max"][skey] = cnt
             rec["replays_seen"] += 1
             for fld in (prefix, str(e.get("top_mod_frame") or ""), str(e.get("sample_stack") or ""), asm):
                 for m_dmd in _DMD_RE.finditer(fld):
@@ -1360,6 +1416,10 @@ def _evaluate_conflict_and_hazard_rules(replays: list[dict[str, Any]]) -> tuple[
                     elif vals:
                         rec["harmony_patchers"].add(str(vals))
 
+    for rec in err_agg.values():
+        rec["count"] = sum(rec["per_session_max"].values())
+        rec["sessions_seen"] = len(rec["per_session_max"])
+
     top_errors: list[dict[str, Any]] = []
     for rec in sorted(err_agg.values(), key=lambda x: (-x["count"], -x["replays_seen"], x["type_or_prefix"]))[:10]:
         top_errors.append(
@@ -1370,44 +1430,105 @@ def _evaluate_conflict_and_hazard_rules(replays: list[dict[str, Any]]) -> tuple[
                 "top_mod_frame": rec["top_mod_frame"],
                 "count": rec["count"],
                 "replays_seen": rec["replays_seen"],
+                "sessions_seen": rec["sessions_seen"],
                 "dmd_targets": sorted(rec["dmd_targets"]),
                 "harmony_patchers": sorted(rec["harmony_patchers"]),
             }
         )
 
-    # 9. Aggregate Freeze & Hitch Watchdog across replays.
+    # 9. Aggregate Freeze & Hitch Watchdog across replays (deduplicating cumulative counters & events per session).
     hangs_agg: dict[str, Any] | None = None
-    total_freezes = 0
-    total_hitches = 0
-    total_hang_events = 0
+    sess_freeze_max: dict[str, int] = {}
+    sess_hitch_max: dict[str, int] = {}
+    sess_total_max: dict[str, int] = {}
+    sess_raw_events: dict[str, dict[tuple[Any, ...], dict[str, Any]]] = {}
+    sess_preagg_hotspots: dict[str, dict[str, tuple[int, float | None]]] = {}
     worst_hang_ms: float | None = None
     hang_replays = 0
-    hotspot_counts: Counter[str] = Counter()
-    hotspot_max: dict[str, float] = {}
 
-    for r in replays:
+    for r, skey in zip(replays, session_keys):
         hg = r.get("hangs")
         if not isinstance(hg, dict):
             continue
         hang_replays += 1
-        total_freezes += int(hg.get("freeze_count") or 0)
-        total_hitches += int(hg.get("hitch_count") or 0)
-        total_hang_events += int(hg.get("total_events") or 0)
+        fc = int(hg.get("freeze_count") or 0)
+        hc = int(hg.get("hitch_count") or 0)
+        te = int(hg.get("total_events") or 0)
+        sess_freeze_max[skey] = max(sess_freeze_max.get(skey, 0), fc)
+        sess_hitch_max[skey] = max(sess_hitch_max.get(skey, 0), hc)
+        sess_total_max[skey] = max(sess_total_max.get(skey, 0), te)
         mx = _f(hg.get("max_duration_ms"))
         if mx is not None and (worst_hang_ms is None or mx > worst_hang_ms):
             worst_hang_ms = mx
-        for hs in hg.get("hotspots") or []:
-            if not isinstance(hs, dict):
-                continue
-            fr = str(hs.get("frame") or "(unknown)")
-            hotspot_counts[fr] += int(hs.get("count") or 0)
-            hmx = _f(hs.get("max_ms"))
-            if hmx is not None and hmx > hotspot_max.get(fr, -1.0):
-                hotspot_max[fr] = hmx
+
+        raw_hg = r.get("_hangs_raw")
+        raw_evs: list[dict[str, Any]] = []
+        if isinstance(raw_hg, list):
+            raw_evs = [e for e in raw_hg if isinstance(e, dict)]
+        elif isinstance(raw_hg, dict):
+            if "events" not in raw_hg and "threads" in raw_hg and ("kind" in raw_hg or "duration_ms" in raw_hg):
+                raw_evs = [raw_hg]
+            else:
+                for k in ("events", "recent_events", "freezes", "hitches", "samples"):
+                    if isinstance(raw_hg.get(k), list):
+                        raw_evs.extend(e for e in raw_hg[k] if isinstance(e, dict))
+
+        if raw_evs:
+            ev_map = sess_raw_events.setdefault(skey, {})
+            for ev in raw_evs:
+                ev_kind = str(ev.get("kind") or ev.get("severity") or "hitch").lower()
+                sqpc = ev.get("start_qpc")
+                if sqpc is not None:
+                    ekey: tuple[Any, ...] = (ev_kind, int(sqpc))
+                else:
+                    efr = _i(ev.get("frame", ev.get("Frame"))) or 0
+                    edur = round(float(_f(ev.get("duration_ms", ev.get("stall_ms", ev.get("dt_ms")))) or 0.0), 1)
+                    etop = _extract_hang_event_top_symbol(ev) or ""
+                    ekey = (ev_kind, efr, edur, etop)
+                ev_map[ekey] = ev
+        else:
+            hs_map = sess_preagg_hotspots.setdefault(skey, {})
+            for hs in hg.get("hotspots") or []:
+                if not isinstance(hs, dict):
+                    continue
+                fr = str(hs.get("frame") or "(unknown)")
+                cnt = int(hs.get("count") or 0)
+                hmx = _f(hs.get("max_ms"))
+                prev_cnt, prev_mx = hs_map.get(fr, (0, None))
+                best_mx = prev_mx
+                if hmx is not None and (best_mx is None or hmx > best_mx):
+                    best_mx = hmx
+                hs_map[fr] = (max(prev_cnt, cnt), best_mx)
 
     if hang_replays > 0:
+        hotspot_counts: Counter[str] = Counter()
+        hotspot_max: dict[str, float] = {}
+
+        for skey in set(sess_freeze_max.keys()):
+            if skey in sess_raw_events:
+                for ev in sess_raw_events[skey].values():
+                    fr = _extract_hang_event_top_symbol(ev)
+                    if not fr:
+                        continue
+                    weight = max(1, int(ev.get("sample_count") or 1)) if isinstance(ev.get("threads"), list) else 1
+                    hotspot_counts[fr] += weight
+                    d = _f(ev.get("duration_ms", ev.get("stall_ms", ev.get("dt_ms"))))
+                    if d is not None and d > hotspot_max.get(fr, -1.0):
+                        hotspot_max[fr] = d
+            elif skey in sess_preagg_hotspots:
+                for fr, (cnt, hmx) in sess_preagg_hotspots[skey].items():
+                    hotspot_counts[fr] += cnt
+                    if hmx is not None and hmx > hotspot_max.get(fr, -1.0):
+                        hotspot_max[fr] = hmx
+
+        total_freezes = sum(sess_freeze_max.values())
+        total_hitches = sum(sess_hitch_max.values())
+        total_hang_events = sum(sess_total_max.values())
+        hang_sessions = len(sess_freeze_max)
+
         hangs_agg = {
             "replays_with_hangs": hang_replays,
+            "sessions_with_hangs": hang_sessions,
             "freeze_count": total_freezes,
             "hitch_count": total_hitches,
             "total_events": total_hang_events,
@@ -1603,8 +1724,9 @@ def _render_triage_markdown(data: dict[str, Any]) -> str:
     if hangs_agg:
         lines.append("")
         lines.append("### Freeze & Hitch Watchdog Summary")
+        sess_note = f", {hangs_agg['sessions_with_hangs']} session(s)" if hangs_agg.get("sessions_with_hangs") else ""
         lines.append(
-            f"- **Totals** ({hangs_agg['replays_with_hangs']} replay(s)): freezes=`{hangs_agg['freeze_count']}`, "
+            f"- **Totals** ({hangs_agg['replays_with_hangs']} replay(s){sess_note}): freezes=`{hangs_agg['freeze_count']}`, "
             f"hitches=`{hangs_agg['hitch_count']}`, max_stall=`{_fmt(hangs_agg.get('max_duration_ms'), 1)} ms`"
         )
         for hs in hangs_agg.get("top_hotspots") or []:

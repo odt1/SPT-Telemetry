@@ -31,6 +31,12 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         (UnityEngine.Rendering.LightEvent[])Enum.GetValues(typeof(UnityEngine.Rendering.LightEvent));
 
     private static readonly Dictionary<Type, string[]> CameraScriptHookCache = new();
+    private static readonly FieldInfo PostProcessManagerInstanceField =
+        typeof(PostProcessManager).GetField("s_Instance", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+    private static readonly FieldInfo PostProcessManagerVolumesField =
+        typeof(PostProcessManager).GetField("m_Volumes", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+    private static FieldInfo _dcoComponentsField;
+    private static bool _dcoComponentsFieldResolved;
     internal static RenderTexture[] SharedRenderTexturesForBundle;
 
     private static readonly HashSet<string> SupportedEftRenderTargets = new(StringComparer.OrdinalIgnoreCase)
@@ -1167,6 +1173,8 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
     private object SnapshotScene(Dictionary<string, string> query)
     {
+        bool fastMode = query != null && query.TryGetValue("fast", out string fastVal) &&
+            (fastVal == "1" || string.Equals(fastVal, "true", StringComparison.OrdinalIgnoreCase));
         var refPos = GetReferencePosition();
 
         // 1. Active cameras
@@ -1259,7 +1267,27 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         }
 
         // 2. Active PostProcessLayers & PostProcessVolumes (never call vol.profile unless already instantiated!)
-        var ppLayers = UnityEngine.Object.FindObjectsByType<PostProcessLayer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
+        // In fast mode (F10 replay), read directly from active cameras and PostProcessManager.m_Volumes
+        // instead of full-scene FindObjectsByType scans (saves ~150-220 ms on large maps like Shoreline/Streets).
+        IEnumerable<PostProcessLayer> rawPpLayers;
+        if (fastMode)
+        {
+            var camLayers = new List<PostProcessLayer>(cams.Length);
+            for (int i = 0; i < cams.Length; i++)
+            {
+                var c = cams[i];
+                if (c == null) continue;
+                var ppl = c.GetComponent<PostProcessLayer>();
+                if (ppl != null) camLayers.Add(ppl);
+            }
+            rawPpLayers = camLayers;
+        }
+        else
+        {
+            rawPpLayers = UnityEngine.Object.FindObjectsByType<PostProcessLayer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+        }
+
+        var ppLayers = rawPpLayers
             .Where(l => l != null)
             .Select(l => new
             {
@@ -1274,7 +1302,31 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             })
             .ToArray();
 
-        var ppVolumes = UnityEngine.Object.FindObjectsByType<PostProcessVolume>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
+        IEnumerable<PostProcessVolume> rawPpVolumes = null;
+        try
+        {
+            PostProcessManager mgr = PostProcessManagerInstanceField != null
+                ? PostProcessManagerInstanceField.GetValue(null) as PostProcessManager
+                : PostProcessManager.instance;
+            if (mgr != null && PostProcessManagerVolumesField?.GetValue(mgr) is IList<PostProcessVolume> registeredVols)
+            {
+                rawPpVolumes = registeredVols;
+            }
+            else if (mgr == null && fastMode)
+            {
+                rawPpVolumes = Array.Empty<PostProcessVolume>();
+            }
+        }
+        catch { }
+
+        if (rawPpVolumes == null)
+        {
+            rawPpVolumes = fastMode
+                ? Array.Empty<PostProcessVolume>()
+                : UnityEngine.Object.FindObjectsByType<PostProcessVolume>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+        }
+
+        var ppVolumes = rawPpVolumes
             .Where(v => v != null)
             .Select(v =>
             {
@@ -1310,25 +1362,28 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             })
             .ToArray();
 
-        // 3. ReflectionProbes
-        var probes = UnityEngine.Object.FindObjectsByType<ReflectionProbe>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
-            .Where(p => p != null && p.enabled)
-            .Select(p => new
-            {
-                name = p.name,
-                mode = p.mode.ToString(),
-                refresh_mode = p.refreshMode.ToString(),
-                time_slicing_mode = p.timeSlicingMode.ToString(),
-                resolution = p.resolution,
-                importance = p.importance,
-                intensity = Math.Round(p.intensity, 3),
-                hdr = p.hdr,
-                culling_mask = p.cullingMask,
-                size = new { x = Math.Round(p.size.x, 1), y = Math.Round(p.size.y, 1), z = Math.Round(p.size.z, 1) },
-                distance_m = Math.Round(Vector3.Distance(refPos, p.transform.position), 2)
-            })
-            .OrderBy(p => p.distance_m)
-            .ToArray();
+        // 3. ReflectionProbes (skip full-scene scan in fast F10 replay mode; available on full /snapshot/scene)
+        object[] probes = fastMode
+            ? Array.Empty<object>()
+            : UnityEngine.Object.FindObjectsByType<ReflectionProbe>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
+                .Where(p => p != null && p.enabled)
+                .Select(p => new
+                {
+                    name = p.name,
+                    mode = p.mode.ToString(),
+                    refresh_mode = p.refreshMode.ToString(),
+                    time_slicing_mode = p.timeSlicingMode.ToString(),
+                    resolution = p.resolution,
+                    importance = p.importance,
+                    intensity = Math.Round(p.intensity, 3),
+                    hdr = p.hdr,
+                    culling_mask = p.cullingMask,
+                    size = new { x = Math.Round(p.size.x, 1), y = Math.Round(p.size.y, 1), z = Math.Round(p.size.z, 1) },
+                    distance_m = Math.Round(Vector3.Distance(refPos, p.transform.position), 2)
+                })
+                .OrderBy(p => p.distance_m)
+                .Cast<object>()
+                .ToArray();
 
         // 4. RenderTextures (reuse shared bundle scan when running under F10)
         var rts = SharedRenderTexturesForBundle ?? Resources.FindObjectsOfTypeAll<RenderTexture>();
@@ -1398,21 +1453,62 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         int dcoLocked = 0;
         try
         {
-            var dcos = UnityEngine.Object.FindObjectsByType<DisablerCullingObject>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
-            dcoTotal = dcos.Length;
-            for (int i = 0; i < dcos.Length; i++)
+            bool readFromSystem = false;
+            if (Singleton<IComponentSystem<DisablerCullingObjectBase>>.Instantiated)
             {
-                var dco = dcos[i];
-                if (dco == null) continue;
-                if (dco.enabled) dcoEnabled++;
-                if (dco.HasEntered) dcoHasEntered++;
-                if (dco._lockState) dcoLocked++;
+                var dcoSys = Singleton<IComponentSystem<DisablerCullingObjectBase>>.Instance;
+                if (dcoSys != null)
+                {
+                    if (!_dcoComponentsFieldResolved)
+                    {
+                        _dcoComponentsFieldResolved = true;
+                        for (Type t = dcoSys.GetType(); t != null; t = t.BaseType)
+                        {
+                            var fi = t.GetField("Components", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
+                            if (fi != null)
+                            {
+                                _dcoComponentsField = fi;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (_dcoComponentsField?.GetValue(dcoSys) is IList<DisablerCullingObjectBase> list)
+                    {
+                        readFromSystem = true;
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            if (list[i] is DisablerCullingObject dco && dco != null)
+                            {
+                                dcoTotal++;
+                                if (dco.enabled) dcoEnabled++;
+                                if (dco.HasEntered) dcoHasEntered++;
+                                if (dco._lockState) dcoLocked++;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!readFromSystem && !fastMode)
+            {
+                var dcos = UnityEngine.Object.FindObjectsByType<DisablerCullingObject>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                dcoTotal = dcos.Length;
+                for (int i = 0; i < dcos.Length; i++)
+                {
+                    var dco = dcos[i];
+                    if (dco == null) continue;
+                    if (dco.enabled) dcoEnabled++;
+                    if (dco.HasEntered) dcoHasEntered++;
+                    if (dco._lockState) dcoLocked++;
+                }
             }
         }
         catch { }
 
         return new
         {
+            fast_mode = fastMode,
             cameras = camList,
             culling = new
             {
@@ -1431,6 +1527,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             post_process_layers = ppLayers,
             post_process_volumes = ppVolumes,
             reflection_probes = probes,
+            reflection_probes_skipped_in_fast_mode = fastMode,
             render_textures = new
             {
                 total_count = rts.Length,

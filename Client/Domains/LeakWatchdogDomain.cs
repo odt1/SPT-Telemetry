@@ -67,8 +67,14 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     [ThreadStatic] private static bool _inGcHook;
     [ThreadStatic] private static bool _inLoopHook;
 
+    private const int RecentEchoRingSize = 8;
+    private static readonly long UnityNlogDedupeWindowTicks = QpcClock.Frequency / 4; // 250 ms
     private readonly object _errorLock = new();
     private readonly Dictionary<ErrorKey, ErrorBucket> _errors = new();
+    private readonly (string Signature, long Qpc)[] _recentUnityErrorSigs = new (string, long)[RecentEchoRingSize];
+    private int _recentUnityErrorSigCursor;
+    private readonly (string Signature, long Qpc, ErrorKey Key)[] _recentNlogDefaultSigs = new (string, long, ErrorKey)[RecentEchoRingSize];
+    private int _recentNlogDefaultSigCursor;
     private long _totalErrors;
     private int _droppedDistinctKeys;
     private readonly List<object> _gcFlips = new();
@@ -331,6 +337,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
             string typeOrPrefix = ExtractErrorSignature(msg);
             string topModFrame = ExtractTopFrameFromText(stack);
+            long nowQpc = QpcClock.Now();
+            RecordUnityErrorAndRetractNlogEcho(typeOrPrefix, nowQpc);
             RecordError(source, typeOrPrefix, topModFrame, fallbackAttributedAsm: null, msg, stack);
         }
         catch { }
@@ -465,12 +473,85 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             }
 
             string typeOrPrefix = ExtractErrorSignature(msg);
+            bool isUnityMirrorLogger = string.Equals(loggerName, "Default", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(loggerName, "Unity", StringComparison.OrdinalIgnoreCase);
+            if (isUnityMirrorLogger)
+            {
+                long nowQpc = QpcClock.Now();
+                if (TryConsumeRecentUnityErrorSig(typeOrPrefix, nowQpc))
+                {
+                    return;
+                }
+                RecordRecentNlogDefaultSig(typeOrPrefix, nowQpc, new ErrorKey(source, typeOrPrefix, topFrame));
+            }
             RecordError(source, typeOrPrefix, topFrame, fallbackAttributedAsm: loggerName, msg, stack);
         }
         catch { }
         finally
         {
             _inLogHook = false;
+        }
+    }
+
+    private void RecordUnityErrorAndRetractNlogEcho(string signature, long nowQpc)
+    {
+        if (string.IsNullOrEmpty(signature)) return;
+        lock (_errorLock)
+        {
+            _recentUnityErrorSigs[_recentUnityErrorSigCursor] = (signature, nowQpc);
+            _recentUnityErrorSigCursor = (_recentUnityErrorSigCursor + 1) % RecentEchoRingSize;
+
+            // EFT's Unity-to-NLog bridge often fires nlog:Default ~0.1 ms BEFORE Application.logMessageReceivedThreaded.
+            // If an identical nlog:Default/Unity signature arrived within 250 ms, retract that duplicate echo so only
+            // the richer unity:* entry (which carries Unity's stack trace) is counted.
+            for (int i = 0; i < RecentEchoRingSize; i++)
+            {
+                var entry = _recentNlogDefaultSigs[i];
+                if (entry.Signature == null) continue;
+                if (nowQpc - entry.Qpc > UnityNlogDedupeWindowTicks) continue;
+                if (!string.Equals(entry.Signature, signature, StringComparison.Ordinal)) continue;
+
+                _recentNlogDefaultSigs[i] = default;
+                if (_errors.TryGetValue(entry.Key, out var bucket))
+                {
+                    bucket.Count--;
+                    if (_totalErrors > 0) _totalErrors--;
+                    if (bucket.Count <= 0)
+                    {
+                        _errors.Remove(entry.Key);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    private bool TryConsumeRecentUnityErrorSig(string signature, long nowQpc)
+    {
+        if (string.IsNullOrEmpty(signature)) return false;
+        lock (_errorLock)
+        {
+            for (int i = 0; i < RecentEchoRingSize; i++)
+            {
+                var entry = _recentUnityErrorSigs[i];
+                if (entry.Signature == null) continue;
+                if (nowQpc - entry.Qpc > UnityNlogDedupeWindowTicks) continue;
+                if (!string.Equals(entry.Signature, signature, StringComparison.Ordinal)) continue;
+
+                _recentUnityErrorSigs[i] = default;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void RecordRecentNlogDefaultSig(string signature, long nowQpc, ErrorKey key)
+    {
+        if (string.IsNullOrEmpty(signature)) return;
+        lock (_errorLock)
+        {
+            _recentNlogDefaultSigs[_recentNlogDefaultSigCursor] = (signature, nowQpc, key);
+            _recentNlogDefaultSigCursor = (_recentNlogDefaultSigCursor + 1) % RecentEchoRingSize;
         }
     }
 

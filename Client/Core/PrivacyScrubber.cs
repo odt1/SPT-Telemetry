@@ -56,6 +56,13 @@ internal static class PrivacyScrubber
         @"(?<prefix>""(?:profile_name|nickname)""\s*:\s*"")(?<val>[^""\r\n]{1,64})""",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly HashSet<string> GenericNicknameStopwords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "bot", "scav", "usec", "bear", "pmc", "player", "main", "true", "false", "null", "none",
+        "error", "info", "warn", "debug", "test", "user", "admin", "default", "system", "unity",
+        "client", "server", "local", "game", "raid", "boss", "sniper", "raider", "rogue"
+    };
+
     private static readonly HashSet<string> SafePublicDomains = new(StringComparer.OrdinalIgnoreCase)
     {
         "github.com",
@@ -257,6 +264,30 @@ internal static class PrivacyScrubber
             // Always scrub exact match inside JSON `"name": "<nick>"`
             s = ReplaceIgnoreCase(s, "\"name\": \"" + nick + "\"", "\"name\": \"<PLAYER>\"");
             s = ReplaceIgnoreCase(s, "\"name\":\"" + nick + "\"", "\"name\":\"<PLAYER>\"");
+
+            // Also scrub plain-text player nickname occurrences in mod logs (e.g., "player: DEV1", "MainPlayer (DEV1)"),
+            // guarding against short/generic nicknames or hyphenated mod identifiers like "ODT-Telemetry".
+            if (nick.Length >= 3 && !GenericNicknameStopwords.Contains(nick) &&
+                s.IndexOf(nick, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string escaped = Regex.Escape(nick);
+                if (nick.Length >= 4)
+                {
+                    s = Regex.Replace(
+                        s,
+                        @"(?<![A-Za-z0-9_\-])" + escaped + @"(?![A-Za-z0-9_\-])",
+                        "<PLAYER>",
+                        RegexOptions.IgnoreCase);
+                }
+                else
+                {
+                    s = Regex.Replace(
+                        s,
+                        @"(?<prefix>\b(?:player|mainplayer|nickname|profile|account)\s*(?:[:=]\s*|\(\s*))" + escaped + @"(?![A-Za-z0-9_\-])",
+                        "${prefix}<PLAYER>",
+                        RegexOptions.IgnoreCase);
+                }
+            }
         }
 
         return s;

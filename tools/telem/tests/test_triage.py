@@ -547,6 +547,143 @@ class TriageTests(unittest.TestCase):
             self.assertEqual(res["session_raids"][1]["map"], "tarkovstreets")
             self.assertEqual(res["session_raids"][1]["non_streaming_vram_mb"], 4200.0)
 
+    def test_session_dedup_runtime_frame_skip_and_64gb_free_ram_guard(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_triage_dedup_") as tmp:
+            root = Path(tmp)
+            sleep_ev = {
+                "kind": "freeze",
+                "start_qpc": 900001,
+                "duration_ms": 2500.1,
+                "frame": 1200,
+                "sample_count": 12,
+                "threads": [
+                    {
+                        "role": "main",
+                        "unique_stacks": [
+                            {
+                                "count": 12,
+                                "frames": [
+                                    {"module": "ntdll.dll", "symbol": "ntdll.dll+0x9aa44", "ip": "0x7ffa0001"},
+                                    {"module": "KERNELBASE.dll", "symbol": "KERNELBASE.dll+0x1234", "ip": "0x7ffa0002"},
+                                    {"module": "mono-2.0-bdwgc.dll", "symbol": "mono-2.0-bdwgc.dll+0x84261", "ip": "0x7ff90001"},
+                                    {"module": "", "is_jit": True, "symbol": "(wrapper managed-to-native) System.Threading.Thread:SleepInternal", "ip": "0x1a000010"},
+                                    {"module": "", "is_jit": True, "symbol": "System.Threading.Thread:Sleep", "ip": "0x1a000020"},
+                                    {"module": "", "is_jit": True, "symbol": "OdtTelemetry.Core.HangWatchdog:SimulateManagedSleepHang", "ip": "0x1a000030"},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+            cull_ev = {
+                "kind": "freeze",
+                "start_qpc": 900002,
+                "duration_ms": 2890.0,
+                "frame": 1500,
+                "sample_count": 8,
+                "threads": [
+                    {
+                        "role": "main",
+                        "unique_stacks": [
+                            {
+                                "count": 8,
+                                "frames": [
+                                    {"module": "UnityPlayer.dll", "symbol": "UnityPlayer.dll+0x1234", "ip": "0x7ff80001"},
+                                    {"module": "", "is_jit": True, "symbol": "(wrapper managed-to-native) UnityEngine.Object:FindObjectsOfType", "ip": "0x1a000110"},
+                                    {"module": "", "is_jit": True, "symbol": "PerfectCullingCrossSceneSampler:method_0", "ip": "0x1a000120"},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+
+            def _patch_64gb_status(files: dict[str, str], log_dir: str, pid: int) -> None:
+                man = json.loads(files["replay_manifest.json"])
+                man["logs"]["eft_log_dir"] = log_dir
+                files["replay_manifest.json"] = json.dumps(man)
+                st = json.loads(files["status.json"])
+                st["status"]["pid"] = pid
+                st["system"]["pid"] = pid
+                st["system"]["system_ram_mb"] = 65128.0
+                st["system"]["memory"]["system_ram_avail_mb"] = 28370.0
+                st["system"]["memory"]["system_memory_load_pct"] = 56
+                st["system"]["memory"]["commit_charge_mb"] = 62900.0
+                files["status.json"] = json.dumps(st)
+
+            # Session A: 2 replays from same game process (cumulative counts grow 1->2 freezes, 5->7 errors)
+            f_a1 = _build_replay_files(
+                capture_id="20261206-214641_Shoreline_replay",
+                captured_at_utc="2026-12-06T21:46:41Z",
+                map_name="Shoreline",
+                in_raid=True,
+                mono_mb=3200.0,
+                private_mb=31800.0,
+                ws_mb=8700.0,
+                system_ram_mb=65128.0,
+                gpu_vram_mb=16000.0,
+                non_stream_mb=2000.0,
+                est_gpu_mb=6000.0,
+                errors={"total_errors": 5, "distinct_error_keys": 1, "errors": [{"source": "nlog:Default", "type_or_prefix": "node null", "attributed_assembly": "(nlog)", "count": 5}]},
+                hangs={"enabled": True, "total_freezes": 1, "total_hitches": 20, "events": [sleep_ev]},
+            )
+            _patch_64gb_status(f_a1, "log_2026.12.06_21-43-50_0.16.9.5.40743", 41512)
+
+            f_a2 = _build_replay_files(
+                capture_id="20261206-214807_Shoreline_replay",
+                captured_at_utc="2026-12-06T21:48:07Z",
+                map_name="Shoreline",
+                in_raid=True,
+                mono_mb=3400.0,
+                private_mb=31900.0,
+                ws_mb=8800.0,
+                system_ram_mb=65128.0,
+                gpu_vram_mb=16000.0,
+                non_stream_mb=2050.0,
+                est_gpu_mb=6100.0,
+                errors={"total_errors": 7, "distinct_error_keys": 1, "errors": [{"source": "nlog:Default", "type_or_prefix": "node null", "attributed_assembly": "(nlog)", "count": 7}]},
+                hangs={"enabled": True, "total_freezes": 2, "total_hitches": 26, "events": [sleep_ev, cull_ev]},
+            )
+            _patch_64gb_status(f_a2, "log_2026.12.06_21-43-50_0.16.9.5.40743", 41512)
+
+            # Session B: separate game launch with 1 freeze and 4 of the same error
+            f_b1 = _build_replay_files(
+                capture_id="20261206-221500_Shoreline_replay",
+                captured_at_utc="2026-12-06T22:15:00Z",
+                map_name="Shoreline",
+                in_raid=True,
+                mono_mb=3100.0,
+                private_mb=31500.0,
+                ws_mb=8600.0,
+                system_ram_mb=65128.0,
+                gpu_vram_mb=16000.0,
+                non_stream_mb=2000.0,
+                est_gpu_mb=6000.0,
+                errors={"total_errors": 4, "distinct_error_keys": 1, "errors": [{"source": "nlog:Default", "type_or_prefix": "node null", "attributed_assembly": "(nlog)", "count": 4}]},
+                hangs={"enabled": True, "total_freezes": 1, "total_hitches": 3, "events": [sleep_ev]},
+            )
+            _patch_64gb_status(f_b1, "log_2026.12.06_22-10-00_0.16.9.5.40743", 52000)
+
+            z_a1 = _write_replay_zip(root / "a1.zip", f_a1)
+            z_a2 = _write_replay_zip(root / "a2.zip", f_a2)
+            z_b1 = _write_replay_zip(root / "b1.zip", f_b1)
+
+            res = run_triage([z_a1, z_a2, z_b1])
+            rule_ids = {f["id"] for f in res["findings"]}
+            # 64 GB host with 28.3 GB free physical RAM (56% load) must NOT false-alarm on RAM/WS rules!
+            self.assertNotIn("RAM_COMMIT_EXCEEDS_PHYSICAL", rule_ids)
+            self.assertNotIn("WORKING_SET_TRIMMED", rule_ids)
+            # Same-session cumulative dedup: Session A max (2 freezes, 26 hitches, 7 errors) + Session B (1, 3, 4)
+            self.assertEqual(res["hangs_summary"]["sessions_with_hangs"], 2)
+            self.assertEqual(res["hangs_summary"]["freeze_count"], 3)
+            self.assertEqual(res["hangs_summary"]["hitch_count"], 29)
+            self.assertEqual(res["top_errors"][0]["count"], 11)
+            self.assertEqual(res["top_errors"][0]["sessions_seen"], 2)
+            # Runtime/wrapper/Thread.Sleep frames skipped -> real C# callers surfaced, deduplicated per session
+            hotspots = {h["frame"]: h["count"] for h in res["hangs_summary"]["top_hotspots"]}
+            self.assertEqual(hotspots.get("OdtTelemetry.Core.HangWatchdog:SimulateManagedSleepHang"), 24)  # 12 (A) + 12 (B), NOT 36!
+            self.assertEqual(hotspots.get("PerfectCullingCrossSceneSampler:method_0"), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

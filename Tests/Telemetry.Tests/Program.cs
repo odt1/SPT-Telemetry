@@ -378,6 +378,27 @@ internal static class Program
         Assert(scrubbed.IndexOf("myhome.ddns.net", StringComparison.OrdinalIgnoreCase) < 0, "Remote DDNS hostname leaked");
         Assert(scrubbed.IndexOf("SecretBear99", StringComparison.OrdinalIgnoreCase) < 0, "Profile nickname leaked");
 
+        // Plain-text mod log lines with 4-char nickname (e.g. DEV1) and 3-char nickname (e.g. ODT)
+        var devCtx = new ScrubContext { ProfileNickname = "DEV1" };
+        string devLog = "Added HANB Component to player: DEV1\n[Trajectory] Registered MainPlayer (DEV1)\nModel DEV10 unchanged";
+        string devScrubbed = PrivacyScrubber.ScrubText(devLog, devCtx);
+        Assert(devScrubbed.Contains("player: <PLAYER>"), "Plain-text player: DEV1 was not scrubbed");
+        Assert(devScrubbed.Contains("MainPlayer (<PLAYER>)"), "Plain-text MainPlayer (DEV1) was not scrubbed");
+        Assert(devScrubbed.Contains("DEV10"), "Longer token DEV10 must not be mangled when scrubbing DEV1");
+
+        var shortCtx = new ScrubContext { ProfileNickname = "ODT" };
+        string shortLog = "Added HANB Component to player: ODT\nMainPlayer (ODT)\n[ODT-Telemetry] loaded ODT-Softcore";
+        string shortScrubbed = PrivacyScrubber.ScrubText(shortLog, shortCtx);
+        Assert(shortScrubbed.Contains("player: <PLAYER>"), "3-char context player: ODT was not scrubbed");
+        Assert(shortScrubbed.Contains("MainPlayer (<PLAYER>)"), "3-char context MainPlayer (ODT) was not scrubbed");
+        Assert(shortScrubbed.Contains("ODT-Telemetry") && shortScrubbed.Contains("ODT-Softcore"),
+            "3-char nickname ODT must not corrupt hyphenated mod names like ODT-Telemetry");
+
+        var stopCtx = new ScrubContext { ProfileNickname = "Bot" };
+        string stopLog = "Spawned Bot on Shoreline";
+        Assert(PrivacyScrubber.ScrubText(stopLog, stopCtx) == stopLog,
+            "Generic stopword nickname 'Bot' must not be globally redacted in plain text");
+
         // Must preserve loopback, safe public URLs, and 4-part version strings!
         Assert(scrubbed.Contains("http://127.0.0.1:6969/client/items"), "Loopback IP should be preserved");
         Assert(scrubbed.Contains("http://localhost:7777/status"), "Localhost should be preserved");
@@ -423,7 +444,11 @@ internal static class Program
         string bundler = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "ReplaySnapshotBundler.cs"), Encoding.UTF8);
         Assert(bundler.Contains("SharedRenderTexturesForBundle"), "ReplaySnapshotBundler must share RenderTexture scan across scene + mipstreaming.");
         Assert(bundler.Contains("BackgroundSnapshots"), "ReplaySnapshotBundler must run pure-CLR snapshots (mods, harmony) off the main thread.");
-        Assert(bundler.Contains("[\"fast\"] = \"true\""), "ReplaySnapshotBundler must request fast shadows snapshot on F10.");
+        Assert(bundler.Contains("[\"fast\"] = \"true\""), "ReplaySnapshotBundler must request fast shadows/scene snapshots on F10.");
+
+        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs"), Encoding.UTF8);
+        Assert(render.Contains("PostProcessManagerVolumesField") && render.Contains("reflection_probes_skipped_in_fast_mode"),
+            "RenderShadowsDomain.SnapshotScene must support fast mode without full-scene FindObjectsByType scans.");
 
         string ring = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "RingRecorder.cs"), Encoding.UTF8);
         Assert(ring.Contains("_suppressNextHitchFrame"), "RingRecorder must suppress self-induced AutoHitchDumpMs event on replay_flush frame.");
@@ -446,8 +471,8 @@ internal static class Program
         string leak = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
         foreach (string expected in new[]
         {
-            "TelemetryNLogTarget", "OnNLogEvent", "TryParseDmdFrame", "harmony_patchers",
-            "CompactGenericTypeName", "gc_flip_stacks", "truncated_fields"
+            "TelemetryNLogTarget", "OnNLogEvent", "RecordUnityErrorAndRetractNlogEcho",
+            "TryParseDmdFrame", "harmony_patchers", "CompactGenericTypeName", "gc_flip_stacks", "truncated_fields"
         })
         {
             Assert(leak.Contains(expected), $"LeakWatchdogDomain.cs missing '{expected}'.");

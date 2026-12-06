@@ -10,7 +10,7 @@ import sqlite3
 import subprocess
 import tempfile
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,47 @@ from . import DEFAULT_SPT_ROOT
 _GC_LINE_RE = re.compile(r"GC mode switched|GC::Collect|totalMemoryBeforeCleanUp|GameStarted")
 _ERR_LINE_RE = re.compile(r"Crash!!!|Exception|\[Error\s*:|\[Fatal\s*:", re.IGNORECASE)
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_FRAC_SEC_RE = re.compile(r"(\.\d{6})\d+")
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw.astimezone(timezone.utc)
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    s = _FRAC_SEC_RE.sub(r"\1", s)
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _resolve_session_start_utc(
+    out_dir: Path,
+    session_start_utc: datetime | str | None,
+    *,
+    fallback_window_hours: float = 6.0,
+) -> datetime:
+    parsed = _parse_iso_utc(session_start_utc)
+    if parsed is not None:
+        return parsed
+    status_path = out_dir / "status.json"
+    if status_path.is_file():
+        try:
+            st = json.loads(status_path.read_text(encoding="utf-8-sig"))
+            cap_dt = _parse_iso_utc(st.get("captured_at_utc"))
+            uptime = (st.get("system") or {}).get("uptime_sec")
+            if cap_dt is not None and isinstance(uptime, (int, float)) and uptime >= 0:
+                return cap_dt - timedelta(seconds=float(uptime))
+        except Exception:
+            pass
+    return datetime.now(timezone.utc) - timedelta(hours=float(fallback_window_hours))
 
 
 def harvest_all(
@@ -27,12 +68,14 @@ def harvest_all(
     spt_root: Path = DEFAULT_SPT_ROOT,
     tail_lines: int = 400,
     include_event_log: bool = True,
+    session_start_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Collect time-aligned log slices, crash metadata, RaidReview timeline, and ModProfiler summary."""
     out_dir = Path(out_dir)
     spt_root = Path(spt_root)
     logs_dir = out_dir / "logs_slice"
     logs_dir.mkdir(parents=True, exist_ok=True)
+    cutoff_utc = _resolve_session_start_utc(out_dir, session_start_utc)
 
     summary: dict[str, Any] = {
         "harvested_at": datetime.now(timezone.utc).isoformat(),
@@ -40,7 +83,7 @@ def harvest_all(
         "bepinex_log": _harvest_bepinex_log(spt_root, logs_dir, tail_lines=tail_lines),
         "eft_application_log": _harvest_eft_application_log(spt_root, logs_dir, tail_lines=250),
         "unity_player_log": _harvest_unity_player_log(logs_dir, tail_lines=300),
-        "crashes": _harvest_crashes(logs_dir, include_event_log=include_event_log),
+        "crashes": _harvest_crashes(logs_dir, include_event_log=include_event_log, session_start_utc=cutoff_utc),
         "raid_review": harvest_raid_review(spt_root, logs_dir),
         "modprofiler": _harvest_modprofiler(spt_root, logs_dir),
     }
@@ -150,10 +193,23 @@ def _harvest_unity_player_log(logs_dir: Path, *, tail_lines: int) -> dict[str, A
     return info
 
 
-def _harvest_crashes(logs_dir: Path, *, include_event_log: bool) -> dict[str, Any]:
-    local_app = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    dumps_dir = local_app / "CrashDumps"
+def _harvest_crashes(
+    logs_dir: Path,
+    *,
+    include_event_log: bool,
+    session_start_utc: datetime | None = None,
+    dumps_dir: Path | None = None,
+) -> dict[str, Any]:
+    cutoff_utc = _resolve_session_start_utc(logs_dir.parent, session_start_utc)
+    if dumps_dir is None:
+        local_app = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        dumps_dir = local_app / "CrashDumps"
+    else:
+        dumps_dir = Path(dumps_dir)
+
     dumps: list[dict[str, Any]] = []
+    session_dumps: list[dict[str, Any]] = []
+    historical_dumps: list[dict[str, Any]] = []
     if dumps_dir.is_dir():
         for dmp in sorted(
             dumps_dir.glob("EscapeFromTarkov.exe.*.dmp"),
@@ -161,14 +217,18 @@ def _harvest_crashes(logs_dir: Path, *, include_event_log: bool) -> dict[str, An
             reverse=True,
         )[:10]:
             st = dmp.stat()
-            dumps.append(
-                {
-                    "name": dmp.name,
-                    "path": str(dmp),
-                    "size_mb": round(st.st_size / (1024 * 1024), 2),
-                    "mtime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
-                }
-            )
+            mtime_dt = datetime.fromtimestamp(st.st_mtime, timezone.utc)
+            entry = {
+                "name": dmp.name,
+                "path": str(dmp),
+                "size_mb": round(st.st_size / (1024 * 1024), 2),
+                "mtime": mtime_dt.isoformat(),
+            }
+            dumps.append(entry)
+            if mtime_dt >= cutoff_utc:
+                session_dumps.append(entry)
+            else:
+                historical_dumps.append(entry)
 
     events: list[dict[str, Any]] = []
     event_log_note: str | None = None
@@ -202,15 +262,43 @@ def _harvest_crashes(logs_dir: Path, *, include_event_log: bool) -> dict[str, An
         except Exception as exc:
             event_log_note = f"Skipped Windows Event Log query: {exc}"
 
+    session_events: list[dict[str, Any]] = []
+    historical_events: list[dict[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        ev_dt = _parse_iso_utc(ev.get("time"))
+        if ev_dt is not None and ev_dt >= cutoff_utc:
+            session_events.append(ev)
+        else:
+            historical_events.append(ev)
+
     payload = {
+        "session_start_utc": cutoff_utc.isoformat(),
         "crash_dumps": dumps,
+        "dumps": dumps,
+        "session_dumps": session_dumps,
+        "historical_dumps": historical_dumps,
         "event_1000": events,
+        "session_event_1000": session_events,
+        "historical_event_1000": historical_events,
         "note": event_log_note,
     }
     (logs_dir / "crashes.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return {
+        "session_start_utc": cutoff_utc.isoformat(),
         "dump_count": len(dumps),
         "event_1000_count": len(events),
+        "session_dump_count": len(session_dumps),
+        "historical_dump_count": len(historical_dumps),
+        "session_event_1000_count": len(session_events),
+        "historical_event_1000_count": len(historical_events),
+        "dumps": dumps,
+        "session_dumps": session_dumps,
+        "historical_dumps": historical_dumps,
+        "event_1000": events,
+        "session_event_1000": session_events,
+        "historical_event_1000": historical_events,
         "latest_dump": dumps[0]["name"] if dumps else None,
         "note": event_log_note,
     }

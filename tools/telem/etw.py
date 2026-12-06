@@ -25,6 +25,10 @@ from . import (
 
 NOISE_SYMBOLS = (
     "EtwpTraceStackWalk",
+    "RtlpUnwindPrologue",
+    "RtlpLookupFunctionEntryForStackWalks",
+    "RtlpxVirtualUnwind",
+    "RtlpWalkFrameChain",
     "PlayerWindowActivated",
     "SendMessageToEveryone",
 )

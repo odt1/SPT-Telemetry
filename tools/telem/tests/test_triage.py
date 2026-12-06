@@ -1,0 +1,552 @@
+"""Unit and integration tests for multi-replay triage (`telem.triage`)."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import random
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+TOOLS_DIR = Path(__file__).resolve().parents[2]
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from telem.cli import main as cli_main  # noqa: E402
+from telem.triage import detect_periodic_hitches, run_triage  # noqa: E402
+
+FRAMES_HEADER = [
+    "qpc_ticks", "frame", "time_s", "phase_idx", "is_settle",
+    "dt_ms", "main_thread_ms", "draw_calls", "setpass", "shadow_casters", "batches", "skinned_meshes",
+    "cam_count", "main_total_ms", "main_cull_ms", "main_draw_ms",
+    "optic_total_ms", "optic_cull_ms", "optic_draw_ms", "other_cams_ms",
+    "stage_early_ms", "stage_fixed_ms", "stage_update_ms", "stage_prelate_ms", "stage_postlate_ms",
+    "gc_gen0_delta", "mono_heap_mb", "gc_mode", "is_scoped", "cam_turn_deg",
+    "pos_x", "pos_y", "pos_z", "yaw", "pitch",
+    "sun_alt", "clouds", "fog", "rain", "sun_intensity", "sun_shadows",
+    "shadow_cascades", "shadow_dist", "lod_bias", "indoor",
+    "bots_alive", "bots_active", "bots_combat", "bots_visible",
+    "bots_30m", "bots_80m", "bots_loading", "bots_delayed",
+    "ragdolls_active", "animators_active", "smoothie_lod_skipped", "distant_shadow_rem",
+]
+
+
+def _make_frames_csv(
+    *,
+    duration_sec: float = 120.0,
+    base_dt_ms: float = 16.0,
+    spike_map: dict[int, float] | None = None,
+    mono_mb: float = 4000.0,
+    bots_alive: int = 8,
+) -> str:
+    """Generate a compact frames.csv spanning duration_sec with optional spikes keyed by integer second."""
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(FRAMES_HEADER)
+    spikes = spike_map or {}
+    qpc = 500_000_000_000
+    t_s = 0.0
+    frame = 1
+    # Emit ~10 synthetic rows/sec so frames.csv stays fast in tests while covering the full window.
+    step_s = 0.1
+    total_steps = int(duration_sec / step_s) + 1
+    for step in range(total_steps):
+        sec_idx = int(round(t_s))
+        dt = base_dt_ms
+        if abs(t_s - sec_idx) < 1e-6 and sec_idx in spikes:
+            dt = spikes[sec_idx]
+        w.writerow([
+            qpc, frame, f"{t_s:.4f}", -1, 0,
+            f"{dt:.3f}", f"{dt * 0.9:.3f}", 2400, 600, 1200, 1200, 30,
+            1, "6.0", "2.5", "3.5",
+            "0.0", "0.0", "0.0", "0.1",
+            "0.2", "0.5", "3.0", "0.4", "6.5",
+            0, f"{mono_mb:.2f}", 0, 0, "0.0",
+            "0", "0", "0", "0", "0",
+            "45", "0.2", "0.01", "0.0", "1.0", 2,
+            2, "60.0", "2.0", 0,
+            bots_alive, bots_alive, 1, 1,
+            2, 4, 0, 0,
+            1, bots_alive, 0, 0,
+        ])
+        qpc += int(step_s * 10_000_000)
+        t_s += step_s
+        frame += 1
+    return buf.getvalue()
+
+
+def _build_replay_files(
+    *,
+    capture_id: str,
+    captured_at_utc: str,
+    map_name: str,
+    in_raid: bool,
+    mono_mb: float,
+    private_mb: float,
+    ws_mb: float,
+    system_ram_mb: float = 32641.0,
+    gpu_vram_mb: float = 8018.0,
+    non_stream_mb: float = 4200.0,
+    est_gpu_mb: float = 7400.0,
+    rt_mb: float = 1800.0,
+    tex2d_streaming: int = 4000,
+    tex2d_nonstream: int = 3000,
+    mip_anomalies: list[str] | None = None,
+    mods: list[dict[str, object]] | None = None,
+    server_mods: list[dict[str, object]] | None = None,
+    harmony: dict[str, object] | None = None,
+    errors: dict[str, object] | None = None,
+    hangs: dict[str, object] | None = None,
+    session_raids: list[dict[str, object]] | None = None,
+    spike_map: dict[int, float] | None = None,
+    events: list[dict[str, object]] | None = None,
+) -> dict[str, str]:
+    files: dict[str, str] = {}
+    files["frames.csv"] = _make_frames_csv(spike_map=spike_map, mono_mb=mono_mb)
+    files["replay_manifest.json"] = json.dumps({
+        "capture_id": capture_id,
+        "captured_at_utc": captured_at_utc,
+        "logs": {"eft_log_dir": "log_2026.12.06_13-00-00_0.16.9.5.40743"},
+    })
+    files["status.json"] = json.dumps({
+        "captured_at_utc": captured_at_utc,
+        "status": {
+            "pid": 1234,
+            "map": map_name,
+            "screen": "BattleUI" if in_raid else "MainMenu",
+            "in_raid": in_raid,
+            "gc": {"mode": "Disabled" if in_raid else "Enabled", "mono_heap_mb": mono_mb},
+            "bots": {"alive": 10 if in_raid else 0},
+        },
+        "system": {
+            "cpu": "AMD Ryzen 7 9800X3D",
+            "cpu_cores": 16,
+            "gpu": "NVIDIA GeForce RTX 3070",
+            "gpu_vram_mb": gpu_vram_mb,
+            "gpu_api": "Direct3D11",
+            "system_ram_mb": system_ram_mb,
+            "os": "Windows 11",
+            "unity_version": "2022.3.43f1",
+            "display": {"width": 2560, "height": 1440, "refresh_hz": 144.0},
+            "eft_graphics": {"texture_quality": 1, "shadows_quality": 0, "mip_streaming": True, "dlss_mode": "Quality"},
+            "memory": {
+                "mono_heap_mb": mono_mb,
+                "process_private_mb": private_mb,
+                "process_working_set_mb": ws_mb,
+            },
+        },
+    })
+    files["snapshots/mipstreaming.json"] = json.dumps({
+        "anomaly_count": len(mip_anomalies or []),
+        "anomalies": mip_anomalies or [],
+        "estimated_total_gpu_mb": est_gpu_mb,
+        "unity": {"streaming_active": True, "budget_mb": 5600.0, "gpu_vram_mb": gpu_vram_mb},
+        "memory": {
+            "current_texture_mb": est_gpu_mb - rt_mb,
+            "non_streaming_mb": non_stream_mb,
+            "streaming_headroom_mb": 5600.0 - non_stream_mb,
+            "streaming_texture_count": tex2d_streaming,
+            "non_streaming_texture_count": tex2d_nonstream,
+        },
+    })
+    files["snapshots/scene.json"] = json.dumps({
+        "render_textures": {"total_count": 200, "total_mb": rt_mb},
+    })
+    mods_payload: dict[str, object] = {
+        "count": len(mods or []),
+        "mods": mods or [],
+    }
+    if server_mods is not None:
+        mods_payload["server_mods"] = server_mods
+    files["snapshots/mods.json"] = json.dumps(mods_payload)
+    if harmony is not None:
+        files["snapshots/harmony.json"] = json.dumps(harmony)
+    if errors is not None:
+        files["snapshots/errors.json"] = json.dumps(errors)
+    if hangs is not None:
+        files["snapshots/hangs.json"] = json.dumps(hangs)
+    if session_raids is not None:
+        files["snapshots/session_raids.json"] = json.dumps({"raids": session_raids})
+    if events:
+        files["events.jsonl"] = "\n".join(json.dumps(e) for e in events) + "\n"
+    return files
+
+
+def _write_replay_dir(dest: Path, files: dict[str, str]) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    for rel, content in files.items():
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    return dest
+
+
+def _write_replay_zip(zip_path: Path, files: dict[str, str], *, wrap_dir: str = "") -> Path:
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel, content in files.items():
+            arc = f"{wrap_dir}/{rel}" if wrap_dir else rel
+            zf.writestr(arc, content)
+    return zip_path
+
+
+class TriageTests(unittest.TestCase):
+    def test_multi_zip_and_dir_chronological_sorting_in_memory_and_growth(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_triage_multi_") as tmp:
+            root = Path(tmp)
+
+            # Create 3 replays out of chronological order: 2 zips (root-level & wrapped) + 1 directory.
+            f_raid3 = _build_replay_files(
+                capture_id="20261206-140000_bigmap_replay",
+                captured_at_utc="2026-12-06T14:00:00Z",
+                map_name="bigmap",
+                in_raid=True,
+                mono_mb=7200.0,
+                private_mb=36000.0,
+                ws_mb=12000.0,
+                non_stream_mb=5500.0,
+                est_gpu_mb=8500.0,
+                tex2d_streaming=6000,
+                tex2d_nonstream=5000,
+                harmony={"total_patched_methods": 205, "total_collisions": 12},
+                session_raids=[
+                    {"raid_index": 1, "map": "bigmap", "load_sec": 35.0, "mono_heap_mb": 4800.0, "process_private_mb": 26000.0, "non_streaming_vram_mb": 4100.0},
+                    {"raid_index": 2, "map": "tarkovstreets", "load_sec": 62.4, "mono_heap_mb": 7200.0, "process_private_mb": 36000.0, "non_streaming_vram_mb": 5500.0},
+                ],
+            )
+            f_raid1 = _build_replay_files(
+                capture_id="20261206-130000_bigmap_replay",
+                captured_at_utc="2026-12-06T13:00:00Z",
+                map_name="bigmap",
+                in_raid=True,
+                mono_mb=4800.0,
+                private_mb=26000.0,
+                ws_mb=20000.0,
+                non_stream_mb=4100.0,
+                est_gpu_mb=6900.0,
+                tex2d_streaming=4000,
+                tex2d_nonstream=3000,
+                harmony={"total_patched_methods": 200, "total_collisions": 10},
+            )
+            f_raid2 = _build_replay_files(
+                capture_id="20261206-133000_tarkovstreets_replay",
+                captured_at_utc="2026-12-06T13:30:00Z",
+                map_name="tarkovstreets",
+                in_raid=True,
+                mono_mb=6000.0,
+                private_mb=31000.0,
+                ws_mb=15000.0,
+                non_stream_mb=4800.0,
+                est_gpu_mb=7700.0,
+                tex2d_streaming=5000,
+                tex2d_nonstream=4000,
+                harmony={"total_patched_methods": 202, "total_collisions": 11},
+            )
+
+            z3 = _write_replay_zip(root / "raid3_replay.zip", f_raid3, wrap_dir="20261206-140000_bigmap_replay")
+            z1 = _write_replay_zip(root / "sub" / "raid1_replay.zip", f_raid1)
+            d2 = _write_replay_dir(root / "unpacked" / "20261206-133000_tarkovstreets_replay", f_raid2)
+
+            res = run_triage([root])
+            self.assertEqual(res["replay_count"], 3)
+            ordered_ids = [r["capture_id"] for r in res["replays"]]
+            self.assertEqual(
+                ordered_ids,
+                [
+                    "20261206-130000_bigmap_replay",
+                    "20261206-133000_tarkovstreets_replay",
+                    "20261206-140000_bigmap_replay",
+                ],
+            )
+            # Ensure .zip archives were read purely in-memory with zero extracted directories created!
+            self.assertFalse((root / "raid3_replay").exists())
+            self.assertFalse((root / "sub" / "raid1_replay").exists())
+
+            # Check growth deltas (First -> Last)
+            g = res["growth_deltas"]
+            self.assertAlmostEqual(g["private_ram_mb"]["delta"], 10000.0, delta=0.5)
+            self.assertAlmostEqual(g["mono_heap_mb"]["delta"], 2400.0, delta=0.5)
+            self.assertAlmostEqual(g["non_streaming_vram_mb"]["delta"], 1400.0, delta=0.5)
+            self.assertEqual(g["tex2d_count"]["delta"], 4000.0)
+            self.assertEqual(g["harmony_patched_count"]["delta"], 5.0)
+
+            # Check session_raids ledger parsed cleanly
+            self.assertEqual(len(res["session_raids"]), 2)
+            md = res["markdown"]
+            self.assertIn("Chronological Trend Table", md)
+            self.assertIn("Session Raid Progression", md)
+            self.assertIn("+10000.0", md)
+
+            # Also verify CLI `triage --out` and `--json`
+            out_md = root / "triage_report.md"
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = cli_main(["triage", str(z3), str(z1), str(d2), "--out", str(out_md), "--json"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_md.is_file())
+            parsed_cli = json.loads(buf.getvalue())
+            self.assertEqual(parsed_cli["replay_count"], 3)
+
+    def test_periodic_hitch_detector_synthetic_30s_vs_random_spikes(self) -> None:
+        # 1. Synthetic 30.00 s periodic spikes (interleaved with smaller unrelated micro-hitches!)
+        spikes_30s = [
+            {"time_s": 10.00, "dt_ms": 310.0, "frame": 100, "gc_gen0_delta": 0},
+            {"time_s": 22.40, "dt_ms": 62.0, "frame": 224, "gc_gen0_delta": 0},
+            {"time_s": 40.01, "dt_ms": 295.0, "frame": 400, "gc_gen0_delta": 0},
+            {"time_s": 57.10, "dt_ms": 58.0, "frame": 571, "gc_gen0_delta": 0},
+            {"time_s": 70.00, "dt_ms": 320.0, "frame": 700, "gc_gen0_delta": 0},
+            {"time_s": 100.01, "dt_ms": 305.0, "frame": 1000, "gc_gen0_delta": 0},
+        ]
+        events = [
+            {"time_s": 10.02, "frame": 100, "kind": "hitch", "domain": "recorder", "data": {}},
+            {"time_s": 40.02, "frame": 400, "kind": "hitch", "domain": "recorder", "data": {}},
+            {"time_s": 70.01, "frame": 700, "kind": "hitch", "domain": "recorder", "data": {}},
+            {"time_s": 100.02, "frame": 1000, "kind": "hitch", "domain": "recorder", "data": {}},
+        ]
+        hangs_raw = {
+            "events": [
+                {"time_s": 40.01, "frame": 400, "top_frame": "RaidProfiler.CsvWriter:Flush", "duration_ms": 295.0},
+                {"time_s": 70.00, "frame": 700, "top_frame": "RaidProfiler.CsvWriter:Flush", "duration_ms": 320.0},
+            ]
+        }
+        pats = detect_periodic_hitches(
+            spikes_30s,
+            median_dt_ms=16.0,
+            duration_sec=120.0,
+            events=events,
+            hangs_raw=hangs_raw,
+        )
+        self.assertTrue(pats, "Expected 30.00s periodic hitch pattern to be detected")
+        best = pats[0]
+        self.assertAlmostEqual(best["period_sec"], 30.0, delta=0.1)
+        self.assertLess(best["cv_pct"], 1.0)
+        self.assertEqual(best["intervals_count"], 3)
+        self.assertEqual(best["correlations"]["events"].get("hitch"), 4)
+        self.assertEqual(best["correlations"]["hangs"].get("RaidProfiler.CsvWriter:Flush"), 2)
+
+        # 2. Random non-periodic spikes must NOT trigger a false periodic alert!
+        rng = random.Random(1337)
+        t_cur = 2.0
+        random_spikes: list[dict[str, object]] = []
+        for idx in range(18):
+            t_cur += rng.uniform(1.8, 14.5)
+            random_spikes.append({
+                "time_s": round(t_cur, 3),
+                "dt_ms": round(rng.uniform(55.0, 220.0), 1),
+                "frame": idx * 100,
+                "gc_gen0_delta": 0,
+            })
+        pats_rand = detect_periodic_hitches(random_spikes, median_dt_ms=16.0, duration_sec=t_cur + 5.0)
+        self.assertEqual(pats_rand, [], f"False periodic pattern detected on random spikes: {pats_rand}")
+
+    def test_known_conflict_hazard_rules_hangs_and_error_attribution(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_triage_rules_") as tmp:
+            root = Path(tmp)
+            files = _build_replay_files(
+                capture_id="20261206-150000_tarkovstreets_replay",
+                captured_at_utc="2026-12-06T15:00:00Z",
+                map_name="tarkovstreets",
+                in_raid=True,
+                mono_mb=6800.0,
+                private_mb=34500.0,  # > 32641 physical -> RAM_COMMIT_EXCEEDS_PHYSICAL
+                ws_mb=12000.0,       # < 65% of private -> WORKING_SET_TRIMMED
+                system_ram_mb=32641.0,
+                gpu_vram_mb=8018.0,
+                non_stream_mb=5300.0,
+                est_gpu_mb=8400.0,   # > 8018 -> VRAM_OVERSUBSCRIBED
+                mip_anomalies=["VRAM_OVERSUBSCRIBED", "LOW_STREAMING_HEADROOM", "HIGH_UPLOAD_CHURN"],
+                mods=[
+                    {"guid": "com.SPT.core", "name": "SPT.Core", "version": "4.1.6"},
+                    {"guid": "com.odt.enginefixes", "name": "EngineFixes", "version": "0.21.4"},
+                    {"guid": "com.tominocz.smoothie", "name": "Smoothie", "version": "1.1.12"},
+                    {"guid": "com.natan.transitramcleaner", "name": "Transit RAM Cleaner", "version": "1.0.1"},
+                    {"guid": "com.lu7e.raidprofiler", "name": "Raid Profiler", "version": "1.2.0"},
+                    {"guid": "com.ffloridamann.realsoundsimulation", "name": "FFloridaMann-RealSoundSimulation", "version": "0.9.3"},
+                ],
+                server_mods=[
+                    {"guid": "ghostfenixx-svm", "name": "ServerValueModifier", "version": "1.9.0"},
+                ],
+                harmony={
+                    "total_patched_methods": 3500,
+                    "total_collisions": 12,
+                    "gshared_hazards_count": 1,
+                    "per_owner_counts": {"com.lu7e.raidprofiler.session": 3100, "com.odt.enginefixes": 130},
+                    "async_transpiler_hazards": [
+                        {"target": "Assembly-CSharp:EFT.Player+<RunAsync>d__42.MoveNext", "owners": ["com.example.asyncmod"]},
+                    ],
+                    "collisions": [
+                        {
+                            "target": "Assembly-CSharp:EFT.Player.Update",
+                            "owners": ["modA", "modB"],
+                            "risk_flags": ["multi_transpiler"],
+                        }
+                    ],
+                },
+                errors={
+                    "total_errors": 12,
+                    "distinct_error_keys": 1,
+                    "errors": [
+                        {
+                            "source": "unity:Exception",
+                            "type_or_prefix": "NullReferenceException: Object reference not set",
+                            "attributed_assembly": "BadMod",
+                            "top_mod_frame": "DMD<EFT.Player::Update>",
+                            "count": 12,
+                            "harmony_patchers": ["com.badmod.patch", "com.othermod.patch"],
+                        }
+                    ],
+                },
+                hangs={
+                    "freeze_count": 3,
+                    "hitch_count": 11,
+                    "total_events": 14,
+                    "max_duration_ms": 2150.0,
+                    "top_stacks": [
+                        {"top_frame": "RaidProfiler.CsvWriter:Flush", "count": 9, "max_ms": 2150.0},
+                    ],
+                },
+                spike_map={10: 310.0, 40: 305.0, 70: 315.0, 100: 300.0},
+            )
+            z = _write_replay_zip(root / "20261206-150000_tarkovstreets_replay.zip", files)
+
+            res = run_triage([z])
+            rule_ids = {f["id"] for f in res["findings"]}
+            for expected_rule in (
+                "CONFLICT_SMOOTHIE_ENGINEFIXES",
+                "CONFLICT_ENGINEFIXES_MEMORY_OVERLAP",
+                "HAZARD_PROFILER_ACTIVE",
+                "CONFLICT_F10_HOTKEY",
+                "HAZARD_SVM_SERVER_MOD",
+                "RAM_COMMIT_EXCEEDS_PHYSICAL",
+                "WORKING_SET_TRIMMED",
+                "VRAM_OVERSUBSCRIBED",
+                "LOW_STREAMING_HEADROOM",
+                "HIGH_UPLOAD_CHURN",
+                "HARMONY_ASYNC_TRANSPILER_HAZARD",
+                "HARMONY_GSHARED_HAZARD",
+                "HARMONY_HIGH_RISK_COLLISIONS",
+                "WATCHDOG_FREEZES_DETECTED",
+            ):
+                self.assertIn(expected_rule, rule_ids, f"Missing expected rule {expected_rule} in {rule_ids}")
+
+            self.assertEqual(res["top_errors"][0]["dmd_targets"], ["EFT.Player::Update"])
+            self.assertEqual(res["top_errors"][0]["harmony_patchers"], ["com.badmod.patch", "com.othermod.patch"])
+            self.assertEqual(res["hangs_summary"]["freeze_count"], 3)
+            self.assertEqual(res["hangs_summary"]["hitch_count"], 11)
+
+            md = res["markdown"]
+            self.assertIn("Smoothie + EngineFixes", md)
+            self.assertIn("Raid Profiler", md)
+            self.assertIn("RealSoundSimulation", md)
+            self.assertIn("Server Value Modifier", md)
+            self.assertIn("DMD=`EFT.Player::Update`", md)
+            self.assertIn("patchers=`com.badmod.patch, com.othermod.patch`", md)
+            self.assertIn("RaidProfiler.CsvWriter:Flush", md)
+            self.assertIn("Actionable Findings / Next Steps", md)
+
+    def test_exact_csharp_hangwatchdog_sessionledger_and_status_server_mods_schemas(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_triage_cs_schema_") as tmp:
+            root = Path(tmp)
+            files = _build_replay_files(
+                capture_id="20261206-160000_bigmap_replay",
+                captured_at_utc="2026-12-06T16:00:00Z",
+                map_name="bigmap",
+                in_raid=True,
+                mono_mb=5100.0,
+                private_mb=18000.0,
+                ws_mb=15000.0,
+                system_ram_mb=65462.0,
+                gpu_vram_mb=16000.0,
+                non_stream_mb=4200.0,
+                est_gpu_mb=7200.0,
+                hangs={
+                    "enabled": True,
+                    "native_loaded": True,
+                    "running": True,
+                    "total_hitches": 4,
+                    "total_freezes": 1,
+                    "freeze_dumps_written": 1,
+                    "events": [
+                        {
+                            "kind": "freeze",
+                            "duration_ms": 2610.5,
+                            "frame": 400,
+                            "sample_count": 32,
+                            "threads": [
+                                {
+                                    "role": "main",
+                                    "unique_stacks": [
+                                        {
+                                            "count": 32,
+                                            "frames": [
+                                                {"module": "ntdll.dll", "symbol": "ntdll.dll+0x9aa44", "ip": "0x7ffa0001"},
+                                                {"module": "KERNELBASE.dll", "symbol": "KERNELBASE.dll+0x1234", "ip": "0x7ffa0002"},
+                                                {"module": "", "is_jit": True, "symbol": "SomeMod.StallHelper:BlockMainThread", "ip": "0x1a000100"},
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+            # Overwrite status.json with exact ReplaySnapshotBundler.cs server_mods structure
+            st = json.loads(files["status.json"])
+            st["server_mods"] = {
+                "found": True,
+                "count": 2,
+                "mods": [
+                    {"name": "ODT-Softcore", "version": "4.0.0", "author": "ODT"},
+                    {"name": "GhostFenixx-SVM", "version": "1.9.2", "author": "GhostFenixx"},
+                ],
+            }
+            files["status.json"] = json.dumps(st)
+            # Overwrite session_raids.json with exact SessionRaidLedger.cs DTO shape (raids + current_raid + end_non_streaming_mb)
+            files["snapshots/session_raids.json"] = json.dumps({
+                "session_start_utc": "2026-12-06T15:00:00Z",
+                "raids_completed": 1,
+                "raids": [
+                    {
+                        "raid_index": 1,
+                        "map": "bigmap",
+                        "load_sec": 34.5,
+                        "end_mono_heap_mb": 4600.0,
+                        "end_private_mb": 16000.0,
+                        "end_non_streaming_mb": 3950.0,
+                    }
+                ],
+                "current_raid": {
+                    "raid_index": 2,
+                    "map": "tarkovstreets",
+                    "load_sec": 58.2,
+                    "end_mono_heap_mb": 5100.0,
+                    "end_private_mb": 18000.0,
+                    "end_non_streaming_mb": 4200.0,
+                },
+            })
+            z = _write_replay_zip(root / "20261206-160000_bigmap_replay.zip", files)
+
+            res = run_triage([z])
+            self.assertEqual(res["hardware"]["server_mod_count"], 2)
+            rule_ids = {f["id"] for f in res["findings"]}
+            self.assertIn("HAZARD_SVM_SERVER_MOD", rule_ids)
+            self.assertIn("WATCHDOG_FREEZES_DETECTED", rule_ids)
+            self.assertEqual(res["hangs_summary"]["freeze_count"], 1)
+            self.assertEqual(res["hangs_summary"]["hitch_count"], 4)
+            # OS wait frames (ntdll/KERNELBASE) must be skipped to surface the managed frame!
+            self.assertEqual(res["hangs_summary"]["top_hotspots"][0]["frame"], "SomeMod.StallHelper:BlockMainThread")
+            # Session raid ledger must include BOTH completed raid 1 and active current_raid 2 with end_non_streaming_mb!
+            self.assertEqual(len(res["session_raids"]), 2)
+            self.assertEqual(res["session_raids"][0]["non_streaming_vram_mb"], 3950.0)
+            self.assertEqual(res["session_raids"][1]["map"], "tarkovstreets")
+            self.assertEqual(res["session_raids"][1]["non_streaming_vram_mb"], 4200.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

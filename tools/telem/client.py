@@ -184,8 +184,15 @@ class TelemetryClient:
         )
         return _normalize_capture_handle(data)
 
-    def bench_run(self, spec_or_preset: str | Path | dict[str, Any]) -> dict[str, Any]:
+    def bench_run(
+        self,
+        spec_or_preset: str | Path | dict[str, Any],
+        *,
+        tag: str | None = None,
+    ) -> dict[str, Any]:
         body = _resolve_spec_body(spec_or_preset, kind="benchmark", append_json_ext=True)
+        if tag is not None and str(tag).strip():
+            body["tag"] = str(tag).strip()
         data = self._request_data("POST", "/bench/run", body=body)
         return data if isinstance(data, dict) else {"value": data}
 

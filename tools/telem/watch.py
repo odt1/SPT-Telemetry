@@ -31,6 +31,24 @@ from .presentmon import PresentMonSession, normalize_presentmon_csv
 from .report import generate_report
 
 
+def is_headless_status(status_data: dict[str, Any] | None) -> bool:
+    """Return True if /status (or status.json) indicates a FIKA / Unity headless client."""
+    if not isinstance(status_data, dict):
+        return False
+    if status_data.get("is_headless"):
+        return True
+    inner = status_data.get("status")
+    if isinstance(inner, dict) and inner.get("is_headless"):
+        return True
+    sys_info = status_data.get("system")
+    if isinstance(sys_info, dict):
+        if sys_info.get("is_headless"):
+            return True
+        if str(sys_info.get("gpu_api") or "").strip().lower() == "null":
+            return True
+    return False
+
+
 def get_foreground_pid() -> int | None:
     """Return the PID owning the current Windows foreground window, or None if unavailable."""
     if sys.platform != "win32":
@@ -127,15 +145,21 @@ def run_coordinated_capture(
         raise RuntimeError(f"ODT-Telemetry control plane unreachable: {exc}") from exc
 
     status_pid = status_data.get("pid") if isinstance(status_data.get("pid"), int) else None
+    headless = is_headless_status(status_data)
     raw_caps = str(status_data.get("captures_dir") or "").strip()
     captures_root = Path(raw_caps) if raw_caps else Path(captures_dir)
+
+    if headless:
+        emit("[telem] Headless client detected: skipping PresentMon and foreground-window check")
+        enable_presentmon = False
 
     if pre_start_delay and float(pre_start_delay) > 0:
         if not wait_pre_start_delay(float(pre_start_delay), label="telem", stop_event=stop_event, log=emit):
             raise RuntimeError("Capture cancelled during pre-start delay.")
-        fg_warn = check_target_foreground(status_pid, label="telem", log=emit)
-        if fg_warn:
-            warnings.append(fg_warn)
+        if not headless:
+            fg_warn = check_target_foreground(status_pid, label="telem", log=emit)
+            if fg_warn:
+                warnings.append(fg_warn)
 
     pm_session = PresentMonSession()
     pm_active = False
@@ -154,7 +178,7 @@ def run_coordinated_capture(
 
         if enable_presentmon and staging_dir is not None:
             staged_pm_csv = staging_dir / "presentmon.csv"
-            pm_res = pm_session.start(staged_pm_csv)
+            pm_res = pm_session.start(staged_pm_csv, pid=status_pid)
             pm_active = bool(pm_res.get("started"))
             if pm_res.get("warning"):
                 warnings.append(pm_res["warning"])
@@ -213,7 +237,7 @@ def run_coordinated_capture(
                 if dest_pm_csv.stat().st_size > 0:
                     norm = normalize_presentmon_csv(dest_pm_csv, cap_dir / "presentmon_norm.csv", qpc_freq=qpc_freq)
                     emit(f"[telem] PresentMon normalized: {norm.get('rows', 0)} presents")
-        if pm_session.stderr_log_path and pm_session.stderr_log_path.is_file():
+        if isinstance(pm_session.stderr_log_path, Path) and pm_session.stderr_log_path.is_file():
             shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
 
         etl_ready_path: Path | None = None
@@ -283,6 +307,7 @@ def run_coordinated_capture(
             qpc_freq=qpc_freq,
             metadata={
                 "tag": tag,
+                "is_headless": headless,
                 "status_at_start": status_data,
                 "warnings": warnings,
             },

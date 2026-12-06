@@ -36,8 +36,8 @@ from telem.etw import (  # noqa: E402
     process_etl,
     process_sym_prof,
 )
-from telem.harvester import _ERR_LINE_RE, _harvest_modprofiler, harvest_raid_review  # noqa: E402
-from telem.presentmon import normalize_presentmon_csv  # noqa: E402
+from telem.harvester import _ERR_LINE_RE, _harvest_crashes, _harvest_modprofiler, harvest_raid_review  # noqa: E402
+from telem.presentmon import PresentMonSession, normalize_presentmon_csv  # noqa: E402
 from telem.report import (  # noqa: E402
     _classify_verdict,
     _summarize_bots,
@@ -945,6 +945,7 @@ class TelemetryPipelineTests(unittest.TestCase):
             cap_dir = caps_root / "20261202_test"
             order: list[str] = []
             seen_pid: list[int | None] = []
+            seen_pm_pid: list[int | None] = []
 
             class _FakeClient:
                 def get_status_envelope(self) -> dict[str, object]:
@@ -972,8 +973,9 @@ class TelemetryPipelineTests(unittest.TestCase):
                     self.stderr_log_path: Path | None = None
                     self._csv: Path | None = None
 
-                def start(self, output_csv: Path) -> dict[str, object]:
+                def start(self, output_csv: Path, pid: int | None = None) -> dict[str, object]:
                     order.append("pm_start")
+                    seen_pm_pid.append(pid)
                     self._csv = output_csv
                     self.stderr_log_path = output_csv.parent / "presentmon_stderr.log"
                     self.stderr_log_path.write_text("", encoding="utf-8")
@@ -1022,6 +1024,7 @@ class TelemetryPipelineTests(unittest.TestCase):
                 ["pm_start", "wpr_start", "capture_start", "capture_stop", "pm_stop", "wpr_stop", "snapshot:shadows", "process_etl"],
             )
             self.assertEqual(seen_pid, [7777])
+            self.assertEqual(seen_pm_pid, [7777])
             self.assertTrue((cap_dir / "presentmon.csv").is_file())
             self.assertTrue((cap_dir / "trace.etl").is_file())
             # Staging folder must be cleaned up after move.
@@ -1104,8 +1107,8 @@ class TelemetryPipelineTests(unittest.TestCase):
                 def __init__(self) -> None:
                     self.stderr_log_path = None
 
-                def start(self, output_csv: Path) -> dict[str, object]:
-                    order.append("pm_start")
+                def start(self, output_csv: Path, pid: int | None = None) -> dict[str, object]:
+                    order.append(f"pm_start:{pid}")
                     output_csv.write_text("Application,CPUStartQPC,FrameTime,Dropped\n", encoding="utf-8")
                     return {"ok": True, "started": True, "warning": None}
 
@@ -1127,7 +1130,7 @@ class TelemetryPipelineTests(unittest.TestCase):
             ):
                 rc = cli_main(["bench", "sun_shadows", "--etw", "--presentmon", "--no-harvest", "--delay", "3"])
             self.assertEqual(rc, 0)
-            self.assertEqual(order, ["get_status_envelope", "delay:bench:3", "pm_start", "wpr_start", "bench_run"])
+            self.assertEqual(order, ["get_status_envelope", "delay:bench:3", "pm_start:4242", "wpr_start", "bench_run"])
             mock_beep.assert_called_once_with(True)
 
         # Verify probe delay runs AFTER get_status and BEFORE probe_run, and --delay 0 skips both get_status and wait.
@@ -1932,6 +1935,531 @@ class TelemetryPipelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _resolve_capture_dir(str(bad_zip), tmp)
             self.assertFalse((tmp / "escaped.txt").exists())
+
+    def test_etw_kernel_unwind_noise_filtering_and_stackwalk_count(self) -> None:
+        qpc_freq = 10_000_000
+        base_qpc = 800_000_000_000
+        unwind_syms = (
+            "RtlpUnwindPrologue",
+            "RtlpLookupFunctionEntryForStackWalks",
+            "RtlpxVirtualUnwind",
+            "RtlpWalkFrameChain",
+        )
+        with tempfile.TemporaryDirectory(prefix="odt_telem_unwind_") as tmp:
+            cap_dir = Path(tmp) / "20261206-120000_bigmap_unwind"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            with (cap_dir / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh, lineterminator="\n")
+                w.writerow(FRAMES_HEADER)
+                w.writerow(_make_frame_row(qpc=base_qpc, frame=1, time_s=0.0, phase_idx=-1, is_settle=0, dt_ms=12.0))
+
+            sym_lines = ["BeginHeader", "EndHeader"]
+            for idx, sym in enumerate(unwind_syms):
+                q = base_qpc + idx * 100
+                sym_lines.append(f"# 1 # 0x{q:016x} # {100 + idx} # 0")
+                sym_lines.append(
+                    f"SampledProfile, {100 + idx}, EscapeFromTarkov.exe (4242), 1001, 0xfffff8041234{idx:04x}, 1, EscapeFromTarkov.exe!WinMain, ntoskrnl.exe!{sym}, 1, Unbatched"
+                )
+            # Also include EtwpTraceStackWalk + real gameplay sample
+            sym_lines.append(f"# 1 # 0x{base_qpc + 500:016x} # 110 # 0")
+            sym_lines.append(
+                "SampledProfile, 110, EscapeFromTarkov.exe (4242), 1001, 0xfffff80412349999, 1, EscapeFromTarkov.exe!WinMain, ntoskrnl.exe!EtwpTraceStackWalk, 1, Unbatched"
+            )
+            sym_lines.append(f"# 1 # 0x{base_qpc + 600:016x} # 111 # 0")
+            sym_lines.append(
+                "SampledProfile, 111, EscapeFromTarkov.exe (4242), 1001, 0x00007ffe44201000, 1, EscapeFromTarkov.exe!WinMain, UnityPlayer.dll!Camera::Render, 1, Unbatched"
+            )
+            sym_path = cap_dir / "sym_prof.txt"
+            sym_path.write_text("\n".join(sym_lines) + "\n", encoding="utf-8")
+
+            etw_res = process_sym_prof(sym_path, cap_dir, pid=4242, qpc_freq=qpc_freq)
+            self.assertEqual(etw_res["noise_weight"], 5)
+            manifest = build_bundle(cap_dir, qpc_freq=qpc_freq)
+            self.assertEqual(manifest["confounds"]["etw_noise_samples"], 5)
+            self.assertEqual(manifest["confounds"]["etw_stackwalk_samples"], 5)
+
+            hotspots = query_duckdb_json(cap_dir / "capture.duckdb", "SELECT symbol FROM v_etw_hotspots;")
+            syms = {r["symbol"] for r in hotspots}
+            self.assertEqual(syms, {"Camera::Render"})
+
+    def test_presentmon_pid_flag_and_headless_auto_skip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_telem_pm_pid_") as tmp:
+            tdir = Path(tmp)
+            fake_exe = tdir / "PresentMon-2.6.0-x64.exe"
+            fake_exe.write_bytes(b"MZ")
+            out_csv = tdir / "pm.csv"
+
+            seen_cmds: list[list[str]] = []
+
+            class _AliveProc:
+                def poll(self) -> None:
+                    return None
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+                def terminate(self) -> None:
+                    return None
+
+            def _fake_popen(cmd: list[str], **_kw: object) -> _AliveProc:
+                seen_cmds.append(list(cmd))
+                return _AliveProc()
+
+            with mock.patch("telem.presentmon.subprocess.Popen", side_effect=_fake_popen), mock.patch("telem.presentmon.time.sleep"):
+                pm1 = PresentMonSession(exe_path=fake_exe)
+                res1 = pm1.start(out_csv, pid=12345)
+                self.assertTrue(res1["started"])
+                pm1._close_stderr_file()
+
+                pm2 = PresentMonSession(exe_path=fake_exe)
+                res2 = pm2.start(out_csv, pid=None)
+                self.assertTrue(res2["started"])
+                pm2._close_stderr_file()
+
+            self.assertIn("--process_id", seen_cmds[0])
+            self.assertEqual(seen_cmds[0][seen_cmds[0].index("--process_id") + 1], "12345")
+            self.assertNotIn("--process_name", seen_cmds[0])
+            self.assertIn("--process_name", seen_cmds[1])
+            self.assertNotIn("--process_id", seen_cmds[1])
+
+            # Headless auto-detection skips PresentMon and foreground warnings in watch.run_coordinated_capture.
+            caps_root = tdir / "caps"
+            cap_dir = caps_root / "20261206_headless"
+            logs: list[str] = []
+
+            class _HeadlessClient:
+                def get_status_envelope(self) -> dict[str, object]:
+                    return {
+                        "ok": True,
+                        "qpc_freq": 10_000_000,
+                        "data": {
+                            "pid": 5555,
+                            "is_headless": True,
+                            "system": {"gpu_api": "Null"},
+                            "captures_dir": str(caps_root),
+                        },
+                    }
+
+                def capture_start(self, **_kw: object) -> dict[str, object]:
+                    cap_dir.mkdir(parents=True, exist_ok=True)
+                    return {"id": cap_dir.name, "directory": str(cap_dir)}
+
+                def capture_stop(self) -> dict[str, object]:
+                    with (cap_dir / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                        w = csv.writer(fh, lineterminator="\n")
+                        w.writerow(FRAMES_HEADER)
+                        w.writerow(_make_frame_row(qpc=10_000_000_000, frame=1, time_s=0.0, phase_idx=-1, is_settle=0, dt_ms=10.0))
+                    return {"frame_count": 1}
+
+            stop_ev = threading.Event()
+            stop_ev.set()
+            with (
+                mock.patch("telem.watch.PresentMonSession") as m_pm_cls,
+                mock.patch("telem.watch.check_target_foreground") as m_fg,
+                mock.patch("telem.watch.wait_pre_start_delay", return_value=True),
+            ):
+                res = run_coordinated_capture(
+                    _HeadlessClient(),  # type: ignore[arg-type]
+                    duration=1.0,
+                    pre_start_delay=1.0,
+                    enable_etw=False,
+                    enable_presentmon=True,
+                    enable_harvest=False,
+                    stop_event=stop_ev,
+                    log=logs.append,
+                )
+            m_pm_cls.return_value.start.assert_not_called()
+            m_fg.assert_not_called()
+            self.assertTrue(any("Headless client detected" in ln for ln in logs))
+            rep_md = Path(res["report_md"]).read_text(encoding="utf-8")
+            self.assertIn("Headless Simulation (`Sim ms`)", rep_md)
+
+    def test_phase_summary_sim_postlate_wait_and_report_new_sections(self) -> None:
+        qpc_freq = 10_000_000
+        base_qpc = 900_000_000_000
+        with tempfile.TemporaryDirectory(prefix="odt_telem_rep_new_") as tmp:
+            cap_dir = Path(tmp) / "20261206-130000_bigmap_newsections"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            rows = []
+            for i in range(10):
+                row = _make_frame_row(
+                    qpc=base_qpc + i * 100_000,
+                    frame=i + 1,
+                    time_s=i * 0.01,
+                    phase_idx=0,
+                    is_settle=0,
+                    dt_ms=12.0,
+                )
+                # stage_postlate_ms is col 24, main_total_ms is col 13, optic_total_ms is col 16, other_cams_ms is col 19.
+                row[24] = "9.6000"  # PostLate=9.6, main_total=6.6, optic=0, other=0.1 -> PostLateWait = 2.9 ms!
+                rows.append(row)
+
+            with (cap_dir / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh, lineterminator="\n")
+                w.writerow(FRAMES_HEADER)
+                w.writerows(rows)
+
+            snaps = cap_dir / "snapshots"
+            snaps.mkdir(parents=True, exist_ok=True)
+            (snaps / "hangs.json").write_text(
+                json.dumps({
+                    "freeze_count": 2,
+                    "hitch_count": 7,
+                    "total_events": 9,
+                    "max_duration_ms": 1420.5,
+                    "top_stacks": [
+                        {"top_frame": "RaidProfiler.CsvWriter:Flush", "count": 5, "max_ms": 1420.5},
+                        {"top_frame": "UnityEngine.Resources:UnloadUnusedAssets", "count": 2, "max_ms": 480.0},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            (snaps / "mipstreaming.json").write_text(
+                json.dumps({
+                    "anomaly_count": 2,
+                    "anomalies": ["VRAM_OVERSUBSCRIBED", "LOW_STREAMING_HEADROOM"],
+                    "estimated_total_gpu_mb": 8420.5,
+                    "dxgi_vram": {"usage_mb": 7850.0, "budget_mb": 7200.0},
+                    "unity": {"streaming_active": True, "budget_mb": 5600.0, "gpu_vram_mb": 8018},
+                    "memory": {"current_texture_mb": 5590.0, "non_streaming_mb": 5210.0, "streaming_headroom_mb": 390.0},
+                }),
+                encoding="utf-8",
+            )
+            (snaps / "session_raids.json").write_text(
+                json.dumps({
+                    "raids": [
+                        {"raid_index": 1, "map": "bigmap", "load_sec": 41.2, "mono_heap_mb": 5300.0, "process_private_mb": 31800.0, "non_streaming_vram_mb": 4680.0},
+                        {"raid_index": 2, "map": "tarkovstreets", "load_sec": 68.5, "mono_heap_mb": 7200.0, "process_private_mb": 36500.0, "non_streaming_vram_mb": 5150.0},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+
+            build_bundle(cap_dir, qpc_freq=qpc_freq)
+            v_ps = query_duckdb_json(cap_dir / "capture.duckdb", "SELECT mean_sim_ms, mean_postlate_wait FROM v_phase_summary;")
+            self.assertEqual(len(v_ps), 1)
+            self.assertAlmostEqual(v_ps[0]["mean_postlate_wait"], 2.9, delta=0.05)
+            # Early(0.2) + Fixed(0.8) + Update(3.0) + PreLate(0.6) + PostLate(9.6) = 14.2
+            self.assertAlmostEqual(v_ps[0]["mean_sim_ms"], 14.2, delta=0.05)
+
+            rep = generate_report(cap_dir, rebuild_bundle=False)
+            md = rep["markdown"]
+            self.assertIn("PostLateWait", md)
+            self.assertIn("Sim ms", md)
+            self.assertIn("Freeze & Hitch Watchdog", md)
+            self.assertIn("RaidProfiler.CsvWriter:Flush", md)
+            self.assertIn("VRAM_OVERSUBSCRIBED", md)
+            self.assertIn("LOW_STREAMING_HEADROOM", md)
+            self.assertIn("8420 MB", md)
+            self.assertIn("7850/7200 MB", md)
+            self.assertIn("Session Raid Progression", md)
+            self.assertIn("tarkovstreets", md)
+
+    def test_smoke_summary_enrichment_truncated_names_mipstreaming_and_headless(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_telem_smoke_rich_") as tmp:
+            caps_root = Path(tmp) / "captures"
+            spt_root = Path(tmp) / "SPT"
+            caps_root.mkdir(parents=True, exist_ok=True)
+            spt_root.mkdir(parents=True, exist_ok=True)
+
+            class _RichSmokeClient:
+                def __init__(self) -> None:
+                    self.in_raid = True
+                    self.cap_seq = 0
+
+                def get_status_envelope(self) -> dict[str, object]:
+                    return {
+                        "ok": True,
+                        "qpc_freq": 10_000_000,
+                        "data": {
+                            "pid": 9001,
+                            "is_headless": True,
+                            "in_raid": True,
+                            "screen": "BattleUI",
+                            "captures_dir": str(caps_root),
+                        },
+                    }
+
+                def get_status(self) -> dict[str, object]:
+                    return {
+                        "pid": 9001,
+                        "is_headless": True,
+                        "in_raid": self.in_raid,
+                        "screen": "BattleUI",
+                        "map": "bigmap",
+                        "frame": 500,
+                        "perf": {"fps": 80.0, "p50_ms": 12.5, "p95_ms": 15.0},
+                        "gc": {"mode": "Disabled", "gen0_count": 10, "mono_heap_mb": 4200.0},
+                        "bots": {"alive": 6, "active": 5, "combat": 1, "visible": 0, "loading": 0, "ragdolls": 0, "animators": 6},
+                        "environment": {"clouds": 0.1, "sun_shadows_mode": 2},
+                    }
+
+                def post_action(self, domain: str, verb: str, body: dict[str, object] | None = None) -> dict[str, object]:
+                    return {"ok": True}
+
+                def get_snapshot(self, domain: str, params: dict[str, str] | None = None) -> dict[str, object]:
+                    if domain == "mipstreaming":
+                        return {
+                            "anomaly_count": 1,
+                            "anomalies": ["HIGH_UPLOAD_CHURN"],
+                            "estimated_total_gpu_mb": 6400.0,
+                            "dxgi_vram": {"usage_mb": 6100.0, "budget_mb": 7200.0},
+                            "unity": {"streaming_active": True, "budget_mb": 5500.0, "gpu_vram_mb": 8018},
+                            "memory": {"current_texture_mb": 4800.0, "non_streaming_mb": 3200.0, "streaming_headroom_mb": 2300.0},
+                        }
+                    if domain == "leaks":
+                        return {
+                            "in_raid": False,
+                            "tracked_count": 0,
+                            "pending_post_raid_scan": False,
+                            "last_scan": {
+                                "reason": "post_raid_auto",
+                                "tracked_total": 30,
+                                "surviving_total": 2,
+                                "plugins_scanned": 95,
+                                "total_assemblies": 97,
+                                "assemblies_truncated": 2,
+                                "truncated_assemblies": ["HugeCacheMod", "OtherBigMod"],
+                                "truncated_fields": [
+                                    {"plugin_assembly": "HugeCacheMod", "type": "HugeCacheMod.Store", "field": "_items"},
+                                    "OtherBigMod:OtherBigMod.Pool._entries",
+                                ],
+                                "leaks": [],
+                            },
+                        }
+                    if domain == "errors":
+                        return {"distinct_error_keys": 0, "total_errors": 0, "gc_mode_flip_count": 1}
+                    if domain == "harmony":
+                        return {"collisions": [], "gshared_hazards": []}
+                    return {}
+
+                def bench_run(self, preset: str) -> dict[str, object]:
+                    self.cap_seq += 1
+                    d = caps_root / f"20261206-12000{self.cap_seq}_bench_{preset}"
+                    d.mkdir(parents=True, exist_ok=True)
+                    r1 = _make_frame_row(qpc=10_000_000_000, frame=1, time_s=0.0, phase_idx=0, is_settle=0, dt_ms=11.0, gc_gen0_delta=1)
+                    r1[26] = "4350.50"  # mono_heap_mb
+                    r1[27] = 1  # Enabled
+                    r2 = _make_frame_row(qpc=10_000_110_000, frame=2, time_s=0.011, phase_idx=0, is_settle=0, dt_ms=13.0)
+                    r2[26] = "4512.75"
+                    r2[27] = 0  # Disabled
+                    with (d / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                        w = csv.writer(fh, lineterminator="\n")
+                        w.writerow(FRAMES_HEADER)
+                        w.writerows([r1, r2])
+                    (d / "etw_samples.csv").write_text(
+                        "qpc_ticks,tid,thread_role,phase_idx,module,symbol,raw_addr,is_jit,is_noise,weight\n"
+                        "10000000010,1001,Main,0,MonoJIT,SAIN.BotComponent:Update,0x100,1,0,60\n"
+                        "10000000020,1001,Main,0,UnityPlayer.dll,Camera::Render,0x200,0,0,40\n",
+                        encoding="utf-8",
+                    )
+                    return {"capture_dir": str(d), "total_phases": 1, "estimated_sec": 1.0}
+
+                def bench_status(self) -> dict[str, object]:
+                    return {"running": False}
+
+                def probe_run(self, preset: str, **_kw: object) -> dict[str, object]:
+                    return {"name": preset}
+
+                def probe_status(self) -> dict[str, object]:
+                    return {"running": False, "last_result": {"frames": 10, "methods": []}}
+
+            fake_clock = [0.0]
+            logs: list[str] = []
+            with (
+                mock.patch("telem.smoke.time.sleep", side_effect=lambda s: fake_clock.__setitem__(0, fake_clock[0] + max(1.0, float(s)))),
+                mock.patch("telem.smoke.time.monotonic", side_effect=lambda: (fake_clock.__setitem__(0, fake_clock[0] + 1.0), fake_clock[0])[1]),
+                mock.patch("telem.smoke.harvest_all", return_value={"ok": True}),
+                mock.patch("telem.smoke.PresentMonSession") as m_pm,
+                mock.patch("telem.smoke.check_target_foreground") as m_fg,
+                mock.patch("telem.smoke.wait_pre_start_delay", return_value=True),
+            ):
+                res = run_smoke_suite(
+                    _RichSmokeClient(),  # type: ignore[arg-type]
+                    location="bigmap",
+                    duration_sec=5.0,
+                    pre_start_delay=1.0,
+                    enable_etw=False,
+                    enable_presentmon=True,
+                    skip_menu_ui=True,
+                    skip_leave=True,
+                    captures_dir=caps_root,
+                    spt_root=spt_root,
+                    log=logs.append,
+                )
+
+            m_pm.return_value.start.assert_not_called()
+            m_fg.assert_not_called()
+            self.assertTrue(any("Headless client detected" in ln for ln in logs))
+            md = (Path(res["smoke_dir"]) / "smoke_summary.md").read_text(encoding="utf-8")
+            self.assertIn("Peak Mono Heap", md)
+            self.assertIn("4512.8 MB", md)
+            self.assertIn("Enabled -> Disabled", md)
+            self.assertIn("HugeCacheMod", md)
+            self.assertIn("OtherBigMod", md)
+            self.assertIn("HugeCacheMod:HugeCacheMod.Store._items", md)
+            self.assertIn("OtherBigMod:OtherBigMod.Pool._entries", md)
+            self.assertIn("HIGH_UPLOAD_CHURN", md)
+            self.assertIn("6400 MB", md)
+            self.assertIn("PostLateWait", md)
+            self.assertIn("SAIN.BotComponent:Update", md)
+            self.assertIn("gc(1f)", md)
+
+    def test_harvester_splits_session_vs_historical_crashes_and_event_1000(self) -> None:
+        from datetime import datetime, timezone
+        import os
+
+        with tempfile.TemporaryDirectory(prefix="odt_telem_harv_split_") as tmp:
+            tdir = Path(tmp)
+            dumps_dir = tdir / "CrashDumps"
+            logs_dir = tdir / "logs_slice"
+            dumps_dir.mkdir(parents=True, exist_ok=True)
+            logs_dir.mkdir(parents=True, exist_ok=True)
+
+            cutoff = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+            old_dmp = dumps_dir / "EscapeFromTarkov.exe.1001.dmp"
+            new_dmp = dumps_dir / "EscapeFromTarkov.exe.2002.dmp"
+            old_dmp.write_bytes(b"old" * 100)
+            new_dmp.write_bytes(b"new" * 100)
+            old_ts = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+            new_ts = datetime(2026, 12, 6, 12, 30, 0, tzinfo=timezone.utc).timestamp()
+            os.utime(old_dmp, (old_ts, old_ts))
+            os.utime(new_dmp, (new_ts, new_ts))
+
+            fake_ev_json = json.dumps([
+                {"time": "2026-12-06T12:15:00.1234567Z", "message": "EscapeFromTarkov.exe session crash"},
+                {"time": "2026-12-04T09:00:00.0000000Z", "message": "EscapeFromTarkov.exe old crash"},
+            ])
+            fake_proc = subprocess.CompletedProcess(args=["pwsh"], returncode=0, stdout=fake_ev_json, stderr="")
+            with mock.patch("telem.harvester.subprocess.run", return_value=fake_proc):
+                res = _harvest_crashes(
+                    logs_dir,
+                    include_event_log=True,
+                    session_start_utc=cutoff,
+                    dumps_dir=dumps_dir,
+                )
+
+            self.assertEqual(res["dump_count"], 2)
+            self.assertEqual(len(res["dumps"]), 2)
+            self.assertEqual(len(res["session_dumps"]), 1)
+            self.assertEqual(res["session_dumps"][0]["name"], "EscapeFromTarkov.exe.2002.dmp")
+            self.assertEqual(len(res["historical_dumps"]), 1)
+            self.assertEqual(res["historical_dumps"][0]["name"], "EscapeFromTarkov.exe.1001.dmp")
+
+            self.assertEqual(res["event_1000_count"], 2)
+            self.assertEqual(len(res["event_1000"]), 2)
+            self.assertEqual(len(res["session_event_1000"]), 1)
+            self.assertIn("session crash", res["session_event_1000"][0]["message"])
+            self.assertEqual(len(res["historical_event_1000"]), 1)
+            self.assertIn("old crash", res["historical_event_1000"][0]["message"])
+
+            saved = json.loads((logs_dir / "crashes.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["session_dumps"]), 1)
+            self.assertEqual(len(saved["historical_dumps"]), 1)
+            self.assertEqual(len(saved["session_event_1000"]), 1)
+            self.assertEqual(len(saved["historical_event_1000"]), 1)
+
+    def test_cli_new_options_action_shorthand_bench_tag_probe_alloc_and_triage(self) -> None:
+        parser = build_parser()
+
+        # 1. action shorthand & 2-arg form
+        a1 = parser.parse_args(["action", "leaks/scan"])
+        self.assertEqual(a1.domain, "leaks/scan")
+        self.assertIsNone(a1.verb)
+        a2 = parser.parse_args(["action", "leaks", "scan"])
+        self.assertEqual(a2.domain, "leaks")
+        self.assertEqual(a2.verb, "scan")
+
+        posted: list[tuple[str, str, dict[str, object]]] = []
+
+        class _ActionStub:
+            def post_action(self, domain: str, verb: str, body: dict[str, object] | None = None) -> dict[str, object]:
+                posted.append((domain, verb, body or {}))
+                return {"ok": True}
+
+        with mock.patch("telem.cli.TelemetryClient", return_value=_ActionStub()):
+            self.assertEqual(cli_main(["action", "leaks/scan", "--json", '{"now":true}']), 0)
+            self.assertEqual(cli_main(["action", "leaks", "scan"]), 0)
+        self.assertEqual(posted, [("leaks", "scan", {"now": True}), ("leaks", "scan", {})])
+
+        # 2. bench --tag injects tag into /bench/run body
+        a_bench = parser.parse_args(["bench", "sun_shadows", "--tag", "foo"])
+        self.assertEqual(a_bench.tag, "foo")
+        c = TelemetryClient(port=7777)
+        with mock.patch.object(c, "_request_data", return_value={"capture_dir": "C:/caps/x"}) as m_req:
+            c.bench_run("sun_shadows", tag="foo")
+        self.assertEqual(m_req.call_args.kwargs["body"], {"preset": "sun_shadows.json", "tag": "foo"})
+
+        # 3. probe --alloc synchronized execution
+        a_pr = parser.parse_args(["probe", "bot_update", "--alloc", "--alloc-stride", "2048", "--alloc-large", "512", "--no-alloc-stacks"])
+        self.assertTrue(a_pr.alloc)
+        self.assertEqual(a_pr.alloc_stride, 2048)
+        self.assertEqual(a_pr.alloc_large, 512)
+        self.assertTrue(a_pr.no_alloc_stacks)
+
+        alloc_calls: list[dict[str, object]] = []
+
+        class _ProbeAllocClient:
+            def probe_run(self, *_a: object, **_kw: object) -> dict[str, object]:
+                return {"name": "bot_update", "patched": 3, "duration_sec": 4.0, "warnings": []}
+
+            def probe_status(self) -> dict[str, object]:
+                return {"running": False, "last_result": {"name": "bot_update", "frames": 40, "elapsed_sec": 4.0, "methods": []}}
+
+            def alloc_run(self, **kw: object) -> dict[str, object]:
+                alloc_calls.append(dict(kw))
+                return {"started": True, "duration_sec": kw.get("duration_sec")}
+
+            def alloc_status(self) -> dict[str, object]:
+                return {
+                    "running": False,
+                    "last_result": {
+                        "elapsed_sec": 4.0,
+                        "frames": 40,
+                        "fps": 100.0,
+                        "map": "bigmap",
+                        "bots_alive": 4,
+                        "mb_per_s": 3.2,
+                        "total_mb": 12.8,
+                        "total_count": 10000,
+                        "count_per_s": 2500.0,
+                        "main_mb_per_s": 2.0,
+                        "main_count": 6000,
+                        "bg_mb_per_s": 1.2,
+                        "bg_count": 4000,
+                        "mono_used_start_mb": 2000.0,
+                        "mono_used_end_mb": 2012.8,
+                        "mono_used_delta_mb": 12.8,
+                        "mono_used_delta_mb_per_s": 3.2,
+                        "gc_gen0_delta": 0,
+                        "gc_mode_start": "Disabled",
+                    },
+                }
+
+        buf = io.StringIO()
+        with (
+            mock.patch("telem.cli.TelemetryClient", return_value=_ProbeAllocClient()),
+            mock.patch("sys.stdout", buf),
+        ):
+            rc = cli_main([
+                "probe", "bot_update", "--delay", "0", "--no-beep",
+                "--save-dir", "C:/caps/p1",
+                "--alloc", "--alloc-stride", "2048", "--alloc-large", "512", "--no-alloc-stacks",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(alloc_calls), 1)
+        self.assertEqual(alloc_calls[0]["duration_sec"], 4.0)
+        self.assertEqual(alloc_calls[0]["save_dir"], "C:/caps/p1")
+        self.assertEqual(alloc_calls[0]["sample_stride_bytes"], 2048)
+        self.assertEqual(alloc_calls[0]["large_alloc_bytes"], 512)
+        self.assertIs(alloc_calls[0]["capture_stacks"], False)
+        self.assertIn("Mono Allocation Profile", buf.getvalue())
+
+        # 4. triage CLI arg parsing
+        a_tri = parser.parse_args(["triage", "a.zip", "dir_b", "--out", "out.md", "--json"])
+        self.assertEqual(a_tri.paths, ["a.zip", "dir_b"])
+        self.assertEqual(a_tri.out, "out.md")
+        self.assertTrue(a_tri.json)
 
 
 if __name__ == "__main__":

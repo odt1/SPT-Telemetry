@@ -13,6 +13,24 @@ from typing import Any
 from .bundle import build_bundle, query_duckdb_json
 
 
+def _is_headless_status(status_data: Any) -> bool:
+    """Return True if a /status or status.json dict indicates a headless client."""
+    if not isinstance(status_data, dict):
+        return False
+    if status_data.get("is_headless"):
+        return True
+    inner = status_data.get("status")
+    if isinstance(inner, dict) and inner.get("is_headless"):
+        return True
+    sys_info = status_data.get("system")
+    if isinstance(sys_info, dict):
+        if sys_info.get("is_headless"):
+            return True
+        if str(sys_info.get("gpu_api") or "").strip().lower() == "null":
+            return True
+    return False
+
+
 def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[str, Any]:
     """Generate compact AI-first report.md (~100-200 lines) and report.json for capture_dir."""
     capture_dir = Path(capture_dir).resolve()
@@ -29,6 +47,12 @@ def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[
     etw_role_totals = _query_etw_role_totals(db_path)
     phases_meta = _load_json(capture_dir / "phases.json")
     butterfly = _load_json(capture_dir / "etw_butterfly.json")
+    status_file = _load_json(capture_dir / "status.json")
+    is_headless = (
+        bool(manifest.get("is_headless"))
+        or _is_headless_status(manifest.get("status_at_start"))
+        or _is_headless_status(status_file)
+    )
 
     ab_diffs = _compute_ab_diffs(db_path, phases_meta, phase_rows) if phases_meta else []
     etw_phase_deltas = _compute_etw_phase_deltas(db_path, phases_meta) if (phases_meta and manifest.get("has_etw")) else []
@@ -58,6 +82,7 @@ def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[
         "capture_id": manifest.get("capture_id", capture_dir.name),
         "capture_dir": str(capture_dir),
         "qpc_freq": manifest.get("qpc_freq"),
+        "is_headless": is_headless,
         "verdict": verdict,
         "overall": overall,
         "confounds": confounds,
@@ -117,6 +142,8 @@ def _query_overall_metrics(db_path: Path) -> dict[str, Any]:
             AVG(CASE WHEN stage_update_ms >= 0 THEN stage_update_ms END) AS stage_update_ms,
             AVG(CASE WHEN stage_prelate_ms >= 0 THEN stage_prelate_ms END) AS stage_prelate_ms,
             AVG(CASE WHEN stage_postlate_ms >= 0 THEN stage_postlate_ms END) AS stage_postlate_ms,
+            AVG(CASE WHEN stage_early_ms >= 0 AND stage_fixed_ms >= 0 AND stage_update_ms >= 0 AND stage_prelate_ms >= 0 AND stage_postlate_ms >= 0 THEN stage_early_ms + stage_fixed_ms + stage_update_ms + stage_prelate_ms + stage_postlate_ms END) AS mean_sim_ms,
+            AVG(CASE WHEN stage_postlate_ms >= 0 THEN GREATEST(0.0, stage_postlate_ms - COALESCE(main_total_ms, 0) - COALESCE(optic_total_ms, 0) - COALESCE(other_cams_ms, 0)) END) AS mean_postlate_wait,
             AVG(CASE WHEN draw_calls >= 0 THEN draw_calls END) AS mean_draw_calls,
             AVG(CASE WHEN setpass >= 0 THEN setpass END) AS mean_setpass,
             AVG(CASE WHEN shadow_casters >= 0 THEN shadow_casters END) AS mean_shadow_casters,
@@ -1062,6 +1089,16 @@ def _collect_domain_highlights(capture_dir: Path) -> dict[str, Any]:
         for snap_path in sorted(snaps_dir.glob("*.json")):
             dom = snap_path.stem.lower()
             data = _load_json(snap_path)
+            if dom == "session_raids":
+                raids = _summarize_session_raids(data)
+                if raids:
+                    out["session_raids"] = raids
+                continue
+            if dom in ("hangs", "hang"):
+                hang_sum = _summarize_hangs(data)
+                if hang_sum:
+                    out["hangs"] = hang_sum
+                continue
             if not isinstance(data, dict):
                 continue
             if dom == "shadows":
@@ -1076,8 +1113,26 @@ def _collect_domain_highlights(capture_dir: Path) -> dict[str, Any]:
                 out["errors"] = _summarize_errors(data)
             elif dom == "ui":
                 out["ui"] = _summarize_ui(data)
+            elif dom == "mipstreaming":
+                out["mipstreaming"] = _summarize_mipstreaming(data)
             else:
                 out[dom] = {"keys": list(data.keys())[:10]}
+
+    # Also support root-level hangs.json / hang.json / session_raids.json when not under snapshots/.
+    if "hangs" not in out:
+        for fname in ("hangs.json", "hang.json"):
+            p = capture_dir / fname
+            if p.is_file():
+                hang_sum = _summarize_hangs(_load_json(p))
+                if hang_sum:
+                    out["hangs"] = hang_sum
+                break
+    if "session_raids" not in out:
+        p = capture_dir / "session_raids.json"
+        if p.is_file():
+            raids = _summarize_session_raids(_load_json(p))
+            if raids:
+                out["session_raids"] = raids
 
     probes_dir = capture_dir / "probes"
     if probes_dir.is_dir():
@@ -1263,6 +1318,263 @@ def _summarize_ui(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _summarize_mipstreaming(data: dict[str, Any]) -> dict[str, Any]:
+    unity = data.get("unity") if isinstance(data.get("unity"), dict) else {}
+    mem = data.get("memory") if isinstance(data.get("memory"), dict) else {}
+    dxgi = data.get("dxgi_vram") or mem.get("dxgi_vram") or unity.get("dxgi_vram")
+    est_total = (
+        data.get("estimated_total_gpu_mb")
+        if data.get("estimated_total_gpu_mb") is not None
+        else mem.get("estimated_total_gpu_mb")
+    )
+    anomalies_raw = data.get("anomalies") or []
+    anomalies = [str(a) for a in anomalies_raw] if isinstance(anomalies_raw, list) else []
+    return {
+        "streaming_active": unity.get("streaming_active"),
+        "gpu_vram_mb": unity.get("gpu_vram_mb"),
+        "budget_mb": unity.get("budget_mb"),
+        "current_texture_mb": mem.get("current_texture_mb"),
+        "desired_texture_mb": mem.get("desired_texture_mb"),
+        "non_streaming_mb": mem.get("non_streaming_mb"),
+        "streaming_headroom_mb": mem.get("streaming_headroom_mb"),
+        "upload_count": mem.get("upload_count"),
+        "estimated_total_gpu_mb": est_total,
+        "dxgi_vram": dxgi if isinstance(dxgi, dict) else None,
+        "anomaly_count": int(data.get("anomaly_count", len(anomalies)) or 0),
+        "anomalies": anomalies,
+    }
+
+
+_HANG_OS_WAIT_MODULES = {"ntdll.dll", "kernelbase.dll", "kernel32.dll", "win32u.dll"}
+
+
+def _extract_hang_event_top_symbol(ev: dict[str, Any]) -> str | None:
+    """Extract the top managed/game symbol from a HangWatchdog event (flat or threads[].unique_stacks[])."""
+    for key in ("top_symbol", "top_frame", "frame_name", "symbol", "method"):
+        val = ev.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if isinstance(ev.get("stack"), list) and ev["stack"]:
+        return str(ev["stack"][0])
+    if isinstance(ev.get("stack"), str) and ev["stack"].strip():
+        return ev["stack"].strip().splitlines()[0]
+
+    threads = ev.get("threads")
+    if isinstance(threads, list) and threads:
+        first_t = threads[0] if isinstance(threads[0], dict) else {}
+        stacks = first_t.get("unique_stacks")
+        if isinstance(stacks, list) and stacks:
+            first_s = stacks[0] if isinstance(stacks[0], dict) else {}
+            frames = first_s.get("frames")
+            if isinstance(frames, list) and frames:
+                fallback = None
+                for fr in frames:
+                    if not isinstance(fr, dict):
+                        continue
+                    sym = str(fr.get("symbol") or "").strip()
+                    if not sym:
+                        mod = str(fr.get("module") or "").strip()
+                        rva = str(fr.get("rva") or "").strip()
+                        sym = f"{mod}+{rva}" if (mod and rva) else (mod or str(fr.get("ip") or "").strip())
+                    if not sym:
+                        continue
+                    if fallback is None:
+                        fallback = sym
+                    mod_low = str(fr.get("module") or "").strip().lower()
+                    if mod_low not in _HANG_OS_WAIT_MODULES:
+                        return sym
+                return fallback
+    return None
+
+
+def _summarize_hangs(data: Any) -> dict[str, Any]:
+    if isinstance(data, list):
+        data = {"events": [e for e in data if isinstance(e, dict)]}
+    if not isinstance(data, dict):
+        return {}
+    # Support standalone single-event hang.json emitted by HangWatchdog.WriteFreezeCaptureAsync.
+    if "events" not in data and "threads" in data and ("kind" in data or "duration_ms" in data):
+        data = {"events": [data]}
+
+    freezes = data.get("freezes") if isinstance(data.get("freezes"), list) else []
+    hitches = data.get("hitches") if isinstance(data.get("hitches"), list) else []
+    events = data.get("events") or data.get("recent_events") or data.get("samples") or []
+    if not isinstance(events, list):
+        events = []
+
+    freeze_count = data.get("total_freezes", data.get("freeze_count", data.get("freezes_count")))
+    if freeze_count is None:
+        if freezes:
+            freeze_count = len(freezes)
+        else:
+            freeze_count = sum(
+                1
+                for e in events
+                if isinstance(e, dict) and str(e.get("kind") or e.get("severity") or "").lower() == "freeze"
+            )
+
+    hitch_count = data.get("total_hitches", data.get("hitch_count", data.get("hitches_count")))
+    if hitch_count is None:
+        if hitches:
+            hitch_count = len(hitches)
+        else:
+            hitch_count = sum(
+                1
+                for e in events
+                if isinstance(e, dict) and str(e.get("kind") or e.get("severity") or "").lower() == "hitch"
+            )
+
+    total_events = data.get("total_events", data.get("event_count", data.get("total_count")))
+    if total_events is None:
+        total_events = max(len(events), int(freeze_count or 0) + int(hitch_count or 0))
+
+    max_ms = data.get(
+        "max_duration_ms",
+        data.get("max_stall_ms", data.get("longest_freeze_ms", data.get("worst_ms"))),
+    )
+    if max_ms is None:
+        durs = [
+            _f(e.get("duration_ms", e.get("stall_ms", e.get("dt_ms"))))
+            for e in (events + freezes + hitches)
+            if isinstance(e, dict)
+        ]
+        durs_clean = [d for d in durs if d is not None]
+        max_ms = max(durs_clean) if durs_clean else None
+
+    raw_hotspots = (
+        data.get("top_stacks")
+        or data.get("hotspots")
+        or data.get("stack_hotspots")
+        or data.get("top_frames")
+        or data.get("stacks")
+        or []
+    )
+    hotspots: list[dict[str, Any]] = []
+    if isinstance(raw_hotspots, list) and raw_hotspots:
+        for h in raw_hotspots[:10]:
+            if isinstance(h, str):
+                hotspots.append({"frame": h, "count": 1, "max_ms": None, "total_ms": None})
+            elif isinstance(h, dict):
+                frame = (
+                    h.get("top_symbol")
+                    or h.get("top_frame")
+                    or h.get("frame")
+                    or h.get("symbol")
+                    or h.get("method")
+                    or h.get("stack")
+                    or "(unknown)"
+                )
+                if isinstance(frame, list):
+                    frame = " <- ".join(str(x) for x in frame[:3])
+                hotspots.append(
+                    {
+                        "frame": str(frame),
+                        "count": int(h.get("count", h.get("hits", h.get("samples", 1))) or 0),
+                        "max_ms": _f(h.get("max_ms", h.get("max_duration_ms", h.get("duration_ms")))),
+                        "total_ms": _f(h.get("total_ms", h.get("total_duration_ms"))),
+                    }
+                )
+    elif events or freezes or hitches:
+        counts: Counter[str] = Counter()
+        max_by_frame: dict[str, float] = {}
+        for e in events + freezes + hitches:
+            if not isinstance(e, dict):
+                continue
+            fr = _extract_hang_event_top_symbol(e)
+            if not fr:
+                continue
+            weight = int(e.get("sample_count") or 1) if isinstance(e.get("threads"), list) else 1
+            counts[fr] += max(1, weight)
+            d = _f(e.get("duration_ms", e.get("stall_ms", e.get("dt_ms"))))
+            if d is not None and d > max_by_frame.get(fr, -1.0):
+                max_by_frame[fr] = d
+        for key, cnt in counts.most_common(10):
+            hotspots.append({"frame": key, "count": cnt, "max_ms": max_by_frame.get(key), "total_ms": None})
+
+    return {
+        "enabled": data.get("enabled", True),
+        "freeze_count": int(freeze_count or 0),
+        "hitch_count": int(hitch_count or 0),
+        "total_events": int(total_events or 0),
+        "max_duration_ms": round(float(max_ms), 1) if max_ms is not None else None,
+        "hotspots": hotspots[:8],
+    }
+
+
+def _summarize_session_raids(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        raw_list = list(data)
+    elif isinstance(data, dict):
+        raw_list = list(data.get("raids") or data.get("entries") or data.get("ledger") or [])
+        cur_raid = data.get("current_raid")
+        if isinstance(cur_raid, dict):
+            raw_list.append(cur_raid)
+    else:
+        raw_list = []
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_list, start=1):
+        if not isinstance(item, dict):
+            continue
+        raid_num = item.get("raid_index", item.get("raid_number", item.get("raid", item.get("index", idx))))
+        map_name = item.get("map") or item.get("location") or item.get("location_id") or "unknown"
+        load_sec = _f(item.get("load_sec", item.get("load_time_sec", item.get("raid_load_sec", item.get("load_s")))))
+        mono_mb = _f(
+            item.get(
+                "mono_heap_mb",
+                item.get("end_mono_heap_mb", item.get("mono_end_mb", item.get("mono_mb"))),
+            )
+        )
+        priv_mb = _f(
+            item.get(
+                "process_private_mb",
+                item.get("private_ram_mb", item.get("end_private_mb", item.get("private_mb"))),
+            )
+        )
+        ns_vram = _f(
+            item.get(
+                "non_streaming_vram_mb",
+                item.get(
+                    "end_non_streaming_mb",
+                    item.get("non_streaming_mb", item.get("non_streaming_texture_mb", item.get("vram_non_streaming_mb"))),
+                ),
+            )
+        )
+        out.append(
+            {
+                "raid_num": raid_num,
+                "map": str(map_name),
+                "load_sec": round(load_sec, 1) if load_sec is not None else None,
+                "mono_heap_mb": round(mono_mb, 1) if mono_mb is not None else None,
+                "private_ram_mb": round(priv_mb, 1) if priv_mb is not None else None,
+                "non_streaming_vram_mb": round(ns_vram, 1) if ns_vram is not None else None,
+            }
+        )
+    return out
+
+
+def _format_dxgi_vram(dxgi: dict[str, Any] | None) -> str:
+    if not isinstance(dxgi, dict) or not dxgi:
+        return ""
+    usage = _f(dxgi.get("usage_mb", dxgi.get("current_usage_mb", dxgi.get("local_usage_mb"))))
+    budget = _f(dxgi.get("budget_mb", dxgi.get("local_budget_mb")))
+    shared = _f(dxgi.get("nonlocal_usage_mb", dxgi.get("non_local_usage_mb", dxgi.get("shared_usage_mb"))))
+    parts: list[str] = []
+    if usage is not None and budget is not None:
+        parts.append(f"{usage:.0f}/{budget:.0f} MB")
+    elif usage is not None:
+        parts.append(f"usage={usage:.0f} MB")
+    elif budget is not None:
+        parts.append(f"budget={budget:.0f} MB")
+    if shared is not None and shared > 0:
+        parts.append(f"shared={shared:.0f} MB")
+    if not parts:
+        compact = ", ".join(f"{k}={v}" for k, v in list(dxgi.items())[:4] if v is not None)
+        return compact
+    return ", ".join(parts)
+
+
 def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
     ov = r["overall"]
     ver = r["verdict"]
@@ -1272,6 +1584,13 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
     lines.append(f"# ODT-Telemetry Report: `{r['capture_id']}`")
     lines.append("")
     lines.append("## 1. Executive Verdict")
+    is_headless = bool(r.get("is_headless"))
+    has_pm_metrics = ov.get("p50_cpu_busy") is not None or ov.get("p50_gpu_busy") is not None
+    if is_headless:
+        lines.append(
+            f"- **Headless Simulation (`Sim ms`)**: **`{_fmt(ov.get('mean_sim_ms'))} ms`** "
+            f"(Early+Fixed+Update+PreLate+PostLate; PostLateWait `{_fmt(ov.get('mean_postlate_wait'))} ms`)"
+        )
     lines.append(f"- **Bottleneck**: **{ver['classification']}** — {'; '.join(ver['reasons'])}")
     lines.append(
         f"- **Frametime**: **{ov.get('fps_p50', 0):.1f} FPS** (p50 `{_fmt(ov.get('p50_dt'))} ms`, "
@@ -1279,19 +1598,26 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
         f"p99 `{_fmt(ov.get('p99_dt'))} ms`, jitter `{_fmt(ov.get('mean_abs_jitter'))} ms`, N=`{ov.get('n', 0)}`)"
     )
 
-    if ov.get("p50_cpu_busy") is not None or ov.get("p50_gpu_busy") is not None:
+    if has_pm_metrics:
         lines.append(
             f"- **PresentMon (p50)**: cpu_busy `{_fmt(ov.get('p50_cpu_busy'))} ms`, "
             f"cpu_wait `{_fmt(ov.get('p50_cpu_wait'))} ms`, gpu_busy `{_fmt(ov.get('p50_gpu_busy'))} ms`, "
             f"gpu_wait `{_fmt(ov.get('p50_gpu_wait'))} ms`, display_lat `{_fmt(ov.get('p50_display_latency'))} ms`, "
             f"dropped `{ov.get('dropped_frames', 0)}`"
         )
+    elif not is_headless and ov.get("mean_postlate_wait") is not None:
+        lines.append(
+            f"- **PostLateWait (Render/GPU Sync Proxy, no PresentMon)**: `{_fmt(ov.get('mean_postlate_wait'))} ms` "
+            f"(Sim ms `{_fmt(ov.get('mean_sim_ms'))} ms`; PostLate minus Main/Optic/Other camera submit)"
+        )
 
     if ov.get("stage_update_ms") is not None:
+        sim_part = f" | Sim ms `{_fmt(ov.get('mean_sim_ms'))}`" if ov.get("mean_sim_ms") is not None else ""
+        plw_part = f" | PostLateWait `{_fmt(ov.get('mean_postlate_wait'))}`" if ov.get("mean_postlate_wait") is not None else ""
         lines.append(
             f"- **PlayerLoop Stages (mean ms)**: Early `{_fmt(ov.get('stage_early_ms'))}` | "
             f"Fixed `{_fmt(ov.get('stage_fixed_ms'))}` | Update `{_fmt(ov.get('stage_update_ms'))}` | "
-            f"PreLate `{_fmt(ov.get('stage_prelate_ms'))}` | PostLate `{_fmt(ov.get('stage_postlate_ms'))}`"
+            f"PreLate `{_fmt(ov.get('stage_prelate_ms'))}` | PostLate `{_fmt(ov.get('stage_postlate_ms'))}`{sim_part}{plw_part}"
         )
 
     lines.append(
@@ -1377,8 +1703,15 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
 
         if r.get("phases_summary"):
             lines.append("### Per-Phase Summary")
-            lines.append("| Phase | N | p50 | p95 | Jitter | CPU Busy | GPU Busy | Main (C/D) | Optic (C/D) | Draws | ShC | Notes |")
-            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+            if is_headless:
+                lines.append("| Phase | N | Sim ms | p50 | p95 | Jitter | PostLateWait | Main (C/D) | Notes |")
+                lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
+            elif has_pm_metrics:
+                lines.append("| Phase | N | p50 | p95 | Jitter | Sim ms | PostLateWait | CPU Busy | GPU Busy | Main (C/D) | Optic (C/D) | Draws | ShC | Notes |")
+                lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+            else:
+                lines.append("| Phase | N | p50 | p95 | Jitter | Sim ms | PostLateWait | Main (C/D) | Optic (C/D) | Draws | ShC | Notes |")
+                lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
             for pr in r["phases_summary"]:
                 pidx = pr.get("phase_idx")
                 pname = str(pr.get("phase_name") or f"Phase_{pidx}")
@@ -1392,13 +1725,29 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
                 oc = _fmt(pr.get("mean_optic_cull")) if pr.get("mean_optic_cull") is not None else _fmt(pr.get("mean_optic"))
                 od = _fmt(pr.get("mean_optic_draw")) if pr.get("mean_optic_draw") is not None else "-"
                 optic_cell = f"{oc}/{od}" if od != "-" else oc
-                lines.append(
-                    f"| `{pname}` | {int(pr.get('n') or 0)} | {_fmt(pr.get('p50_dt'))} ms | "
-                    f"{_fmt(pr.get('p95_dt'))} ms | {_fmt(pr.get('mean_abs_jitter'))} ms | "
-                    f"{_fmt(pr.get('p50_cpu_busy'))} | {_fmt(pr.get('p50_gpu_busy'))} | "
-                    f"{mc}/{md} | {optic_cell} | {_fmt(pr.get('mean_draw_calls'), 0)} | "
-                    f"{_fmt(pr.get('mean_shadow_casters'), 0)} | {', '.join(notes) or '-'} |"
-                )
+                sim_s = _fmt(pr.get("mean_sim_ms"))
+                plw_s = _fmt(pr.get("mean_postlate_wait"))
+                if is_headless:
+                    lines.append(
+                        f"| `{pname}` | {int(pr.get('n') or 0)} | {sim_s} ms | {_fmt(pr.get('p50_dt'))} ms | "
+                        f"{_fmt(pr.get('p95_dt'))} ms | {_fmt(pr.get('mean_abs_jitter'))} ms | "
+                        f"{plw_s} ms | {mc}/{md} | {', '.join(notes) or '-'} |"
+                    )
+                elif has_pm_metrics:
+                    lines.append(
+                        f"| `{pname}` | {int(pr.get('n') or 0)} | {_fmt(pr.get('p50_dt'))} ms | "
+                        f"{_fmt(pr.get('p95_dt'))} ms | {_fmt(pr.get('mean_abs_jitter'))} ms | "
+                        f"{sim_s} | {plw_s} | {_fmt(pr.get('p50_cpu_busy'))} | {_fmt(pr.get('p50_gpu_busy'))} | "
+                        f"{mc}/{md} | {optic_cell} | {_fmt(pr.get('mean_draw_calls'), 0)} | "
+                        f"{_fmt(pr.get('mean_shadow_casters'), 0)} | {', '.join(notes) or '-'} |"
+                    )
+                else:
+                    lines.append(
+                        f"| `{pname}` | {int(pr.get('n') or 0)} | {_fmt(pr.get('p50_dt'))} ms | "
+                        f"{_fmt(pr.get('p95_dt'))} ms | {_fmt(pr.get('mean_abs_jitter'))} ms | "
+                        f"{sim_s} | {plw_s} | {mc}/{md} | {optic_cell} | {_fmt(pr.get('mean_draw_calls'), 0)} | "
+                        f"{_fmt(pr.get('mean_shadow_casters'), 0)} | {', '.join(notes) or '-'} |"
+                    )
             lines.append("")
 
         lines.append("### Flanking-Baseline Diffs")
@@ -1569,6 +1918,23 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
                 f"- **UI Rebuilds**: canvases=`{ui.get('root_canvas_count')}`, "
                 f"mark_layout=`{ui.get('rebuild_calls')}`, redundant_rect_pct=`{ui.get('redundant_rect_pct')}`"
             )
+        if "mipstreaming" in doms:
+            ms = doms["mipstreaming"]
+            parts = [
+                f"streaming=`{ms.get('streaming_active')}`",
+                f"tex=`{_fmt(ms.get('current_texture_mb'), 0)} MB`",
+                f"non_stream=`{_fmt(ms.get('non_streaming_mb'), 0)} MB`",
+                f"budget=`{_fmt(ms.get('budget_mb'), 0)} MB`",
+                f"headroom=`{_fmt(ms.get('streaming_headroom_mb'), 0)} MB`",
+            ]
+            if ms.get("estimated_total_gpu_mb") is not None:
+                parts.append(f"est_total_gpu=`{_fmt(ms.get('estimated_total_gpu_mb'), 0)} MB`")
+            dxgi_s = _format_dxgi_vram(ms.get("dxgi_vram"))
+            if dxgi_s:
+                parts.append(f"dxgi_vram=`{dxgi_s}`")
+            anoms = ms.get("anomalies") or []
+            parts.append(f"anomalies=`{', '.join(anoms) if anoms else 'none'}`")
+            lines.append(f"- **MipStreaming & VRAM**: {', '.join(parts)}")
         if "probes" in doms:
             for pr in doms["probes"]:
                 top_m = ", ".join(
@@ -1587,6 +1953,37 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
                 f"ev1000=`{hv.get('event_1000')}`, RaidReview=`{hv.get('raid_review_found')}`, "
                 f"ModProfiler=`{hv.get('modprofiler_found')}`"
             )
+        if "hangs" in doms:
+            hg = doms["hangs"]
+            lines.append("")
+            lines.append("### Freeze & Hitch Watchdog")
+            max_part = f", max_stall=`{hg['max_duration_ms']:.1f} ms`" if hg.get("max_duration_ms") is not None else ""
+            lines.append(
+                f"- **Counts**: freezes=`{hg.get('freeze_count', 0)}`, hitches=`{hg.get('hitch_count', 0)}`, "
+                f"total_events=`{hg.get('total_events', 0)}`{max_part}"
+            )
+            hotspots = hg.get("hotspots") or []
+            if hotspots:
+                lines.append("| # | Stack Hotspot | Count | Max ms |")
+                lines.append("|---:|---|---:|---:|")
+                for idx, hs in enumerate(hotspots[:6], start=1):
+                    fr = str(hs.get("frame") or "").replace("|", "\\|")
+                    if len(fr) > 90:
+                        fr = fr[:87] + "..."
+                    lines.append(
+                        f"| {idx} | `{fr}` | {int(hs.get('count') or 0)} | {_fmt(hs.get('max_ms'), 1)} |"
+                    )
+        if "session_raids" in doms and len(doms["session_raids"]) >= 1:
+            lines.append("")
+            lines.append("### Session Raid Progression")
+            lines.append("| Raid # | Map | Load (s) | Mono Heap (MB) | Private RAM (MB) | Non-Streaming VRAM (MB) |")
+            lines.append("|---:|---|---:|---:|---:|---:|")
+            for sr in doms["session_raids"]:
+                lines.append(
+                    f"| {sr.get('raid_num')} | `{sr.get('map')}` | {_fmt(sr.get('load_sec'), 1)} | "
+                    f"{_fmt(sr.get('mono_heap_mb'), 1)} | {_fmt(sr.get('private_ram_mb'), 1)} | "
+                    f"{_fmt(sr.get('non_streaming_vram_mb'), 1)} |"
+                )
 
     lines.append("")
     return "\n".join(lines)

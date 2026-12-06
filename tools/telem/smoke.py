@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import ctypes
 import json
 import shutil
@@ -21,8 +22,8 @@ from .client import TelemetryClient, TelemetryClientError
 from .etw import cancel_wpr, process_etl, start_wpr, stop_wpr
 from .harvester import harvest_all
 from .presentmon import PresentMonSession, normalize_presentmon_csv
-from .report import generate_report
-from .watch import check_target_foreground, run_coordinated_capture, wait_pre_start_delay
+from .report import _format_dxgi_vram, _summarize_mipstreaming, generate_report
+from .watch import check_target_foreground, is_headless_status, run_coordinated_capture, wait_pre_start_delay
 
 
 def _is_admin() -> bool:
@@ -129,7 +130,7 @@ def _run_bench_stage(
             staging_dir.mkdir(parents=True, exist_ok=True)
         if enable_presentmon and staging_dir is not None:
             staged_pm_csv = staging_dir / "presentmon.csv"
-            pm_res = pm_session.start(staged_pm_csv)
+            pm_res = pm_session.start(staged_pm_csv, pid=pid)
             pm_active = bool(pm_res.get("started"))
             if pm_res.get("warning"):
                 warnings.append(pm_res["warning"])
@@ -160,7 +161,7 @@ def _run_bench_stage(
                 shutil.move(str(staged_pm_csv), str(dest_pm))
                 if dest_pm.stat().st_size > 0:
                     normalize_presentmon_csv(dest_pm, cap_dir / "presentmon_norm.csv", qpc_freq=qpc_freq)
-        if pm_session.stderr_log_path and pm_session.stderr_log_path.is_file():
+        if isinstance(pm_session.stderr_log_path, Path) and pm_session.stderr_log_path.is_file():
             shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
 
         etl_ready: Path | None = None
@@ -247,7 +248,7 @@ def _run_transition_capture(
             staging_dir.mkdir(parents=True, exist_ok=True)
         if enable_presentmon and staging_dir is not None:
             staged_pm_csv = staging_dir / "presentmon.csv"
-            pm_res = pm_session.start(staged_pm_csv)
+            pm_res = pm_session.start(staged_pm_csv, pid=pid)
             pm_active = bool(pm_res.get("started"))
             if pm_res.get("warning"):
                 warnings.append(pm_res["warning"])
@@ -333,7 +334,7 @@ def _run_transition_capture(
                 shutil.move(str(staged_pm_csv), str(dest_pm))
                 if dest_pm.stat().st_size > 0:
                     normalize_presentmon_csv(dest_pm, cap_dir / "presentmon_norm.csv", qpc_freq=qpc_freq)
-        if pm_session.stderr_log_path and pm_session.stderr_log_path.is_file():
+        if isinstance(pm_session.stderr_log_path, Path) and pm_session.stderr_log_path.is_file():
             shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
 
         etl_ready: Path | None = None
@@ -503,11 +504,16 @@ def run_smoke_suite(
         )
     qpc_freq = int(env.get("qpc_freq") or get_qpc_frequency())
     pid = status0.get("pid") if isinstance(status0.get("pid"), int) else None
+    headless = is_headless_status(status0)
     raw_caps = str(status0.get("captures_dir") or "").strip()
     captures_root = Path(raw_caps) if raw_caps else Path(captures_dir)
 
+    if headless:
+        emit("[smoke] Headless client detected: skipping PresentMon and foreground-window check")
+        enable_presentmon = False
+
     if (enable_etw or enable_presentmon) and not _is_admin():
-        emit("[smoke] WARN: Terminal is NOT elevated (Administrator) — WPR ETW and PresentMon will degrade/skip!")
+        emit("[smoke] WARN: Terminal is NOT elevated (Administrator) - WPR ETW and PresentMon will degrade/skip!")
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     smoke_dir = captures_root / f"{stamp}_{location}_{tag}"
@@ -523,7 +529,8 @@ def run_smoke_suite(
 
     if pre_start_delay > 0:
         wait_pre_start_delay(pre_start_delay, label="smoke", log=emit)
-        check_target_foreground(pid, label="smoke", log=emit)
+        if not headless:
+            check_target_foreground(pid, label="smoke", log=emit)
 
     summary: dict[str, Any] = {
         "smoke_dir": str(smoke_dir),
@@ -532,9 +539,11 @@ def run_smoke_suite(
         "difficulty": difficulty,
         "duration_budget_sec": duration_sec,
         "is_admin": _is_admin(),
+        "is_headless": headless,
         "stages": {},
         "probes": {},
         "ui_captures": {},
+        "mipstreaming": {},
     }
 
     already_in_raid = bool(status0.get("in_raid"))
@@ -640,6 +649,9 @@ def run_smoke_suite(
         _safe_snapshot(client, "shadows", snaps_dir / "raid_early_shadows.json", log=emit)
         _safe_snapshot(client, "scene", snaps_dir / "raid_early_scene.json", log=emit)
         _safe_snapshot(client, "bots", snaps_dir / "raid_early_bots.json", log=emit)
+        mip_early = _safe_snapshot(client, "mipstreaming", snaps_dir / "raid_early_mipstreaming.json", log=emit)
+        if isinstance(mip_early, dict) and mip_early:
+            summary["mipstreaming"]["raid_early"] = _summarize_mipstreaming(mip_early)
         # Seed LeakWatchdogDomain._raidStartResources so post-raid leak scan reports exact Unity resource deltas.
         _safe_snapshot(client, "leaks", snaps_dir / "raid_early_resources.json", params={"resources": "true"}, log=emit)
 
@@ -802,6 +814,9 @@ def run_smoke_suite(
 
     errors_snap = _safe_snapshot(client, "errors", snaps_dir / "post_raid_errors.json", log=emit)
     harmony_snap = _safe_snapshot(client, "harmony", snaps_dir / "post_raid_harmony.json", log=emit)
+    mip_post = _safe_snapshot(client, "mipstreaming", snaps_dir / "post_raid_mipstreaming.json", log=emit)
+    if isinstance(mip_post, dict) and mip_post:
+        summary["mipstreaming"]["post_raid"] = _summarize_mipstreaming(mip_post)
     summary["post_raid"] = {
         "leaks": (leaks_snap or {}).get("last_scan") if isinstance(leaks_snap, dict) else None,
         "resource_deltas": (leaks_snap or {}).get("resource_deltas") if isinstance(leaks_snap, dict) else None,
@@ -810,6 +825,7 @@ def run_smoke_suite(
         "gc_mode_flips": (errors_snap or {}).get("gc_mode_flip_count") if isinstance(errors_snap, dict) else None,
         "harmony_collisions": len((harmony_snap or {}).get("collisions") or []) if isinstance(harmony_snap, dict) else None,
         "harmony_gshared": len((harmony_snap or {}).get("gshared_hazards") or []) if isinstance(harmony_snap, dict) else None,
+        "mipstreaming": summary["mipstreaming"].get("post_raid"),
     }
 
     try:
@@ -824,16 +840,221 @@ def run_smoke_suite(
     return summary
 
 
+_GC_MODE_LABELS = {
+    "0": "Disabled",
+    "1": "Enabled",
+    "2": "Manual",
+    "disabled": "Disabled",
+    "enabled": "Enabled",
+    "manual": "Manual",
+}
+
+
+def _normalize_gc_mode(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    return _GC_MODE_LABELS.get(s.lower(), s)
+
+
+def _scan_stage_frames_heap_and_gc(cap_dir: Path | None) -> tuple[float | None, list[str]]:
+    """Read peak mono_heap_mb and ordered gc_mode transitions from a stage's frames.csv / status.json."""
+    if cap_dir is None or not cap_dir.is_dir():
+        return (None, [])
+    peak_heap: float | None = None
+    gc_seq: list[str] = []
+
+    frames_csv = cap_dir / "frames.csv"
+    if frames_csv.is_file():
+        try:
+            with frames_csv.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+                reader = csv.DictReader(fh)
+                for row in reader:
+                    raw_h = (row.get("mono_heap_mb") or "").strip()
+                    if raw_h:
+                        try:
+                            hv = float(raw_h)
+                            if hv > 0 and (peak_heap is None or hv > peak_heap):
+                                peak_heap = hv
+                        except ValueError:
+                            pass
+                    gm = _normalize_gc_mode(row.get("gc_mode"))
+                    if gm and (not gc_seq or gc_seq[-1] != gm):
+                        gc_seq.append(gm)
+        except OSError:
+            pass
+
+    status_json = cap_dir / "status.json"
+    if status_json.is_file():
+        try:
+            st = json.loads(status_json.read_text(encoding="utf-8-sig"))
+            st_inner = st.get("status") if isinstance(st.get("status"), dict) else st
+            gc_info = st_inner.get("gc") if isinstance(st_inner.get("gc"), dict) else {}
+            mem_info = (st.get("system") or {}).get("memory") if isinstance(st.get("system"), dict) else {}
+            for cand in (gc_info.get("mono_heap_mb"), (mem_info or {}).get("mono_heap_mb")):
+                if isinstance(cand, (int, float)) and cand > 0:
+                    if peak_heap is None or float(cand) > peak_heap:
+                        peak_heap = float(cand)
+            gm = _normalize_gc_mode(gc_info.get("mode") or (mem_info or {}).get("gc_mode"))
+            if gm and (not gc_seq or gc_seq[-1] != gm):
+                gc_seq.append(gm)
+        except Exception:
+            pass
+
+    return (round(peak_heap, 1) if peak_heap is not None else None, gc_seq)
+
+
+def _extract_stage_digest(cap_dir: Path | None) -> dict[str, Any]:
+    """Load concise per-stage FPS, CPU/GPU or PostLateWait, top 3 ETW hotspots, and confound warnings."""
+    digest: dict[str, Any] = {}
+    if cap_dir is None or not cap_dir.is_dir():
+        return digest
+
+    rep_path = cap_dir / "report.json"
+    if not rep_path.is_file():
+        return digest
+    try:
+        rep = json.loads(rep_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return digest
+    if not isinstance(rep, dict):
+        return digest
+
+    ov = rep.get("overall") if isinstance(rep.get("overall"), dict) else {}
+    cf = rep.get("confounds") if isinstance(rep.get("confounds"), dict) else {}
+    hotspots_map = rep.get("etw_hotspots") if isinstance(rep.get("etw_hotspots"), dict) else {}
+
+    digest["fps_p50"] = ov.get("fps_p50")
+    digest["p50_dt"] = ov.get("p50_dt")
+    digest["p95_dt"] = ov.get("p95_dt")
+    digest["p50_cpu_busy"] = ov.get("p50_cpu_busy")
+    digest["p50_gpu_busy"] = ov.get("p50_gpu_busy")
+    digest["mean_postlate_wait"] = ov.get("mean_postlate_wait")
+    digest["mean_sim_ms"] = ov.get("mean_sim_ms")
+
+    # Pick top 3 ETW hotspots (Main thread preferred, fallback to largest sampled role).
+    chosen_rows = hotspots_map.get("Main") or []
+    if not chosen_rows:
+        for role in ("Render", "JobWorker", "Other"):
+            if hotspots_map.get(role):
+                chosen_rows = hotspots_map[role]
+                break
+    top_etw: list[str] = []
+    for row in chosen_rows[:3]:
+        sym = str(row.get("symbol") or "?")
+        if len(sym) > 48:
+            sym = sym[:45] + "..."
+        pct = float(row.get("pct_role") or 0.0)
+        top_etw.append(f"`{sym}` ({pct:.1f}%)")
+    digest["top_etw"] = top_etw
+
+    warns: list[str] = []
+    if cf.get("camera_turn_warn"):
+        warns.append(f"cam_turn({float(cf.get('max_cam_turn_deg') or 0):.1f}deg)")
+    if cf.get("sun_shadows_inactive_warn"):
+        warns.append("sun_shadows_off(clouds>=0.4)")
+    elif cf.get("clouds_range_warn"):
+        warns.append(f"clouds({float(cf.get('cloud_range') or 0):.2f})")
+    if cf.get("gc_warn"):
+        warns.append(f"gc({int(cf.get('gc_frames') or 0)}f)")
+    if cf.get("bots_swing_warn"):
+        warns.append(f"bots_swing({int(cf.get('bots_swing') or 0)})")
+    if cf.get("baseline_drift_warn"):
+        warns.append("baseline_drift")
+    if cf.get("engine_burst_warn"):
+        warns.append("engine_burst")
+    if int(cf.get("etw_alttab_samples") or 0) > 0:
+        warns.append(f"etw_alttab({int(cf.get('etw_alttab_samples') or 0)})")
+    digest["confound_warnings"] = warns
+    return digest
+
+
+def _format_truncated_field(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        asm = item.get("plugin_assembly") or item.get("assembly") or ""
+        typ = item.get("type") or item.get("declaring_type") or ""
+        fld = item.get("field") or item.get("name") or ""
+        if asm and typ and fld:
+            return f"{asm}:{typ}.{fld}"
+        if typ and fld:
+            return f"{typ}.{fld}"
+        return str(fld or typ or asm or item)
+    return str(item)
+
+
+def _format_mip_line(label: str, ms: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if ms.get("estimated_total_gpu_mb") is not None:
+        parts.append(f"est_total_gpu=`{float(ms['estimated_total_gpu_mb']):.0f} MB`")
+    if ms.get("current_texture_mb") is not None:
+        parts.append(f"tex=`{float(ms['current_texture_mb']):.0f} MB`")
+    if ms.get("non_streaming_mb") is not None:
+        parts.append(f"non_stream=`{float(ms['non_streaming_mb']):.0f} MB`")
+    if ms.get("budget_mb") is not None:
+        parts.append(f"budget=`{float(ms['budget_mb']):.0f} MB`")
+    if ms.get("streaming_headroom_mb") is not None:
+        parts.append(f"headroom=`{float(ms['streaming_headroom_mb']):.0f} MB`")
+    dxgi_s = _format_dxgi_vram(ms.get("dxgi_vram"))
+    if dxgi_s:
+        parts.append(f"dxgi_vram=`{dxgi_s}`")
+    anoms = ms.get("anomalies") or []
+    parts.append(f"anomalies=`{', '.join(anoms) if anoms else 'none'}`")
+    return f"- **VRAM / MipStreaming ({label})**: {', '.join(parts)}"
+
+
 def _write_master_report(smoke_dir: Path, summary: dict[str, Any], timeline: list[dict[str, Any]]) -> None:
+    # Collect per-stage digests, peak Mono heap MB, and gc_mode transitions across all stages + timeline.
+    peak_mono_mb: float | None = None
+    peak_mono_stage: str | None = None
+    stage_gc_transitions: list[str] = []
+    stage_digests: dict[str, dict[str, Any]] = {}
+
+    for stage_name, info in (summary.get("stages") or {}).items():
+        if not isinstance(info, dict):
+            continue
+        raw_dir = str(info.get("capture_dir") or "").strip()
+        cap_dir = Path(raw_dir) if raw_dir else None
+        digest = _extract_stage_digest(cap_dir)
+        stage_digests[stage_name] = digest
+        stage_peak, gc_seq = _scan_stage_frames_heap_and_gc(cap_dir)
+        if stage_peak is not None and (peak_mono_mb is None or stage_peak > peak_mono_mb):
+            peak_mono_mb = stage_peak
+            peak_mono_stage = stage_name
+        if gc_seq:
+            stage_gc_transitions.append(f"{stage_name}:{' -> '.join(gc_seq)}")
+
+    timeline_gc_seq: list[str] = []
+    for row in timeline:
+        mh = row.get("mono_heap_mb")
+        if isinstance(mh, (int, float)) and mh > 0:
+            if peak_mono_mb is None or float(mh) > peak_mono_mb:
+                peak_mono_mb = round(float(mh), 1)
+                peak_mono_stage = "endurance_timeline"
+        gm = _normalize_gc_mode(row.get("gc_mode"))
+        if gm and (not timeline_gc_seq or timeline_gc_seq[-1] != gm):
+            timeline_gc_seq.append(gm)
+    if timeline_gc_seq:
+        stage_gc_transitions.append(f"timeline:{' -> '.join(timeline_gc_seq)}")
+
+    summary["peak_mono_heap_mb"] = peak_mono_mb
+    summary["peak_mono_stage"] = peak_mono_stage
+    summary["gc_mode_transitions"] = stage_gc_transitions
+    summary["stage_digests"] = stage_digests
+
     _save_json(smoke_dir / "smoke_summary.json", summary)
+    headless_note = " | Headless: `True`" if summary.get("is_headless") else ""
     lines = [
         f"# ODT-Telemetry 10-Minute Systems Smoke Test: `{smoke_dir.name}`",
         "",
-        f"- **Target**: `{summary['location']}` | Bots: `{summary['bot_amount']}` / `{summary['difficulty']}` | Elevated: `{summary['is_admin']}` | Budget: `{summary['duration_budget_sec']:.0f}s`",
+        f"- **Target**: `{summary['location']}` | Bots: `{summary['bot_amount']}` / `{summary['difficulty']}` | Elevated: `{summary['is_admin']}` | Budget: `{summary['duration_budget_sec']:.0f}s`{headless_note}",
         "",
         "## 1. Stage Reports",
-        "| Stage | Result / Duration | Report |",
-        "|---|---|---|",
+        "| Stage | Result / Duration | FPS (p50 / p95) | CPU / GPU or PostLateWait | Top ETW Hotspots | Confounds | Report |",
+        "|---|---|---|---|---|---|---|",
     ]
     for stage_name, info in (summary.get("stages") or {}).items():
         if not isinstance(info, dict):
@@ -845,16 +1066,41 @@ def _write_master_report(smoke_dir: Path, summary: dict[str, Any], timeline: lis
             detail = "; ".join(f"{d['name']}: {d['delta_median_ms']:+.2f}ms" for d in info["ab_diffs"])
         else:
             detail = Path(info.get("capture_dir", "")).name
-        lines.append(f"| `{stage_name}` | {detail} | `{info.get('report_md', '')}` |")
+
+        dg = stage_digests.get(stage_name) or {}
+        if dg.get("p50_dt") is not None:
+            fps_s = f"{float(dg.get('fps_p50') or 0):.1f} ({float(dg['p50_dt']):.2f} / {float(dg.get('p95_dt') or 0):.2f} ms)"
+        else:
+            fps_s = "n/a"
+
+        if dg.get("p50_cpu_busy") is not None or dg.get("p50_gpu_busy") is not None:
+            cpu_b = f"{float(dg['p50_cpu_busy']):.2f}" if dg.get("p50_cpu_busy") is not None else "n/a"
+            gpu_b = f"{float(dg['p50_gpu_busy']):.2f}" if dg.get("p50_gpu_busy") is not None else "n/a"
+            split_s = f"CPU {cpu_b} / GPU {gpu_b} ms"
+        elif dg.get("mean_postlate_wait") is not None:
+            sim_part = f", Sim {float(dg['mean_sim_ms']):.2f}" if dg.get("mean_sim_ms") is not None else ""
+            split_s = f"PostLateWait {float(dg['mean_postlate_wait']):.2f} ms{sim_part}"
+        else:
+            split_s = "n/a"
+
+        etw_s = ", ".join(dg.get("top_etw") or []) or "-"
+        cf_s = ", ".join(dg.get("confound_warnings") or []) or "clean"
+        lines.append(
+            f"| `{stage_name}` | {detail} | {fps_s} | {split_s} | {etw_s} | {cf_s} | `{info.get('report_md', '')}` |"
+        )
 
     hs = summary.get("heap_slope")
+    lines.extend(["", "## 2. Endurance & Mono Heap Trajectory"])
+    if peak_mono_mb is not None:
+        stage_lbl = f" (in `{peak_mono_stage}`)" if peak_mono_stage else ""
+        lines.append(f"- **Peak Mono Heap**: **`{peak_mono_mb:.1f} MB`**{stage_lbl}")
+    if stage_gc_transitions:
+        lines.append(f"- **GC Mode Transitions**: {' | '.join(stage_gc_transitions)}")
     if isinstance(hs, dict):
         bots_vals = [int(r["bots_alive"]) for r in timeline if r.get("in_raid") and r.get("bots_alive") is not None]
         fps_vals = [float(r["fps"]) for r in timeline if r.get("in_raid") and r.get("fps") is not None]
         gen0_vals = [int(r["gen0_count"]) for r in timeline if r.get("in_raid") and r.get("gen0_count") is not None]
         lines.extend([
-            "",
-            "## 2. Endurance & Mono Heap Trajectory",
             f"- **Mono Heap**: `{hs['start_mb']} MB -> {hs['end_mb']} MB` (`{hs['delta_mb']:+.1f} MB` over `{hs['duration_s']}s`, OLS slope **`{hs['slope_mb_per_sec']:+.3f} MB/s`** / `{hs['slope_mb_per_min']:+.1f} MB/min`)",
             f"- **In-Raid Gen0 GCs**: `{gen0_vals[-1] - gen0_vals[0] if len(gen0_vals) >= 2 else 0}`",
             f"- **Bots Alive Range**: `{min(bots_vals) if bots_vals else 0}..{max(bots_vals) if bots_vals else 0}` | **FPS Range**: `{min(fps_vals):.1f}..{max(fps_vals):.1f}`" if fps_vals else "- **Bots/FPS**: n/a",
@@ -881,6 +1127,8 @@ def _write_master_report(smoke_dir: Path, summary: dict[str, Any], timeline: lis
 
     pr = summary.get("post_raid") or {}
     leak_scan = pr.get("leaks") if isinstance(pr.get("leaks"), dict) else None
+    trunc_asms: list[str] = []
+    trunc_fields: list[str] = []
     if leak_scan:
         holders = leak_scan.get("leaks") or []
         scanned = leak_scan.get("plugins_scanned")
@@ -894,7 +1142,13 @@ def _write_master_report(smoke_dir: Path, summary: dict[str, Any], timeline: lis
         )
         if holders:
             top_h = ", ".join(f"`{h.get('plugin_assembly')}:{h.get('type')}.{h.get('field')}` ({h.get('hit_count')})" for h in holders[:5])
-            leak_str += f" — top: {top_h}"
+            leak_str += f" - top: {top_h}"
+        raw_ta = leak_scan.get("truncated_assemblies") or []
+        if isinstance(raw_ta, list):
+            trunc_asms = [str(a) for a in raw_ta if a]
+        raw_tf = leak_scan.get("truncated_fields") or []
+        if isinstance(raw_tf, list):
+            trunc_fields = [_format_truncated_field(f) for f in raw_tf if f]
     else:
         leak_str = "none"
     res_deltas = (leak_scan.get("resource_deltas") if leak_scan else None) or pr.get("resource_deltas")
@@ -910,6 +1164,15 @@ def _write_master_report(smoke_dir: Path, summary: dict[str, Any], timeline: lis
         f"- **Errors**: unique=`{pr.get('errors_unique')}`, total=`{pr.get('errors_total')}`, gc_flips=`{pr.get('gc_mode_flips')}`",
         f"- **Harmony**: collisions=`{pr.get('harmony_collisions')}`, gshared=`{pr.get('harmony_gshared')}`",
         f"- **Static Leaks**: {leak_str}{res_str}",
-        "",
     ])
+    if trunc_asms:
+        lines.append(f"- **Truncated Leak Assemblies**: {', '.join(f'`{a}`' for a in trunc_asms)}")
+    if trunc_fields:
+        lines.append(f"- **Truncated Leak Fields**: {', '.join(f'`{f}`' for f in trunc_fields)}")
+    mip_map = summary.get("mipstreaming") if isinstance(summary.get("mipstreaming"), dict) else {}
+    for mip_lbl in ("raid_early", "post_raid"):
+        ms = mip_map.get(mip_lbl)
+        if isinstance(ms, dict) and ms:
+            lines.append(_format_mip_line(mip_lbl, ms))
+    lines.append("")
     (smoke_dir / "smoke_summary.md").write_text("\n".join(lines), encoding="utf-8")

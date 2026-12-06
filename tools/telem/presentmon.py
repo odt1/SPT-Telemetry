@@ -82,7 +82,7 @@ class PresentMonSession:
                 pass
             self._stderr_file = None
 
-    def start(self, output_csv: Path) -> dict[str, Any]:
+    def start(self, output_csv: Path, pid: int | None = None) -> dict[str, Any]:
         self._close_stderr_file()
         self.output_csv = Path(output_csv)
         self.output_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -94,10 +94,11 @@ class PresentMonSession:
             self.warning = f"PresentMon executable not found at {self.exe_path}; skipping GPU/Present metrics."
             return {"ok": False, "started": False, "warning": self.warning}
 
+        use_pid = pid is not None and not isinstance(pid, bool) and int(pid) > 0
+        target_args = ["--process_id", str(int(pid))] if use_pid else ["--process_name", self.process_name]
         cmd = [
             str(self.exe_path),
-            "--process_name",
-            self.process_name,
+            *target_args,
             "--session_name",
             self.session_name,
             "--stop_existing_session",
@@ -208,6 +209,7 @@ def process_etl_with_presentmon(
     *,
     exe_path: Path | None = None,
     process_name: str = EFT_PROCESS_NAME,
+    pid: int | None = None,
     timeout: int = 120,
 ) -> dict[str, Any]:
     """Run PresentMon offline against an existing .etl file."""
@@ -220,12 +222,13 @@ def process_etl_with_presentmon(
         return {"ok": False, "warning": f"ETL file not found at {etl_path}"}
 
     output_csv.parent.mkdir(parents=True, exist_ok=True)
+    use_pid = pid is not None and not isinstance(pid, bool) and int(pid) > 0
+    target_args = ["--process_id", str(int(pid))] if use_pid else ["--process_name", process_name]
     cmd = [
         str(resolved_exe),
         "--etl_file",
         str(etl_path),
-        "--process_name",
-        process_name,
+        *target_args,
         "--qpc_time",
         "--v2_metrics",
         "--no_console_stats",

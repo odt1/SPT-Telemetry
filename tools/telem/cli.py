@@ -46,7 +46,8 @@ from .harvester import harvest_all
 from .presentmon import PresentMonSession, normalize_presentmon_csv
 from .report import generate_report
 from .smoke import run_smoke_suite
-from .watch import check_target_foreground, run_coordinated_capture, run_watch_server, wait_pre_start_delay
+from .triage import run_triage
+from .watch import check_target_foreground, is_headless_status, run_coordinated_capture, run_watch_server, wait_pre_start_delay
 
 DEFAULT_PRE_START_DELAY_SEC = 3.0
 _LATEST_ALIAS_RE = re.compile(r"^latest(?:~(\d+))?$", re.IGNORECASE)
@@ -428,15 +429,31 @@ def _cmd_snap(args: argparse.Namespace, client: TelemetryClient) -> int:
 
 
 def _cmd_action(args: argparse.Namespace, client: TelemetryClient) -> int:
+    raw_domain = (args.domain or "").strip().strip("/")
+    raw_verb = (args.verb or "").strip() if args.verb is not None else ""
+    inline_json_arg = args.json
+
+    if "/" in raw_domain and (not raw_verb or raw_verb.startswith("{")):
+        parts = [p.strip() for p in raw_domain.split("/", 1)]
+        if not parts[0] or not parts[1]:
+            raise ValueError(f"Invalid action target {args.domain!r}; expected '<domain>/<verb>' or '<domain> <verb>'.")
+        domain, verb = parts[0], parts[1]
+        if raw_verb.startswith("{") and not inline_json_arg and not args.file:
+            inline_json_arg = raw_verb
+    elif raw_domain and raw_verb:
+        domain, verb = raw_domain, raw_verb.strip("/")
+    else:
+        raise ValueError("Missing action verb. Usage: `telem action <domain> <verb>` or `telem action <domain>/<verb>`.")
+
     body: dict[str, Any] = {}
     if args.file:
         body = _load_json_file_or_stdin(args.file)
-    elif args.json:
-        parsed = json.loads(args.json)
+    elif inline_json_arg:
+        parsed = json.loads(inline_json_arg)
         if not isinstance(parsed, dict):
             raise ValueError("--json body must be a JSON object.")
         body = parsed
-    data = client.post_action(args.domain, args.verb, body=body)
+    data = client.post_action(domain, verb, body=body)
     _print_json(data)
     return 0
 
@@ -479,14 +496,20 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
         qpc_freq = env["qpc_freq"]
 
     status_pid = status_data.get("pid") if isinstance(status_data.get("pid"), int) else None
+    headless = is_headless_status(status_data)
     raw_caps = str(status_data.get("captures_dir") or "").strip()
     captures_root = Path(raw_caps) if raw_caps else Path(args.captures_dir)
+
+    use_presentmon = bool(args.presentmon)
+    if headless:
+        print("[bench] Headless client detected: skipping PresentMon and foreground-window check", flush=True)
+        use_presentmon = False
 
     # Wait BEFORE starting WPR/PresentMon/bench_run so Alt-Tab focus bursts stay outside the trace.
     wait_pre_start_delay(args.delay, label="bench")
 
     warnings: list[str] = []
-    if args.delay > 0:
+    if args.delay > 0 and not headless:
         fg_warn = check_target_foreground(status_pid, label="bench")
         if fg_warn:
             warnings.append(fg_warn)
@@ -499,14 +522,14 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
 
     try:
         # Start PresentMon and WPR BEFORE bench_run() so Phase 0 is captured from frame 0.
-        if args.presentmon or args.etw:
+        if use_presentmon or args.etw:
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S_%f")
             staging_dir = captures_root / f"_staging_{stamp}"
             staging_dir.mkdir(parents=True, exist_ok=True)
 
-        if args.presentmon and staging_dir is not None:
+        if use_presentmon and staging_dir is not None:
             staged_pm_csv = staging_dir / "presentmon.csv"
-            pm_res = pm_session.start(staged_pm_csv)
+            pm_res = pm_session.start(staged_pm_csv, pid=status_pid)
             pm_active = bool(pm_res.get("started"))
             if pm_res.get("warning"):
                 warnings.append(pm_res["warning"])
@@ -519,7 +542,10 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
                 warnings.append(wpr_res["warning"])
                 print(f"[bench] WARN: {wpr_res['warning']}", flush=True)
 
-        start_res = client.bench_run(bench_body)
+        if args.tag:
+            start_res = client.bench_run(bench_body, tag=args.tag)
+        else:
+            start_res = client.bench_run(bench_body)
         bench_active = True
         raw_dir = str(start_res.get("capture_dir") or "").strip()
         if not raw_dir:
@@ -574,7 +600,7 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
                 if dest_pm_csv.stat().st_size > 0:
                     norm = normalize_presentmon_csv(dest_pm_csv, cap_dir / "presentmon_norm.csv", qpc_freq=qpc_freq)
                     print(f"[bench] PresentMon normalized: {norm.get('rows', 0)} presents", flush=True)
-        if pm_session.stderr_log_path and pm_session.stderr_log_path.is_file():
+        if isinstance(pm_session.stderr_log_path, Path) and pm_session.stderr_log_path.is_file():
             shutil.move(str(pm_session.stderr_log_path), str(cap_dir / "presentmon_stderr.log"))
 
         etl_ready_path: Path | None = None
@@ -634,7 +660,15 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
             except Exception as exc:
                 warnings.append(f"Harvester warning: {exc}")
 
-        build_bundle(cap_dir, qpc_freq=qpc_freq, metadata={"warnings": warnings})
+        build_bundle(
+            cap_dir,
+            qpc_freq=qpc_freq,
+            metadata={
+                "is_headless": headless,
+                "status_at_start": status_data,
+                "warnings": warnings,
+            },
+        )
         rep = generate_report(cap_dir, rebuild_bundle=False)
         print(f"[bench] Report written: {rep['report_md']}\n", flush=True)
         print(rep["markdown"])
@@ -657,126 +691,7 @@ def _cmd_bench(args: argparse.Namespace, client: TelemetryClient) -> int:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
-def _cmd_probe(args: argparse.Namespace, client: TelemetryClient) -> int:
-    probe_body, probe_label = _resolve_cli_spec(
-        args.preset,
-        args.file,
-        kind="probe",
-        append_json_ext=False,
-    )
-    if args.delay > 0:
-        st_probe = client.get_status()
-        _require_remote_control(st_probe, "probe")
-        probe_pid = st_probe.get("pid") if isinstance(st_probe, dict) and isinstance(st_probe.get("pid"), int) else None
-        wait_pre_start_delay(args.delay, label="probe")
-        check_target_foreground(probe_pid, label="probe")
-    start_res = client.probe_run(
-        probe_body,
-        duration_sec=args.duration,
-        capture_callers=args.callers,
-        save_dir=args.save_dir,
-    )
-    print(
-        f"[probe] Started '{start_res.get('name', probe_label)}' "
-        f"({start_res.get('patched', '?')} patched targets, {start_res.get('duration_sec', args.duration)}s)...",
-        flush=True,
-    )
-    for w in start_res.get("warnings") or []:
-        print(f"[probe] WARN: {w}", flush=True)
-
-    while True:
-        st = client.probe_status()
-        if not st.get("running"):
-            result = st.get("last_result") or {}
-            break
-        time.sleep(0.25)
-
-    if args.out:
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"[probe] Saved JSON -> {out_path}")
-
-    methods = result.get("methods") or []
-    print(
-        f"\nProbe `{result.get('name', '?')}` — {result.get('frames', 0)} frames "
-        f"({result.get('elapsed_sec', 0)}s, stack_walks={result.get('stack_walks', 0)})"
-    )
-    print(f"{'Label':<36} {'Calls/f':>8} {'Incl ms/f':>10} {'Self ms/f':>10} {'Avg us':>9} {'MaxF ms':>8}  Top Caller")
-    print("-" * 112)
-    for m in methods:
-        callers = m.get("top_callers") or []
-        top_c = f"{callers[0]['caller']} ({callers[0]['calls']})" if callers else "-"
-        label = str(m.get("label") or m.get("method") or "")
-        if len(label) > 36:
-            label = label[:33] + "..."
-        print(
-            f"{label:<36} {float(m.get('calls_per_frame', 0)):>8.2f} "
-            f"{float(m.get('inclusive_ms_per_frame', 0)):>10.4f} "
-            f"{float(m.get('self_ms_per_frame', 0)):>10.4f} "
-            f"{float(m.get('avg_us_per_call', 0)):>9.2f} "
-            f"{float(m.get('max_frame_ms', 0)):>8.2f}  {top_c}"
-        )
-    _maybe_beep(args.beep)
-    return 0
-
-
-def _cmd_alloc(args: argparse.Namespace, client: TelemetryClient) -> int:
-    stride_bytes = max(0, int(round(float(args.sample_kb) * 1024)))
-    large_bytes = max(64, int(round(float(args.large_kb) * 1024)))
-    top_n = max(5, int(args.top))
-    if args.delay > 0:
-        st_pre = client.get_status()
-        _require_remote_control(st_pre, "alloc")
-        pre_pid = st_pre.get("pid") if isinstance(st_pre, dict) and isinstance(st_pre.get("pid"), int) else None
-        wait_pre_start_delay(args.delay, label="alloc")
-        check_target_foreground(pre_pid, label="alloc")
-
-    start_res = client.alloc_run(
-        duration_sec=float(args.duration),
-        sample_stride_bytes=stride_bytes,
-        large_alloc_bytes=large_bytes,
-        capture_stacks=not bool(args.no_stacks),
-        top_types=max(40, top_n),
-        top_stacks=max(50, top_n),
-        gc_after=bool(args.gc_after),
-        save_dir=args.save_dir,
-    )
-    print(
-        f"[alloc] Started native Mono allocation profiler "
-        f"({start_res.get('duration_sec', args.duration)}s, stride={stride_bytes}B, large={large_bytes}B, "
-        f"stacks={'off' if args.no_stacks else 'on'}, main_tid={start_res.get('main_tid', '?')})...",
-        flush=True,
-    )
-
-    try:
-        while True:
-            st = client.alloc_status()
-            if not st.get("running"):
-                result = st.get("last_result") or {}
-                break
-            time.sleep(0.25)
-    except KeyboardInterrupt:
-        try:
-            client.alloc_stop()
-        except Exception:
-            pass
-        raise
-
-    if args.out:
-        out_path = Path(args.out)
-    else:
-        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-        map_tag = re.sub(r"[^A-Za-z0-9_-]+", "_", str(result.get("map") or "unknown")).strip("_") or "unknown"
-        out_path = Path(args.captures_dir) / f"{ts}_{map_tag}_alloc_profile.json"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[alloc] Saved JSON -> {out_path}", flush=True)
-
-    if result.get("error"):
-        print(f"ERROR: {result['error']}", file=sys.stderr)
-        return 1
-
+def _print_alloc_summary(result: dict[str, Any], *, top_n: int = 20) -> None:
     elapsed = float(result.get("elapsed_sec") or 0.0)
     print(
         f"\nMono Allocation Profile ({elapsed:.2f}s, {result.get('frames', 0)} frames @ {result.get('fps', 0)} FPS, "
@@ -854,6 +769,185 @@ def _cmd_alloc(args: argparse.Namespace, client: TelemetryClient) -> int:
                 f"{thr:<4} {oasm:<24} {tp:<24} {om}"
             )
 
+
+def _cmd_probe(args: argparse.Namespace, client: TelemetryClient) -> int:
+    probe_body, probe_label = _resolve_cli_spec(
+        args.preset,
+        args.file,
+        kind="probe",
+        append_json_ext=False,
+    )
+    if args.delay > 0:
+        st_probe = client.get_status()
+        _require_remote_control(st_probe, "probe")
+        probe_pid = st_probe.get("pid") if isinstance(st_probe, dict) and isinstance(st_probe.get("pid"), int) else None
+        headless = is_headless_status(st_probe)
+        wait_pre_start_delay(args.delay, label="probe")
+        if headless:
+            print("[probe] Headless client detected: skipping foreground-window check", flush=True)
+        else:
+            check_target_foreground(probe_pid, label="probe")
+    start_res = client.probe_run(
+        probe_body,
+        duration_sec=args.duration,
+        capture_callers=args.callers,
+        save_dir=args.save_dir,
+    )
+    eff_duration = float(start_res.get("duration_sec") or args.duration or probe_body.get("duration_sec") or 5.0)
+    print(
+        f"[probe] Started '{start_res.get('name', probe_label)}' "
+        f"({start_res.get('patched', '?')} patched targets, {eff_duration}s)...",
+        flush=True,
+    )
+    for w in start_res.get("warnings") or []:
+        print(f"[probe] WARN: {w}", flush=True)
+
+    alloc_started = False
+    if args.alloc:
+        stride_bytes = max(0, int(args.alloc_stride))
+        large_bytes = max(64, int(args.alloc_large))
+        alloc_start = client.alloc_run(
+            duration_sec=eff_duration,
+            sample_stride_bytes=stride_bytes,
+            large_alloc_bytes=large_bytes,
+            capture_stacks=not bool(args.no_alloc_stacks),
+            save_dir=args.save_dir,
+        )
+        alloc_started = True
+        print(
+            f"[alloc] Started synchronized Mono allocation profiler ({alloc_start.get('duration_sec', eff_duration)}s, "
+            f"stride={stride_bytes}B, large={large_bytes}B, stacks={'off' if args.no_alloc_stacks else 'on'})...",
+            flush=True,
+        )
+
+    probe_done = False
+    alloc_done = not alloc_started
+    result: dict[str, Any] = {}
+    alloc_result: dict[str, Any] = {}
+    try:
+        while not (probe_done and alloc_done):
+            if not probe_done:
+                st = client.probe_status()
+                if not st.get("running"):
+                    result = st.get("last_result") or {}
+                    probe_done = True
+            if not alloc_done:
+                ast = client.alloc_status()
+                if not ast.get("running"):
+                    alloc_result = ast.get("last_result") or {}
+                    alloc_done = True
+            if not (probe_done and alloc_done):
+                time.sleep(0.25)
+    except KeyboardInterrupt:
+        if alloc_started and not alloc_done:
+            try:
+                client.alloc_stop()
+            except Exception:
+                pass
+        raise
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"[probe] Saved JSON -> {out_path}")
+        if alloc_started and alloc_result:
+            alloc_out = out_path.with_name(f"{out_path.stem}_alloc.json")
+            alloc_out.write_text(json.dumps(alloc_result, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"[alloc] Saved JSON -> {alloc_out}")
+
+    methods = result.get("methods") or []
+    print(
+        f"\nProbe `{result.get('name', '?')}` - {result.get('frames', 0)} frames "
+        f"({result.get('elapsed_sec', 0)}s, stack_walks={result.get('stack_walks', 0)})"
+    )
+    print(f"{'Label':<36} {'Calls/f':>8} {'Incl ms/f':>10} {'Self ms/f':>10} {'Avg us':>9} {'MaxF ms':>8}  Top Caller")
+    print("-" * 112)
+    for m in methods:
+        callers = m.get("top_callers") or []
+        top_c = f"{callers[0]['caller']} ({callers[0]['calls']})" if callers else "-"
+        label = str(m.get("label") or m.get("method") or "")
+        if len(label) > 36:
+            label = label[:33] + "..."
+        print(
+            f"{label:<36} {float(m.get('calls_per_frame', 0)):>8.2f} "
+            f"{float(m.get('inclusive_ms_per_frame', 0)):>10.4f} "
+            f"{float(m.get('self_ms_per_frame', 0)):>10.4f} "
+            f"{float(m.get('avg_us_per_call', 0)):>9.2f} "
+            f"{float(m.get('max_frame_ms', 0)):>8.2f}  {top_c}"
+        )
+
+    if alloc_started and alloc_result:
+        if alloc_result.get("error"):
+            print(f"\n[alloc] WARN: {alloc_result['error']}", file=sys.stderr)
+        else:
+            _print_alloc_summary(alloc_result, top_n=15)
+
+    _maybe_beep(args.beep)
+    return 0
+
+
+def _cmd_alloc(args: argparse.Namespace, client: TelemetryClient) -> int:
+    stride_bytes = max(0, int(round(float(args.sample_kb) * 1024)))
+    large_bytes = max(64, int(round(float(args.large_kb) * 1024)))
+    top_n = max(5, int(args.top))
+    if args.delay > 0:
+        st_pre = client.get_status()
+        _require_remote_control(st_pre, "alloc")
+        pre_pid = st_pre.get("pid") if isinstance(st_pre, dict) and isinstance(st_pre.get("pid"), int) else None
+        headless = is_headless_status(st_pre)
+        wait_pre_start_delay(args.delay, label="alloc")
+        if headless:
+            print("[alloc] Headless client detected: skipping foreground-window check", flush=True)
+        else:
+            check_target_foreground(pre_pid, label="alloc")
+
+    start_res = client.alloc_run(
+        duration_sec=float(args.duration),
+        sample_stride_bytes=stride_bytes,
+        large_alloc_bytes=large_bytes,
+        capture_stacks=not bool(args.no_stacks),
+        top_types=max(40, top_n),
+        top_stacks=max(50, top_n),
+        gc_after=bool(args.gc_after),
+        save_dir=args.save_dir,
+    )
+    print(
+        f"[alloc] Started native Mono allocation profiler "
+        f"({start_res.get('duration_sec', args.duration)}s, stride={stride_bytes}B, large={large_bytes}B, "
+        f"stacks={'off' if args.no_stacks else 'on'}, main_tid={start_res.get('main_tid', '?')})...",
+        flush=True,
+    )
+
+    try:
+        while True:
+            st = client.alloc_status()
+            if not st.get("running"):
+                result = st.get("last_result") or {}
+                break
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        try:
+            client.alloc_stop()
+        except Exception:
+            pass
+        raise
+
+    if args.out:
+        out_path = Path(args.out)
+    else:
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        map_tag = re.sub(r"[^A-Za-z0-9_-]+", "_", str(result.get("map") or "unknown")).strip("_") or "unknown"
+        out_path = Path(args.captures_dir) / f"{ts}_{map_tag}_alloc_profile.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"[alloc] Saved JSON -> {out_path}", flush=True)
+
+    if result.get("error"):
+        print(f"ERROR: {result['error']}", file=sys.stderr)
+        return 1
+
+    _print_alloc_summary(result, top_n=top_n)
     _maybe_beep(args.beep)
     return 0
 
@@ -979,6 +1073,21 @@ def _cmd_smoke(args: argparse.Namespace, client: TelemetryClient) -> int:
     return 0
 
 
+def _cmd_triage(args: argparse.Namespace, _client: TelemetryClient) -> int:
+    res = run_triage(args.paths)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(res["markdown"], encoding="utf-8")
+        out_stream = sys.stderr if args.json else sys.stdout
+        print(f"[triage] Report written -> {out_path}", file=out_stream, flush=True)
+    if args.json:
+        _print_json({k: v for k, v in res.items() if k != "markdown"})
+    else:
+        print(res["markdown"])
+    return 0
+
+
 def _cmd_watch(args: argparse.Namespace, _client: TelemetryClient) -> int:
     snaps = tuple(s.strip() for s in (args.snapshots or "").split(",") if s.strip())
     return run_watch_server(
@@ -1032,9 +1141,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("--param", action="append", help="Query parameter k=v (repeatable)")
     p_snap.set_defaults(func=_cmd_snap)
 
-    p_act = sub.add_parser("action", help="Invoke POST /action/<domain>/<verb>")
-    p_act.add_argument("domain", help="Target domain (e.g. raid, weather, bots, core, menu, ui, watchdogs)")
-    p_act.add_argument("verb", help="Action verb (e.g. pose, freeze_cam, set, lock, clear, pause_ai, spawn)")
+    p_act = sub.add_parser("action", help="Invoke POST /action/<domain>/<verb> (supports '<domain> <verb>' or '<domain>/<verb>')")
+    p_act.add_argument("domain", help="Target domain (e.g. raid, weather, bots, core, menu, ui, watchdogs) or 'domain/verb' shorthand")
+    p_act.add_argument("verb", nargs="?", default=None, help="Action verb (omit when using 'domain/verb' shorthand)")
     p_act.add_argument("--json", help="Inline JSON request body")
     p_act.add_argument("--file", help="Path to JSON file for request body, or '-' to read JSON from stdin")
     p_act.set_defaults(func=_cmd_action)
@@ -1065,6 +1174,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench = sub.add_parser("bench", help="Run a bracketed interleaved A/B benchmark preset or JSON spec")
     p_bench.add_argument("preset", nargs="?", default=None, help="Preset name (e.g. sun_shadows or sun_shadows.json), local JSON path, inline JSON, or '-' for stdin")
     p_bench.add_argument("--file", default=None, help="Path to ExperimentSpec JSON file, or '-' to read JSON from stdin")
+    p_bench.add_argument("--tag", default=None, help="Optional tag appended to the benchmark capture directory name")
     p_bench.add_argument(
         "--delay",
         type=_non_negative_float,
@@ -1104,6 +1214,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--no-callers", dest="callers", action="store_false", help="Force-disable sampled caller stacks")
     p_probe.add_argument("--save-dir", default=None, help="Optional capture directory to save probe JSON")
     p_probe.add_argument("--out", default=None, help="Optional output file path for probe JSON")
+    p_probe.add_argument("--alloc", action="store_true", help="Also run the native Mono allocation profiler synchronized with the probe window")
+    p_probe.add_argument("--alloc-stride", type=int, default=4096, help="Allocation stack sampling stride in bytes when --alloc is set (default: 4096)")
+    p_probe.add_argument("--alloc-large", type=int, default=1024, help="Always capture stack for allocations >= this size in bytes when --alloc is set (default: 1024)")
+    p_probe.add_argument("--no-alloc-stacks", action="store_true", help="Disable managed stack walks when --alloc is set")
     p_probe.set_defaults(func=_cmd_probe)
 
     p_alloc = sub.add_parser("alloc", help="Run a time-boxed native Mono allocation profiler (exact types/threads + byte-weighted call stacks)")
@@ -1182,6 +1296,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_smk.add_argument("--skip-leave", action="store_true", help="Do not call menu/leave_raid at end of smoke test")
     p_smk.add_argument("--tag", default="smoke10m", help="Master run tag (default: smoke10m)")
     p_smk.set_defaults(func=_cmd_smoke)
+
+    p_tri = sub.add_parser("triage", help="Analyze and compare one or more replay .zip archives or capture directories")
+    p_tri.add_argument("paths", nargs="+", help="One or more replay .zip files or directories to scan recursively")
+    p_tri.add_argument("--out", default=None, help="Write Markdown triage report to file")
+    p_tri.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    p_tri.set_defaults(func=_cmd_triage)
 
     p_watch = sub.add_parser("watch", help="Run host watch daemon (127.0.0.1:7778) for Shift+F10 zero-Alt-Tab captures")
     p_watch.add_argument("--port", dest="watch_port", type=int, default=DEFAULT_WATCH_PORT, help="Watch listener port (default: 7778)")

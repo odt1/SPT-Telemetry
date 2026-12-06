@@ -389,6 +389,8 @@ def build_bundle(
                 AVG(CASE WHEN stage_update_ms >= 0 THEN stage_update_ms END) AS mean_stage_update,
                 AVG(CASE WHEN stage_prelate_ms >= 0 THEN stage_prelate_ms END) AS mean_stage_prelate,
                 AVG(CASE WHEN stage_postlate_ms >= 0 THEN stage_postlate_ms END) AS mean_stage_postlate,
+                AVG(CASE WHEN stage_early_ms >= 0 AND stage_fixed_ms >= 0 AND stage_update_ms >= 0 AND stage_prelate_ms >= 0 AND stage_postlate_ms >= 0 THEN stage_early_ms + stage_fixed_ms + stage_update_ms + stage_prelate_ms + stage_postlate_ms END) AS mean_sim_ms,
+                AVG(CASE WHEN stage_postlate_ms >= 0 THEN GREATEST(0.0, stage_postlate_ms - COALESCE(main_total_ms, 0) - COALESCE(optic_total_ms, 0) - COALESCE(other_cams_ms, 0)) END) AS mean_postlate_wait,
                 AVG(CASE WHEN shadow_casters >= 0 THEN shadow_casters END) AS mean_shadow_casters,
                 AVG(CASE WHEN draw_calls >= 0 THEN draw_calls END) AS mean_draw_calls,
                 AVG(CASE WHEN setpass >= 0 THEN setpass END) AS mean_setpass,
@@ -538,7 +540,7 @@ def build_bundle(
             SELECT
                 COALESCE(SUM(CASE WHEN is_noise = 1 THEN weight ELSE 0 END), 0)::BIGINT AS total_noise,
                 COALESCE(SUM(CASE WHEN symbol LIKE '%PlayerWindowActivated%' OR symbol LIKE '%SendMessageToEveryone%' THEN weight ELSE 0 END), 0)::BIGINT AS alttab_noise,
-                COALESCE(SUM(CASE WHEN symbol LIKE '%EtwpTraceStackWalk%' THEN weight ELSE 0 END), 0)::BIGINT AS stackwalk_noise
+                COALESCE(SUM(CASE WHEN symbol LIKE '%EtwpTraceStackWalk%' OR symbol LIKE '%RtlpUnwindPrologue%' OR symbol LIKE '%RtlpLookupFunctionEntryForStackWalks%' OR symbol LIKE '%RtlpxVirtualUnwind%' OR symbol LIKE '%RtlpWalkFrameChain%' OR symbol LIKE '%Rtlp%Unwind%' THEN weight ELSE 0 END), 0)::BIGINT AS stackwalk_noise
             FROM etw_samples;
             """,
         )

@@ -72,10 +72,14 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private long _totalErrors;
     private int _droppedDistinctKeys;
     private readonly List<object> _gcFlips = new();
+    private readonly List<string> _gcFlipStacks = new();
+    private readonly Dictionary<string, int> _gcFlipStackIndex = new(StringComparer.Ordinal);
     private readonly List<object> _playerLoopReplacements = new();
 
     private Harmony _watchdogHarmony;
     private TelemetryLogListener _logListener;
+    private TelemetryNLogTarget _nlogTarget;
+    private NLog.Config.LoggingConfiguration _nlogAttachedConfig;
     private bool _watchdogsInstalled;
     private GarbageCollector.Mode _lastGcMode = GarbageCollector.Mode.Enabled;
 
@@ -127,6 +131,11 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             {
                 RefreshPluginNamespaceTable();
             }
+        }
+
+        if (_watchdogsInstalled)
+        {
+            EnsureNLogTargetAttached();
         }
 
         bool inRaid = IsInRaid(out GameWorld gw);
@@ -229,6 +238,17 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
         try
         {
+            _nlogTarget = new TelemetryNLogTarget(this) { Name = "OdtTelemetryPassiveErrorTarget" };
+            NLog.LogManager.ConfigurationChanged += OnNLogConfigurationChanged;
+            EnsureNLogTargetAttached();
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed registering passive EFT NLog target: {ex.Message}");
+        }
+
+        try
+        {
             _lastGcMode = GarbageCollector.GCMode;
             GarbageCollector.GCModeChanged += OnGcModeChanged;
         }
@@ -279,6 +299,9 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             try { BepInEx.Logging.Logger.Listeners.Remove(listener); } catch { }
             try { listener.Dispose(); } catch { }
         }
+
+        try { NLog.LogManager.ConfigurationChanged -= OnNLogConfigurationChanged; } catch { }
+        DetachNLogTarget();
 
         var h = _watchdogHarmony;
         _watchdogHarmony = null;
@@ -356,6 +379,101 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         }
     }
 
+    private void OnNLogConfigurationChanged(object sender, NLog.Config.LoggingConfigurationChangedEventArgs e)
+    {
+        if (!_watchdogsInstalled) return;
+        EnsureNLogTargetAttached();
+    }
+
+    private void EnsureNLogTargetAttached()
+    {
+        if (_nlogTarget == null) return;
+        try
+        {
+            var cfg = NLog.LogManager.Configuration;
+            if (cfg == null || ReferenceEquals(cfg, _nlogAttachedConfig)) return;
+
+            if (cfg.FindTargetByName(_nlogTarget.Name) == null)
+            {
+                cfg.AddTarget(_nlogTarget.Name, _nlogTarget);
+                cfg.LoggingRules.Add(new NLog.Config.LoggingRule("*", NLog.LogLevel.Error, _nlogTarget));
+                NLog.LogManager.ReconfigExistingLoggers();
+            }
+            _nlogAttachedConfig = cfg;
+        }
+        catch { }
+    }
+
+    private void DetachNLogTarget()
+    {
+        var target = _nlogTarget;
+        _nlogTarget = null;
+        _nlogAttachedConfig = null;
+        if (target == null) return;
+
+        try
+        {
+            var cfg = NLog.LogManager.Configuration;
+            if (cfg != null)
+            {
+                for (int i = cfg.LoggingRules.Count - 1; i >= 0; i--)
+                {
+                    if (cfg.LoggingRules[i].Targets.Contains(target))
+                    {
+                        cfg.LoggingRules.RemoveAt(i);
+                    }
+                }
+                cfg.RemoveTarget(target.Name);
+                NLog.LogManager.ReconfigExistingLoggers();
+            }
+        }
+        catch { }
+        try { target.Dispose(); } catch { }
+    }
+
+    private void OnNLogEvent(NLog.LogEventInfo logEvent)
+    {
+        if (_inLogHook || logEvent == null) return;
+        if (logEvent.Level == null || logEvent.Level < NLog.LogLevel.Error) return;
+
+        _inLogHook = true;
+        try
+        {
+            string loggerName = string.IsNullOrEmpty(logEvent.LoggerName) ? "EFT" : logEvent.LoggerName;
+            string source = "nlog:" + loggerName;
+            string msg;
+            string stack = string.Empty;
+            string topFrame = "(nlog)";
+
+            if (logEvent.Exception != null)
+            {
+                var ex = logEvent.Exception;
+                msg = string.IsNullOrEmpty(logEvent.FormattedMessage)
+                    ? $"{ex.GetType().FullName}: {ex.Message}"
+                    : $"{logEvent.FormattedMessage} | {ex.GetType().FullName}: {ex.Message}";
+                stack = ex.StackTrace ?? string.Empty;
+                topFrame = ExtractTopFrameFromText(stack);
+            }
+            else
+            {
+                msg = logEvent.FormattedMessage ?? logEvent.Message ?? string.Empty;
+                if (msg.IndexOf("  at ", StringComparison.Ordinal) >= 0)
+                {
+                    stack = msg;
+                    topFrame = ExtractTopFrameFromText(stack);
+                }
+            }
+
+            string typeOrPrefix = ExtractErrorSignature(msg);
+            RecordError(source, typeOrPrefix, topFrame, fallbackAttributedAsm: loggerName, msg, stack);
+        }
+        catch { }
+        finally
+        {
+            _inLogHook = false;
+        }
+    }
+
     private void RecordError(string source, string typeOrPrefix, string topModFrame, string fallbackAttributedAsm, string message, string stack)
     {
         long qpc = QpcClock.Now();
@@ -365,6 +483,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         bool shouldEmit = false;
         long emitCount = 0;
         string emitAttributedAsm = null;
+        string[] emitHarmonyPatchers = null;
 
         lock (_errorLock)
         {
@@ -381,11 +500,18 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     shouldEmit = true;
                     emitCount = bucket.Count;
                     emitAttributedAsm = bucket.AttributedAssembly;
+                    emitHarmonyPatchers = bucket.HarmonyPatchers;
                 }
             }
             else if (_errors.Count < MaxErrorKeys)
             {
                 string attributedAsm = ComputeAttributedAssembly(topModFrame, fallbackAttributedAsm);
+                string[] harmonyPatchers = ResolveHarmonyPatchersForStack(topModFrame, stack);
+                if ((string.IsNullOrEmpty(attributedAsm) || attributedAsm == "(unknown)" || attributedAsm == "Assembly-CSharp") &&
+                    harmonyPatchers != null && harmonyPatchers.Length > 0)
+                {
+                    attributedAsm = "Harmony:" + string.Join(",", harmonyPatchers);
+                }
                 _errors[key] = new ErrorBucket
                 {
                     Count = 1,
@@ -396,11 +522,13 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     LastEmitQpc = qpc,
                     SampleMessage = Truncate(message, 500),
                     SampleStack = Truncate(stack, 1200),
-                    AttributedAssembly = attributedAsm
+                    AttributedAssembly = attributedAsm,
+                    HarmonyPatchers = harmonyPatchers
                 };
                 shouldEmit = true;
                 emitCount = 1;
                 emitAttributedAsm = attributedAsm;
+                emitHarmonyPatchers = harmonyPatchers;
             }
             else
             {
@@ -416,6 +544,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 type_or_prefix = typeOrPrefix,
                 top_mod_frame = topModFrame,
                 attributed_assembly = emitAttributedAsm,
+                harmony_patchers = emitHarmonyPatchers,
                 count = emitCount,
                 message = Truncate(message, 400),
                 stack = Truncate(stack, 800)
@@ -439,7 +568,33 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             int frame = GetSafeFrameCount();
             var info = CaptureManagedCaller(skipOwnCheck: false, out _);
 
-            var record = new
+            int stackId;
+            lock (_errorLock)
+            {
+                string stackKey = info.CompactStack ?? string.Empty;
+                if (!_gcFlipStackIndex.TryGetValue(stackKey, out stackId))
+                {
+                    stackId = _gcFlipStacks.Count;
+                    _gcFlipStacks.Add(stackKey);
+                    _gcFlipStackIndex[stackKey] = stackId;
+                }
+
+                var record = new
+                {
+                    qpc,
+                    frame,
+                    from = prev.ToString(),
+                    to = newMode.ToString(),
+                    attributed_assembly = info.AttributedAssembly,
+                    top_frame = info.TopFrame,
+                    stack_id = stackId
+                };
+
+                if (_gcFlips.Count >= MaxGcFlips) _gcFlips.RemoveAt(0);
+                _gcFlips.Add(record);
+            }
+
+            EventBus.Emit("gc_mode_flip", "watchdogs", new
             {
                 qpc,
                 frame,
@@ -447,16 +602,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 to = newMode.ToString(),
                 attributed_assembly = info.AttributedAssembly,
                 top_frame = info.TopFrame,
-                stack = info.CompactStack
-            };
-
-            lock (_errorLock)
-            {
-                if (_gcFlips.Count >= MaxGcFlips) _gcFlips.RemoveAt(0);
-                _gcFlips.Add(record);
-            }
-
-            EventBus.Emit("gc_mode_flip", "watchdogs", record, frame, mirrorEtw: true);
+                stack_id = stackId
+            }, frame, mirrorEtw: true);
         }
         catch { }
         finally
@@ -512,7 +659,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private static bool IsInRaid(out GameWorld gw)
     {
         gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
-        return gw != null && gw is not HideoutGameWorld && gw.MainPlayer != null;
+        return RaidControlDomain.IsGameWorldInRaid(gw);
     }
 
     private void TrackRaidObjects(GameWorld gw)
@@ -636,6 +783,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         int totalNodesVisited = 0;
         bool globalTruncated = false;
         var truncatedAssemblies = new HashSet<string>(StringComparer.Ordinal);
+        var truncatedFields = new HashSet<string>(StringComparer.Ordinal);
 
         if (survivors.Count > 0)
         {
@@ -724,11 +872,17 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                             catch { continue; }
                             if (root == null) continue;
 
+                            bool fieldTruncated = false;
                             int hits = WalkGraphForLeaks(
                                 root, wanted, kindByObj, pluginAssemblies,
                                 fieldSeen, stack, sampleTypes,
                                 ref totalNodesVisited, ref asmNodesVisited, MaxVisitedNodesPerAssembly,
-                                ref asmTruncated, ref globalTruncated);
+                                ref asmTruncated, ref globalTruncated, ref fieldTruncated);
+
+                            if (fieldTruncated)
+                            {
+                                truncatedFields.Add($"{pluginAsmName}:{walk.FullName ?? walk.Name}.{field.Name}");
+                            }
 
                             if (hits > 0)
                             {
@@ -842,11 +996,17 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                         catch { continue; }
                         if (root == null) continue;
 
+                        bool fieldTruncated = false;
                         int hits = WalkGraphForLeaks(
                             root, wanted, kindByObj, pluginAssemblies,
                             fieldSeen, stack, sampleTypes,
                             ref totalNodesVisited, ref asmNodesVisited, MaxVisitedNodesPerAssembly,
-                            ref asmTruncated, ref globalTruncated);
+                            ref asmTruncated, ref globalTruncated, ref fieldTruncated);
+
+                        if (fieldTruncated)
+                        {
+                            truncatedFields.Add($"{pluginAsmName}:{type.FullName ?? type.Name}.{field.Name}");
+                        }
 
                         if (hits > 0)
                         {
@@ -896,6 +1056,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             total_assemblies = totalAssemblies,
             assemblies_truncated = truncatedAssemblies.Count,
             truncated_assemblies = truncatedAssemblies.OrderBy(s => s, StringComparer.Ordinal).ToArray(),
+            truncated_fields = truncatedFields.OrderBy(s => s, StringComparer.Ordinal).ToArray(),
             nodes_visited = totalNodesVisited,
             scan_truncated = scanTruncated,
             global_truncated = globalTruncated,
@@ -917,7 +1078,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         ref int asmNodesVisited,
         int maxAsmNodes,
         ref bool asmTruncated,
-        ref bool globalTruncated)
+        ref bool globalTruncated,
+        ref bool fieldTruncated)
     {
         const BindingFlags allDeclared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
@@ -936,7 +1098,13 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 globalTruncated = true;
                 break;
             }
-            if (asmNodesVisited >= maxAsmNodes || fieldNodes >= MaxVisitedNodesPerField)
+            if (fieldNodes >= MaxVisitedNodesPerField)
+            {
+                fieldTruncated = true;
+                asmTruncated = true;
+                break;
+            }
+            if (asmNodesVisited >= maxAsmNodes)
             {
                 asmTruncated = true;
                 break;
@@ -977,8 +1145,13 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                             globalTruncated = true;
                             break;
                         }
-                        if (fieldNodes + stack.Count >= MaxVisitedNodesPerField ||
-                            asmNodesVisited + stack.Count >= maxAsmNodes)
+                        if (fieldNodes + stack.Count >= MaxVisitedNodesPerField)
+                        {
+                            fieldTruncated = true;
+                            asmTruncated = true;
+                            break;
+                        }
+                        if (asmNodesVisited + stack.Count >= maxAsmNodes)
                         {
                             asmTruncated = true;
                             break;
@@ -1038,9 +1211,13 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                                 globalTruncated = true;
                                 break;
                             }
-                            if (iter >= maxIter ||
-                                fieldNodes + stack.Count >= MaxVisitedNodesPerField ||
-                                asmNodesVisited + stack.Count >= maxAsmNodes)
+                            if (iter >= maxIter || fieldNodes + stack.Count >= MaxVisitedNodesPerField)
+                            {
+                                fieldTruncated = true;
+                                asmTruncated = true;
+                                break;
+                            }
+                            if (asmNodesVisited + stack.Count >= maxAsmNodes)
                             {
                                 asmTruncated = true;
                                 break;
@@ -1077,8 +1254,14 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                             budgetHit = true;
                             break;
                         }
-                        if (fieldNodes + stack.Count >= MaxVisitedNodesPerField ||
-                            asmNodesVisited + stack.Count >= maxAsmNodes)
+                        if (fieldNodes + stack.Count >= MaxVisitedNodesPerField)
+                        {
+                            fieldTruncated = true;
+                            asmTruncated = true;
+                            budgetHit = true;
+                            break;
+                        }
+                        if (asmNodesVisited + stack.Count >= maxAsmNodes)
                         {
                             asmTruncated = true;
                             budgetHit = true;
@@ -1476,6 +1659,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     {
         object[] errors;
         object[] gcFlips;
+        string[] gcFlipStacks;
         object[] loopReplacements;
         long totalErrors;
         int droppedKeys;
@@ -1493,6 +1677,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     type_or_prefix = kv.Key.TypeOrPrefix,
                     top_mod_frame = kv.Key.TopModFrame,
                     attributed_assembly = kv.Value.AttributedAssembly,
+                    harmony_patchers = kv.Value.HarmonyPatchers,
                     count = kv.Value.Count,
                     first_frame = kv.Value.FirstFrame,
                     last_frame = kv.Value.LastFrame,
@@ -1503,6 +1688,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 })
                 .ToArray();
             gcFlips = _gcFlips.ToArray();
+            gcFlipStacks = _gcFlipStacks.ToArray();
             loopReplacements = _playerLoopReplacements.ToArray();
         }
 
@@ -1515,6 +1701,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             errors,
             gc_mode_flip_count = gcFlips.Length,
             gc_mode_flips = gcFlips,
+            gc_flip_stacks = gcFlipStacks,
             player_loop_replacement_count = loopReplacements.Length,
             player_loop_replacements = loopReplacements
         };
@@ -1528,6 +1715,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             _totalErrors = 0;
             _droppedDistinctKeys = 0;
             _gcFlips.Clear();
+            _gcFlipStacks.Clear();
+            _gcFlipStackIndex.Clear();
             _playerLoopReplacements.Clear();
         }
         return new { cleared = true };
@@ -1627,7 +1816,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             }
 
             string asmName = asm.GetName().Name;
-            string frameName = $"{fn}.{m.Name}";
+            string cleanType = CompactGenericTypeName(fn);
+            string frameName = $"{cleanType}.{m.Name}";
 
             if (firstNonWrapperFrame == null)
             {
@@ -1676,6 +1866,130 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         return Truncate(firstLine, 96);
     }
 
+    private static string CompactGenericTypeName(string fullName)
+    {
+        if (string.IsNullOrEmpty(fullName) || fullName.IndexOf("[[", StringComparison.Ordinal) < 0)
+            return fullName;
+
+        // Strip assembly-qualified generic arguments (e.g. `[[System.Boolean, mscorlib, Version=..., PublicKeyToken=...]]` -> `<Boolean>`).
+        var sb = new StringBuilder(fullName.Length);
+        int i = 0;
+        while (i < fullName.Length)
+        {
+            if (i + 1 < fullName.Length && fullName[i] == '[' && fullName[i + 1] == '[')
+            {
+                int depth = 0;
+                int start = i;
+                while (i < fullName.Length)
+                {
+                    if (fullName[i] == '[') depth++;
+                    else if (fullName[i] == ']')
+                    {
+                        depth--;
+                        if (depth == 0) { i++; break; }
+                    }
+                    i++;
+                }
+                string inner = fullName.Substring(start + 2, Math.Max(0, i - start - 4));
+                var args = new List<string>();
+                int pos = 0;
+                while (pos < inner.Length)
+                {
+                    int comma = inner.IndexOf(',', pos);
+                    int close = inner.IndexOf("],[", pos, StringComparison.Ordinal);
+                    string typeToken = comma >= 0 && (close < 0 || comma < close)
+                        ? inner.Substring(pos, comma - pos).Trim()
+                        : (close >= 0 ? inner.Substring(pos, close - pos).Trim() : inner.Substring(pos).Trim());
+                    int lastDot = typeToken.LastIndexOf('.');
+                    args.Add(lastDot >= 0 ? typeToken.Substring(lastDot + 1) : typeToken);
+                    if (close < 0) break;
+                    pos = close + 3;
+                }
+                sb.Append('<').Append(string.Join(",", args)).Append('>');
+            }
+            else
+            {
+                sb.Append(fullName[i]);
+                i++;
+            }
+        }
+        return sb.ToString();
+    }
+
+    internal static bool TryParseDmdFrame(string line, out string declType, out string methodName, out string normalized)
+    {
+        declType = null;
+        methodName = null;
+        normalized = null;
+        if (string.IsNullOrEmpty(line)) return false;
+
+        int dmdIdx = line.IndexOf("DMD<", StringComparison.Ordinal);
+        if (dmdIdx < 0) return false;
+        int closeIdx = line.IndexOf('>', dmdIdx + 4);
+        if (closeIdx <= dmdIdx + 4) return false;
+
+        string inside = line.Substring(dmdIdx + 4, closeIdx - (dmdIdx + 4)).Trim();
+        int sep = inside.IndexOf("::", StringComparison.Ordinal);
+        if (sep <= 0 || sep + 2 >= inside.Length) return false;
+
+        declType = inside.Substring(0, sep).Trim();
+        methodName = inside.Substring(sep + 2).Trim();
+        normalized = $"DMD<{declType}::{methodName}>";
+        return true;
+    }
+
+    private static string[] ResolveHarmonyPatchersForStack(string topModFrame, string stack)
+    {
+        string declType = null;
+        string methodName = null;
+
+        if (!TryParseDmdFrame(topModFrame, out declType, out methodName, out _))
+        {
+            if (!string.IsNullOrEmpty(stack))
+            {
+                TryParseDmdFrame(stack, out declType, out methodName, out _);
+            }
+        }
+
+        if (string.IsNullOrEmpty(declType) || string.IsNullOrEmpty(methodName))
+        {
+            return null;
+        }
+
+        try
+        {
+            var patched = Harmony.GetAllPatchedMethods();
+            if (patched == null) return null;
+
+            var owners = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var m in patched)
+            {
+                if (m == null || !string.Equals(m.Name, methodName, StringComparison.Ordinal)) continue;
+                string mDecl = m.DeclaringType?.FullName ?? m.DeclaringType?.Name;
+                if (string.IsNullOrEmpty(mDecl)) continue;
+                if (!string.Equals(mDecl, declType, StringComparison.Ordinal) &&
+                    !mDecl.EndsWith("." + declType, StringComparison.Ordinal) &&
+                    !mDecl.EndsWith("+" + declType, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var pInfo = Harmony.GetPatchInfo(m);
+                if (pInfo?.Owners == null) continue;
+                foreach (var o in pInfo.Owners)
+                {
+                    if (!string.IsNullOrEmpty(o)) owners.Add(o);
+                }
+            }
+
+            return owners.Count > 0 ? owners.OrderBy(o => o, StringComparer.Ordinal).ToArray() : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static string ExtractTopFrameFromText(string stackTrace)
     {
         if (string.IsNullOrWhiteSpace(stackTrace)) return "(no-stack)";
@@ -1687,6 +2001,20 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             string line = lines[i].Trim();
             if (line.Length == 0) continue;
             if (line.StartsWith("at ", StringComparison.Ordinal)) line = line.Substring(3).Trim();
+
+            if (TryParseDmdFrame(line, out _, out _, out string dmdNorm))
+            {
+                return Truncate(dmdNorm, 160);
+            }
+
+            if (line.StartsWith("(wrapper ", StringComparison.Ordinal))
+            {
+                int closeParen = line.IndexOf(')');
+                if (closeParen > 0 && closeParen + 1 < line.Length)
+                {
+                    line = line.Substring(closeParen + 1).Trim();
+                }
+            }
 
             int paren = line.IndexOf('(');
             string head = paren > 0 ? line.Substring(0, paren).Trim() : line;
@@ -1759,6 +2087,10 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private static string GuessAssemblyFromFrame(string frameHead)
     {
         if (string.IsNullOrEmpty(frameHead)) return "(unknown)";
+        if (TryParseDmdFrame(frameHead, out string dmdDecl, out _, out _))
+        {
+            frameHead = dmdDecl;
+        }
         if (frameHead.StartsWith("UnityEngine.", StringComparison.Ordinal)) return "UnityEngine";
         if (frameHead.StartsWith("EFT.", StringComparison.Ordinal)) return "Assembly-CSharp";
 
@@ -1802,6 +2134,22 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     }
 
     // --- Helper Types ---
+
+    private sealed class TelemetryNLogTarget : NLog.Targets.Target
+    {
+        private readonly LeakWatchdogDomain _owner;
+
+        public TelemetryNLogTarget(LeakWatchdogDomain owner)
+        {
+            _owner = owner;
+        }
+
+        protected override void Write(NLog.LogEventInfo logEvent)
+        {
+            try { _owner.OnNLogEvent(logEvent); }
+            catch { }
+        }
+    }
 
     private sealed class TelemetryLogListener : ILogListener
     {
@@ -1867,6 +2215,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         public string SampleMessage;
         public string SampleStack;
         public string AttributedAssembly;
+        public string[] HarmonyPatchers;
     }
 
     private readonly struct TrackedRef

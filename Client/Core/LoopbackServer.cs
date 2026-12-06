@@ -43,6 +43,7 @@ internal sealed class LoopbackServer
     private readonly string _capturesRoot;
     private readonly Func<object> _statusProvider;
     private readonly Func<bool> _isRemoteControlEnabled;
+    private readonly HangWatchdog _hangWatchdog;
 
     private HttpListener _listener;
     private CancellationTokenSource _cts;
@@ -62,7 +63,8 @@ internal sealed class LoopbackServer
         AllocProfilerRunner alloc,
         string capturesRoot,
         Func<object> statusProvider,
-        Func<bool> isRemoteControlEnabled = null)
+        Func<bool> isRemoteControlEnabled = null,
+        HangWatchdog hangWatchdog = null)
     {
         _port = port;
         _mainThread = mainThread;
@@ -74,6 +76,7 @@ internal sealed class LoopbackServer
         _capturesRoot = capturesRoot;
         _statusProvider = statusProvider;
         _isRemoteControlEnabled = isRemoteControlEnabled;
+        _hangWatchdog = hangWatchdog;
     }
 
     internal void Start() => Start(Port);
@@ -313,17 +316,27 @@ internal sealed class LoopbackServer
                     bool includeDiag = body.Value<bool?>("include_diagnostics") ?? Config.TelemetryConfig.ReplayIncludeDiagnostics.Value;
                     bool includeLogs = body.Value<bool?>("include_logs") ?? Config.TelemetryConfig.ReplayIncludeDebugLogs.Value;
                     bool archiveZip = body.Value<bool?>("archive_zip") ?? Config.TelemetryConfig.ReplayArchiveZip.Value;
+                    bool scrubZip = body.Value<bool?>("scrub_zip") ?? Config.TelemetryConfig.ScrubPersonalInfo.Value;
                     var flushResult = await _mainThread.RunAsync(() =>
                     {
-                        var h = _recorder.FlushReplaySnapshot(_capturesRoot, seconds, tag, out var snap, flashHud: true);
-                        var diag = ReplaySnapshotBundler.CaptureOnMainThread(
-                            _registry,
-                            _statusProvider,
-                            h,
-                            includeDiag,
-                            includeLogs,
-                            archiveZip);
-                        return (Handle: h, Snapshot: snap, Diag: diag);
+                        _hangWatchdog?.BeginSuppress();
+                        try
+                        {
+                            var h = _recorder.FlushReplaySnapshot(_capturesRoot, seconds, tag, out var snap, flashHud: true);
+                            var diag = ReplaySnapshotBundler.CaptureOnMainThread(
+                                _registry,
+                                _statusProvider,
+                                h,
+                                includeDiag,
+                                includeLogs,
+                                archiveZip,
+                                scrubZip);
+                            return (Handle: h, Snapshot: snap, Diag: diag);
+                        }
+                        finally
+                        {
+                            _hangWatchdog?.EndSuppress();
+                        }
                     }, timeoutMs: 30000).ConfigureAwait(false);
 
                     await ReplaySnapshotBundler.WriteAllAsync(flushResult.Handle, flushResult.Snapshot, flushResult.Diag).ConfigureAwait(false);
@@ -339,6 +352,7 @@ internal sealed class LoopbackServer
                     else
                     {
                         string preset = body.Value<string>("preset");
+                        string tagOverride = body.Value<string>("tag");
                         if (!string.IsNullOrEmpty(preset))
                         {
                             string presetPath = Path.IsPathRooted(preset)
@@ -347,7 +361,7 @@ internal sealed class LoopbackServer
                             payload = await _mainThread.RunAsync(() =>
                             {
                                 EnsureRemoteControlEnabled(method, path);
-                                return _bench.StartFromPresetFile(presetPath, _capturesRoot);
+                                return _bench.StartFromPresetFile(presetPath, _capturesRoot, tagOverride);
                             }).ConfigureAwait(false);
                         }
                         else
@@ -356,7 +370,7 @@ internal sealed class LoopbackServer
                             payload = await _mainThread.RunAsync(() =>
                             {
                                 EnsureRemoteControlEnabled(method, path);
-                                return _bench.Start(spec, _capturesRoot);
+                                return _bench.Start(spec, _capturesRoot, tagOverride);
                             }).ConfigureAwait(false);
                         }
                     }

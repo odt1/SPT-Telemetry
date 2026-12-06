@@ -8,6 +8,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\Client\Core\PrivacyScrubber.cs" Link="PrivacyScrubber.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Reference Include="$(SptRoot)EscapeFromTarkov_Data\Managed\Newtonsoft.Json.dll" />
   </ItemGroup>
 </Project>

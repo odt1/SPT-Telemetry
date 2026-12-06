@@ -31,6 +31,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         (UnityEngine.Rendering.LightEvent[])Enum.GetValues(typeof(UnityEngine.Rendering.LightEvent));
 
     private static readonly Dictionary<Type, string[]> CameraScriptHookCache = new();
+    internal static RenderTexture[] SharedRenderTexturesForBundle;
 
     private static readonly HashSet<string> SupportedEftRenderTargets = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -659,6 +660,13 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
     private object SnapshotShadows(Dictionary<string, string> query)
     {
+        bool fastMode = query != null
+            && query.TryGetValue("fast", out string fastVal)
+            && (string.Equals(fastVal, "true", StringComparison.OrdinalIgnoreCase) || fastVal == "1");
+        bool includeInactiveLights = !fastMode
+            || (query != null && query.TryGetValue("include_inactive_lights", out string incVal)
+                && (string.Equals(incVal, "true", StringComparison.OrdinalIgnoreCase) || incVal == "1"));
+
         var refPos = GetReferencePosition();
         var sky = MonoBehaviourSingleton<TOD_Sky>.Instantiated ? MonoBehaviourSingleton<TOD_Sky>.Instance : null;
         ITODSky todFallback = sky == null && TODSkyProvider.IsAvailable ? TODSkyProvider.Instance : null;
@@ -791,8 +799,10 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             render_list_count = ds._renderList != null ? ds._renderList.Count : 0
         } : new { present = false };
 
-        // 4. All Lights (active + inactive so inactive default cullingMask == -1 lights are visible!)
-        var allLights = UnityEngine.Object.FindObjectsOfType<Light>(true);
+        // 4. All Lights (active-only in fast F10 replay mode; active + inactive on explicit /snapshot/shadows)
+        var allLights = UnityEngine.Object.FindObjectsByType<Light>(
+            includeInactiveLights ? FindObjectsInactive.Include : FindObjectsInactive.Exclude,
+            FindObjectsSortMode.None);
         var localShadowLights = new List<(float Dist, object Info)>();
         var inactiveDefaultMaskLights = new List<object>();
         int totalLightsIncludingInactive = 0;
@@ -872,9 +882,38 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         }
         localShadowLights.Sort((a, b) => a.Dist.CompareTo(b.Dist));
 
+        if (fastMode)
+        {
+            return new
+            {
+                fast_mode = true,
+                sun = sunState,
+                quality = qualityState,
+                distant_shadow = distantShadowState,
+                lights = new
+                {
+                    total_lights_including_inactive = includeInactiveLights ? totalLightsIncludingInactive : (int?)null,
+                    total_active_lights = totalActiveLights,
+                    inactive_lights_count = includeInactiveLights ? inactiveLightsCount : (int?)null,
+                    inactive_default_mask_count = includeInactiveLights ? inactiveDefaultMaskCount : (int?)null,
+                    combined_active_shadow_mask = $"0x{combinedActiveShadowMask:X8}",
+                    combined_all_shadow_mask = $"0x{combinedAllShadowMask:X8}",
+                    combined_all_lights_mask = $"0x{combinedAllLightsMask:X8}",
+                    inactive_default_mask_lights = inactiveDefaultMaskLights,
+                    local_shadow_casting_count = localShadowLights.Count,
+                    local_shadow_lights = localShadowLights.Select(x => x.Info).ToArray()
+                },
+                shadow_caster_census = new
+                {
+                    skipped_in_fast_replay = true,
+                    note = "Full per-renderer shadow caster census is skipped during F10 replay to avoid main-thread stalls; query /snapshot/shadows for the complete census."
+                }
+            };
+        }
+
         // 5. Shadow Caster Census across all active Renderers
         var lodRenderers = new HashSet<Renderer>();
-        var lodGroups = UnityEngine.Object.FindObjectsOfType<LODGroup>(false);
+        var lodGroups = UnityEngine.Object.FindObjectsByType<LODGroup>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
         for (int i = 0; i < lodGroups.Length; i++)
         {
             var lg = lodGroups[i];
@@ -911,7 +950,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             }
         }
 
-        var renderers = UnityEngine.Object.FindObjectsOfType<Renderer>(false);
+        var renderers = UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
         var layerBuckets = new LayerCensusBucket[32];
         for (int i = 0; i < 32; i++) layerBuckets[i] = new LayerCensusBucket();
 
@@ -1209,6 +1248,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 fov = Math.Round(cam.fieldOfView, 2),
                 clear_flags = cam.clearFlags.ToString(),
                 culling_mask = cam.cullingMask,
+                use_occlusion_culling = cam.useOcclusionCulling,
                 layer_cull_spherical = cam.layerCullSpherical,
                 layer_cull_distances = nonZeroCulls,
                 target_texture = rt != null ? $"{rt.name} ({rt.width}x{rt.height})" : null,
@@ -1219,7 +1259,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         }
 
         // 2. Active PostProcessLayers & PostProcessVolumes (never call vol.profile unless already instantiated!)
-        var ppLayers = UnityEngine.Object.FindObjectsOfType<PostProcessLayer>(false)
+        var ppLayers = UnityEngine.Object.FindObjectsByType<PostProcessLayer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
             .Where(l => l != null)
             .Select(l => new
             {
@@ -1234,7 +1274,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             })
             .ToArray();
 
-        var ppVolumes = UnityEngine.Object.FindObjectsOfType<PostProcessVolume>(false)
+        var ppVolumes = UnityEngine.Object.FindObjectsByType<PostProcessVolume>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
             .Where(v => v != null)
             .Select(v =>
             {
@@ -1271,7 +1311,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             .ToArray();
 
         // 3. ReflectionProbes
-        var probes = UnityEngine.Object.FindObjectsOfType<ReflectionProbe>(false)
+        var probes = UnityEngine.Object.FindObjectsByType<ReflectionProbe>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
             .Where(p => p != null && p.enabled)
             .Select(p => new
             {
@@ -1290,8 +1330,8 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             .OrderBy(p => p.distance_m)
             .ToArray();
 
-        // 4. RenderTextures
-        var rts = Resources.FindObjectsOfTypeAll<RenderTexture>();
+        // 4. RenderTextures (reuse shared bundle scan when running under F10)
+        var rts = SharedRenderTexturesForBundle ?? Resources.FindObjectsOfTypeAll<RenderTexture>();
         long totalRtBytes = 0;
         int createdRtCount = 0;
         var rtRows = new List<(long Bytes, object Info)>(rts.Length);
@@ -1322,9 +1362,72 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         }
         rtRows.Sort((a, b) => b.Bytes.CompareTo(a.Bytes));
 
+        // 5. Culling & camera-anchor diagnostics (occlusion culling, active terrains, DisablerCullingObject, cam-to-player distance)
+        Camera mainCam = CameraManager.Exist && CameraManager.Instance != null ? CameraManager.Instance.Camera : Camera.main;
+        GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        Player mainPlayer = gw != null ? gw.MainPlayer : null;
+        double? camToPlayerDistM = (mainCam != null && mainPlayer != null)
+            ? Math.Round(Vector3.Distance(mainCam.transform.position, mainPlayer.Position), 2)
+            : (double?)null;
+
+        var activeTerrains = new List<object>();
+        try
+        {
+            Terrain[] terrains = Terrain.activeTerrains;
+            if (terrains != null)
+            {
+                for (int i = 0; i < terrains.Length; i++)
+                {
+                    Terrain t = terrains[i];
+                    if (t == null) continue;
+                    activeTerrains.Add(new
+                    {
+                        name = t.name,
+                        enabled = t.enabled,
+                        draw_heightmap = t.drawHeightmap,
+                        draw_trees_and_foliage = t.drawTreesAndFoliage
+                    });
+                }
+            }
+        }
+        catch { }
+
+        int dcoTotal = 0;
+        int dcoEnabled = 0;
+        int dcoHasEntered = 0;
+        int dcoLocked = 0;
+        try
+        {
+            var dcos = UnityEngine.Object.FindObjectsByType<DisablerCullingObject>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+            dcoTotal = dcos.Length;
+            for (int i = 0; i < dcos.Length; i++)
+            {
+                var dco = dcos[i];
+                if (dco == null) continue;
+                if (dco.enabled) dcoEnabled++;
+                if (dco.HasEntered) dcoHasEntered++;
+                if (dco._lockState) dcoLocked++;
+            }
+        }
+        catch { }
+
         return new
         {
             cameras = camList,
+            culling = new
+            {
+                main_cam_name = mainCam != null ? mainCam.name : null,
+                main_cam_use_occlusion_culling = mainCam != null ? (bool?)mainCam.useOcclusionCulling : null,
+                cam_to_player_dist_m = camToPlayerDistM,
+                active_terrains = activeTerrains,
+                disabler_culling_objects = new
+                {
+                    total = dcoTotal,
+                    enabled_count = dcoEnabled,
+                    has_entered_count = dcoHasEntered,
+                    locked_count = dcoLocked
+                }
+            },
             post_process_layers = ppLayers,
             post_process_volumes = ppVolumes,
             reflection_probes = probes,
@@ -1534,7 +1637,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             var ds = CameraManager.Instance.Camera.GetComponentInChildren<DistantShadow>(true);
             if (ds != null) return ds;
         }
-        return UnityEngine.Object.FindObjectOfType<DistantShadow>(true);
+        return UnityEngine.Object.FindFirstObjectByType<DistantShadow>(FindObjectsInactive.Include);
     }
 
     private static void SetDistantShadowEnabledSafe(DistantShadow ds, bool enable)

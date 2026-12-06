@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -21,7 +22,7 @@ namespace OdtTelemetry.Domains;
 internal sealed class CoreDomain : ITelemetryDomain
 {
     private const string ModProfilerGuid = "com.maschine.ModProfiler";
-    private static readonly Dictionary<string, (string ProductVersion, string FileVersion)> VersionInfoCache =
+    private static readonly ConcurrentDictionary<string, (string ProductVersion, string FileVersion)> VersionInfoCache =
         new(StringComparer.OrdinalIgnoreCase);
 
     public string Name => "core";
@@ -560,7 +561,10 @@ internal sealed class CoreDomain : ITelemetryDomain
             throw new ArgumentException($"Type '{targetType.FullName}' is not a UnityEngine.Object.");
         }
 
-        UnityEngine.Object[] found = UnityEngine.Object.FindObjectsOfType(targetType, includeInactive);
+        UnityEngine.Object[] found = UnityEngine.Object.FindObjectsByType(
+            targetType,
+            includeInactive ? FindObjectsInactive.Include : FindObjectsInactive.Exclude,
+            FindObjectsSortMode.None);
         var results = new List<object>(Math.Min(found.Length, maxResults));
         int totalMatched = 0;
 

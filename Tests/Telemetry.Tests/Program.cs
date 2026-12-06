@@ -8,6 +8,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using OdtTelemetry.Core;
 
 namespace OdtTelemetry.Tests;
 
@@ -32,6 +33,10 @@ internal static class Program
         Run("24/7 safe end-user defaults: HTTP control plane, remote control, and post-raid leak scan are off by default", () => TestSafe247Defaults(repoRoot));
         Run("Remote control gating, live F12 toggle wiring, hotkey gating, and loopback CSRF hardening", () => TestRemoteControlAndCsrfGating(repoRoot));
         Run("F10 replay bundler covers full snapshots, error events, and debug logs", () => TestReplayBundlerWiring(repoRoot));
+        Run("PrivacyScrubber redacts PII, tokens, remote hosts/IPs while preserving versions and loopback", TestPrivacyScrubber);
+        Run("Group 1: Fast F10 (no legacy FindObjectsOfType), FIKA observed bots, and Headless detection", () => TestGroup1FastF10AndFika(repoRoot));
+        Run("Group 2: NLog errors, DMD Harmony attribution, async transpilers, VRAM/RAM flags, ledger, and SUMMARY.md", () => TestGroup2BlindSpots(repoRoot));
+        Run("Milestone M6: Native HangWatchdog DLL staging, config defaults, suppression, and debug/hang action", () => TestMilestoneM6Watchdog(repoRoot));
 
         Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -336,5 +341,179 @@ internal static class Program
         Assert(botsSrc.IndexOf("stuck_dead", StringComparison.Ordinal) >= 0 &&
                botsSrc.IndexOf("dead_without_corpse", StringComparison.Ordinal) >= 0,
             "BotsDomain.SnapshotBots must expose stuck_dead and dead_without_corpse diagnostics.");
+    }
+
+    private static void TestPrivacyScrubber()
+    {
+        var ctx = new ScrubContext
+        {
+            UserProfileDir = @"C:\Users\AlicePlayer",
+            GameRootDir = @"D:\MyPrivateGames\SPT-4.1",
+            ProfileId = "6b0be48d62177fa258cb1f8a",
+            ProfileNickname = "SecretBear99"
+        };
+
+        string sample = string.Join("\n", new[]
+        {
+            @"Log path: C:\Users\AlicePlayer\AppData\LocalLow\Battlestate Games\EscapeFromTarkov\Player.log",
+            @"JSON path: ""D:\\MyPrivateGames\\SPT-4.1\\BepInEx\\plugins\\ODT-Telemetry""",
+            @"Other user: C:/Users/BobUser/Desktop/test.txt",
+            @"Cookie: PHPSESSID=6b0be48d62177fa258cb1f8a",
+            @"Authorization: Bearer super_secret_token_98765",
+            @"Remote FIKA server: http://203.0.113.42:6969/client/items and https://myhome.ddns.net:8443/api",
+            @"Loopback OK: http://127.0.0.1:6969/client/items and http://localhost:7777/status",
+            @"Public link OK: https://github.com/odt1/SPT-Telemetry",
+            @"Versions preserved: EFT 0.16.9.40743, BepInEx 5.4.23.5, Unity 2022.3.43f1",
+            @"""profile_id"": ""6b0be48d62177fa258cb1f8a"", ""name"": ""SecretBear99"", ""nickname"": ""SecretBear99"""
+        });
+
+        string scrubbed = PrivacyScrubber.ScrubText(sample, ctx);
+
+        Assert(scrubbed.IndexOf("AlicePlayer", StringComparison.OrdinalIgnoreCase) < 0, "UserProfile username leaked");
+        Assert(scrubbed.IndexOf("MyPrivateGames", StringComparison.OrdinalIgnoreCase) < 0, "GameRoot path leaked");
+        Assert(scrubbed.IndexOf("BobUser", StringComparison.OrdinalIgnoreCase) < 0, "Generic Windows username leaked");
+        Assert(scrubbed.IndexOf("6b0be48d62177fa258cb1f8a", StringComparison.OrdinalIgnoreCase) < 0, "Profile ID leaked");
+        Assert(scrubbed.IndexOf("super_secret_token_98765", StringComparison.OrdinalIgnoreCase) < 0, "Bearer token leaked");
+        Assert(scrubbed.IndexOf("203.0.113.42", StringComparison.OrdinalIgnoreCase) < 0, "Remote IP leaked");
+        Assert(scrubbed.IndexOf("myhome.ddns.net", StringComparison.OrdinalIgnoreCase) < 0, "Remote DDNS hostname leaked");
+        Assert(scrubbed.IndexOf("SecretBear99", StringComparison.OrdinalIgnoreCase) < 0, "Profile nickname leaked");
+
+        // Must preserve loopback, safe public URLs, and 4-part version strings!
+        Assert(scrubbed.Contains("http://127.0.0.1:6969/client/items"), "Loopback IP should be preserved");
+        Assert(scrubbed.Contains("http://localhost:7777/status"), "Localhost should be preserved");
+        Assert(scrubbed.Contains("https://github.com/odt1/SPT-Telemetry"), "Public GitHub URL should be preserved");
+        Assert(scrubbed.Contains("0.16.9.40743"), "EFT version 0.16.9.40743 must NOT be mangled as an IP");
+        Assert(scrubbed.Contains("5.4.23.5"), "BepInEx version 5.4.23.5 must NOT be mangled as an IP");
+
+        // Command-line args scrubbing
+        string[] rawArgs =
+        {
+            @"D:\MyPrivateGames\SPT-4.1\EscapeFromTarkov.exe",
+            "-batchmode",
+            "-token=6b0be48d62177fa258cb1f8a",
+            "-token", "second_secret_id_1234",
+            @"-config={""BackendUrl"":""https://198.51.100.7:6969"",""Version"":""live""}",
+            "-gc-max-time-slice=4"
+        };
+        string[] scrubbedArgs = PrivacyScrubber.ScrubCommandLineArgs(rawArgs, ctx);
+        string joinedArgs = string.Join(" ", scrubbedArgs);
+        Assert(joinedArgs.Contains("-batchmode"), "Launch flag -batchmode should be preserved");
+        Assert(joinedArgs.Contains("-gc-max-time-slice=4"), "Launch flag -gc-max-time-slice=4 should be preserved");
+        Assert(!joinedArgs.Contains("6b0be48d62177fa258cb1f8a"), "CLI -token= value leaked");
+        Assert(!joinedArgs.Contains("second_secret_id_1234"), "CLI -token <val> leaked");
+        Assert(!joinedArgs.Contains("198.51.100.7"), "CLI BackendUrl remote IP leaked");
+
+        // Sensitive config keys
+        Assert(PrivacyScrubber.IsSensitiveConfigKey("ServerPassword"), "ServerPassword must be flagged sensitive");
+        Assert(PrivacyScrubber.IsSensitiveConfigKey("Discord Webhook URL"), "Webhook URL must be flagged sensitive");
+        Assert(!PrivacyScrubber.IsSensitiveConfigKey("ShadowDistance"), "ShadowDistance must not be flagged sensitive");
+        Assert(PrivacyScrubber.ScrubConfigValue("ApiKey", "sk-live-secret") == "<REDACTED>", "ApiKey value must be redacted");
+    }
+
+    private static void TestGroup1FastF10AndFika(string modRoot)
+    {
+        // Zero legacy sorted FindObjectsOfType / FindObjectOfType calls left under Client/
+        foreach (string csFile in Directory.GetFiles(Path.Combine(modRoot, "Client"), "*.cs", SearchOption.AllDirectories))
+        {
+            string text = File.ReadAllText(csFile, Encoding.UTF8);
+            Assert(!Regex.IsMatch(text, @"\bUnityEngine\.Object\.FindObjects?OfType\b"),
+                $"Legacy FindObject(s)OfType found in {Path.GetFileName(csFile)}; use FindObjectsByType(..., FindObjectsSortMode.None) or FindFirstObjectByType.");
+        }
+
+        string bundler = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "ReplaySnapshotBundler.cs"), Encoding.UTF8);
+        Assert(bundler.Contains("SharedRenderTexturesForBundle"), "ReplaySnapshotBundler must share RenderTexture scan across scene + mipstreaming.");
+        Assert(bundler.Contains("BackgroundSnapshots"), "ReplaySnapshotBundler must run pure-CLR snapshots (mods, harmony) off the main thread.");
+        Assert(bundler.Contains("[\"fast\"] = \"true\""), "ReplaySnapshotBundler must request fast shadows snapshot on F10.");
+
+        string ring = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "RingRecorder.cs"), Encoding.UTF8);
+        Assert(ring.Contains("_suppressNextHitchFrame"), "RingRecorder must suppress self-induced AutoHitchDumpMs event on replay_flush frame.");
+
+        string bots = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "BotsDomain.cs"), Encoding.UTF8);
+        Assert(bots.Contains("fika_observed") && bots.Contains("RegisteredPlayers"),
+            "BotsDomain must support FIKA peer-client RegisteredPlayers (ObservedPlayerView) fallback.");
+
+        string raid = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RaidControlDomain.cs"), Encoding.UTF8);
+        Assert(raid.Contains("IsHeadlessRuntime") && raid.Contains("GraphicsDeviceType.Null") && raid.Contains("IsGameWorldInRaid"),
+            "RaidControlDomain must detect Headless batchmode/Null GPU and treat active GameWorld as in_raid.");
+
+        string plugin = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
+        Assert(plugin.Contains("is_headless = RaidControlDomain.IsHeadlessRuntime()"),
+            "Plugin.BuildStatus must expose is_headless.");
+    }
+
+    private static void TestGroup2BlindSpots(string modRoot)
+    {
+        string leak = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "TelemetryNLogTarget", "OnNLogEvent", "TryParseDmdFrame", "harmony_patchers",
+            "CompactGenericTypeName", "gc_flip_stacks", "truncated_fields"
+        })
+        {
+            Assert(leak.Contains(expected), $"LeakWatchdogDomain.cs missing '{expected}'.");
+        }
+
+        string harmony = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "HarmonyAuditDomain.cs"), Encoding.UTF8);
+        Assert(harmony.Contains("IAsyncStateMachine") && harmony.Contains("async_transpiler_hazards"),
+            "HarmonyAuditDomain.cs must detect Harmony Transpilers on IAsyncStateMachine.MoveNext().");
+
+        string mip = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"), Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "estimated_total_gpu_mb", "dxgi_vram", "VRAM_OVERSUBSCRIBED", "LOW_STREAMING_HEADROOM", "HIGH_UPLOAD_CHURN"
+        })
+        {
+            Assert(mip.Contains(expected), $"MipStreamingDomain.cs missing '{expected}'.");
+        }
+
+        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs"), Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "use_occlusion_culling", "cam_to_player_dist_m", "active_terrains", "disabler_culling_objects", "DisablerCullingObject"
+        })
+        {
+            Assert(render.Contains(expected), $"RenderShadowsDomain.cs missing culling diagnostic '{expected}'.");
+        }
+
+        string bundler = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "ReplaySnapshotBundler.cs"), Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "GlobalMemoryStatusEx", "command_line_args", "ScanSiblingServerMods", "CollapseConsecutiveDuplicateLines",
+            "ram_commit_exceeds_physical", "working_set_trimmed", "SUMMARY.md", "session_raids", "zip_scrubbed"
+        })
+        {
+            Assert(bundler.Contains(expected), $"ReplaySnapshotBundler.cs missing '{expected}'.");
+        }
+
+        string cfg = File.ReadAllText(Path.Combine(modRoot, "Client", "Config", "TelemetryConfig.cs"), Encoding.UTF8);
+        Assert(Regex.IsMatch(cfg, @"ScrubPersonalInfo\s*=\s*config\.Bind\([\s\S]*?""Scrub Personal Paths And Profile IDs""\s*,\s*true\s*,"),
+            "ScrubPersonalInfo must default to true.");
+    }
+
+    private static void TestMilestoneM6Watchdog(string modRoot)
+    {
+        string csproj = File.ReadAllText(Path.Combine(modRoot, "Client", "Telemetry.Client.csproj"), Encoding.UTF8);
+        Assert(csproj.Contains("OdtHangWatch.dll"), "Telemetry.Client.csproj must stage Native/OdtHangWatch.dll.");
+
+        string cfg = File.ReadAllText(Path.Combine(modRoot, "Client", "Config", "TelemetryConfig.cs"), Encoding.UTF8);
+        Assert(Regex.IsMatch(cfg, @"EnableHangWatchdog\s*=\s*config\.Bind\([\s\S]*?""Enable Freeze And Hitch Watchdog""\s*,\s*true\s*,"),
+            "EnableHangWatchdog must default to true.");
+
+        string hangCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "HangWatchdog.cs"), Encoding.UTF8);
+        foreach (string sym in new[]
+        {
+            "OdtHang_Start", "OdtHang_Heartbeat", "OdtHang_GetPendingEventCount",
+            "OdtHang_PollEventsJson", "OdtHang_GetStatsJson", "OdtHang_Stop", "OdtHang_QueryVramInfo",
+            "ActionDebugHang", "JitResolver.ResolveBatch"
+        })
+        {
+            Assert(hangCs.Contains(sym), $"HangWatchdog.cs missing '{sym}'.");
+        }
+
+        string plugin = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
+        Assert(plugin.Contains("RegisterSnapshot(\"hangs\"") && plugin.Contains("RegisterAction(\"debug\", \"hang\""),
+            "Plugin.cs must register hangs snapshot and debug/hang action.");
+        Assert(plugin.Contains("_hangWatchdog?.BeginSuppress()") && plugin.Contains("_hangWatchdog?.EndSuppress()"),
+            "Plugin.cs must suppress HangWatchdog during F10 replay capture.");
     }
 }

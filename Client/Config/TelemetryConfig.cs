@@ -20,6 +20,7 @@ internal static class TelemetryConfig
     internal static ConfigEntry<bool> ReplayIncludeDiagnostics;
     internal static ConfigEntry<bool> ReplayIncludeDebugLogs;
     internal static ConfigEntry<bool> ReplayArchiveZip;
+    internal static ConfigEntry<bool> ScrubPersonalInfo;
     internal static ConfigEntry<float> AutoHitchDumpMs;
     internal static ConfigEntry<bool> EnablePlayerLoopTiming;
     internal static ConfigEntry<bool> ShowHudBanner;
@@ -31,6 +32,10 @@ internal static class TelemetryConfig
 
     internal static ConfigEntry<bool> EnablePassiveWatchdogs;
     internal static ConfigEntry<bool> EnablePostRaidLeakScan;
+    internal static ConfigEntry<bool> EnableHangWatchdog;
+    internal static ConfigEntry<int> HitchSampleThresholdMs;
+    internal static ConfigEntry<int> FreezeCaptureThresholdMs;
+    internal static ConfigEntry<int> FreezeUnrecoveredDumpSec;
 
     internal static void Bind(ConfigFile config)
     {
@@ -94,11 +99,17 @@ internal static class TelemetryConfig
             true,
             "When flushing instant replay (F10 or /capture/flush), also compress the capture folder into a single shareable <capture_id>.zip archive in captures/ on a background thread.");
 
+        ScrubPersonalInfo = config.Bind(
+            SectionRecorder,
+            "Scrub Personal Paths And Profile IDs",
+            true,
+            "When archiving an F10 replay into a shareable .zip, redact Windows usernames, install root paths, profile IDs/names, session tokens, sensitive config values, and non-loopback server URLs/IPs.");
+
         AutoHitchDumpMs = config.Bind(
             SectionRecorder,
             "Auto Hitch Dump Threshold Ms",
             0f,
-            "If > 0, automatically logs an ETW hitch event and dumps context when a single frame exceeds this ms (0 = off).");
+            "If > 0, logs a hitch event into events.jsonl and ETW whenever a single frame exceeds this ms (does not create a separate capture folder; 0 = off).");
 
         EnablePlayerLoopTiming = config.Bind(
             SectionRecorder,
@@ -147,5 +158,35 @@ internal static class TelemetryConfig
             "Enable Post-Raid Static Leak Scan",
             false,
             "Off by default so ODT-Telemetry can stay installed 24/7 with zero post-raid stutter. Enable to automatically scan all loaded BepInEx plugins after raid end + GC for retained raid objects (Player, BotOwner, Airdrops), or trigger on demand via /snapshot/leaks?now=true.");
+
+        EnableHangWatchdog = config.Bind(
+            SectionWatchdogs,
+            "Enable Freeze And Hitch Watchdog",
+            true,
+            "Run the low-overhead native watchdog thread (OdtHangWatch.dll) to capture MainThread stacks on hitches (>= Hitch Sample Threshold Ms) and multi-thread stack histograms on freezes (>= Freeze Capture Threshold Ms). Toggleable live in F12.");
+
+        HitchSampleThresholdMs = config.Bind(
+            SectionWatchdogs,
+            "Hitch Sample Threshold Ms",
+            250,
+            new ConfigDescription(
+                "Main-thread stall duration in ms that triggers a single lightweight stack sample (0 = disable light hitch sampling, keep freeze capture only).",
+                new AcceptableValueRange<int>(0, 5000)));
+
+        FreezeCaptureThresholdMs = config.Bind(
+            SectionWatchdogs,
+            "Freeze Capture Threshold Ms",
+            2000,
+            new ConfigDescription(
+                "Main-thread freeze duration in ms that triggers 50 ms multi-thread stack polling and writes captures/<ts>_hang/hang.json on recovery (0 = off).",
+                new AcceptableValueRange<int>(0, 30000)));
+
+        FreezeUnrecoveredDumpSec = config.Bind(
+            SectionWatchdogs,
+            "Unrecovered Freeze Raw Dump Sec",
+            15,
+            new ConfigDescription(
+                "If the main thread stays completely frozen for this many seconds without recovering, write a raw native stack dump directly to captures/ so force-closing the game does not lose the stacks (0 = off).",
+                new AcceptableValueRange<int>(0, 120)));
     }
 }

@@ -14,6 +14,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 using UnityEngine;
+using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 
 namespace OdtTelemetry.Domains;
@@ -38,12 +39,36 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         registry.RegisterAction("menu", "leave_raid", ActionLeaveRaid);
     }
 
+    internal static bool IsHeadlessRuntime()
+    {
+        try
+        {
+            return Application.isBatchMode || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool IsGameWorldInRaid(GameWorld gw)
+    {
+        if (gw == null || gw is HideoutGameWorld) return false;
+        if (gw.MainPlayer != null) return true;
+        if (IsHeadlessRuntime())
+        {
+            if (gw.RegisteredPlayers != null && gw.RegisteredPlayers.Count > 0) return true;
+            if (gw.AllAlivePlayersList != null && gw.AllAlivePlayersList.Count > 0) return true;
+        }
+        return false;
+    }
+
     public void OnTick2Hz(ref WorldScalars scalars)
     {
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         bool inHideout = gw is HideoutGameWorld;
         Player player = gw != null ? gw.MainPlayer : null;
-        bool inRaid = gw != null && !inHideout && player != null;
+        bool inRaid = IsGameWorldInRaid(gw);
 
         scalars.InRaid = inRaid;
         scalars.InHideout = inHideout;

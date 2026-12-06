@@ -419,7 +419,7 @@ internal sealed class UiDiagDomain : ITelemetryDomain
     {
         var result = new List<object>();
         Canvas[] allCanvases;
-        try { allCanvases = UnityEngine.Object.FindObjectsOfType<Canvas>(); }
+        try { allCanvases = UnityEngine.Object.FindObjectsByType<Canvas>(FindObjectsInactive.Exclude, FindObjectsSortMode.None); }
         catch { return result; }
 
         if (allCanvases == null || allCanvases.Length == 0) return result;

@@ -31,6 +31,8 @@ public sealed class Plugin : BaseUnityPlugin
     private BenchRunner _bench;
     private SurgicalProbeRunner _probes;
     private AllocProfilerRunner _alloc;
+    private SessionRaidLedger _raidLedger;
+    private HangWatchdog _hangWatchdog;
     private LoopbackServer _server;
     private RenderShadowsDomain _renderShadows;
     private RaidControlDomain _raidControl;
@@ -39,6 +41,8 @@ public sealed class Plugin : BaseUnityPlugin
     private volatile bool _remoteControlEnabled;
     private volatile bool _controlPlaneConfigDirty;
     private volatile bool _remoteControlDisabledPending;
+    private volatile bool _hangConfigDirty;
+    private float _nextLedgerTickAt;
     private readonly Dictionary<string, float> _lastUpdateErrAt = new(StringComparer.Ordinal);
 
     private void Awake()
@@ -86,6 +90,15 @@ public sealed class Plugin : BaseUnityPlugin
         _alloc = new AllocProfilerRunner();
         _bench = new BenchRunner(_registry, _recorder, _probes);
 
+        _raidLedger = new SessionRaidLedger();
+        _raidLedger.Initialize();
+        _registry.RegisterSnapshot("session_raids", _ => _raidLedger.BuildSnapshot());
+
+        _hangWatchdog = new HangWatchdog();
+        _hangWatchdog.Initialize(_recorder, CapturesDir);
+        _registry.RegisterSnapshot("hangs", _ => _hangWatchdog.BuildSnapshot());
+        _registry.RegisterAction("debug", "hang", _hangWatchdog.ActionDebugHang);
+
         _remoteControlEnabled = TelemetryConfig.EnableRemoteControl.Value;
         _server = new LoopbackServer(
             ResolveConfiguredListenPort(),
@@ -97,22 +110,33 @@ public sealed class Plugin : BaseUnityPlugin
             _alloc,
             CapturesDir,
             BuildStatus,
-            () => _remoteControlEnabled);
+            () => _remoteControlEnabled,
+            _hangWatchdog);
 
         TelemetryConfig.EnableHttpControlPlane.SettingChanged += OnControlPlaneSettingChanged;
         TelemetryConfig.ListenPort.SettingChanged += OnControlPlaneSettingChanged;
         TelemetryConfig.EnableRemoteControl.SettingChanged += OnRemoteControlSettingChanged;
+        TelemetryConfig.EnableHangWatchdog.SettingChanged += OnHangConfigSettingChanged;
+        TelemetryConfig.HitchSampleThresholdMs.SettingChanged += OnHangConfigSettingChanged;
+        TelemetryConfig.FreezeCaptureThresholdMs.SettingChanged += OnHangConfigSettingChanged;
+        TelemetryConfig.FreezeUnrecoveredDumpSec.SettingChanged += OnHangConfigSettingChanged;
 
         SyncHttpServerState();
 
         string httpState = _server.IsRunning ? $"http=on (127.0.0.1:{_server.Port})" : "http=off";
         string remoteState = _remoteControlEnabled ? "remote=on" : "remote=off";
-        Log.LogInfo($"{ModInfo.Name} {ModInfo.DisplayVersion} loaded ({_registry.Domains.Count} domains, ETW={(EtwEmitter.IsRegistered ? "on" : "off")}, {httpState}, {remoteState})");
+        string hangState = _hangWatchdog.IsRunning ? "hangwatch=on" : "hangwatch=off";
+        Log.LogInfo($"{ModInfo.Name} {ModInfo.DisplayVersion} loaded ({_registry.Domains.Count} domains, ETW={(EtwEmitter.IsRegistered ? "on" : "off")}, {hangState}, {httpState}, {remoteState})");
     }
 
     private void OnControlPlaneSettingChanged(object sender, EventArgs e)
     {
         _controlPlaneConfigDirty = true;
+    }
+
+    private void OnHangConfigSettingChanged(object sender, EventArgs e)
+    {
+        _hangConfigDirty = true;
     }
 
     private void OnRemoteControlSettingChanged(object sender, EventArgs e)
@@ -175,6 +199,12 @@ public sealed class Plugin : BaseUnityPlugin
             SyncHttpServerState();
         }
 
+        if (_hangConfigDirty)
+        {
+            _hangConfigDirty = false;
+            _hangWatchdog?.ApplyConfig();
+        }
+
         if (_remoteControlDisabledPending)
         {
             _remoteControlDisabledPending = false;
@@ -205,6 +235,9 @@ public sealed class Plugin : BaseUnityPlugin
     {
         EtwEmitter.SetFrame(Time.frameCount);
 
+        try { _hangWatchdog?.TickHeartbeat(); }
+        catch (Exception ex) { LogUpdateError("HangWatchdog", ex); }
+
         try { SyncControlPlaneFromConfig(); }
         catch (Exception ex) { LogUpdateError("SyncControlPlane", ex); }
 
@@ -231,6 +264,18 @@ public sealed class Plugin : BaseUnityPlugin
 
         try { _recorder.BeginNextFrame(_registry, TelemetryConfig.EnableFlightRecorder.Value); }
         catch (Exception ex) { LogUpdateError("BeginNextFrame", ex); }
+
+        float now = Time.realtimeSinceStartup;
+        if (now >= _nextLedgerTickAt)
+        {
+            _nextLedgerTickAt = now + 0.5f;
+            try
+            {
+                var scalars = _recorder.LatestScalars;
+                _raidLedger?.Tick2Hz(ref scalars);
+            }
+            catch (Exception ex) { LogUpdateError("SessionRaidLedger", ex); }
+        }
     }
 
     private void LogUpdateError(string stage, Exception ex)
@@ -256,8 +301,18 @@ public sealed class Plugin : BaseUnityPlugin
             TelemetryConfig.ListenPort.SettingChanged -= OnControlPlaneSettingChanged;
         if (TelemetryConfig.EnableRemoteControl != null)
             TelemetryConfig.EnableRemoteControl.SettingChanged -= OnRemoteControlSettingChanged;
+        if (TelemetryConfig.EnableHangWatchdog != null)
+            TelemetryConfig.EnableHangWatchdog.SettingChanged -= OnHangConfigSettingChanged;
+        if (TelemetryConfig.HitchSampleThresholdMs != null)
+            TelemetryConfig.HitchSampleThresholdMs.SettingChanged -= OnHangConfigSettingChanged;
+        if (TelemetryConfig.FreezeCaptureThresholdMs != null)
+            TelemetryConfig.FreezeCaptureThresholdMs.SettingChanged -= OnHangConfigSettingChanged;
+        if (TelemetryConfig.FreezeUnrecoveredDumpSec != null)
+            TelemetryConfig.FreezeUnrecoveredDumpSec.SettingChanged -= OnHangConfigSettingChanged;
 
         try { _server?.Stop(); } catch { }
+        try { _hangWatchdog?.Shutdown(); } catch { }
+        try { _raidLedger?.Shutdown(); } catch { }
         try { _bench?.Shutdown(); } catch { }
         try { _probes?.Shutdown(); } catch { }
         try { _alloc?.Shutdown(); } catch { }
@@ -307,15 +362,30 @@ public sealed class Plugin : BaseUnityPlugin
                 bool includeDiag = TelemetryConfig.ReplayIncludeDiagnostics.Value;
                 bool includeLogs = TelemetryConfig.ReplayIncludeDebugLogs.Value;
                 bool archiveZip = TelemetryConfig.ReplayArchiveZip.Value;
+                bool scrubZip = TelemetryConfig.ScrubPersonalInfo.Value;
                 float seconds = TelemetryConfig.ReplayFlushSeconds.Value;
-                var handle = _recorder.FlushReplaySnapshot(CapturesDir, seconds, "replay", out var frames, flashHud: false);
-                var payload = ReplaySnapshotBundler.CaptureOnMainThread(
-                    _registry,
-                    BuildStatus,
-                    handle,
-                    includeDiag,
-                    includeLogs,
-                    archiveZip);
+
+                CaptureHandle handle;
+                FrameSample[] frames;
+                ReplayDiagnosticPayload payload;
+                _hangWatchdog?.BeginSuppress();
+                try
+                {
+                    handle = _recorder.FlushReplaySnapshot(CapturesDir, seconds, "replay", out frames, flashHud: false);
+                    payload = ReplaySnapshotBundler.CaptureOnMainThread(
+                        _registry,
+                        BuildStatus,
+                        handle,
+                        includeDiag,
+                        includeLogs,
+                        archiveZip,
+                        scrubZip);
+                }
+                finally
+                {
+                    _hangWatchdog?.EndSuppress();
+                }
+
                 _ = ReplaySnapshotBundler.WriteAllAsync(handle, frames, payload);
 
                 string extras = includeDiag && includeLogs ? " + snapshots + logs"
@@ -414,6 +484,7 @@ public sealed class Plugin : BaseUnityPlugin
             captures_dir = CapturesDir,
             plugin_dir = PluginDir,
             screen = screenType,
+            is_headless = RaidControlDomain.IsHeadlessRuntime(),
             in_raid = s.InRaid,
             in_hideout = s.InHideout,
             map = s.MapId,
@@ -466,7 +537,12 @@ public sealed class Plugin : BaseUnityPlugin
             active_capture = _recorder.ActiveCapture,
             bench = _bench.GetStatus(),
             probe = _probes.GetStatus(),
-            alloc_running = _alloc?.IsRunning ?? false
+            alloc_running = _alloc?.IsRunning ?? false,
+            hang_watchdog = new
+            {
+                running = _hangWatchdog?.IsRunning ?? false,
+                native_loaded = HangWatchdog.IsNativeLoaded
+            }
         };
     }
 }

@@ -188,6 +188,7 @@ internal sealed class RingRecorder
     private WorldScalars _scalars;
     private float _next2HzAt;
     private float _lastAutoHitchAt = -100f;
+    private volatile bool _suppressNextHitchFrame;
 
     // Rolling quick stats (last 120 frames)
     private readonly float[] _recentDt = new float[120];
@@ -376,7 +377,10 @@ internal sealed class RingRecorder
         _recentHead = (_recentHead + 1) % _recentDt.Length;
         if (_recentCount < _recentDt.Length) _recentCount++;
 
-        if (autoHitchMs > 0f && dtMs >= autoHitchMs && Time.realtimeSinceStartup - _lastAutoHitchAt > 2f)
+        bool suppressHitch = _suppressNextHitchFrame;
+        if (suppressHitch) _suppressNextHitchFrame = false;
+
+        if (!suppressHitch && autoHitchMs > 0f && dtMs >= autoHitchMs && Time.realtimeSinceStartup - _lastAutoHitchAt > 2f)
         {
             _lastAutoHitchAt = Time.realtimeSinceStartup;
             EventBus.Emit("hitch", "recorder", new
@@ -547,6 +551,7 @@ internal sealed class RingRecorder
 
     internal CaptureHandle FlushReplaySnapshot(string capturesRoot, float seconds, string tag, out FrameSample[] snapshot, bool flashHud = true)
     {
+        _suppressNextHitchFrame = true;
         long nowQpc = QpcClock.Now();
         long minQpc = seconds > 0f
             ? nowQpc - (long)(seconds * QpcClock.Frequency)

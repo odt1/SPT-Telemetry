@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using BepInEx.Bootstrap;
 using HarmonyLib;
 using OdtTelemetry.Core;
@@ -36,6 +37,7 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
         var perOwnerCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         var collisions = new List<(int OwnerCount, string Target, object Entry)>();
         var inlineSuspects = new List<(int IlSize, string Target, object Entry)>();
+        var asyncTranspilerHazards = new List<object>();
         var genericTypeGroups = new Dictionary<(string OpenTypeDef, string MethodName, string ParamSig), GenericTypeGroup>();
         var genericMethodGroups = new Dictionary<(string OpenTypeDef, string MethodName, string ParamSig), GenericMethodGroup>();
         var allMethods = includeAll ? new List<object>(patchedMethods.Count) : null;
@@ -99,6 +101,29 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                 }
                 group.ClosedMethods.Add(mi);
                 group.Targets.Add((target, owners));
+            }
+
+            // Detect Harmony Transpiler on C# compiler-generated IAsyncStateMachine.MoveNext()
+            if (decl != null &&
+                string.Equals(method.Name, "MoveNext", StringComparison.Ordinal) &&
+                info.Transpilers != null && info.Transpilers.Count > 0 &&
+                typeof(IAsyncStateMachine).IsAssignableFrom(decl))
+            {
+                var transpilerOwners = info.Transpilers
+                    .Where(p => p != null && !string.IsNullOrEmpty(p.owner))
+                    .Select(p => p.owner)
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(o => o, StringComparer.Ordinal)
+                    .ToArray();
+                asyncTranspilerHazards.Add(new
+                {
+                    target,
+                    declaring_type = decl.FullName ?? decl.Name,
+                    outer_type = decl.DeclaringType?.FullName,
+                    owners = transpilerOwners,
+                    transpilers = FormatPatches(info.Transpilers),
+                    note = "Harmony Transpiler targeting IAsyncStateMachine.MoveNext() can break compiler-generated locals/branches under Mono; verify IL carefully."
+                });
             }
 
             // Detect Mono JIT inlining risk on small non-virtual, non-abstract methods
@@ -239,10 +264,12 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                 total_patched_methods = processedCount,
                 total_collisions = orderedCollisions.Length,
                 gshared_hazards_count = gsharedHazards.Count,
+                async_transpiler_hazards_count = asyncTranspilerHazards.Count,
                 inline_suspects_count = orderedInline.Length,
                 per_owner_counts = orderedOwners,
                 chainloader_dependency_errors = depErrors,
-                collisions = orderedCollisions
+                collisions = orderedCollisions,
+                async_transpiler_hazards = asyncTranspilerHazards
             };
         }
 
@@ -253,11 +280,13 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                 total_patched_methods = processedCount,
                 total_collisions = orderedCollisions.Length,
                 gshared_hazards_count = gsharedHazards.Count,
+                async_transpiler_hazards_count = asyncTranspilerHazards.Count,
                 inline_suspects_count = orderedInline.Length,
                 per_owner_counts = orderedOwners,
                 chainloader_dependency_errors = depErrors,
                 collisions = orderedCollisions,
                 gshared_hazards = gsharedHazards,
+                async_transpiler_hazards = asyncTranspilerHazards,
                 inline_suspects = orderedInline,
                 all_methods = allMethods
             };
@@ -268,11 +297,13 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             total_patched_methods = processedCount,
             total_collisions = orderedCollisions.Length,
             gshared_hazards_count = gsharedHazards.Count,
+            async_transpiler_hazards_count = asyncTranspilerHazards.Count,
             inline_suspects_count = orderedInline.Length,
             per_owner_counts = orderedOwners,
             chainloader_dependency_errors = depErrors,
             collisions = orderedCollisions,
             gshared_hazards = gsharedHazards,
+            async_transpiler_hazards = asyncTranspilerHazards,
             inline_suspects = orderedInline
         };
     }

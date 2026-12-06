@@ -70,19 +70,20 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         }
 
         BotsController botsController = GetBotsController();
-        if (botsController == null) return;
+        var botSet = botsController?.Bots?._botOwners;
+        bool hasBotsController = botsController != null && botSet != null && botSet.Count > 0;
 
-        BotSpawner spawner = botsController.BotSpawner;
-        if (spawner != null)
+        if (botsController != null)
         {
-            int creatorLoading = spawner._botCreator?.BotsLoading ?? 0;
-            scalars.BotsLoading = BotCreationData.ProfilesLoadingProcess + creatorLoading;
-            int waitCount = spawner.SpawnDelaysService?.WaitCount ?? 0;
-            scalars.BotsDelayed = creatorLoading + waitCount;
+            BotSpawner spawner = botsController.BotSpawner;
+            if (spawner != null)
+            {
+                int creatorLoading = spawner._botCreator?.BotsLoading ?? 0;
+                scalars.BotsLoading = BotCreationData.ProfilesLoadingProcess + creatorLoading;
+                int waitCount = spawner.SpawnDelaysService?.WaitCount ?? 0;
+                scalars.BotsDelayed = creatorLoading + waitCount;
+            }
         }
-
-        var botSet = botsController.Bots?._botOwners;
-        if (botSet == null || botSet.Count == 0) return;
 
         Camera cam = CameraManager.Exist ? CameraManager.Instance?.Camera : null;
         bool hasCam = cam != null;
@@ -97,6 +98,51 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         Vector3 refPos = hasCam
             ? cam.transform.position
             : (hasMainPlayer ? mainPlayer.Position : Vector3.zero);
+
+        if (!hasBotsController)
+        {
+            // FIKA peer-client fallback: remote bots/players exist as IPlayer (ObservedPlayerView) in GameWorld.RegisteredPlayers.
+            var registered = gw?.RegisteredPlayers;
+            if (registered == null || registered.Count == 0) return;
+
+            int obsAlive = 0;
+            int obsVisible = 0;
+            int obs30 = 0;
+            int obs80 = 0;
+            for (int i = 0; i < registered.Count; i++)
+            {
+                IPlayer ip = registered[i];
+                if (ip == null || ip.IsYourPlayer || ReferenceEquals(ip, mainPlayer)) continue;
+                var hc = ip.HealthController;
+                if (hc != null && !hc.IsAlive) continue;
+
+                obsAlive++;
+                Vector3 pos = ip.Position;
+                if (hasRefPos)
+                {
+                    float sqrDist = (pos - refPos).sqrMagnitude;
+                    if (sqrDist <= 900f) obs30++;
+                    if (sqrDist <= 6400f) obs80++;
+                }
+
+                bool vis = false;
+                try { vis = ip.IsVisibleToCamera; } catch { }
+                if (!vis && hasCam)
+                {
+                    vis = GeometryUtility.TestPlanesAABB(
+                        _frustumPlanes,
+                        new Bounds(pos + new Vector3(0f, 0.9f, 0f), new Vector3(0.8f, 1.8f, 0.8f)));
+                }
+                if (vis) obsVisible++;
+            }
+
+            scalars.BotsAlive = obsAlive;
+            scalars.BotsActive = obsAlive;
+            scalars.BotsVisible = obsVisible;
+            scalars.BotsWithin30m = obs30;
+            scalars.BotsWithin80m = obs80;
+            return;
+        }
 
         int alive = 0;
         int active = 0;
@@ -368,15 +414,26 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
     {
         BotsController botsController = GetBotsController();
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
-        if (botsController == null)
+        var botSetCheck = botsController?.Bots?._botOwners;
+        if (botsController == null || botSetCheck == null || botSetCheck.Count == 0)
         {
-            return new
+            var registered = gw?.RegisteredPlayers;
+            if (registered != null && registered.Count > 0)
             {
-                available = false,
-                ai_paused = _aiPaused,
-                bigbrain_summary = ReflectionBridge.GetBigBrainSummary(),
-                bots = Array.Empty<object>()
-            };
+                return BuildObservedPlayersSnapshot(gw, registered, botsController != null);
+            }
+
+            if (botsController == null)
+            {
+                return new
+                {
+                    available = false,
+                    source = "none",
+                    ai_paused = _aiPaused,
+                    bigbrain_summary = ReflectionBridge.GetBigBrainSummary(),
+                    bots = Array.Empty<object>()
+                };
+            }
         }
 
         BotSpawner spawner = botsController.BotSpawner;
@@ -544,6 +601,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         return new
         {
             available = true,
+            source = "bots_controller",
             spawner = new
             {
                 max_bots = spawner?.MaxBots ?? 0,
@@ -570,6 +628,111 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 ragdolls_active = ragdollsActive
             },
             dead_without_corpse = deadWithoutCorpse,
+            bots = rows
+        };
+    }
+
+    private object BuildObservedPlayersSnapshot(GameWorld gw, List<IPlayer> registered, bool hasEmptyBotsController)
+    {
+        Camera cam = CameraManager.Exist ? CameraManager.Instance?.Camera : null;
+        bool hasCam = cam != null;
+        if (hasCam)
+        {
+            GeometryUtility.CalculateFrustumPlanes(cam, _frustumPlanes);
+        }
+
+        Player mainPlayer = gw != null ? gw.MainPlayer : null;
+        bool hasRefPos = hasCam || mainPlayer != null;
+        Vector3 refPos = hasCam
+            ? cam.transform.position
+            : (mainPlayer != null ? mainPlayer.Position : Vector3.zero);
+
+        var rows = new List<object>();
+        int aliveCount = 0;
+        int visibleCount = 0;
+        int aiCount = 0;
+        int humanPeerCount = 0;
+
+        for (int i = 0; i < registered.Count; i++)
+        {
+            IPlayer ip = registered[i];
+            if (ip == null || ip.IsYourPlayer || ReferenceEquals(ip, mainPlayer)) continue;
+
+            bool isAlive = true;
+            try
+            {
+                var hc = ip.HealthController;
+                if (hc != null) isAlive = hc.IsAlive;
+            }
+            catch { }
+
+            if (isAlive) aliveCount++;
+            bool isAi = false;
+            try { isAi = ip.IsAI; } catch { }
+            if (isAi) aiCount++;
+            else humanPeerCount++;
+
+            Vector3 pos = Vector3.zero;
+            try { pos = ip.Position; } catch { }
+            float dist = hasRefPos ? Vector3.Distance(pos, refPos) : -1f;
+
+            bool inFrustum = hasCam && GeometryUtility.TestPlanesAABB(
+                _frustumPlanes,
+                new Bounds(pos + new Vector3(0f, 0.9f, 0f), new Vector3(0.8f, 1.8f, 0.8f)));
+            bool visToCam = false;
+            try { visToCam = ip.IsVisibleToCamera; } catch { }
+            if (isAlive && (visToCam || inFrustum)) visibleCount++;
+
+            string nick = null;
+            string role = null;
+            try
+            {
+                nick = ip.Profile?.Nickname;
+                role = ip.Profile?.Info?.Settings?.Role.ToString();
+            }
+            catch { }
+
+            rows.Add(new
+            {
+                id = ip.Id,
+                profile_id = ip.ProfileId,
+                name = nick ?? ip.GetType().Name,
+                player_type = ip.GetType().Name,
+                is_ai = isAi,
+                role,
+                side = ip.Side.ToString(),
+                alive = isAlive,
+                pos = new { x = Math.Round(pos.x, 2), y = Math.Round(pos.y, 2), z = Math.Round(pos.z, 2) },
+                distance_m = dist >= 0f ? Math.Round(dist, 2) : -1.0,
+                in_frustum = inFrustum,
+                is_visible_to_camera = visToCam
+            });
+        }
+
+        return new
+        {
+            available = true,
+            source = "fika_observed",
+            has_empty_bots_controller = hasEmptyBotsController,
+            spawner = new
+            {
+                ai_paused = _aiPaused,
+                bigbrain_summary = ReflectionBridge.GetBigBrainSummary()
+            },
+            counts = new
+            {
+                total_listed = rows.Count,
+                alive = aliveCount,
+                active = aliveCount,
+                ai_count = aiCount,
+                human_peer_count = humanPeerCount,
+                combat = 0,
+                visible = visibleCount,
+                stuck_dead = 0,
+                dead_without_corpse = 0,
+                ragdolls_active = 0
+            },
+            dead_without_corpse = Array.Empty<object>(),
             bots = rows
         };
     }

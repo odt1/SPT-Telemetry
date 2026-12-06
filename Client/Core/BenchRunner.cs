@@ -37,6 +37,7 @@ internal sealed class ExperimentSpec
     [JsonProperty("lock_weather")] public bool LockWeather { get; set; }
     [JsonProperty("weather")] public JObject Weather { get; set; }
     [JsonProperty("enable_player_loop")] public bool EnablePlayerLoop { get; set; } = true;
+    [JsonProperty("wait_distant_shadow_idle")] public bool WaitDistantShadowIdle { get; set; }
     [JsonProperty("phases")] public List<BenchPhaseSpec> Phases { get; set; } = new();
 }
 
@@ -74,6 +75,8 @@ internal sealed class BenchRunner
     private string _lastCaptureDir;
     private int _phaseCursor;
     private bool _inSettle;
+    private bool _waitingDistantShadow;
+    private float _distantShadowWaitDeadline;
     private float _phaseEndsAt;
     private string _lastAbortReason;
 
@@ -141,7 +144,7 @@ internal sealed class BenchRunner
         return expanded;
     }
 
-    internal object Start(ExperimentSpec spec, string capturesRoot)
+    internal object Start(ExperimentSpec spec, string capturesRoot, string tagOverride = null)
     {
         if (_running || _writing) throw new InvalidOperationException("A benchmark is already running or finalizing.");
         if (_probes != null && _probes.IsRunning) throw new InvalidOperationException("Cannot start a benchmark while a surgical probe is running.");
@@ -186,7 +189,10 @@ internal sealed class BenchRunner
         _executed = new List<ExecutedPhaseRecord>(_expanded.Count);
         _lastAbortReason = null;
 
-        _capture = _recorder.StartCapture(capturesRoot, $"bench_{spec.Name}", spec.EnablePlayerLoop);
+        string captureTag = !string.IsNullOrWhiteSpace(tagOverride)
+            ? tagOverride.Trim()
+            : $"bench_{spec.Name}";
+        _capture = _recorder.StartCapture(capturesRoot, captureTag, spec.EnablePlayerLoop);
         _lastCaptureId = _capture.Id;
         _lastCaptureDir = _capture.Directory;
         _running = true;
@@ -241,7 +247,18 @@ internal sealed class BenchRunner
             }
         }
 
-        AdvancePhase();
+        if (spec.WaitDistantShadowIdle && _recorder.LatestScalars.DistantShadowRemaining > 0)
+        {
+            _waitingDistantShadow = true;
+            _distantShadowWaitDeadline = Time.realtimeSinceStartup + 5.0f;
+            _recorder.SetPhase(-1, isSettle: true);
+            HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [WAITING DistantShadow]");
+        }
+        else
+        {
+            _waitingDistantShadow = false;
+            AdvancePhase();
+        }
 
         if (!_running)
         {
@@ -264,7 +281,7 @@ internal sealed class BenchRunner
         };
     }
 
-    internal object StartFromPresetFile(string presetPath, string capturesRoot)
+    internal object StartFromPresetFile(string presetPath, string capturesRoot, string tagOverride = null)
     {
         if (!File.Exists(presetPath))
         {
@@ -273,13 +290,25 @@ internal sealed class BenchRunner
         string json = File.ReadAllText(presetPath, Encoding.UTF8);
         var spec = JsonConvert.DeserializeObject<ExperimentSpec>(json)
             ?? throw new InvalidOperationException($"Failed to parse preset JSON: {presetPath}");
-        return Start(spec, capturesRoot);
+        return Start(spec, capturesRoot, tagOverride);
     }
 
     internal void Tick()
     {
         if (!_running) return;
         float now = Time.realtimeSinceStartup;
+
+        if (_waitingDistantShadow)
+        {
+            int rem = _recorder.LatestScalars.DistantShadowRemaining;
+            if (rem <= 0 || now >= _distantShadowWaitDeadline)
+            {
+                _waitingDistantShadow = false;
+                AdvancePhase();
+            }
+            return;
+        }
+
         if (now < _phaseEndsAt) return;
 
         if (_inSettle)
@@ -470,6 +499,7 @@ internal sealed class BenchRunner
     private object Finish(bool aborted, string reason, bool synchronousWrite = false)
     {
         _running = false;
+        _waitingDistantShadow = false;
         _lastAbortReason = aborted ? reason : null;
         RestoreActiveMutations();
 

@@ -1,0 +1,355 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Runtime.InteropServices;
+using HarmonyLib;
+using UnityEngine;
+using UnityEngine.Profiling;
+using UnityEngine.SceneManagement;
+
+namespace OdtTelemetry.Core;
+
+internal sealed class SessionRaidEntry
+{
+    public int RaidIndex { get; set; }
+    public string Map { get; set; }
+    public string StartedAtUtc { get; set; }
+    public string EndedAtUtc { get; set; }
+    public float StartRealtime { get; set; }
+    public double DurationSec { get; set; }
+    public double? LoadSec { get; set; }
+    public double? ExfilUnloadSec { get; set; }
+
+    public double StartMonoHeapMb { get; set; }
+    public double EndMonoHeapMb { get; set; }
+    public double StartPrivateMb { get; set; }
+    public double EndPrivateMb { get; set; }
+    public double StartWorkingSetMb { get; set; }
+    public double EndWorkingSetMb { get; set; }
+    public double StartNonStreamingMb { get; set; }
+    public double EndNonStreamingMb { get; set; }
+    public double StartRtMb { get; set; }
+    public double EndRtMb { get; set; }
+    public int StartTex2dCount { get; set; }
+    public int EndTex2dCount { get; set; }
+    public int HarmonyPatchedCount { get; set; }
+
+    internal object ToDto() => new
+    {
+        raid_index = RaidIndex,
+        map = Map,
+        started_at_utc = StartedAtUtc,
+        ended_at_utc = EndedAtUtc,
+        duration_sec = Math.Round(DurationSec, 1),
+        load_sec = LoadSec.HasValue ? Math.Round(LoadSec.Value, 2) : (double?)null,
+        exfil_unload_sec = ExfilUnloadSec.HasValue ? Math.Round(ExfilUnloadSec.Value, 2) : (double?)null,
+        start_mono_heap_mb = Math.Round(StartMonoHeapMb, 2),
+        end_mono_heap_mb = Math.Round(EndMonoHeapMb, 2),
+        start_private_mb = Math.Round(StartPrivateMb, 2),
+        end_private_mb = Math.Round(EndPrivateMb, 2),
+        start_working_set_mb = Math.Round(StartWorkingSetMb, 2),
+        end_working_set_mb = Math.Round(EndWorkingSetMb, 2),
+        start_non_streaming_mb = Math.Round(StartNonStreamingMb, 2),
+        end_non_streaming_mb = Math.Round(EndNonStreamingMb, 2),
+        start_rt_mb = Math.Round(StartRtMb, 2),
+        end_rt_mb = Math.Round(EndRtMb, 2),
+        start_tex2d_count = StartTex2dCount,
+        end_tex2d_count = EndTex2dCount,
+        harmony_patched_count = HarmonyPatchedCount
+    };
+}
+
+// Tracks cross-raid progression across a single game session (load time, exfil unload time,
+// RAM/VRAM/Mono/RT/Tex2D/Harmony growth) so a single F10 capture on Raid 3 immediately shows
+// multi-raid accumulation even when earlier raids had no F10 captures.
+internal sealed class SessionRaidLedger
+{
+    private const int MaxStoredRaids = 32;
+    private const double BytesPerMb = 1048576.0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessMemoryCountersEx
+    {
+        public uint cb;
+        public uint PageFaultCount;
+        public UIntPtr PeakWorkingSetSize;
+        public UIntPtr WorkingSetSize;
+        public UIntPtr QuotaPeakPagedPoolUsage;
+        public UIntPtr QuotaPagedPoolUsage;
+        public UIntPtr QuotaPeakNonPagedPoolUsage;
+        public UIntPtr QuotaNonPagedPoolUsage;
+        public UIntPtr PagefileUsage;
+        public UIntPtr PeakPagefileUsage;
+        public UIntPtr PrivateUsage;
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool K32GetProcessMemoryInfo(
+        IntPtr process,
+        out ProcessMemoryCountersEx ppsmemCounters,
+        uint cb);
+
+    private readonly object _sync = new();
+    private readonly string _sessionStartUtc = DateTime.UtcNow.ToString("O");
+    private readonly List<SessionRaidEntry> _completedRaids = new();
+    private SessionRaidEntry _currentRaid;
+    private int _nextRaidIndex = 1;
+    private bool _wasInRaid;
+    private float _loadSignalAt = -1f;
+    private float _exfilEndedAt = -1f;
+    private SessionRaidEntry _pendingExfilEntry;
+    private bool _sceneHooked;
+
+    internal void Initialize()
+    {
+        if (!_sceneHooked)
+        {
+            SceneManager.sceneLoaded += OnSceneLoaded;
+            SceneManager.sceneUnloaded += OnSceneUnloaded;
+            _sceneHooked = true;
+        }
+    }
+
+    internal void Shutdown()
+    {
+        if (_sceneHooked)
+        {
+            try { SceneManager.sceneLoaded -= OnSceneLoaded; } catch { }
+            try { SceneManager.sceneUnloaded -= OnSceneUnloaded; } catch { }
+            _sceneHooked = false;
+        }
+    }
+
+    private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+    {
+        if (string.IsNullOrEmpty(scene.name)) return;
+        string name = scene.name;
+
+        // First non-menu additive/single map scene starts load timer.
+        bool isMenu = name.IndexOf("Menu", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("CommonUI", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("EnvironmentUI", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("Preloader", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        if (!isMenu && !_wasInRaid && _loadSignalAt < 0f)
+        {
+            _loadSignalAt = Time.realtimeSinceStartup;
+        }
+
+        if (isMenu && _pendingExfilEntry != null && _exfilEndedAt >= 0f)
+        {
+            double unloadSec = Math.Max(0.0, Time.realtimeSinceStartup - _exfilEndedAt);
+            lock (_sync)
+            {
+                _pendingExfilEntry.ExfilUnloadSec = unloadSec;
+                _pendingExfilEntry = null;
+                _exfilEndedAt = -1f;
+            }
+        }
+    }
+
+    private void OnSceneUnloaded(Scene scene)
+    {
+        if (_pendingExfilEntry != null && _exfilEndedAt >= 0f)
+        {
+            string name = scene.name ?? string.Empty;
+            if (!string.IsNullOrEmpty(name) &&
+                name.IndexOf("Menu", StringComparison.OrdinalIgnoreCase) < 0 &&
+                name.IndexOf("UI", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                double unloadSec = Math.Max(0.0, Time.realtimeSinceStartup - _exfilEndedAt);
+                lock (_sync)
+                {
+                    if (_pendingExfilEntry != null && !_pendingExfilEntry.ExfilUnloadSec.HasValue)
+                    {
+                        _pendingExfilEntry.ExfilUnloadSec = unloadSec;
+                    }
+                }
+            }
+        }
+    }
+
+    internal void Tick2Hz(ref WorldScalars scalars)
+    {
+        bool inRaid = scalars.InRaid;
+        if (inRaid && !_wasInRaid)
+        {
+            _wasInRaid = true;
+            float now = Time.realtimeSinceStartup;
+            double? loadSec = _loadSignalAt >= 0f ? Math.Max(0.0, now - _loadSignalAt) : (double?)null;
+            _loadSignalAt = -1f;
+
+            var snap = CaptureLightweightMemory();
+            var entry = new SessionRaidEntry
+            {
+                RaidIndex = _nextRaidIndex++,
+                Map = string.IsNullOrWhiteSpace(scalars.MapId) ? "unknown" : scalars.MapId,
+                StartedAtUtc = DateTime.UtcNow.ToString("O"),
+                StartRealtime = now,
+                LoadSec = loadSec,
+                StartMonoHeapMb = snap.MonoHeapMb,
+                EndMonoHeapMb = snap.MonoHeapMb,
+                StartPrivateMb = snap.PrivateMb,
+                EndPrivateMb = snap.PrivateMb,
+                StartWorkingSetMb = snap.WorkingSetMb,
+                EndWorkingSetMb = snap.WorkingSetMb,
+                StartNonStreamingMb = snap.NonStreamingMb,
+                EndNonStreamingMb = snap.NonStreamingMb,
+                StartRtMb = snap.RtMb,
+                EndRtMb = snap.RtMb,
+                StartTex2dCount = snap.Tex2dCount,
+                EndTex2dCount = snap.Tex2dCount,
+                HarmonyPatchedCount = snap.HarmonyPatchedCount
+            };
+
+            lock (_sync)
+            {
+                _currentRaid = entry;
+                _pendingExfilEntry = null;
+                _exfilEndedAt = -1f;
+            }
+        }
+        else if (!inRaid && _wasInRaid)
+        {
+            _wasInRaid = false;
+            float now = Time.realtimeSinceStartup;
+            var snap = CaptureLightweightMemory();
+
+            lock (_sync)
+            {
+                if (_currentRaid != null)
+                {
+                    _currentRaid.EndedAtUtc = DateTime.UtcNow.ToString("O");
+                    _currentRaid.DurationSec = Math.Max(0.0, now - _currentRaid.StartRealtime);
+                    _currentRaid.EndMonoHeapMb = snap.MonoHeapMb;
+                    _currentRaid.EndPrivateMb = snap.PrivateMb;
+                    _currentRaid.EndWorkingSetMb = snap.WorkingSetMb;
+                    _currentRaid.EndNonStreamingMb = snap.NonStreamingMb;
+                    _currentRaid.EndRtMb = snap.RtMb;
+                    _currentRaid.EndTex2dCount = snap.Tex2dCount;
+                    _currentRaid.HarmonyPatchedCount = snap.HarmonyPatchedCount;
+
+                    if (_completedRaids.Count >= MaxStoredRaids)
+                    {
+                        _completedRaids.RemoveAt(0);
+                    }
+                    _completedRaids.Add(_currentRaid);
+                    _pendingExfilEntry = _currentRaid;
+                    _exfilEndedAt = now;
+                    _currentRaid = null;
+                }
+            }
+        }
+    }
+
+    internal object BuildSnapshot()
+    {
+        SessionRaidEntry live = null;
+        List<object> completedDtos;
+
+        lock (_sync)
+        {
+            completedDtos = _completedRaids.Select(r => r.ToDto()).ToList();
+            if (_currentRaid != null)
+            {
+                live = _currentRaid;
+            }
+        }
+
+        object currentDto = null;
+        if (live != null)
+        {
+            var snap = CaptureLightweightMemory();
+            live.DurationSec = Math.Max(0.0, Time.realtimeSinceStartup - live.StartRealtime);
+            live.EndMonoHeapMb = snap.MonoHeapMb;
+            live.EndPrivateMb = snap.PrivateMb;
+            live.EndWorkingSetMb = snap.WorkingSetMb;
+            live.EndNonStreamingMb = snap.NonStreamingMb;
+            live.EndRtMb = snap.RtMb;
+            live.EndTex2dCount = snap.Tex2dCount;
+            live.HarmonyPatchedCount = snap.HarmonyPatchedCount;
+            currentDto = live.ToDto();
+        }
+
+        return new
+        {
+            session_start_utc = _sessionStartUtc,
+            raids_completed = completedDtos.Count,
+            current_raid = currentDto,
+            raids = completedDtos
+        };
+    }
+
+    private struct MemSnap
+    {
+        public double MonoHeapMb;
+        public double PrivateMb;
+        public double WorkingSetMb;
+        public double NonStreamingMb;
+        public double RtMb;
+        public int Tex2dCount;
+        public int HarmonyPatchedCount;
+    }
+
+    private static MemSnap CaptureLightweightMemory()
+    {
+        var snap = new MemSnap();
+        try { snap.MonoHeapMb = Profiler.GetMonoUsedSizeLong() / BytesPerMb; } catch { }
+        try { snap.NonStreamingMb = Texture.nonStreamingTextureMemory / BytesPerMb; } catch { }
+        try
+        {
+            snap.Tex2dCount = (int)(Texture.streamingTextureCount + Texture.nonStreamingTextureCount);
+        }
+        catch { }
+
+        try
+        {
+            var pmc = new ProcessMemoryCountersEx { cb = (uint)Marshal.SizeOf<ProcessMemoryCountersEx>() };
+            if (K32GetProcessMemoryInfo(GetCurrentProcess(), out pmc, pmc.cb))
+            {
+                snap.WorkingSetMb = pmc.WorkingSetSize.ToUInt64() / BytesPerMb;
+                snap.PrivateMb = pmc.PrivateUsage.ToUInt64() / BytesPerMb;
+            }
+        }
+        catch { }
+
+        // Use cached shared RT list if running inside F10 bundle; avoid expensive full RT scan on raid transitions.
+        snap.RtMb = 0.0;
+        try
+        {
+            var sharedRts = Domains.RenderShadowsDomain.SharedRenderTexturesForBundle;
+            if (sharedRts != null)
+            {
+                long rtBytes = 0;
+                for (int i = 0; i < sharedRts.Length; i++)
+                {
+                    var rt = sharedRts[i];
+                    if (rt != null && rt.IsCreated())
+                    {
+                        rtBytes += Profiler.GetRuntimeMemorySizeLong(rt);
+                    }
+                }
+                snap.RtMb = rtBytes / BytesPerMb;
+            }
+        }
+        catch { }
+        try
+        {
+            var patched = Harmony.GetAllPatchedMethods();
+            if (patched != null)
+            {
+                int count = 0;
+                foreach (var _ in patched) count++;
+                snap.HarmonyPatchedCount = count;
+            }
+        }
+        catch { }
+
+        return snap;
+    }
+}

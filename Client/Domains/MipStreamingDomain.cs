@@ -27,6 +27,8 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
     private const double BytesPerMb = 1048576.0;
 
     private static readonly Func<Texture2D, bool> GetLoadAllMips = BuildLoadAllMipsGetter();
+    private static ulong _prevUploadCount;
+    private static float _prevUploadSampleAt = -1f;
 
     public string Name => "mipstreaming";
 
@@ -145,10 +147,57 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         object firstPersonInfo = InspectFirstPersonTextures(streamingActive, includeAll1p, anomalies);
 
         // 6. World Texture2D census (streaming vs non-streaming, degraded streaming mips, largest non-streaming)
-        object worldCensus = InspectWorldTextures(topN);
+        object worldCensus = InspectWorldTextures(topN, out double estimatedTotalGpuMb);
 
         // 7. TextureQuadTree static deferred decal audit
         object quadTreeInfo = InspectTextureQuadTrees(streamingActive, anomalies);
+
+        // 8. Real WDDM VRAM usage vs budget via DXGI 1.4 (when OdtHangWatch.dll is loaded)
+        object dxgiVram = null;
+        if (HangWatchdog.TryQueryVramInfo(out double localUsageMb, out double localBudgetMb, out double nonlocalUsageMb, out double nonlocalBudgetMb))
+        {
+            dxgiVram = new
+            {
+                local_usage_mb = localUsageMb,
+                local_budget_mb = localBudgetMb,
+                nonlocal_usage_mb = nonlocalUsageMb,
+                nonlocal_budget_mb = nonlocalBudgetMb,
+                utilization_pct = localBudgetMb > 0.1 ? Math.Round(100.0 * localUsageMb / localBudgetMb, 1) : 0.0
+            };
+            if (localBudgetMb > 0.1 && localUsageMb >= localBudgetMb * 0.95)
+            {
+                anomalies.Add($"VRAM_OVERSUBSCRIBED:dxgi_usage={localUsageMb:F0}MB,dxgi_budget={localBudgetMb:F0}MB");
+            }
+        }
+        else if (gpuVramMb > 0 && estimatedTotalGpuMb >= gpuVramMb * 0.95)
+        {
+            anomalies.Add($"VRAM_OVERSUBSCRIBED:est_gpu={estimatedTotalGpuMb:F0}MB,gpu_vram={gpuVramMb}MB");
+        }
+
+        if (streamingActive && headroomMb < 512.0 && !anomalies.Any(a => a.StartsWith("BUDGET_STARVED_BY_NON_STREAMING", StringComparison.Ordinal)))
+        {
+            anomalies.Add($"LOW_STREAMING_HEADROOM:headroom={headroomMb:F0}MB");
+        }
+
+        ulong uploadCount = Texture.streamingMipmapUploadCount;
+        ulong pendingCount = Texture.streamingTexturePendingLoadCount;
+        float nowRt = Time.realtimeSinceStartup;
+        double uploadRatePerSec = 0.0;
+        if (_prevUploadSampleAt >= 0f && nowRt > _prevUploadSampleAt + 0.25f && uploadCount >= _prevUploadCount)
+        {
+            uploadRatePerSec = (uploadCount - _prevUploadCount) / (nowRt - _prevUploadSampleAt);
+        }
+        else if (nowRt > 15f)
+        {
+            uploadRatePerSec = uploadCount / nowRt;
+        }
+        _prevUploadCount = uploadCount;
+        _prevUploadSampleAt = nowRt;
+
+        if (streamingActive && (uploadRatePerSec >= 60.0 || pendingCount >= 128))
+        {
+            anomalies.Add($"HIGH_UPLOAD_CHURN:rate={uploadRatePerSec:F1}/s,pending={pendingCount}");
+        }
 
         return new
         {
@@ -156,6 +205,8 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             frame = Time.frameCount,
             anomaly_count = anomalies.Count,
             anomalies,
+            estimated_total_gpu_mb = estimatedTotalGpuMb,
+            dxgi_vram = dxgiVram,
             unity = new
             {
                 streaming_active = streamingActive,
@@ -179,10 +230,12 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 non_streaming_mb = nonStreamingMb,
                 streaming_headroom_mb = headroomMb,
                 budget_deficit_mb = deficitMb,
+                estimated_total_gpu_mb = estimatedTotalGpuMb,
                 streaming_texture_count = Texture.streamingTextureCount,
                 non_streaming_texture_count = Texture.nonStreamingTextureCount,
-                upload_count = Texture.streamingMipmapUploadCount,
-                pending_load_count = Texture.streamingTexturePendingLoadCount,
+                upload_count = uploadCount,
+                upload_rate_per_sec = Math.Round(uploadRatePerSec, 2),
+                pending_load_count = pendingCount,
                 loading_count = Texture.streamingTextureLoadingCount
             },
             eft = new
@@ -281,7 +334,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
     private static List<object> InspectCameras(bool streamingActive, List<string> anomalies)
     {
         var list = new List<object>();
-        Camera[] allCams = UnityEngine.Object.FindObjectsOfType<Camera>(true);
+        Camera[] allCams = UnityEngine.Object.FindObjectsByType<Camera>(FindObjectsInactive.Include, FindObjectsSortMode.None);
         SSAA mainSsaa = CameraManager.Exist && CameraManager.Instance != null ? CameraManager.Instance._sSAA : null;
         Camera opticCam = CameraManager.Exist && CameraManager.Instance?.OpticCameraManager != null
             ? CameraManager.Instance.OpticCameraManager.Camera
@@ -549,7 +602,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         return total;
     }
 
-    private static object InspectWorldTextures(int topN)
+    private static object InspectWorldTextures(int topN, out double estimatedTotalGpuMb)
     {
         Texture2D[] allTex = Resources.FindObjectsOfTypeAll<Texture2D>();
         int total2d = 0;
@@ -657,7 +710,8 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             tex3dEstBytes += t3.mipmapCount > 1 ? (long)(baseBytes * 1.143) : baseBytes;
         }
 
-        RenderTexture[] rts = Resources.FindObjectsOfTypeAll<RenderTexture>();
+        RenderTexture[] rts = RenderShadowsDomain.SharedRenderTexturesForBundle
+            ?? Resources.FindObjectsOfTypeAll<RenderTexture>();
         long rtEstBytes = 0;
         int createdRtCount = 0;
         for (int i = 0; i < rts.Length; i++)
@@ -701,6 +755,10 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             is_readable = x.IsReadable,
             est_gpu_mb = Math.Round(x.EstGpuBytes / BytesPerMb, 2)
         }).ToList();
+
+        estimatedTotalGpuMb = Math.Round(
+            (streamingLoadedEstBytes + nonStreamingEstBytes + arrayEstBytes + cubeEstBytes + tex3dEstBytes + rtEstBytes) / BytesPerMb,
+            2);
 
         return new
         {

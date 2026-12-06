@@ -15,6 +15,7 @@ using EFT.Settings;
 using EFT.Settings.Graphics;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using OdtTelemetry.Domains;
 using UnityEngine;
 using UnityEngine.Profiling;
 using UnityEngine.SceneManagement;
@@ -31,16 +32,27 @@ internal sealed class CapturedSnapshotItem
     public string Error { get; set; }
 }
 
+internal sealed class BackgroundSnapshotTask
+{
+    public string Key { get; set; }
+    public string FileName { get; set; }
+    public Func<Dictionary<string, string>, object> Handler { get; set; }
+    public Dictionary<string, string> Query { get; set; }
+}
+
 internal sealed class ReplayDiagnosticPayload
 {
     public bool IncludeDiagnostics { get; set; }
     public bool IncludeLogs { get; set; }
     public bool ArchiveZip { get; set; }
+    public bool ScrubZip { get; set; }
     public double CaptureMainThreadMs { get; set; }
     public string CapturedAtUtc { get; set; }
     public object Status { get; set; }
     public object SystemInfo { get; set; }
+    public ScrubContext ScrubContext { get; set; }
     public List<CapturedSnapshotItem> Snapshots { get; } = new();
+    public List<BackgroundSnapshotTask> BackgroundSnapshots { get; } = new();
 
     // Resolved on main thread so background I/O never touches Unity APIs.
     public string UnityPlayerLogPath { get; set; }
@@ -58,7 +70,26 @@ internal static class ReplaySnapshotBundler
     private const long MaxMainLogBytes = 4L * 1024L * 1024L;
     private const long MaxPrevLogBytes = 1L * 1024L * 1024L;
     private const long MaxEftLogsTotalBytes = 16L * 1024L * 1024L;
+    private const long LogHeadPreserveBytes = 256L * 1024L;
     private const int MaxEftLogFiles = 20;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryStatusEx
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx lpBuffer);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ProcessMemoryCountersEx
@@ -92,18 +123,20 @@ internal static class ReplaySnapshotBundler
         ReferenceLoopHandling = ReferenceLoopHandling.Ignore
     };
 
-    private static readonly (string SnapshotName, string FileName, Dictionary<string, string> Query)[] DomainSnapshots =
+    private static readonly (string SnapshotName, string FileName, Dictionary<string, string> Query, bool BackgroundSafe)[] DomainSnapshots =
     {
-        ("errors", "errors.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
-        ("bots", "bots.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
-        ("mods", "mods.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
-        ("configs", "configs_changed.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["changed_only"] = "true" }),
-        ("harmony", "harmony.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
-        ("leaks", "leaks.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
-        ("mipstreaming", "mipstreaming.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
-        ("shadows", "shadows.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
-        ("scene", "scene.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
-        ("ui", "ui.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase))
+        ("errors", "errors.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
+        ("hangs", "hangs.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
+        ("session_raids", "session_raids.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
+        ("bots", "bots.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
+        ("mods", "mods.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), true),
+        ("configs", "configs_changed.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["changed_only"] = "true" }, false),
+        ("harmony", "harmony.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), true),
+        ("leaks", "leaks.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
+        ("mipstreaming", "mipstreaming.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
+        ("shadows", "shadows.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
+        ("scene", "scene.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
+        ("ui", "ui.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false)
     };
 
     internal static ReplayDiagnosticPayload CaptureOnMainThread(
@@ -112,14 +145,18 @@ internal static class ReplaySnapshotBundler
         CaptureHandle handle,
         bool includeDiagnostics,
         bool includeLogs,
-        bool archiveZip = false)
+        bool archiveZip = false,
+        bool scrubZip = true)
     {
         var totalSw = Stopwatch.StartNew();
+        var scrubCtx = BuildScrubContextOnMainThread();
         var payload = new ReplayDiagnosticPayload
         {
             IncludeDiagnostics = includeDiagnostics,
             IncludeLogs = includeLogs,
             ArchiveZip = archiveZip,
+            ScrubZip = scrubZip,
+            ScrubContext = scrubCtx,
             CapturedAtUtc = DateTime.UtcNow.ToString("O")
         };
 
@@ -132,52 +169,80 @@ internal static class ReplaySnapshotBundler
         handle.SnapshotsDir = includeDiagnostics ? Path.Combine(handle.Directory, "snapshots") : null;
         handle.LogsDir = includeLogs ? Path.Combine(handle.Directory, "logs") : null;
 
-        if (includeLogs)
-        {
-            ResolveLogPathsOnMainThread(payload);
-        }
+        // Always resolve GameRootPath so background server_mods inventory can run even if includeLogs is false.
+        ResolveLogPathsOnMainThread(payload);
 
         if (includeDiagnostics)
         {
             try { payload.Status = statusProvider?.Invoke(); }
             catch (Exception ex) { payload.Status = new { error = ex.Message }; }
 
-            try { payload.SystemInfo = BuildSystemInfo(); }
+            try { payload.SystemInfo = BuildSystemInfo(scrubCtx); }
             catch (Exception ex) { payload.SystemInfo = new { error = ex.Message }; }
 
             CaptureCustomSnapshot(payload, "player_state", "player_state.json", BuildPlayerStateSnapshot);
 
             if (registry != null)
             {
-                for (int i = 0; i < DomainSnapshots.Length; i++)
+                // Share a single Resources.FindObjectsOfTypeAll<RenderTexture>() scan across mipstreaming + scene.
+                try
                 {
-                    var spec = DomainSnapshots[i];
-                    if (!registry.TryGetSnapshot(spec.SnapshotName, out var handler)) continue;
-                    var sw = Stopwatch.StartNew();
-                    try
+                    RenderShadowsDomain.SharedRenderTexturesForBundle = Resources.FindObjectsOfTypeAll<RenderTexture>();
+                }
+                catch
+                {
+                    RenderShadowsDomain.SharedRenderTexturesForBundle = null;
+                }
+
+                try
+                {
+                    for (int i = 0; i < DomainSnapshots.Length; i++)
                     {
-                        object data = handler(spec.Query);
-                        sw.Stop();
-                        payload.Snapshots.Add(new CapturedSnapshotItem
+                        var spec = DomainSnapshots[i];
+                        if (!registry.TryGetSnapshot(spec.SnapshotName, out var handler)) continue;
+
+                        if (spec.BackgroundSafe)
                         {
-                            Key = spec.SnapshotName,
-                            FileName = spec.FileName,
-                            Data = data,
-                            CaptureMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2)
-                        });
-                    }
-                    catch (Exception ex)
-                    {
-                        sw.Stop();
-                        payload.Snapshots.Add(new CapturedSnapshotItem
+                            payload.BackgroundSnapshots.Add(new BackgroundSnapshotTask
+                            {
+                                Key = spec.SnapshotName,
+                                FileName = spec.FileName,
+                                Handler = handler,
+                                Query = spec.Query
+                            });
+                            continue;
+                        }
+
+                        var sw = Stopwatch.StartNew();
+                        try
                         {
-                            Key = spec.SnapshotName,
-                            FileName = spec.FileName,
-                            Data = new { error = ex.Message, exception = ex.GetType().FullName },
-                            CaptureMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
-                            Error = ex.Message
-                        });
+                            object data = handler(spec.Query);
+                            sw.Stop();
+                            payload.Snapshots.Add(new CapturedSnapshotItem
+                            {
+                                Key = spec.SnapshotName,
+                                FileName = spec.FileName,
+                                Data = data,
+                                CaptureMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2)
+                            });
+                        }
+                        catch (Exception ex)
+                        {
+                            sw.Stop();
+                            payload.Snapshots.Add(new CapturedSnapshotItem
+                            {
+                                Key = spec.SnapshotName,
+                                FileName = spec.FileName,
+                                Data = new { error = ex.Message, exception = ex.GetType().FullName },
+                                CaptureMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                                Error = ex.Message
+                            });
+                        }
                     }
+                }
+                finally
+                {
+                    RenderShadowsDomain.SharedRenderTexturesForBundle = null;
                 }
             }
         }
@@ -195,18 +260,55 @@ internal static class ReplaySnapshotBundler
 
         var snapshotManifest = new List<object>();
         var serializedByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        string statusJsonText = null;
+        object serverModsInfo = null;
 
         if (payload != null && payload.IncludeDiagnostics)
         {
+            // Run background-safe pure-CLR snapshots (mods FileVersionInfo + harmony reflection) off the Unity main thread.
+            for (int i = 0; i < payload.BackgroundSnapshots.Count; i++)
+            {
+                var bg = payload.BackgroundSnapshots[i];
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    object data = bg.Handler(bg.Query);
+                    sw.Stop();
+                    payload.Snapshots.Add(new CapturedSnapshotItem
+                    {
+                        Key = bg.Key,
+                        FileName = bg.FileName,
+                        Data = data,
+                        CaptureMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2)
+                    });
+                }
+                catch (Exception ex)
+                {
+                    sw.Stop();
+                    payload.Snapshots.Add(new CapturedSnapshotItem
+                    {
+                        Key = bg.Key,
+                        FileName = bg.FileName,
+                        Data = new { error = ex.Message, exception = ex.GetType().FullName },
+                        CaptureMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                        Error = ex.Message
+                    });
+                }
+            }
+
+            // Read-only sibling server mods inventory (SPT/user/mods or SPT_Runtime/user/mods) on background thread.
+            serverModsInfo = ScanSiblingServerMods(payload.GameRootPath);
+
             try
             {
-                string statusJson = SerializeIndented(new
+                statusJsonText = SerializeIndented(new
                 {
                     captured_at_utc = payload.CapturedAtUtc,
                     status = payload.Status,
-                    system = payload.SystemInfo
+                    system = payload.SystemInfo,
+                    server_mods = serverModsInfo
                 });
-                WriteTextAtomic(Path.Combine(handle.Directory, "status.json"), statusJson);
+                WriteTextAtomic(Path.Combine(handle.Directory, "status.json"), statusJsonText);
             }
             catch (Exception ex)
             {
@@ -258,9 +360,13 @@ internal static class ReplaySnapshotBundler
 
         writeSw.Stop();
 
+        object frameStatsObj = ComputeFrameStats(frames);
+        object triageObj = BuildTriageSummary(serializedByKey, statusJsonText);
+
         try
         {
             bool archiveRequested = payload?.ArchiveZip ?? false;
+            bool scrubRequested = payload?.ScrubZip ?? true;
             string archiveFileName = archiveRequested && !string.IsNullOrEmpty(handle.Id)
                 ? handle.Id + ".zip"
                 : null;
@@ -279,8 +385,9 @@ internal static class ReplaySnapshotBundler
                 logs_included = payload?.IncludeLogs ?? false,
                 archive_requested = archiveRequested,
                 archive_file = archiveFileName,
-                frame_stats = ComputeFrameStats(frames),
-                triage = BuildTriageSummary(serializedByKey),
+                zip_scrubbed = archiveRequested && scrubRequested,
+                frame_stats = frameStatsObj,
+                triage = triageObj,
                 snapshots = snapshotManifest,
                 logs = logsSummary
             };
@@ -293,9 +400,19 @@ internal static class ReplaySnapshotBundler
             Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed writing replay_manifest.json: {ex.Message}");
         }
 
+        try
+        {
+            string summaryMd = BuildSummaryMarkdown(handle, payload, frameStatsObj, triageObj, statusJsonText, serializedByKey);
+            WriteTextAtomic(Path.Combine(handle.Directory, "SUMMARY.md"), summaryMd);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed writing SUMMARY.md: {ex.Message}");
+        }
+
         if (payload != null && payload.ArchiveZip)
         {
-            CreateReplayZipArchive(handle);
+            CreateReplayZipArchive(handle, payload.ScrubZip, payload.ScrubContext);
         }
     }
 
@@ -309,7 +426,7 @@ internal static class ReplaySnapshotBundler
         return Path.Combine(parent, name + ".zip");
     }
 
-    internal static void CreateReplayZipArchive(CaptureHandle handle)
+    internal static void CreateReplayZipArchive(CaptureHandle handle, bool scrubText = false, ScrubContext scrubCtx = null)
     {
         if (handle == null || string.IsNullOrWhiteSpace(handle.Directory) || !Directory.Exists(handle.Directory))
         {
@@ -371,8 +488,30 @@ internal static class ReplaySnapshotBundler
 
                     var entry = archive.CreateEntry(relPath, System.IO.Compression.CompressionLevel.Optimal);
                     using var entryStream = entry.Open();
-                    using var srcStream = new FileStream(fullFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                    srcStream.CopyTo(entryStream);
+
+                    if (scrubText && PrivacyScrubber.IsScrubbableFileExtension(relPath))
+                    {
+                        string content;
+                        using (var srcStream = new FileStream(fullFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        using (var reader = new StreamReader(srcStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                        {
+                            content = reader.ReadToEnd();
+                        }
+
+                        if (relPath.EndsWith("configs_changed.json", StringComparison.OrdinalIgnoreCase))
+                        {
+                            content = ScrubSensitiveConfigJson(content);
+                        }
+
+                        string scrubbed = PrivacyScrubber.ScrubText(content, scrubCtx);
+                        byte[] bytesOut = Utf8NoBom.GetBytes(scrubbed);
+                        entryStream.Write(bytesOut, 0, bytesOut.Length);
+                    }
+                    else
+                    {
+                        using var srcStream = new FileStream(fullFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        srcStream.CopyTo(entryStream);
+                    }
                 }
             }
 
@@ -500,7 +639,71 @@ internal static class ReplaySnapshotBundler
         catch { }
     }
 
-    private static object BuildSystemInfo()
+    private static ScrubContext BuildScrubContextOnMainThread()
+    {
+        string userProfile = null;
+        string gameRoot = null;
+        string profileId = null;
+        string profileName = null;
+
+        try { userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); } catch { }
+        try { gameRoot = BepInEx.Paths.GameRootPath; } catch { }
+        try
+        {
+            if (TarkovApplication.Exist(out var app) && app?.Session?.Profile != null)
+            {
+                profileId = app.Session.Profile.Id;
+                profileName = app.Session.Profile.Nickname;
+            }
+            else if (Singleton<GameWorld>.Instantiated && Singleton<GameWorld>.Instance?.MainPlayer?.Profile != null)
+            {
+                var p = Singleton<GameWorld>.Instance.MainPlayer.Profile;
+                profileId = p.Id;
+                profileName = p.Nickname;
+            }
+        }
+        catch { }
+
+        return new ScrubContext
+        {
+            UserProfileDir = userProfile,
+            GameRootDir = gameRoot,
+            ProfileId = profileId,
+            ProfileNickname = profileName
+        };
+    }
+
+    private static string ScrubSensitiveConfigJson(string rawJson)
+    {
+        if (string.IsNullOrWhiteSpace(rawJson)) return rawJson;
+        try
+        {
+            var root = JObject.Parse(rawJson);
+            var entries = root["entries"] as JArray;
+            if (entries == null) return rawJson;
+            bool changed = false;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (entries[i] is not JObject e) continue;
+                string key = e.Value<string>("key");
+                if (!PrivacyScrubber.IsSensitiveConfigKey(key)) continue;
+                string val = e["value"]?.ToString();
+                string scrubbed = PrivacyScrubber.ScrubConfigValue(key, val);
+                if (!string.Equals(val, scrubbed, StringComparison.Ordinal))
+                {
+                    e["value"] = scrubbed;
+                    changed = true;
+                }
+            }
+            return changed ? root.ToString(Formatting.Indented) : rawJson;
+        }
+        catch
+        {
+            return rawJson;
+        }
+    }
+
+    private static object BuildSystemInfo(ScrubContext scrubCtx)
     {
         long workingSet = 0;
         long privateMem = 0;
@@ -533,6 +736,44 @@ internal static class ReplaySnapshotBundler
         }
 
         const double mb = 1024.0 * 1024.0;
+        double? sysAvailMb = null;
+        double? commitLimitMb = null;
+        double? commitAvailMb = null;
+        double? commitChargeMb = null;
+        double? pagefileTotalMb = null;
+        uint? memLoadPct = null;
+        try
+        {
+            var ms = new MemoryStatusEx { dwLength = (uint)Marshal.SizeOf<MemoryStatusEx>() };
+            if (GlobalMemoryStatusEx(ref ms))
+            {
+                memLoadPct = ms.dwMemoryLoad;
+                sysAvailMb = Math.Round(ms.ullAvailPhys / mb, 2);
+                commitLimitMb = Math.Round(ms.ullTotalPageFile / mb, 2);
+                commitAvailMb = Math.Round(ms.ullAvailPageFile / mb, 2);
+                commitChargeMb = Math.Round((ms.ullTotalPageFile - ms.ullAvailPageFile) / mb, 2);
+                ulong pfBytes = ms.ullTotalPageFile > ms.ullTotalPhys ? ms.ullTotalPageFile - ms.ullTotalPhys : 0UL;
+                pagefileTotalMb = Math.Round(pfBytes / mb, 2);
+            }
+        }
+        catch { }
+
+        double? dxgiVramUsageMb = null;
+        double? dxgiVramBudgetMb = null;
+        if (HangWatchdog.TryQueryVramInfo(out double lu, out double lb, out _, out _))
+        {
+            dxgiVramUsageMb = lu;
+            dxgiVramBudgetMb = lb;
+        }
+
+        string[] cmdArgs = Array.Empty<string>();
+        try
+        {
+            cmdArgs = PrivacyScrubber.ScrubCommandLineArgs(Environment.GetCommandLineArgs(), scrubCtx);
+        }
+        catch { }
+
+        bool isHeadless = RaidControlDomain.IsHeadlessRuntime();
         string qualityName = null;
         try
         {
@@ -590,6 +831,8 @@ internal static class ReplaySnapshotBundler
         return new
         {
             pid,
+            is_headless = isHeadless,
+            command_line_args = cmdArgs,
             uptime_sec = Math.Round(Time.realtimeSinceStartup, 2),
             frame = Time.frameCount,
             app_version = Application.version,
@@ -617,6 +860,14 @@ internal static class ReplaySnapshotBundler
             {
                 process_working_set_mb = Math.Round(workingSet / mb, 2),
                 process_private_mb = Math.Round(privateMem / mb, 2),
+                system_memory_load_pct = memLoadPct,
+                system_ram_avail_mb = sysAvailMb,
+                pagefile_total_mb = pagefileTotalMb,
+                commit_limit_mb = commitLimitMb,
+                commit_avail_mb = commitAvailMb,
+                commit_charge_mb = commitChargeMb,
+                dxgi_vram_usage_mb = dxgiVramUsageMb,
+                dxgi_vram_budget_mb = dxgiVramBudgetMb,
                 unity_total_allocated_mb = Math.Round(Profiler.GetTotalAllocatedMemoryLong() / mb, 2),
                 unity_total_reserved_mb = Math.Round(Profiler.GetTotalReservedMemoryLong() / mb, 2),
                 mono_used_mb = Math.Round(Profiler.GetMonoUsedSizeLong() / mb, 2),
@@ -650,7 +901,7 @@ internal static class ReplaySnapshotBundler
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         bool inHideout = gw is HideoutGameWorld;
         Player mp = gw != null ? gw.MainPlayer : null;
-        bool inRaid = gw != null && !inHideout && mp != null;
+        bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
 
         object mainPlayerDto = null;
         if (mp != null)
@@ -840,7 +1091,7 @@ internal static class ReplaySnapshotBundler
     private static object CopyLogFileSafe(string srcPath, string destPath, string kind, long maxBytes)
         => CopyLogFileSafe(srcPath, destPath, kind, maxBytes, out _);
 
-    private static object CopyLogFileSafe(string srcPath, string destPath, string kind, long maxBytes, out long bytesWritten)
+    internal static object CopyLogFileSafe(string srcPath, string destPath, string kind, long maxBytes, out long bytesWritten)
     {
         bytesWritten = 0;
         if (string.IsNullOrWhiteSpace(srcPath) || !File.Exists(srcPath))
@@ -857,40 +1108,58 @@ internal static class ReplaySnapshotBundler
 
             bool truncated = false;
             long originalBytes;
+            long headBytesWritten = 0;
+            long tailBytesWritten = 0;
+            long collapsedDuplicates = 0;
 
             using (var src = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
             using (var dst = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
             {
                 originalBytes = src.Length;
-                if (originalBytes > maxBytes && maxBytes > 0)
+
+                if (maxBytes > 0 && originalBytes > maxBytes)
                 {
                     truncated = true;
-                    long startOffset = originalBytes - maxBytes;
-                    src.Seek(startOffset, SeekOrigin.Begin);
+                    long headBudget = Math.Min(LogHeadPreserveBytes, maxBytes / 4);
+                    long tailBudget = Math.Max(4096L, maxBytes - headBudget - 512L);
 
-                    // Advance past partial first line so UTF-8 characters and log lines stay intact.
-                    int b;
-                    int skipped = 0;
-                    while (skipped < 4096 && (b = src.ReadByte()) >= 0)
-                    {
-                        skipped++;
-                        if (b == '\n') break;
-                    }
+                    // 1. Preserve HEAD (startup header, plugin load list, first exception) with duplicate collapse
+                    byte[] headBuf = ReadExactSegment(src, 0, (int)Math.Min(headBudget, originalBytes));
+                    string headText = CollapseConsecutiveDuplicateLines(
+                        TrimToLastNewline(Encoding.UTF8.GetString(headBuf)),
+                        out long headCollapsed);
+                    collapsedDuplicates += headCollapsed;
+                    byte[] headOut = Utf8NoBom.GetBytes(headText);
+                    dst.Write(headOut, 0, headOut.Length);
+                    headBytesWritten = headOut.Length;
+                    bytesWritten += headOut.Length;
 
+                    long omittedBytes = Math.Max(0L, originalBytes - headBudget - tailBudget);
                     byte[] banner = Utf8NoBom.GetBytes(
-                        $"[ODT-Telemetry: truncated to trailing ~{maxBytes} bytes of {originalBytes} total bytes]\n");
+                        $"\n[ODT-Telemetry: preserved head ({headOut.Length} B) + tail (~{tailBudget} B) of {originalBytes} total bytes; omitted ~{omittedBytes} middle bytes]\n");
                     dst.Write(banner, 0, banner.Length);
                     bytesWritten += banner.Length;
-                }
 
-                byte[] buf = new byte[65536];
-                long remaining = maxBytes > 0 ? maxBytes : long.MaxValue;
-                int read;
-                while (remaining > 0 && (read = src.Read(buf, 0, (int)Math.Min(buf.Length, remaining))) > 0)
+                    // 2. Preserve TAIL aligned cleanly to a line boundary, also collapsing spam loops
+                    long tailStart = Math.Max(headBudget, originalBytes - tailBudget);
+                    int tailLen = (int)Math.Min(tailBudget, originalBytes - tailStart);
+                    byte[] tailBuf = ReadExactSegment(src, tailStart, tailLen);
+                    string tailRaw = TrimLeadingPartialLine(Encoding.UTF8.GetString(tailBuf));
+                    string tailText = CollapseConsecutiveDuplicateLines(tailRaw, out long tailCollapsed);
+                    collapsedDuplicates += tailCollapsed;
+                    byte[] tailOut = Utf8NoBom.GetBytes(tailText);
+                    dst.Write(tailOut, 0, tailOut.Length);
+                    tailBytesWritten = tailOut.Length;
+                    bytesWritten += tailOut.Length;
+                }
+                else
                 {
-                    dst.Write(buf, 0, read);
-                    bytesWritten += read;
-                    remaining -= read;
+                    // File fits inside budget: still collapse repetitive spam storms (>= 5 identical consecutive lines)
+                    byte[] fullBuf = ReadExactSegment(src, 0, (int)Math.Min(originalBytes, Math.Max(maxBytes, 64L * 1024L * 1024L)));
+                    string fullText = CollapseConsecutiveDuplicateLines(Encoding.UTF8.GetString(fullBuf), out collapsedDuplicates);
+                    byte[] outBytes = Utf8NoBom.GetBytes(fullText);
+                    dst.Write(outBytes, 0, outBytes.Length);
+                    bytesWritten = outBytes.Length;
                 }
             }
 
@@ -904,6 +1173,9 @@ internal static class ReplaySnapshotBundler
                 original_bytes = originalBytes,
                 copied_bytes = bytesWritten,
                 truncated,
+                head_bytes = headBytesWritten,
+                tail_bytes = tailBytesWritten,
+                collapsed_duplicate_lines = collapsedDuplicates,
                 mtime_utc = fi.LastWriteTimeUtc.ToString("O")
             };
         }
@@ -917,6 +1189,167 @@ internal static class ReplaySnapshotBundler
                 error = ex.Message
             };
         }
+    }
+
+    private static byte[] ReadExactSegment(FileStream src, long offset, int length)
+    {
+        if (length <= 0) return Array.Empty<byte>();
+        src.Seek(offset, SeekOrigin.Begin);
+        byte[] buf = new byte[length];
+        int totalRead = 0;
+        while (totalRead < length)
+        {
+            int n = src.Read(buf, totalRead, length - totalRead);
+            if (n <= 0) break;
+            totalRead += n;
+        }
+        if (totalRead == length) return buf;
+        byte[] trimmed = new byte[totalRead];
+        Buffer.BlockCopy(buf, 0, trimmed, 0, totalRead);
+        return trimmed;
+    }
+
+    private static string TrimToLastNewline(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        int idx = text.LastIndexOf('\n');
+        return idx >= 0 ? text.Substring(0, idx + 1) : text;
+    }
+
+    private static string TrimLeadingPartialLine(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        int idx = text.IndexOf('\n');
+        return idx >= 0 && idx + 1 < text.Length ? text.Substring(idx + 1) : text;
+    }
+
+    internal static string CollapseConsecutiveDuplicateLines(string text, out long collapsedCount)
+    {
+        collapsedCount = 0;
+        if (string.IsNullOrEmpty(text)) return text ?? string.Empty;
+
+        long collapsed = 0;
+        var sb = new StringBuilder(Math.Min(text.Length, 1024 * 1024));
+        using var reader = new StringReader(text);
+        string prev = null;
+        int repeat = 0;
+        string line;
+
+        void FlushRepeat()
+        {
+            if (repeat <= 0) return;
+            if (repeat < 4)
+            {
+                for (int i = 0; i < repeat; i++)
+                {
+                    sb.Append(prev).Append('\n');
+                }
+            }
+            else
+            {
+                collapsed += repeat;
+                sb.Append("[ODT-Telemetry: previous line repeated ").Append(repeat).Append("x]\n");
+            }
+            repeat = 0;
+        }
+
+        while ((line = reader.ReadLine()) != null)
+        {
+            if (prev != null && string.Equals(line, prev, StringComparison.Ordinal))
+            {
+                repeat++;
+                continue;
+            }
+
+            FlushRepeat();
+            sb.Append(line).Append('\n');
+            prev = line;
+        }
+
+        FlushRepeat();
+        collapsedCount = collapsed;
+        return sb.ToString();
+    }
+
+    private static object ScanSiblingServerMods(string gameRootPath)
+    {
+        if (string.IsNullOrWhiteSpace(gameRootPath)) return new { found = false, mods = Array.Empty<object>() };
+
+        string[] candidates =
+        {
+            Path.Combine(gameRootPath, "SPT", "user", "mods"),
+            Path.Combine(gameRootPath, "SPT_Runtime", "user", "mods"),
+            Path.Combine(gameRootPath, "user", "mods")
+        };
+
+        string modsDir = null;
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            if (Directory.Exists(candidates[i]))
+            {
+                modsDir = candidates[i];
+                break;
+            }
+        }
+
+        if (modsDir == null)
+        {
+            return new { found = false, mods = Array.Empty<object>() };
+        }
+
+        var list = new List<object>();
+        try
+        {
+            var dirs = Directory.GetDirectories(modsDir);
+            Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < dirs.Length && i < 256; i++)
+            {
+                string d = dirs[i];
+                string folder = Path.GetFileName(d);
+                string version = null;
+                string author = null;
+
+                string pkgPath = Path.Combine(d, "package.json");
+                if (File.Exists(pkgPath))
+                {
+                    try
+                    {
+                        var pkg = JObject.Parse(File.ReadAllText(pkgPath, Encoding.UTF8));
+                        version = pkg.Value<string>("version");
+                        author = pkg.Value<string>("author");
+                    }
+                    catch { }
+                }
+
+                if (string.IsNullOrEmpty(version))
+                {
+                    try
+                    {
+                        var dlls = Directory.GetFiles(d, "*.dll", SearchOption.TopDirectoryOnly);
+                        if (dlls.Length > 0)
+                        {
+                            var fvi = FileVersionInfo.GetVersionInfo(dlls[0]);
+                            version = !string.IsNullOrEmpty(fvi.ProductVersion) ? fvi.ProductVersion : fvi.FileVersion;
+                        }
+                    }
+                    catch { }
+                }
+
+                list.Add(new { name = folder, version, author });
+            }
+        }
+        catch (Exception ex)
+        {
+            return new { found = true, path = modsDir, error = ex.Message, count = list.Count, mods = list };
+        }
+
+        return new
+        {
+            found = true,
+            path = modsDir,
+            count = list.Count,
+            mods = list
+        };
     }
 
     private static object ComputeFrameStats(FrameSample[] frames)
@@ -967,7 +1400,7 @@ internal static class ReplaySnapshotBundler
         };
     }
 
-    private static object BuildTriageSummary(Dictionary<string, string> serializedByKey)
+    private static object BuildTriageSummary(Dictionary<string, string> serializedByKey, string statusJsonText)
     {
         long? totalErrors = null;
         int? distinctErrorKeys = null;
@@ -978,8 +1411,40 @@ internal static class ReplaySnapshotBundler
         int? deadWithoutCorpse = null;
         int? harmonyCollisions = null;
         int? harmonyGshared = null;
+        int? harmonyAsyncTranspilers = null;
         int? mipAnomalies = null;
+        bool vramOversubscribed = false;
         int? loadedMods = null;
+        long? hangsCount = null;
+        long? hitchesSampled = null;
+        bool ramCommitExceedsPhysical = false;
+        bool workingSetTrimmed = false;
+        bool isHeadless = false;
+
+        if (!string.IsNullOrEmpty(statusJsonText))
+        {
+            try
+            {
+                var stRoot = JObject.Parse(statusJsonText);
+                var sys = stRoot["system"] as JObject;
+                var mem = sys?["memory"] as JObject;
+                isHeadless = sys?.Value<bool?>("is_headless") ?? false;
+                double sysRamMb = sys?.Value<double?>("system_ram_mb") ?? 0.0;
+                double privMb = mem?.Value<double?>("process_private_mb") ?? 0.0;
+                double wsMb = mem?.Value<double?>("process_working_set_mb") ?? 0.0;
+                double commitChargeMb = mem?.Value<double?>("commit_charge_mb") ?? 0.0;
+
+                if (sysRamMb > 0.0 && (commitChargeMb > sysRamMb * 0.95 || privMb > sysRamMb * 0.85))
+                {
+                    ramCommitExceedsPhysical = true;
+                }
+                if (privMb > 4096.0 && wsMb > 0.0 && wsMb < privMb * 0.65)
+                {
+                    workingSetTrimmed = true;
+                }
+            }
+            catch { }
+        }
 
         if (TryParseObj(serializedByKey, "errors", out var errObj))
         {
@@ -987,6 +1452,12 @@ internal static class ReplaySnapshotBundler
             distinctErrorKeys = errObj.Value<int?>("distinct_error_keys");
             gcModeFlips = errObj.Value<int?>("gc_mode_flip_count");
             playerLoopReplacements = errObj.Value<int?>("player_loop_replacement_count");
+        }
+
+        if (TryParseObj(serializedByKey, "hangs", out var hangsObj))
+        {
+            hangsCount = hangsObj.Value<long?>("total_freezes");
+            hitchesSampled = hangsObj.Value<long?>("total_hitches");
         }
 
         if (TryParseObj(serializedByKey, "bots", out var botsObj))
@@ -1001,11 +1472,25 @@ internal static class ReplaySnapshotBundler
         {
             harmonyCollisions = harmObj.Value<int?>("total_collisions");
             harmonyGshared = harmObj.Value<int?>("gshared_hazards_count");
+            harmonyAsyncTranspilers = harmObj.Value<int?>("async_transpiler_hazards_count");
         }
 
         if (TryParseObj(serializedByKey, "mipstreaming", out var mipObj))
         {
             mipAnomalies = mipObj.Value<int?>("anomaly_count");
+            var anomArr = mipObj["anomalies"] as JArray;
+            if (anomArr != null)
+            {
+                for (int i = 0; i < anomArr.Count; i++)
+                {
+                    string a = anomArr[i]?.ToString() ?? string.Empty;
+                    if (a.StartsWith("VRAM_OVERSUBSCRIBED", StringComparison.Ordinal))
+                    {
+                        vramOversubscribed = true;
+                        break;
+                    }
+                }
+            }
         }
 
         if (TryParseObj(serializedByKey, "mods", out var modsObj))
@@ -1015,6 +1500,7 @@ internal static class ReplaySnapshotBundler
 
         return new
         {
+            is_headless = isHeadless,
             loaded_mods = loadedMods,
             total_errors = totalErrors,
             distinct_error_keys = distinctErrorKeys,
@@ -1025,8 +1511,178 @@ internal static class ReplaySnapshotBundler
             dead_without_corpse = deadWithoutCorpse,
             harmony_collisions = harmonyCollisions,
             harmony_gshared_hazards = harmonyGshared,
-            mipstreaming_anomalies = mipAnomalies
+            harmony_async_transpiler_hazards = harmonyAsyncTranspilers,
+            mipstreaming_anomalies = mipAnomalies,
+            vram_oversubscribed = vramOversubscribed,
+            ram_commit_exceeds_physical = ramCommitExceedsPhysical,
+            working_set_trimmed = workingSetTrimmed,
+            hangs_count = hangsCount,
+            hitches_sampled = hitchesSampled
         };
+    }
+
+    private static string BuildSummaryMarkdown(
+        CaptureHandle handle,
+        ReplayDiagnosticPayload payload,
+        object frameStatsObj,
+        object triageObj,
+        string statusJsonText,
+        Dictionary<string, string> serializedByKey)
+    {
+        var sb = new StringBuilder(2048);
+        sb.Append("# ODT-Telemetry Replay Summary: ").Append(handle?.Id ?? "replay").Append('\n');
+        sb.Append('\n');
+
+        JObject stRoot = null;
+        if (!string.IsNullOrEmpty(statusJsonText))
+        {
+            try { stRoot = JObject.Parse(statusJsonText); } catch { }
+        }
+        var st = stRoot?["status"] as JObject;
+        var sys = stRoot?["system"] as JObject;
+        var mem = sys?["memory"] as JObject;
+        var srvMods = stRoot?["server_mods"] as JObject;
+        var fs = JObject.FromObject(frameStatsObj ?? new { });
+        var tr = JObject.FromObject(triageObj ?? new { });
+
+        string map = st?.Value<string>("map") ?? "unknown";
+        bool inRaid = st?.Value<bool?>("in_raid") ?? false;
+        bool isHeadless = tr.Value<bool?>("is_headless") ?? false;
+        sb.Append("- **Captured (UTC)**: ").Append(payload?.CapturedAtUtc ?? DateTime.UtcNow.ToString("O")).Append('\n');
+        sb.Append("- **Scene / Map**: `").Append(map).Append("` (in_raid=").Append(inRaid ? "true" : "false")
+            .Append(isHeadless ? ", headless=true" : string.Empty).Append(")\n");
+        sb.Append("- **Client / Unity**: EFT ").Append(sys?.Value<string>("app_version") ?? "?")
+            .Append(", Unity ").Append(sys?.Value<string>("unity_version") ?? "?")
+            .Append(", ODT-Telemetry ").Append(st?.Value<string>("version") ?? "?").Append('\n');
+        sb.Append("- **Hardware**: ").Append(sys?.Value<string>("cpu") ?? "?")
+            .Append(" (").Append(sys?.Value<int?>("cpu_cores") ?? 0).Append(" threads), ")
+            .Append(sys?.Value<string>("gpu") ?? "?")
+            .Append(" (").Append(sys?.Value<int?>("gpu_vram_mb") ?? 0).Append(" MB VRAM), ")
+            .Append(sys?.Value<int?>("system_ram_mb") ?? 0).Append(" MB RAM\n");
+
+        int? clientModCount = tr.Value<int?>("loaded_mods");
+        int? serverModCount = srvMods?.Value<bool?>("found") == true ? srvMods.Value<int?>("count") : null;
+        sb.Append("- **Loaded Mods**: ").Append(clientModCount?.ToString() ?? "?").Append(" client plugins");
+        if (serverModCount.HasValue)
+        {
+            sb.Append(", ").Append(serverModCount.Value).Append(" local server mods");
+        }
+        sb.Append('\n');
+        sb.Append('\n');
+
+        sb.Append("## Frame & Memory Snapshot\n\n");
+        int frameCount = fs.Value<int?>("count") ?? 0;
+        if (frameCount > 0)
+        {
+            sb.Append("- **Frametime (").Append(frameCount).Append(" frames / ")
+                .Append(fs.Value<double?>("duration_sec") ?? 0.0).Append("s)**: p50=")
+                .Append(fs.Value<double?>("p50_dt_ms") ?? 0.0).Append(" ms (")
+                .Append(fs.Value<double?>("fps_p50") ?? 0.0).Append(" FPS), p95=")
+                .Append(fs.Value<double?>("p95_dt_ms") ?? 0.0).Append(" ms, max=")
+                .Append(fs.Value<double?>("max_dt_ms") ?? 0.0).Append(" ms, GC frames=")
+                .Append(fs.Value<int?>("gc_gen0_frames") ?? 0).Append('\n');
+        }
+        else
+        {
+            sb.Append("- **Frametime**: 0 frames recorded in ring buffer.\n");
+        }
+
+        if (mem != null)
+        {
+            sb.Append("- **Process Memory**: Private=").Append(mem.Value<double?>("process_private_mb") ?? 0.0)
+                .Append(" MB, WorkingSet=").Append(mem.Value<double?>("process_working_set_mb") ?? 0.0)
+                .Append(" MB, MonoUsed=").Append(mem.Value<double?>("mono_used_mb") ?? 0.0)
+                .Append(" MB, CommitCharge=").Append(mem.Value<double?>("commit_charge_mb") ?? 0.0)
+                .Append("/").Append(mem.Value<double?>("commit_limit_mb") ?? 0.0).Append(" MB\n");
+            double? dxgiUse = mem.Value<double?>("dxgi_vram_usage_mb");
+            double? dxgiBud = mem.Value<double?>("dxgi_vram_budget_mb");
+            if (dxgiUse.HasValue && dxgiBud.HasValue)
+            {
+                sb.Append("- **GPU VRAM (DXGI)**: ").Append(dxgiUse.Value).Append(" / ").Append(dxgiBud.Value).Append(" MB\n");
+            }
+        }
+
+        if (TryParseObj(serializedByKey, "mipstreaming", out var mipObj))
+        {
+            var mipMem = mipObj["memory"] as JObject;
+            sb.Append("- **Textures / MipStreaming**: TotalEstGPU=").Append(mipObj.Value<double?>("estimated_total_gpu_mb") ?? 0.0)
+                .Append(" MB, NonStreaming=").Append(mipMem?.Value<double?>("non_streaming_mb") ?? 0.0)
+                .Append(" MB, Headroom=").Append(mipMem?.Value<double?>("streaming_headroom_mb") ?? 0.0)
+                .Append(" MB, Anomalies=").Append(mipObj.Value<int?>("anomaly_count") ?? 0).Append('\n');
+        }
+
+        sb.Append('\n');
+        sb.Append("## Key Triage Flags\n\n");
+        var flags = new List<string>();
+        if (tr.Value<bool?>("ram_commit_exceeds_physical") == true)
+            flags.Add("**RAM_COMMIT_EXCEEDS_PHYSICAL**: System/process commit is near or above physical RAM (paging risk).");
+        if (tr.Value<bool?>("working_set_trimmed") == true)
+            flags.Add("**WORKING_SET_TRIMMED**: Working set is far below private bytes (OS paging active).");
+        if (tr.Value<bool?>("vram_oversubscribed") == true)
+            flags.Add("**VRAM_OVERSUBSCRIBED**: Estimated or DXGI VRAM usage is near or over GPU budget.");
+
+        long totalErr = tr.Value<long?>("total_errors") ?? 0;
+        if (totalErr > 0)
+            flags.Add($"**Errors Recorded**: {totalErr} total across {tr.Value<int?>("distinct_error_keys") ?? 0} distinct signatures (see `snapshots/errors.json`).");
+
+        long freezes = tr.Value<long?>("hangs_count") ?? 0;
+        long hitches = tr.Value<long?>("hitches_sampled") ?? 0;
+        if (freezes > 0 || hitches > 0)
+            flags.Add($"**Freeze & Hitch Watchdog**: {freezes} freeze(s), {hitches} sampled hitch(es) (see `snapshots/hangs.json`).");
+
+        int gshared = tr.Value<int?>("harmony_gshared_hazards") ?? 0;
+        int asyncTr = tr.Value<int?>("harmony_async_transpiler_hazards") ?? 0;
+        if (gshared > 0 || asyncTr > 0)
+            flags.Add($"**Harmony Hazards**: {gshared} gshared generic collision(s), {asyncTr} async state-machine transpiler(s) (see `snapshots/harmony.json`).");
+
+        if (flags.Count == 0)
+        {
+            sb.Append("- No critical automatic warnings triggered in this snapshot.\n");
+        }
+        else
+        {
+            for (int i = 0; i < flags.Count; i++)
+            {
+                sb.Append("- ").Append(flags[i]).Append('\n');
+            }
+        }
+
+        if (TryParseObj(serializedByKey, "errors", out var errObj))
+        {
+            var errArr = errObj["errors"] as JArray;
+            if (errArr != null && errArr.Count > 0)
+            {
+                sb.Append('\n').Append("## Top Errors\n\n");
+                for (int i = 0; i < Math.Min(5, errArr.Count); i++)
+                {
+                    if (errArr[i] is not JObject e) continue;
+                    string patchers = e["harmony_patchers"] is JArray pa && pa.Count > 0
+                        ? $" [patchers: {string.Join(", ", pa.Select(x => x.ToString()))}]"
+                        : string.Empty;
+                    sb.Append("- `").Append(e.Value<long?>("count") ?? 0).Append("x` **")
+                        .Append(e.Value<string>("attributed_assembly") ?? "?").Append("** (`")
+                        .Append(e.Value<string>("top_mod_frame") ?? "?").Append("`)").Append(patchers)
+                        .Append(": ").Append(e.Value<string>("type_or_prefix") ?? string.Empty).Append('\n');
+                }
+            }
+        }
+
+        if (TryParseObj(serializedByKey, "session_raids", out var ledgerObj))
+        {
+            int completed = ledgerObj.Value<int?>("raids_completed") ?? 0;
+            if (completed > 0)
+            {
+                sb.Append('\n').Append("## Session Raid Progression\n\n");
+                sb.Append("- Completed raids this session: ").Append(completed).Append(" (full progression in `snapshots/session_raids.json`).\n");
+            }
+        }
+
+        sb.Append('\n').Append("## Bundle Files\n\n");
+        sb.Append("- `frames.csv` + `events.jsonl`: per-frame timing, memory, bots, weather, and event timeline.\n");
+        sb.Append("- `status.json` + `replay_manifest.json`: hardware, EFT graphics settings, server mods, and triage summary.\n");
+        sb.Append("- `snapshots/`: live domain JSON snapshots (`errors`, `hangs`, `session_raids`, `bots`, `mods`, `configs_changed`, `harmony`, `leaks`, `mipstreaming`, `shadows`, `scene`, `ui`, `player_state`).\n");
+        sb.Append("- `logs/`: head+tail preserved `Player.log`, `LogOutput.log`, and latest EFT `Logs/log_*` files.\n");
+        return sb.ToString();
     }
 
     private static bool TryParseObj(Dictionary<string, string> map, string key, out JObject obj)

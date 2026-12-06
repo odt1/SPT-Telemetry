@@ -1,6 +1,6 @@
 # Design Spec & Roadmap: End-User Player Bug-Reporting Mode
 
-> **Status (`0.1.0-alpha.4`)**: Safe 24/7 defaults (`Enable HTTP Control Plane = false`, `Enable Remote Control = false`, `Enable Post-Raid Static Leak Scan = false`), **M3** (in-process `PrivacyScrubber`, `SUMMARY.md`, head+tail spam-collapsed logs, and automatic `.zip` bundling on `F10`), host `report <replay.zip>` / `triage`, and **M6** (native `OdtHangWatch.dll` Freeze & Hitch Watchdog) are **shipped**. Ultra-lite 24/7 mode (**M1-M2**), remaining **M4-M5** polish, and extended diagnostics (**M7-M15**) remain planned milestones.
+> **Status (`1.0.0`)**: Safe 24/7 defaults (`Enable HTTP Control Plane = false`, `Enable Remote Control = false`, `Enable Post-Raid Static Leak Scan = false`), **M3** (in-process `PrivacyScrubber`, `SUMMARY.md`, head+tail spam-collapsed logs, and automatic `.zip` bundling on `F10`), host `report <replay.zip>` / `triage`, and **M6** (native `OdtHangWatch.dll` Freeze & Hitch Watchdog) are **shipped**. Ultra-lite 24/7 mode (**M1-M2**), remaining **M4-M5** polish, and extended diagnostics (**M7-M15**) remain planned milestones.
 
 ## 1. Problem Statement
 
@@ -10,11 +10,11 @@ However, the continuous flight recorder still keeps the full 57-column, 36,000-f
 
 **Goal**: Complete the remaining **`PlayerBugReporter` ultra-lite mode (M1-M2)** for `< 0.02 ms/frame` idle overhead and extended crash/environment diagnostics (**M7-M15**) so regular players can leave `ODT-Telemetry.dll` installed 24/7 with imperceptible cost and press `F10` (or restart after a hard crash) to hand mod authors complete evidence.
 
-## 2. Shipped `0.1.0-alpha.4` Defaults vs. Target Ultra-Lite Player Mode
+## 2. Shipped `1.0.0` Defaults vs. Target Ultra-Lite Player Mode
 
-Every subsystem in `ODT-Telemetry.dll` has a clear cost profile. Here is what ships by default in `0.1.0-alpha.4` compared with the planned Ultra-Lite `PlayerBugReporter` mode (M1-M2):
+Every subsystem in `ODT-Telemetry.dll` has a clear cost profile. Here is what ships by default in `1.0.0` compared with the planned Ultra-Lite `PlayerBugReporter` mode (M1-M2):
 
-| Subsystem | Shipped `0.1.0-alpha.4` Default | Planned Ultra-Lite Mode (M1-M2) | 24/7 Runtime Overhead in Ultra-Lite Mode |
+| Subsystem | Shipped `1.0.0` Default | Planned Ultra-Lite Mode (M1-M2) | 24/7 Runtime Overhead in Ultra-Lite Mode |
 |---|---|---|---|
 | **Loopback HTTP Server (`127.0.0.1:7777`)** | **Disabled** (`Enable HTTP Control Plane = false`, `Enable Remote Control = false`; live-toggleable in `F12`) | **Disabled** (zero open sockets / zero `HttpListener` threads) | `0.00 ms/f`, `0 B` |
 | **Flight Recorder (`RingRecorder`)** | Full 57 cols, 36k frames (~6.5 MB), 6 `ProfilerRecorder`s, 3 camera hooks (`Enable Flight Recorder = true`) | **Ultra-Lite Ring**: 7,200 frames (~60 s @ 120 FPS, `< 0.5 MB`), `dt_ms` + `gc_gen0_delta` + `mono_heap_mb` + 1 Hz coarse state (`map`, `in_raid`, `is_scoped`, `bots_alive`, `clouds`, `pos`); **zero `ProfilerRecorder`s, zero camera hooks** | `< 0.015 ms/f`, `0 B/f` alloc |

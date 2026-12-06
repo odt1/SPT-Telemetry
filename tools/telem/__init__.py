@@ -8,7 +8,7 @@ import re
 import shutil
 from pathlib import Path
 
-__version__ = "0.1.0-alpha.4"
+__version__ = "1.0.0"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 7777

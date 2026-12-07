@@ -330,6 +330,8 @@ internal sealed class SurgicalProbeRunner
             .ToArray();
 
         // Roll up per-mod / per-assembly exact CPU timings (most useful for `probe mods`).
+        // Rank by self_ms_per_frame (additive without nested double-counting) and expose max_method_inclusive_ms_per_frame
+        // alongside sum_inclusive_ms_per_frame (kept as inclusive_ms_per_frame for compatibility).
         var byMod = buckets
             .GroupBy(b =>
             {
@@ -340,6 +342,7 @@ internal sealed class SurgicalProbeRunner
             {
                 var firstOwner = ModOwnership.ResolveAssemblyName(g.First().Assembly);
                 long incTicks = g.Sum(x => x.InclusiveTicks);
+                long maxMethodIncTicks = g.Max(x => x.InclusiveTicks);
                 long selfTicks = g.Sum(x => x.SelfTicks);
                 long calls = g.Sum(x => x.Calls);
                 long maxTicks = g.Max(x => x.MaxFrameTicks);
@@ -354,23 +357,26 @@ internal sealed class SurgicalProbeRunner
                     methods_hit = g.Count(x => x.Calls > 0),
                     calls,
                     calls_per_frame = Math.Round((double)calls / frames, 3),
-                    inclusive_ms_per_frame = Math.Round(incTicks * TicksToMs / frames, 4),
                     self_ms_per_frame = Math.Round(selfTicks * TicksToMs / frames, 4),
+                    inclusive_ms_per_frame = Math.Round(incTicks * TicksToMs / frames, 4),
+                    max_method_inclusive_ms_per_frame = Math.Round(maxMethodIncTicks * TicksToMs / frames, 4),
                     max_frame_ms = Math.Round(maxTicks * TicksToMs, 3),
                     top_methods = g.Where(x => x.Calls > 0)
-                        .OrderByDescending(x => x.InclusiveTicks)
+                        .OrderByDescending(x => x.SelfTicks)
+                        .ThenByDescending(x => x.InclusiveTicks)
                         .Take(3)
                         .Select(x => new
                         {
                             method = x.FullName,
-                            inclusive_ms_per_frame = Math.Round(x.InclusiveTicks * TicksToMs / frames, 4),
                             self_ms_per_frame = Math.Round(x.SelfTicks * TicksToMs / frames, 4),
+                            inclusive_ms_per_frame = Math.Round(x.InclusiveTicks * TicksToMs / frames, 4),
                             calls_per_frame = Math.Round((double)x.Calls / frames, 3)
                         })
                         .ToArray()
                 };
             })
-            .OrderByDescending(m => m.inclusive_ms_per_frame)
+            .OrderByDescending(m => m.self_ms_per_frame)
+            .ThenByDescending(m => m.max_method_inclusive_ms_per_frame)
             .ThenByDescending(m => m.calls)
             .ToArray();
 
@@ -472,9 +478,11 @@ internal sealed class SurgicalProbeRunner
             }
 
             IEnumerable<MethodBase> matches;
-            if (spec.ParameterTypes != null && spec.ParameterTypes.Length > 0)
+            if (spec.ParameterTypes != null)
             {
-                var pTypes = spec.ParameterTypes.Select(pt => FindType(null, pt)).ToArray();
+                Type[] pTypes = spec.ParameterTypes.Length == 0
+                    ? Type.EmptyTypes
+                    : spec.ParameterTypes.Select(pt => Type.GetType(pt, false) ?? FindType(null, pt)).ToArray();
                 if (pTypes.Any(t => t == null))
                 {
                     _warnings.Add($"Parameter type missing for {spec.Type}.{spec.Method}");

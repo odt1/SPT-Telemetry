@@ -779,6 +779,7 @@ internal static class Program
         Assert(DiagHeuristics.ComputeExpectedQualityBias(1, true) == 2, "Medium + SDMode must clamp quality bias to 2");
 
         Assert(DiagHeuristics.ComputeGpuDrivenBlindMipThreshold(0, 0, false) == 2, "High normal headroom blind threshold must be 2");
+        Assert(DiagHeuristics.ComputeGpuDrivenBlindMipThreshold(0, 0, true) == 3, "High + low headroom blind threshold must be 3");
         Assert(DiagHeuristics.ComputeGpuDrivenBlindMipThreshold(1, 0, false) == 2, "Medium normal headroom blind threshold must be 2");
         Assert(DiagHeuristics.ComputeGpuDrivenBlindMipThreshold(2, 0, false) == 3, "Low/SDMode blind threshold must be 3");
         Assert(DiagHeuristics.ComputeGpuDrivenBlindMipThreshold(1, 0, true) == 3, "Medium + low headroom blind threshold must be 3");
@@ -809,6 +810,10 @@ internal static class Program
             "GPU_DRIVEN_STREAMING_BLIND must not fire on Headless");
         Assert(DiagHeuristics.ShouldFlagGpuDrivenStreamingBlind(true, inRaid: true, isHeadless: false, isLoading: false, 0, 1, 0),
             "GPU_DRIVEN_STREAMING_BLIND must fire in raid with unmanaged exclusive blind textures");
+        Assert(!DiagHeuristics.ShouldFlagGpuDrivenStreamingBlind(true, inRaid: true, isHeadless: false, isLoading: false, 4, 0, 0, engineFixesMipActive: true, gpuiManagedCount: 12),
+            "GPU_DRIVEN_STREAMING_BLIND must not false-positive on distant EngineFixes-cleared GPUI textures when source is actively managed");
+        Assert(DiagHeuristics.ShouldFlagGpuDrivenStreamingBlind(true, inRaid: true, isHeadless: false, isLoading: false, 4, 0, 0, engineFixesMipActive: true, gpuiManagedCount: 0),
+            "GPU_DRIVEN_STREAMING_BLIND must still fire if EngineFixes failed to manage GPUI (managedCount=0)");
 
         // 1P weapon blur calibration (TEL-M1)
         Assert(DiagHeuristics.ComputeFirstPersonMaxExpectedMip(engineFixes1pPinningActive: true, globalMipLimit: 0, expectedQualityBias: 2) == 0,
@@ -1100,9 +1105,9 @@ internal static class Program
             Assert(hangCs.Contains(expected), $"HangWatchdog.cs missing '{expected}'.");
         }
 
-        // 4. RingRecorder RenderThread + FinishFrameRendering present wait split
+        // 4. RingRecorder RenderThread + FinishFrameRendering present wait split + silent-loop sentinel
         string ring = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "RingRecorder.cs"), Encoding.UTF8);
-        foreach (string expected in new[] { "\"Render Thread\"", "FinishFrameRendering", "stage_present_wait_ms", "vram_nonlocal_mb", "gpu_throttle_mask" })
+        foreach (string expected in new[] { "\"Render Thread\"", "FinishFrameRendering", "stage_present_wait_ms", "vram_nonlocal_mb", "gpu_throttle_mask", "_accFinishRenderCamsTicks", "hasLoopSample", "WorldScalars.CreateDefault" })
         {
             Assert(ring.Contains(expected), $"RingRecorder.cs missing '{expected}'.");
         }
@@ -1118,23 +1123,31 @@ internal static class Program
             Assert(bundler.Contains(expected), $"ReplaySnapshotBundler.cs missing '{expected}'.");
         }
 
-        // 6. Expanded client mods inventory, probe mods preset, and GPU/UI plugin ownership attribution
+        // 6. Expanded client mods inventory, probe mods preset, ModOwnership thread-safety, and GPU/UI plugin attribution
+        string modOwn = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "ModOwnership.cs"), Encoding.UTF8);
+        Assert(modOwn.Contains("Volatile.Read") && modOwn.Contains("Volatile.Write") && modOwn.Contains("CacheSnapshot"),
+            "ModOwnership.cs must publish an immutable CacheSnapshot via Volatile.Read/Write.");
+
         string core = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "CoreDomain.cs"), Encoding.UTF8);
-        foreach (string expected in new[] { "RegisterProbePreset(\"mods\"", "patchers", "extra_plugin_dlls", "root_graphics_dlls", "TryQueryGpuInfo" })
+        foreach (string expected in new[] { "RegisterProbePreset(\"mods\"", "patchers", "extra_plugin_dlls", "root_graphics_dlls", "TryQueryGpuInfo", "DrainRoundRobin", "AssemblyQualifiedName" })
         {
             Assert(core.Contains(expected), $"CoreDomain.cs missing '{expected}'.");
         }
 
         string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs"), Encoding.UTF8);
-        Assert(render.Contains("mod_gpu_footprint") && render.Contains("owner_mod_guid"),
-            "RenderShadowsDomain.cs must attribute cameras/hooks/post-process effects to plugin GUIDs.");
+        Assert(render.Contains("mod_gpu_footprint") && render.Contains("owner_mod_guid") && render.Contains("isBaseGameCam"),
+            "RenderShadowsDomain.cs must attribute plugin cameras/hooks/post-process effects without misattributing base EFT cameras.");
 
         string ui = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "UiDiagDomain.cs"), Encoding.UTF8);
-        Assert(ui.Contains("mod_ui_canvases") && ui.Contains("owner_mod_guid"),
-            "UiDiagDomain.cs must attribute root canvases and canvas subscribers to plugin GUIDs.");
+        Assert(ui.Contains("mod_ui_canvases") && ui.Contains("owner_mod_guid") && ui.Contains("hasGameBehaviour"),
+            "UiDiagDomain.cs must attribute plugin root canvases without blaming mods on EFT game canvases.");
 
         string probe = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
-        Assert(probe.Contains("by_mod = byMod"),
-            "SurgicalProbeRunner.cs must emit per-mod CPU rollup in by_mod.");
+        Assert(probe.Contains("by_mod = byMod") && probe.Contains("Type.EmptyTypes") && probe.Contains("max_method_inclusive_ms_per_frame"),
+            "SurgicalProbeRunner.cs must emit per-mod CPU rollup sorted by self_ms_per_frame and exact-match 0-arg probes.");
+
+        string plugin = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
+        Assert(plugin.Contains("Singleton<IScreenManager>.Instantiated"),
+            "Plugin.cs must guard EftScreenManager access with Singleton<IScreenManager>.Instantiated.");
     }
 }

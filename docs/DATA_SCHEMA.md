@@ -6,7 +6,7 @@ Every capture folder under `<SPT_PATH>\BepInEx\plugins\ODT-Telemetry\captures\<y
 
 | File / Folder | Producer | Description |
 |---|---|---|
-| `frames.csv` / `frames.parquet` | `RingRecorder` -> `bundle.py` | 57-column per-frame telemetry on hardware QPC ticks |
+| `frames.csv` / `frames.parquet` | `RingRecorder` -> `bundle.py` | 66-column per-frame telemetry on hardware QPC ticks (legacy 56/57-column captures auto-project safe defaults) |
 | `events.jsonl` | `EventBus` | QPC-stamped discrete events (phase flips, config changes, rate-limited Unity/BepInEx errors, GCMode flips, hitches, replay flushes, leak scans) |
 | `phases.json` | `BenchRunner` | Executed A/B phase schedule with settle/measure QPC boundaries and mutations |
 | `presentmon.csv` / `presentmon_norm.csv` / `presentmon.parquet` | `PresentMon` -> `presentmon.py` | Hardware CPU/GPU busy/wait, display latency, present mode, dropped frames |
@@ -15,7 +15,7 @@ Every capture folder under `<SPT_PATH>\BepInEx\plugins\ODT-Telemetry\captures\<y
 | `capture.duckdb` | `bundle.py` | DuckDB database with tables `phases`, `frames`, `presentmon`, `etw_samples` and views `v_frames_gpu`, `v_phase_summary`, `v_etw_hotspots` |
 | `manifest.json` | `bundle.py` | Capture metadata (`qpc_freq`, frame counts, optional stream flags, warnings) |
 | `report.md` / `report.json` | `report.py` | Executive verdict, confound checks, A/B flanking diffs, scoped/unscoped split, bot OLS, ETW movers, snapshot summaries |
-| `snapshots/*.json` | `ReplaySnapshotBundler` / `cli.py` / `watch.py` | Raw domain snapshots (`errors.json`, `hangs.json`, `session_raids.json`, `bots.json`, `player_state.json`, `mods.json`, `configs_changed.json`, `harmony.json`, `leaks.json`, `mipstreaming.json`, `shadows.json`, `scene.json`, `ui.json`) |
+| `snapshots/*.json` | `ReplaySnapshotBundler` / `cli.py` / `watch.py` | Raw domain snapshots (`errors.json`, `hangs.json`, `session_raids.json`, `bots.json`, `player_state.json`, `mods.json`, `configs_changed.json`, `harmony.json`, `leaks.json`, `mipstreaming.json`, `culling.json`, `memory.json`, `shadows.json`, `scene.json`, `ui.json`) |
 | `status.json` / `replay_manifest.json` | `ReplaySnapshotBundler` | Live status, hardware/display/EFT graphics/memory info, sibling server mods inventory, and replay triage summary written on `F10` / `/capture/flush` |
 | `SUMMARY.md` | `ReplaySnapshotBundler` | Plain-English triage summary (hardware, RAM/VRAM health, FPS/hitch stats, top attributed errors, freeze/hitch watchdog stacks, cross-raid summary, and key warnings) written on `F10` / `/capture/flush` |
 | `<capture_id>.zip` | `ReplaySnapshotBundler` | Privacy-scrubbed shareable archive written alongside the capture folder in `captures/` when `Archive Replay As Zip` is enabled (default `true`) |
@@ -24,9 +24,9 @@ Every capture folder under `<SPT_PATH>\BepInEx\plugins\ODT-Telemetry\captures\<y
 
 > **Raw `F10` instant replays**: Pressing `F10` in-game writes `frames.csv`, `events.jsonl`, `status.json`, `replay_manifest.json`, `SUMMARY.md`, live domain `snapshots/*.json` (including `hangs.json` and `session_raids.json`), head+tail spam-collapsed `logs/`, and a privacy-scrubbed `<capture_id>.zip` archive in `captures/` without needing the host CLI. Run `.\telem.ps1 report latest --rebuild --print` (or `.\telem.ps1 report path\to\replay.zip --print`) at any time to also generate `capture.duckdb`, Parquet files, and `report.md`.
 
-## `frames` / `frames.csv` Schema (57 Columns)
+## `frames` / `frames.csv` Schema (66 Columns)
 
-All floating-point timings are in **milliseconds** (`-1` marks unavailable counters such as `main_thread_ms` or `stage_*_ms` when `PlayerLoop` timing is disabled; `distant_shadow_rem` is `-1` when not applicable).
+All floating-point timings are in **milliseconds** (`-1` marks unavailable counters such as `main_thread_ms`, `render_thread_ms`, `stage_*_ms` when `PlayerLoop` timing is disabled or silent, or `vram_*`/`gpu_*` when unavailable; `distant_shadow_rem` is `-1` when not applicable).
 
 ### Timing & Phase Identity (Columns 1–7)
 
@@ -99,6 +99,20 @@ All floating-point timings are in **milliseconds** (`-1` marks unavailable count
 | `smoothie_lod_skipped` | `INTEGER` | Optional external LOD-skip counter (0 when not present) |
 | `distant_shadow_rem` | `INTEGER` | Remaining `DistantShadow` queue items (`-1` if absent) |
 
+### Render Thread, Present Wait & 2 Hz GPU/VRAM Telemetry (Columns 58–66)
+
+| Column | DuckDB Type | Meaning |
+|---|---|---|
+| `render_thread_ms` | `DOUBLE` | Unity `ProfilerRecorder("Render Thread")` frame time in ms (1-frame aligned; `-1` if unavailable) |
+| `stage_present_wait_ms` | `DOUBLE` | `FinishFrameRendering` / `PresentAfterDraw` duration minus cameras rendered inside that span (ms; `-1` if unavailable) |
+| `vram_local_mb` | `DOUBLE` | 2 Hz DXGI 1.4 local dedicated VRAM usage in MiB (`-1` if unavailable) |
+| `vram_nonlocal_mb` | `DOUBLE` | 2 Hz DXGI 1.4 non-local (shared system RAM spillover) usage in MiB (`-1` if unavailable) |
+| `vram_budget_mb` | `DOUBLE` | 2 Hz DXGI 1.4 local VRAM budget in MiB (`-1` if unavailable) |
+| `gpu_util_pct` | `INTEGER` | 2 Hz NVML GPU utilization percent (`0..100`, `-1` if unavailable or non-NVIDIA) |
+| `gpu_clock_mhz` | `INTEGER` | 2 Hz NVML graphics clock in MHz (`-1` if unavailable) |
+| `gpu_temp_c` | `INTEGER` | 2 Hz NVML GPU core temperature in Celsius (`-1` if unavailable) |
+| `gpu_throttle_mask` | `UBIGINT` | 2 Hz NVML `nvmlDeviceGetCurrentClocksEventReasons` bitmask (`0x001..0x400`, `0` if none/unavailable) |
+
 ## `presentmon` & `etw_samples` Schemas
 
 - **`presentmon`**: `cpu_start_qpc` (`BIGINT`), `frame_time_ms`, `cpu_busy_ms`, `cpu_wait_ms`, `gpu_latency_ms`, `gpu_time_ms`, `gpu_busy_ms`, `gpu_wait_ms`, `display_latency_ms` (`DOUBLE`), `present_mode` (`VARCHAR`), `dropped` (`INTEGER`, `0`/`1`).
@@ -109,8 +123,8 @@ All floating-point timings are in **milliseconds** (`-1` marks unavailable count
 | View / Table | Purpose |
 |---|---|
 | `phases` | Benchmark phase definitions (`phase_idx`, `phase_name`, `is_baseline`, `settle_sec`, `measure_sec`, QPC boundaries) |
-| `v_frames_gpu` | All 57 `frames` columns `ASOF LEFT JOIN`ed to `presentmon` on nearest `qpc_ticks` within ±50 ms (columns are `NULL` when PresentMon was not captured) |
-| `v_phase_summary` | Per-phase aggregates on measured frames (`is_settle = 0`) joined with `phases`: `phase_idx`, `phase_name`, `is_baseline`, `n`, `mean_dt`, `p50_dt`, `p95_dt`, `p99_dt`, `mean_abs_jitter`, `mean_main_thread`, `mean_main_cull`, `mean_main_draw`, `mean_optic`, `mean_optic_cull`, `mean_optic_draw`, `mean_other_cams`, `mean_stage_early`, `mean_stage_fixed`, `mean_stage_update`, `mean_stage_prelate`, `mean_stage_postlate`, `mean_sim_ms`, `mean_postlate_wait`, `mean_shadow_casters`, `mean_draw_calls`, `mean_setpass`, `mean_batches`, `mean_skinned_meshes`, `scoped_frac`, `max_distant_shadow_rem`, `gc_frames`, `max_cam_turn`, `cloud_min`, `cloud_max`, `bots_alive_mean`, `bots_alive_min`, `bots_alive_max`, `p50_cpu_busy`, `p50_cpu_wait`, `p50_gpu_busy`, `p50_gpu_wait`, `p50_gpu_time`, and `p50_display_latency` |
+| `v_frames_gpu` | All 66 `frames` columns `ASOF LEFT JOIN`ed to `presentmon` on nearest `qpc_ticks` within ±50 ms (columns are `NULL` when PresentMon was not captured) |
+| `v_phase_summary` | Per-phase aggregates on measured frames (`is_settle = 0`) joined with `phases`: `phase_idx`, `phase_name`, `is_baseline`, `n`, `mean_dt`, `p50_dt`, `p95_dt`, `p99_dt`, `mean_abs_jitter`, `mean_main_thread`, `mean_main_cull`, `mean_main_draw`, `mean_optic`, `mean_optic_cull`, `mean_optic_draw`, `mean_other_cams`, `mean_stage_early`, `mean_stage_fixed`, `mean_stage_update`, `mean_stage_prelate`, `mean_stage_postlate`, `mean_sim_ms`, `mean_postlate_wait`, `mean_render_thread_ms`, `mean_present_wait_ms`, `mean_vram_local_mb`, `peak_vram_local_mb`, `peak_vram_nonlocal_mb`, `mean_vram_budget_mb`, `mean_gpu_util_pct`, `mean_gpu_clock_mhz`, `peak_gpu_temp_c`, `gpu_throttled_frames`, `gpu_throttle_mask_or`, `mean_shadow_casters`, `mean_draw_calls`, `mean_setpass`, `mean_batches`, `mean_skinned_meshes`, `scoped_frac`, `max_distant_shadow_rem`, `gc_frames`, `max_cam_turn`, `cloud_min`, `cloud_max`, `bots_alive_mean`, `bots_alive_min`, `bots_alive_max`, `p50_cpu_busy`, `p50_cpu_wait`, `p50_gpu_busy`, `p50_gpu_wait`, `p50_gpu_time`, and `p50_display_latency` |
 | `v_etw_hotspots` | Noise-filtered (`is_noise = 0`) ETW samples joined with `phases` and grouped by `(phase_idx, thread_role, module, symbol)`, exposing `phase_idx`, `phase_name`, `is_baseline`, `thread_role`, `module`, `symbol`, `is_jit`, `samples`, and `pct_role` (% of that thread role's samples in that phase) |
 
 ## Parsing `report.json` and `smoke_summary.json`
@@ -126,7 +140,7 @@ All floating-point timings are in **milliseconds** (`-1` marks unavailable count
 - `scoped_split`: present automatically when both `is_scoped = 0` and `is_scoped = 1` have `>= 20` frames.
 - `bot_scaling_ols`: OLS regression coefficients (`intercept`, `bots_alive`, `bots_combat`, `bots_visible`, `shadow_casters`, `r2`, `n`) when sufficient variance exists.
 - `etw_hotspots`, `etw_phase_deltas`, `etw_butterfly_summary`: per-role hotspots, A/B ETW phase movers, and exclusive call-tree summary.
-- `domains`: summarized `shadows`, `bots`, `harmony`, `leaks`, `errors`, `ui`, `mipstreaming`, `hangs`, `session_raids`, `probes`, `events`, and `harvest` snapshots (plus key previews for other `snapshots/*.json` files).
+- `domains`: summarized `shadows`, `bots`, `harmony`, `leaks`, `errors`, `ui`, `mipstreaming`, `culling`, `memory`, `hangs`, `session_raids`, `probes`, `events`, and `harvest` snapshots (plus key previews for other `snapshots/*.json` files).
 
 ### Key Top-Level Fields in `smoke_summary.json`
 

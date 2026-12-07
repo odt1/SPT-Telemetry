@@ -53,10 +53,22 @@ internal struct WorldScalars
     public float VramNonlocalMb;
     public float VramBudgetMb;
     public short GpuUtilPct;
-    public short GpuMemUtilPct;
     public short GpuClockMhz;
     public short GpuTempC;
     public ulong GpuThrottleMask;
+
+    public static WorldScalars CreateDefault() => new()
+    {
+        SunShadowsMode = -1,
+        Indoor = -1,
+        DistantShadowRemaining = -1,
+        VramLocalMb = -1f,
+        VramNonlocalMb = -1f,
+        VramBudgetMb = -1f,
+        GpuUtilPct = -1,
+        GpuClockMhz = -1,
+        GpuTempC = -1
+    };
 }
 
 internal interface ITelemetryDomain

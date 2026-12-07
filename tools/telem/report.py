@@ -10,7 +10,36 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .bundle import build_bundle, query_duckdb_json
+from .bundle import FRAMES_SCHEMA_COLS, build_bundle, query_duckdb_json
+
+
+_NVML_THROTTLE_BITS: tuple[tuple[int, str], ...] = (
+    (0x001, "gpu_idle"),
+    (0x002, "app_clocks"),
+    (0x004, "sw_power_cap"),
+    (0x008, "hw_slowdown"),
+    (0x010, "sync_boost"),
+    (0x020, "sw_thermal"),
+    (0x040, "hw_thermal"),
+    (0x080, "hw_power_brake"),
+    (0x100, "display_clock"),
+    (0x200, "board_limit"),
+    (0x400, "reliability"),
+)
+
+
+def _format_nvml_throttle_mask(mask: int | None) -> str:
+    if not mask:
+        return "none"
+    val = int(mask)
+    if val <= 0:
+        return "none"
+    names = [label for bit, label in _NVML_THROTTLE_BITS if val & bit]
+    known = sum(bit for bit, _ in _NVML_THROTTLE_BITS)
+    unknown = val & ~known
+    if unknown:
+        names.append(f"0x{unknown:x}")
+    return ",".join(names) if names else f"0x{val:x}"
 
 
 def _is_headless_status(status_data: Any) -> bool:
@@ -39,7 +68,11 @@ def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[
         manifest = build_bundle(capture_dir)
     else:
         manifest_path = capture_dir / "manifest.json"
-        manifest = _load_json(manifest_path) if manifest_path.is_file() else build_bundle(capture_dir)
+        manifest = _load_json(manifest_path) if manifest_path.is_file() else None
+        if not isinstance(manifest, dict):
+            manifest = build_bundle(capture_dir)
+        elif manifest.get("frames_schema_cols") != FRAMES_SCHEMA_COLS and (capture_dir / "frames.csv").is_file():
+            manifest = build_bundle(capture_dir)
 
     overall = _query_overall_metrics(db_path)
     phase_rows = query_duckdb_json(db_path, "SELECT * FROM v_phase_summary ORDER BY phase_idx;")
@@ -111,9 +144,13 @@ def generate_report(capture_dir: Path, *, rebuild_bundle: bool = False) -> dict[
 
 
 def _query_overall_metrics(db_path: Path) -> dict[str, Any]:
-    rows = query_duckdb_json(
-        db_path,
-        """
+    col_rows = query_duckdb_json(db_path, "PRAGMA table_info('v_frames_gpu');")
+    cols = {str(r.get("name") or "").lower() for r in col_rows}
+
+    def _opt(col: str, expr: str, null_sql: str = "NULL::DOUBLE") -> str:
+        return expr if col in cols else null_sql
+
+    sql = f"""
         WITH m AS (
             SELECT
                 *,
@@ -144,15 +181,17 @@ def _query_overall_metrics(db_path: Path) -> dict[str, Any]:
             AVG(CASE WHEN stage_postlate_ms >= 0 THEN stage_postlate_ms END) AS stage_postlate_ms,
             AVG(CASE WHEN stage_early_ms >= 0 AND stage_fixed_ms >= 0 AND stage_update_ms >= 0 AND stage_prelate_ms >= 0 AND stage_postlate_ms >= 0 THEN stage_early_ms + stage_fixed_ms + stage_update_ms + stage_prelate_ms + stage_postlate_ms END) AS mean_sim_ms,
             AVG(CASE WHEN stage_postlate_ms >= 0 THEN GREATEST(0.0, stage_postlate_ms - COALESCE(main_total_ms, 0) - COALESCE(optic_total_ms, 0) - COALESCE(other_cams_ms, 0)) END) AS mean_postlate_wait,
-            AVG(CASE WHEN render_thread_ms >= 0 THEN render_thread_ms END) AS mean_render_thread_ms,
-            AVG(CASE WHEN stage_present_wait_ms >= 0 THEN stage_present_wait_ms END) AS mean_present_wait_ms,
-            AVG(CASE WHEN vram_local_mb >= 0 THEN vram_local_mb END) AS mean_vram_local_mb,
-            MAX(CASE WHEN vram_local_mb >= 0 THEN vram_local_mb END) AS peak_vram_local_mb,
-            MAX(CASE WHEN vram_nonlocal_mb >= 0 THEN vram_nonlocal_mb END) AS peak_vram_nonlocal_mb,
-            AVG(CASE WHEN vram_budget_mb > 0 THEN vram_budget_mb END) AS mean_vram_budget_mb,
-            AVG(CASE WHEN gpu_util_pct >= 0 THEN gpu_util_pct END) AS mean_gpu_util_pct,
-            AVG(CASE WHEN gpu_clock_mhz > 0 THEN gpu_clock_mhz END) AS mean_gpu_clock_mhz,
-            MAX(CASE WHEN gpu_temp_c > 0 THEN gpu_temp_c END) AS peak_gpu_temp_c,
+            {_opt("render_thread_ms", "AVG(CASE WHEN render_thread_ms >= 0 THEN render_thread_ms END)")} AS mean_render_thread_ms,
+            {_opt("stage_present_wait_ms", "AVG(CASE WHEN stage_present_wait_ms >= 0 THEN stage_present_wait_ms END)")} AS mean_present_wait_ms,
+            {_opt("vram_local_mb", "AVG(CASE WHEN vram_local_mb >= 0 THEN vram_local_mb END)")} AS mean_vram_local_mb,
+            {_opt("vram_local_mb", "MAX(CASE WHEN vram_local_mb >= 0 THEN vram_local_mb END)")} AS peak_vram_local_mb,
+            {_opt("vram_nonlocal_mb", "MAX(CASE WHEN vram_nonlocal_mb >= 0 THEN vram_nonlocal_mb END)")} AS peak_vram_nonlocal_mb,
+            {_opt("vram_budget_mb", "AVG(CASE WHEN vram_budget_mb > 0 THEN vram_budget_mb END)")} AS mean_vram_budget_mb,
+            {_opt("gpu_util_pct", "AVG(CASE WHEN gpu_util_pct >= 0 THEN gpu_util_pct END)")} AS mean_gpu_util_pct,
+            {_opt("gpu_clock_mhz", "AVG(CASE WHEN gpu_clock_mhz > 0 THEN gpu_clock_mhz END)")} AS mean_gpu_clock_mhz,
+            {_opt("gpu_temp_c", "MAX(CASE WHEN gpu_temp_c > 0 THEN gpu_temp_c END)")} AS peak_gpu_temp_c,
+            {_opt("gpu_throttle_mask", "SUM(CASE WHEN gpu_throttle_mask > 0 THEN 1 ELSE 0 END)::BIGINT", "0::BIGINT")} AS gpu_throttled_frames,
+            {_opt("gpu_throttle_mask", "BIT_OR(gpu_throttle_mask)", "0::UBIGINT")} AS gpu_throttle_mask_or,
             AVG(CASE WHEN draw_calls >= 0 THEN draw_calls END) AS mean_draw_calls,
             AVG(CASE WHEN setpass >= 0 THEN setpass END) AS mean_setpass,
             AVG(CASE WHEN shadow_casters >= 0 THEN shadow_casters END) AS mean_shadow_casters,
@@ -170,8 +209,8 @@ def _query_overall_metrics(db_path: Path) -> dict[str, Any]:
             QUANTILE_CONT(display_latency_ms, 0.50) AS p50_display_latency,
             SUM(CASE WHEN dropped = 1 THEN 1 ELSE 0 END)::BIGINT AS dropped_frames
         FROM m;
-        """,
-    )
+        """
+    rows = query_duckdb_json(db_path, sql)
     ov = rows[0] if rows else {}
     p50 = _f(ov.get("p50_dt"))
     mean = _f(ov.get("mean_dt"))
@@ -1124,6 +1163,10 @@ def _collect_domain_highlights(capture_dir: Path) -> dict[str, Any]:
                 out["ui"] = _summarize_ui(data)
             elif dom == "mipstreaming":
                 out["mipstreaming"] = _summarize_mipstreaming(data)
+            elif dom == "culling":
+                out["culling"] = _summarize_culling(data)
+            elif dom == "memory":
+                out["memory"] = _summarize_memory(data)
             else:
                 out[dom] = {"keys": list(data.keys())[:10]}
 
@@ -1319,11 +1362,42 @@ def _summarize_ui(data: dict[str, Any]) -> dict[str, Any]:
     cap = data.get("last_capture") if isinstance(data.get("last_capture"), dict) else {}
     rebuilds = cap.get("ui_rebuild_hooks") if isinstance(cap.get("ui_rebuild_hooks"), dict) else {}
     setters = cap.get("rect_transform_setters") if isinstance(cap.get("rect_transform_setters"), dict) else {}
+    mod_canvases = data.get("mod_ui_canvases") if isinstance(data.get("mod_ui_canvases"), list) else []
     return {
         "root_canvas_count": data.get("root_canvas_count"),
         "rebuild_calls": rebuilds.get("mark_layout_for_rebuild", data.get("mark_layout_calls", data.get("rebuild_calls"))),
         "redundant_rect_pct": setters.get("redundant_pct", data.get("redundant_pct", data.get("redundant_rect_pct"))),
+        "mod_ui_canvases": mod_canvases[:10],
         "top_offenders": (cap.get("top_entries") or data.get("top_offenders") or data.get("setters") or [])[:5],
+    }
+
+
+def _summarize_culling(data: dict[str, Any]) -> dict[str, Any]:
+    anomalies_raw = data.get("anomalies") or []
+    anomalies = [str(a) for a in anomalies_raw] if isinstance(anomalies_raw, list) else []
+    pc = data.get("perfect_culling") if isinstance(data.get("perfect_culling"), dict) else {}
+    lg = data.get("lod_groups") if isinstance(data.get("lod_groups"), dict) else {}
+    return {
+        "anomaly_count": int(data.get("anomaly_count", len(anomalies)) or 0),
+        "anomalies": anomalies,
+        "perfect_culling_active": pc.get("exists"),
+        "perfect_culling_lod_bias": pc.get("lod_bias"),
+        "lod_group_count": lg.get("total_count", lg.get("count")),
+    }
+
+
+def _summarize_memory(data: dict[str, Any]) -> dict[str, Any]:
+    anomalies_raw = data.get("anomalies") or []
+    anomalies = [str(a) for a in anomalies_raw] if isinstance(anomalies_raw, list) else []
+    gc_info = data.get("gc") if isinstance(data.get("gc"), dict) else {}
+    ab_info = data.get("asset_bundles") if isinstance(data.get("asset_bundles"), dict) else {}
+    mn_info = data.get("managed_and_native") if isinstance(data.get("managed_and_native"), dict) else {}
+    return {
+        "anomaly_count": int(data.get("anomaly_count", len(anomalies)) or 0),
+        "anomalies": anomalies,
+        "gc_mode": gc_info.get("current_mode", gc_info.get("gc_mode")),
+        "asset_bundle_count": ab_info.get("loaded_count", ab_info.get("count")),
+        "dxgi_nonlocal_mb": mn_info.get("dxgi_nonlocal_usage_mb"),
     }
 
 
@@ -1495,7 +1569,9 @@ def _summarize_hangs(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     # Support standalone single-event hang.json emitted by HangWatchdog.WriteFreezeCaptureAsync.
+    is_standalone_single = False
     if "events" not in data and "threads" in data and ("kind" in data or "duration_ms" in data):
+        is_standalone_single = True
         data = {"events": [data]}
 
     freezes = data.get("freezes") if isinstance(data.get("freezes"), list) else []
@@ -1543,10 +1619,12 @@ def _summarize_hangs(data: Any) -> dict[str, Any]:
         data.get("max_stall_ms", data.get("longest_freeze_ms", data.get("worst_ms"))),
     )
     if max_ms is None:
+        # Exclude low_fps_burst sampling windows from max stall duration so a 640 ms..9.6 s burst
+        # window is never misreported as a single main-thread stall.
         durs = [
             _f(e.get("duration_ms", e.get("stall_ms", e.get("dt_ms"))))
             for e in (events + freezes + hitches)
-            if isinstance(e, dict)
+            if isinstance(e, dict) and str(e.get("kind") or e.get("severity") or "").lower() != "low_fps_burst"
         ]
         durs_clean = [d for d in durs if d is not None]
         max_ms = max(durs_clean) if durs_clean else None
@@ -1590,7 +1668,8 @@ def _summarize_hangs(data: Any) -> dict[str, Any]:
         for e in events + freezes + hitches:
             if not isinstance(e, dict):
                 continue
-            d = _f(e.get("duration_ms", e.get("stall_ms", e.get("dt_ms"))))
+            ev_kind = str(e.get("kind") or e.get("severity") or "").lower()
+            d = None if ev_kind == "low_fps_burst" else _f(e.get("duration_ms", e.get("stall_ms", e.get("dt_ms"))))
             for fr, weight in _extract_hang_event_stack_weights(e):
                 counts[fr] += max(1, weight)
                 if d is not None and d > max_by_frame.get(fr, -1.0):
@@ -1599,10 +1678,15 @@ def _summarize_hangs(data: Any) -> dict[str, Any]:
             hotspots.append({"frame": key, "count": cnt, "max_ms": max_by_frame.get(key), "total_ms": None})
 
     mod_cpu = data.get("mod_cpu_summary") if isinstance(data.get("mod_cpu_summary"), dict) else None
+    if mod_cpu is None and is_standalone_single and events and isinstance(events[0], dict):
+        ev_attr = events[0].get("mod_cpu_attribution")
+        if isinstance(ev_attr, dict):
+            mod_cpu = ev_attr
     mod_cpu_plugins = mod_cpu.get("by_plugin") if isinstance(mod_cpu, dict) and isinstance(mod_cpu.get("by_plugin"), list) else []
 
     return {
         "enabled": data.get("enabled", True),
+        "is_standalone_single": is_standalone_single,
         "freeze_count": int(freeze_count or 0),
         "hitch_count": int(hitch_count or 0),
         "burst_count": int(burst_count or 0),
@@ -1733,6 +1817,11 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
             f"Fixed `{_fmt(ov.get('stage_fixed_ms'))}` | Update `{_fmt(ov.get('stage_update_ms'))}` | "
             f"PreLate `{_fmt(ov.get('stage_prelate_ms'))}` | PostLate `{_fmt(ov.get('stage_postlate_ms'))}`{sim_part}{plw_part}{pw_part}{rt_part}"
         )
+    elif ov.get("mean_render_thread_ms") is not None:
+        lines.append(
+            f"- **Render Thread (mean ms)**: `{_fmt(ov.get('mean_render_thread_ms'))} ms` "
+            f"(MainThread `{_fmt(ov.get('mean_main_thread'))} ms`)"
+        )
 
     gpu_vram_parts: list[str] = []
     if ov.get("peak_vram_local_mb") is not None:
@@ -1740,10 +1829,15 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
         nl_s = f", NonLocal peak `{_fmt(ov.get('peak_vram_nonlocal_mb'), 0)} MB`" if ov.get("peak_vram_nonlocal_mb") is not None else ""
         gpu_vram_parts.append(f"DXGI Local peak `{_fmt(ov.get('peak_vram_local_mb'), 0)}{bud_s} MB`{nl_s}")
     if ov.get("mean_gpu_util_pct") is not None or ov.get("mean_gpu_clock_mhz") is not None:
+        throt_s = ""
+        throt_frames = int(ov.get("gpu_throttled_frames") or 0)
+        throt_mask = int(ov.get("gpu_throttle_mask_or") or 0)
+        if throt_frames > 0 and throt_mask > 0:
+            throt_s = f", throttle=`{_format_nvml_throttle_mask(throt_mask)}` ({throt_frames}f)"
         gpu_vram_parts.append(
             f"NVML GPU util `{_fmt(ov.get('mean_gpu_util_pct'), 0)}%`, "
             f"clock `{_fmt(ov.get('mean_gpu_clock_mhz'), 0)} MHz`, "
-            f"peak temp `{_fmt(ov.get('peak_gpu_temp_c'), 0)} C`"
+            f"peak temp `{_fmt(ov.get('peak_gpu_temp_c'), 0)} C`{throt_s}"
         )
     if gpu_vram_parts:
         lines.append(f"- **2 Hz GPU & VRAM**: {' | '.join(gpu_vram_parts)}")
@@ -2042,9 +2136,26 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
             )
         if "ui" in doms:
             ui = doms["ui"]
+            mod_c = ui.get("mod_ui_canvases") or []
+            mod_c_s = f", mod_canvases=`{len(mod_c)}`" if mod_c else ""
             lines.append(
                 f"- **UI Rebuilds**: canvases=`{ui.get('root_canvas_count')}`, "
-                f"mark_layout=`{ui.get('rebuild_calls')}`, redundant_rect_pct=`{ui.get('redundant_rect_pct')}`"
+                f"mark_layout=`{ui.get('rebuild_calls')}`, redundant_rect_pct=`{ui.get('redundant_rect_pct')}`{mod_c_s}"
+            )
+        if "culling" in doms:
+            cu = doms["culling"]
+            cu_anoms = cu.get("anomalies") or []
+            lines.append(
+                f"- **Culling & LOD**: perfect_culling=`{cu.get('perfect_culling_active')}`, "
+                f"lod_groups=`{cu.get('lod_group_count')}`, anomalies=`{', '.join(cu_anoms) if cu_anoms else 'none'}`"
+            )
+        if "memory" in doms:
+            mm = doms["memory"]
+            mm_anoms = mm.get("anomalies") or []
+            nl_part = f", dxgi_nonlocal=`{_fmt(mm.get('dxgi_nonlocal_mb'), 0)} MB`" if mm.get("dxgi_nonlocal_mb") is not None else ""
+            lines.append(
+                f"- **Memory & GC**: gc_mode=`{mm.get('gc_mode')}`, asset_bundles=`{mm.get('asset_bundle_count')}`{nl_part}, "
+                f"anomalies=`{', '.join(mm_anoms) if mm_anoms else 'none'}`"
             )
         if "mipstreaming" in doms:
             ms = doms["mipstreaming"]

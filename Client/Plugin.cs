@@ -347,6 +347,7 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void PollScreenBreadcrumb()
     {
+        if (!Singleton<IScreenManager>.Instantiated) return;
         var ctrl = EftScreenManager.Instance?.CurrentScreenController;
         if (ReferenceEquals(ctrl, _lastScreenController)) return;
         _lastScreenController = ctrl;
@@ -543,8 +544,11 @@ public sealed class Plugin : BaseUnityPlugin
         string screenType = "Unknown";
         try
         {
-            var ctrl = EftScreenManager.Instance?.CurrentScreenController;
-            if (ctrl != null) screenType = ctrl.ScreenType.ToString();
+            if (Singleton<IScreenManager>.Instantiated)
+            {
+                var ctrl = EftScreenManager.Instance?.CurrentScreenController;
+                if (ctrl != null) screenType = ctrl.ScreenType.ToString();
+            }
         }
         catch { }
 

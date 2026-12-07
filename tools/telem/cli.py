@@ -993,34 +993,42 @@ def _cmd_probe(args: argparse.Namespace, client: TelemetryClient) -> int:
         f"({result.get('elapsed_sec', 0)}s, stack_walks={result.get('stack_walks', 0)})"
     )
     if by_mod:
-        print(f"\n{'Mod / Assembly':<36} {'Hit/Tot':>8} {'Calls/f':>8} {'Incl ms/f':>10} {'Self ms/f':>10} {'MaxF ms':>8}")
-        print("-" * 86)
+        print(f"\n{'Mod / Assembly':<38} {'Hit/Tot':>8} {'Calls/f':>8} {'Self ms/f':>10} {'Incl ms/f':>10} {'MaxF ms':>8}")
+        print("-" * 88)
         for bm in by_mod[:20]:
             mkey = str(bm.get("mod_guid") or bm.get("assembly") or bm.get("key") or "?")
-            if len(mkey) > 36:
-                mkey = mkey[:33] + "..."
+            if len(mkey) > 38:
+                mkey = mkey[:35] + "..."
             hit_tot = f"{bm.get('methods_hit', 0)}/{bm.get('methods_instrumented', 0)}"
             print(
-                f"{mkey:<36} {hit_tot:>8} {float(bm.get('calls_per_frame', 0)):>8.2f} "
-                f"{float(bm.get('inclusive_ms_per_frame', 0)):>10.4f} "
+                f"{mkey:<38} {hit_tot:>8} {float(bm.get('calls_per_frame', 0)):>8.2f} "
                 f"{float(bm.get('self_ms_per_frame', 0)):>10.4f} "
+                f"{float(bm.get('inclusive_ms_per_frame', 0)):>10.4f} "
                 f"{float(bm.get('max_frame_ms', 0)):>8.2f}"
             )
         print("")
-    print(f"{'Label':<36} {'Calls/f':>8} {'Incl ms/f':>10} {'Self ms/f':>10} {'Avg us':>9} {'MaxF ms':>8}  Top Caller")
-    print("-" * 112)
-    for m in methods:
+    active_methods = [m for m in methods if int(m.get("calls") or 0) > 0] if by_mod else methods
+    hidden_zero = len(methods) - len(active_methods)
+    shown_methods = active_methods[:30] if by_mod else active_methods
+    print(f"{'Label':<48} {'Calls/f':>8} {'Self ms/f':>10} {'Incl ms/f':>10} {'Avg us':>9} {'MaxF ms':>8}  Top Caller")
+    print("-" * 124)
+    for m in shown_methods:
         callers = m.get("top_callers") or []
         top_c = f"{callers[0]['caller']} ({callers[0]['calls']})" if callers else "-"
         label = str(m.get("label") or m.get("method") or "")
-        if len(label) > 36:
-            label = label[:33] + "..."
+        if len(label) > 48:
+            label = label[:45] + "..."
         print(
-            f"{label:<36} {float(m.get('calls_per_frame', 0)):>8.2f} "
-            f"{float(m.get('inclusive_ms_per_frame', 0)):>10.4f} "
+            f"{label:<48} {float(m.get('calls_per_frame', 0)):>8.2f} "
             f"{float(m.get('self_ms_per_frame', 0)):>10.4f} "
+            f"{float(m.get('inclusive_ms_per_frame', 0)):>10.4f} "
             f"{float(m.get('avg_us_per_call', 0)):>9.2f} "
             f"{float(m.get('max_frame_ms', 0)):>8.2f}  {top_c}"
+        )
+    if by_mod and (len(active_methods) > len(shown_methods) or hidden_zero > 0):
+        print(
+            f"... showing top {len(shown_methods)} of {len(active_methods)} active method(s) "
+            f"({hidden_zero} with 0 calls hidden; use --out JSON for full list)"
         )
 
     if alloc_started and alloc_result:

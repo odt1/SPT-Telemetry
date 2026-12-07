@@ -931,13 +931,25 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
         frames_stats = _analyze_frames_csv(r)
         events = _load_events(r)
 
-        mods_raw = r.read_json("snapshots/mods.json") or r.read_json("mods.json") or {}
+        mods_raw = r.read_json("snapshots/mods.json") or r.read_json("mods.json")
+        has_mods_snap = isinstance(mods_raw, dict)
+        if not has_mods_snap:
+            mods_raw = {}
         server_mods_raw = r.read_json("snapshots/server_mods.json") or r.read_json("server_mods.json")
         configs_raw = r.read_json("snapshots/configs_changed.json") or r.read_json("snapshots/configs.json") or {}
         harmony_raw = r.read_json("snapshots/harmony.json") or r.read_json("harmony.json") or {}
         errors_raw = r.read_json("snapshots/errors.json") or r.read_json("errors.json") or {}
         mip_raw = r.read_json("snapshots/mipstreaming.json") or r.read_json("mipstreaming.json") or {}
-        scene_raw = r.read_json("snapshots/scene.json") or r.read_json("scene.json") or {}
+        culling_raw = r.read_json("snapshots/culling.json") or r.read_json("culling.json") or {}
+        memory_raw = r.read_json("snapshots/memory.json") or r.read_json("memory.json") or {}
+        ui_raw = r.read_json("snapshots/ui.json") or r.read_json("ui.json")
+        has_ui_snap = isinstance(ui_raw, dict)
+        if not has_ui_snap:
+            ui_raw = {}
+        scene_raw = r.read_json("snapshots/scene.json") or r.read_json("scene.json")
+        has_scene_snap = isinstance(scene_raw, dict)
+        if not has_scene_snap:
+            scene_raw = {}
         bots_raw = r.read_json("snapshots/bots.json") or r.read_json("bots.json") or {}
         leaks_raw = r.read_json("snapshots/leaks.json") or r.read_json("leaks.json") or {}
         hangs_raw = (
@@ -1011,6 +1023,8 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
         headroom_mb = _f(mip_mem.get("streaming_headroom_mb"))
         streaming_active = mip_unity.get("streaming_active")
         mip_anomalies = [str(a) for a in (mip_raw.get("anomalies") or [])] if isinstance(mip_raw, dict) and isinstance(mip_raw.get("anomalies"), list) else []
+        culling_anomalies = [str(a) for a in (culling_raw.get("anomalies") or [])] if isinstance(culling_raw, dict) and isinstance(culling_raw.get("anomalies"), list) else []
+        memory_anomalies = [str(a) for a in (memory_raw.get("anomalies") or [])] if isinstance(memory_raw, dict) and isinstance(memory_raw.get("anomalies"), list) else []
         dxgi_vram = (
             mip_raw.get("dxgi_vram")
             or mip_mem.get("dxgi_vram")
@@ -1018,11 +1032,21 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
             if isinstance(mip_raw, dict)
             else None
         )
-        if not isinstance(dxgi_vram, dict) and (mem_info.get("dxgi_vram_usage_mb") is not None or mem_info.get("dxgi_vram_budget_mb") is not None):
+        if not isinstance(dxgi_vram, dict) and (
+            mem_info.get("dxgi_vram_usage_mb") is not None
+            or mem_info.get("dxgi_vram_budget_mb") is not None
+            or mem_info.get("dxgi_vram_nonlocal_usage_mb") is not None
+        ):
             dxgi_vram = {
                 "local_usage_mb": _f(mem_info.get("dxgi_vram_usage_mb")),
                 "local_budget_mb": _f(mem_info.get("dxgi_vram_budget_mb")),
+                "nonlocal_usage_mb": _f(mem_info.get("dxgi_vram_nonlocal_usage_mb")),
+                "nonlocal_budget_mb": _f(mem_info.get("dxgi_vram_nonlocal_budget_mb")),
             }
+        elif isinstance(dxgi_vram, dict) and dxgi_vram.get("nonlocal_usage_mb") is None and mem_info.get("dxgi_vram_nonlocal_usage_mb") is not None:
+            dxgi_vram = dict(dxgi_vram)
+            dxgi_vram["nonlocal_usage_mb"] = _f(mem_info.get("dxgi_vram_nonlocal_usage_mb"))
+            dxgi_vram["nonlocal_budget_mb"] = _f(mem_info.get("dxgi_vram_nonlocal_budget_mb"))
 
         rt_info = scene_raw.get("render_textures") if isinstance(scene_raw, dict) and isinstance(scene_raw.get("render_textures"), dict) else {}
         rt_mb = _f(rt_info.get("total_mb", rt_info.get("total_memory_mb")))
@@ -1114,6 +1138,8 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
             "streaming_active": streaming_active,
             "dxgi_vram": dxgi_vram if isinstance(dxgi_vram, dict) else None,
             "mip_anomalies": mip_anomalies,
+            "culling_anomalies": culling_anomalies,
+            "memory_anomalies": memory_anomalies,
             "rt_mb": round(rt_mb, 1) if rt_mb is not None else None,
             "tex2d_count": tex2d_count,
             "bots_alive": bots_alive,
@@ -1143,14 +1169,21 @@ def _load_replay(kind: str, path: Path) -> dict[str, Any]:
                 "eft_version": eft_version,
                 "display": disp_info,
                 "eft_graphics": gfx_info,
+                "cpu_affinity": sys_info.get("cpu_affinity") if isinstance(sys_info.get("cpu_affinity"), dict) else None,
+                "boot_config": sys_info.get("boot_config") if isinstance(sys_info.get("boot_config"), dict) else None,
+                "gpu_live": sys_info.get("gpu_live") if isinstance(sys_info.get("gpu_live"), dict) else None,
                 "client_mod_count": len(client_mods) if client_mods else _i(m_tri.get("loaded_mods")),
                 "server_mod_count": len(server_mods) if server_mods else None,
                 "is_headless": is_headless,
             },
+            "_has_mods_snap": has_mods_snap,
+            "_has_scene_snap": has_scene_snap,
+            "_has_ui_snap": has_ui_snap,
             "_mods": client_mods,
             "_mods_patchers": mods_raw.get("patchers") if isinstance(mods_raw, dict) and isinstance(mods_raw.get("patchers"), list) else [],
             "_root_graphics_dlls": mods_raw.get("root_graphics_dlls") if isinstance(mods_raw, dict) and isinstance(mods_raw.get("root_graphics_dlls"), list) else [],
             "_mod_gpu_footprint": scene_raw.get("mod_gpu_footprint") if isinstance(scene_raw, dict) and isinstance(scene_raw.get("mod_gpu_footprint"), list) else [],
+            "_mod_ui_canvases": ui_raw.get("mod_ui_canvases") if isinstance(ui_raw, dict) and isinstance(ui_raw.get("mod_ui_canvases"), list) else [],
             "_server_mods": server_mods,
             "_configs": configs_raw.get("entries") if isinstance(configs_raw, dict) and isinstance(configs_raw.get("entries"), list) else [],
             "_harmony": harmony_summary,
@@ -1736,15 +1769,48 @@ def _evaluate_conflict_and_hazard_rules(
             }
         )
 
-    # 9. Aggregate Freeze & Hitch Watchdog across replays (deduplicating cumulative counters & events per session).
+    # 9. Culling & Memory snapshot anomalies across replays
+    cull_anom_hits: dict[str, list[str]] = {}
+    mem_anom_hits: dict[str, list[str]] = {}
+    for r in replays:
+        cid = r["capture_id"]
+        for ca in r.get("culling_anomalies") or []:
+            cull_anom_hits.setdefault(str(ca), []).append(cid)
+        for ma in r.get("memory_anomalies") or []:
+            mem_anom_hits.setdefault(str(ma), []).append(cid)
+    if cull_anom_hits:
+        parts = [f"`{k}` ({len(v)}x)" for k, v in list(cull_anom_hits.items())[:5]]
+        _add(
+            "CULLING_DIAG_ANOMALIES",
+            "MEDIUM",
+            f"Culling/LOD diagnostic anomalies detected ({len(cull_anom_hits)} type(s))",
+            "Flagged in `snapshots/culling.json`: " + ", ".join(parts) + ".",
+            "Inspect `snapshots/culling.json` for PerfectCulling cell/LOD-bias desync or missing ScreenDistanceSwitcher proxies.",
+        )
+    if mem_anom_hits:
+        parts = [f"`{k}` ({len(v)}x)" for k, v in list(mem_anom_hits.items())[:5]]
+        sev = "HIGH" if any(k.startswith(("VRAM_SPILLOVER_HIGH", "ENGINEFIXES_FAILED_TOGGLES")) for k in mem_anom_hits) else "MEDIUM"
+        _add(
+            "MEMORY_DIAG_ANOMALIES",
+            sev,
+            f"Memory/GC diagnostic anomalies detected ({len(mem_anom_hits)} type(s))",
+            "Flagged in `snapshots/memory.json`: " + ", ".join(parts) + ".",
+            "Inspect `snapshots/memory.json` for VRAM spillover into system RAM, stuck raid GC mode, high AssetBundle count, or failed EngineFixes toggles.",
+        )
+
+    # 10. Aggregate Freeze & Hitch Watchdog across replays (deduplicating cumulative counters & events per session).
     hangs_agg: dict[str, Any] | None = None
     sess_freeze_max: dict[str, int] = {}
     sess_hitch_max: dict[str, int] = {}
     sess_burst_max: dict[str, int] = {}
     sess_total_max: dict[str, int] = {}
+    sess_standalone_freezes: dict[str, int] = {}
+    sess_standalone_hitches: dict[str, int] = {}
+    sess_standalone_bursts: dict[str, int] = {}
+    sess_standalone_seen: dict[str, set[tuple[Any, ...]]] = {}
     sess_raw_events: dict[str, dict[tuple[Any, ...], dict[str, Any]]] = {}
     sess_preagg_hotspots: dict[str, dict[str, tuple[int, float | None]]] = {}
-    mod_cpu_latest: list[dict[str, Any]] = []
+    sess_preagg_mod_cpu: dict[str, list[dict[str, Any]]] = {}
     worst_hang_ms: float | None = None
     hang_replays = 0
 
@@ -1757,12 +1823,19 @@ def _evaluate_conflict_and_hazard_rules(
         hc = int(hg.get("hitch_count") or 0)
         bc = int(hg.get("burst_count") or 0)
         te = int(hg.get("total_events") or 0)
-        sess_freeze_max[skey] = max(sess_freeze_max.get(skey, 0), fc)
-        sess_hitch_max[skey] = max(sess_hitch_max.get(skey, 0), hc)
-        sess_burst_max[skey] = max(sess_burst_max.get(skey, 0), bc)
-        sess_total_max[skey] = max(sess_total_max.get(skey, 0), te)
+        is_single = bool(hg.get("is_standalone_single"))
+        if not is_single:
+            sess_freeze_max[skey] = max(sess_freeze_max.get(skey, 0), fc)
+            sess_hitch_max[skey] = max(sess_hitch_max.get(skey, 0), hc)
+            sess_burst_max[skey] = max(sess_burst_max.get(skey, 0), bc)
+            sess_total_max[skey] = max(sess_total_max.get(skey, 0), te)
+        else:
+            sess_freeze_max.setdefault(skey, 0)
+            sess_hitch_max.setdefault(skey, 0)
+            sess_burst_max.setdefault(skey, 0)
+            sess_total_max.setdefault(skey, 0)
         if hg.get("mod_cpu_plugins"):
-            mod_cpu_latest = list(hg["mod_cpu_plugins"])
+            sess_preagg_mod_cpu[skey] = list(hg["mod_cpu_plugins"])
         mx = _f(hg.get("max_duration_ms"))
         if mx is not None and (worst_hang_ms is None or mx > worst_hang_ms):
             worst_hang_ms = mx
@@ -1781,6 +1854,7 @@ def _evaluate_conflict_and_hazard_rules(
 
         if raw_evs:
             ev_map = sess_raw_events.setdefault(skey, {})
+            seen_standalone = sess_standalone_seen.setdefault(skey, set())
             for ev in raw_evs:
                 ev_kind = str(ev.get("kind") or ev.get("severity") or "hitch").lower()
                 sqpc = _i(ev.get("start_qpc"))
@@ -1792,6 +1866,14 @@ def _evaluate_conflict_and_hazard_rules(
                     etop = _extract_hang_event_top_symbol(ev) or ""
                     ekey = (ev_kind, efr, edur, etop)
                 ev_map[ekey] = ev
+                if is_single and ekey not in seen_standalone:
+                    seen_standalone.add(ekey)
+                    if ev_kind == "freeze":
+                        sess_standalone_freezes[skey] = sess_standalone_freezes.get(skey, 0) + 1
+                    elif ev_kind == "low_fps_burst":
+                        sess_standalone_bursts[skey] = sess_standalone_bursts.get(skey, 0) + 1
+                    else:
+                        sess_standalone_hitches[skey] = sess_standalone_hitches.get(skey, 0) + 1
         else:
             hs_map = sess_preagg_hotspots.setdefault(skey, {})
             for hs in hg.get("hotspots") or []:
@@ -1809,25 +1891,153 @@ def _evaluate_conflict_and_hazard_rules(
     if hang_replays > 0:
         hotspot_counts: Counter[str] = Counter()
         hotspot_max: dict[str, float] = {}
+        # Aggregate per-mod CPU attribution across all deduplicated events across all sessions.
+        raw_main_total = 0
+        raw_worker_total = 0
+        raw_plugin_stats: dict[str, dict[str, Any]] = {}
 
         for skey in set(sess_freeze_max.keys()):
             if skey in sess_raw_events:
                 for ev in sess_raw_events[skey].values():
-                    d = _f(ev.get("duration_ms", ev.get("stall_ms", ev.get("dt_ms"))))
+                    ev_kind = str(ev.get("kind") or ev.get("severity") or "").lower()
+                    d = None if ev_kind == "low_fps_burst" else _f(ev.get("duration_ms", ev.get("stall_ms", ev.get("dt_ms"))))
                     for fr, weight in _extract_hang_event_stack_weights(ev):
                         hotspot_counts[fr] += max(1, weight)
                         if d is not None and d > hotspot_max.get(fr, -1.0):
                             hotspot_max[fr] = d
+
+                    for thr in ev.get("threads") or []:
+                        if not isinstance(thr, dict):
+                            continue
+                        is_main = str(thr.get("role") or "").lower() == "main"
+                        for st in (thr.get("unique_stacks") or thr.get("stacks") or []):
+                            if not isinstance(st, dict):
+                                continue
+                            cnt = max(1, _i(st.get("count")) or 1)
+                            frames = st.get("frames")
+                            if not isinstance(frames, list) or not frames:
+                                continue
+                            if is_main:
+                                raw_main_total += cnt
+                            else:
+                                raw_worker_total += cnt
+                            seen_guids: set[str] = set()
+                            saw_non_noise = False
+                            self_guid: str | None = None
+                            for fr_obj in frames:
+                                if not isinstance(fr_obj, dict):
+                                    continue
+                                sym = str(fr_obj.get("symbol") or "?")
+                                mod_s = str(fr_obj.get("module") or "").strip()
+                                cat = str(fr_obj.get("category") or "other").lower()
+                                guid = str(fr_obj.get("mod_guid") or "").strip()
+                                is_noise = (
+                                    cat in ("os", "runtime")
+                                    or sym.startswith("(wrapper ")
+                                    or mod_s.lower() == "mono-2.0-bdwgc.dll"
+                                )
+                                if guid and not is_noise:
+                                    if guid not in seen_guids:
+                                        seen_guids.add(guid)
+                                        rec = raw_plugin_stats.setdefault(
+                                            guid,
+                                            {
+                                                "guid": guid,
+                                                "name": str(fr_obj.get("mod_name") or guid),
+                                                "assembly": str(fr_obj.get("assembly") or mod_s or ""),
+                                                "main_incl": 0,
+                                                "main_self": 0,
+                                                "worker_incl": 0,
+                                            },
+                                        )
+                                        if is_main:
+                                            rec["main_incl"] += cnt
+                                        else:
+                                            rec["worker_incl"] += cnt
+                                    if not saw_non_noise:
+                                        self_guid = guid
+                                if not is_noise:
+                                    saw_non_noise = True
+                            if is_main and self_guid and self_guid in raw_plugin_stats:
+                                raw_plugin_stats[self_guid]["main_self"] += cnt
             elif skey in sess_preagg_hotspots:
                 for fr, (cnt, hmx) in sess_preagg_hotspots[skey].items():
                     hotspot_counts[fr] += cnt
                     if hmx is not None and hmx > hotspot_max.get(fr, -1.0):
                         hotspot_max[fr] = hmx
 
-        total_freezes = sum(sess_freeze_max.values())
-        total_hitches = sum(sess_hitch_max.values())
-        total_bursts = sum(sess_burst_max.values())
-        total_hang_events = sum(sess_total_max.values())
+        merged_mod_cpu: list[dict[str, Any]] = []
+        if raw_plugin_stats and (raw_main_total > 0 or raw_worker_total > 0):
+            for rec in raw_plugin_stats.values():
+                merged_mod_cpu.append(
+                    {
+                        "guid": rec["guid"],
+                        "name": rec["name"],
+                        "assembly": rec["assembly"],
+                        "main_inclusive_pct": round(100.0 * rec["main_incl"] / raw_main_total, 2) if raw_main_total > 0 else 0.0,
+                        "main_self_pct": round(100.0 * rec["main_self"] / raw_main_total, 2) if raw_main_total > 0 else 0.0,
+                        "worker_inclusive_pct": round(100.0 * rec["worker_incl"] / raw_worker_total, 2) if raw_worker_total > 0 else 0.0,
+                        "main_hits": rec["main_incl"],
+                        "worker_hits": rec["worker_incl"],
+                    }
+                )
+            merged_mod_cpu.sort(key=lambda x: (-x["main_inclusive_pct"], -x["worker_inclusive_pct"], x["guid"]))
+        elif sess_preagg_mod_cpu:
+            # Merge pre-aggregated per-session mod_cpu_plugins across sessions (sample-weighted when hits exist).
+            agg_pre: dict[str, dict[str, Any]] = {}
+            sess_count = max(1, len(sess_preagg_mod_cpu))
+            for plist in sess_preagg_mod_cpu.values():
+                for mp in plist:
+                    if not isinstance(mp, dict):
+                        continue
+                    g = str(mp.get("guid") or mp.get("name") or "").strip()
+                    if not g:
+                        continue
+                    rec = agg_pre.setdefault(
+                        g,
+                        {
+                            "guid": g,
+                            "name": str(mp.get("name") or g),
+                            "assembly": str(mp.get("assembly") or ""),
+                            "main_incl_sum": 0.0,
+                            "main_self_sum": 0.0,
+                            "worker_incl_sum": 0.0,
+                            "main_hits": 0,
+                            "worker_hits": 0,
+                            "sessions": 0,
+                        },
+                    )
+                    rec["main_incl_sum"] += float(_f(mp.get("main_inclusive_pct")) or 0.0)
+                    rec["main_self_sum"] += float(_f(mp.get("main_self_pct")) or 0.0)
+                    rec["worker_incl_sum"] += float(_f(mp.get("worker_inclusive_pct")) or 0.0)
+                    rec["main_hits"] += int(_i(mp.get("main_hits")) or 0)
+                    rec["worker_hits"] += int(_i(mp.get("worker_hits")) or 0)
+                    rec["sessions"] += 1
+            for rec in agg_pre.values():
+                merged_mod_cpu.append(
+                    {
+                        "guid": rec["guid"],
+                        "name": rec["name"],
+                        "assembly": rec["assembly"],
+                        "main_inclusive_pct": round(rec["main_incl_sum"] / sess_count, 2),
+                        "main_self_pct": round(rec["main_self_sum"] / sess_count, 2),
+                        "worker_inclusive_pct": round(rec["worker_incl_sum"] / sess_count, 2),
+                        "main_hits": rec["main_hits"],
+                        "worker_hits": rec["worker_hits"],
+                    }
+                )
+            merged_mod_cpu.sort(key=lambda x: (-x["main_inclusive_pct"], -x["worker_inclusive_pct"], x["guid"]))
+
+        total_freezes = sum(max(sess_freeze_max.get(s, 0), sess_standalone_freezes.get(s, 0)) for s in sess_freeze_max)
+        total_hitches = sum(max(sess_hitch_max.get(s, 0), sess_standalone_hitches.get(s, 0)) for s in sess_freeze_max)
+        total_bursts = sum(max(sess_burst_max.get(s, 0), sess_standalone_bursts.get(s, 0)) for s in sess_freeze_max)
+        total_hang_events = sum(
+            max(
+                sess_total_max.get(s, 0),
+                sess_standalone_freezes.get(s, 0) + sess_standalone_hitches.get(s, 0) + sess_standalone_bursts.get(s, 0),
+            )
+            for s in sess_freeze_max
+        )
         hang_sessions = len(sess_freeze_max)
 
         hangs_agg = {
@@ -1842,7 +2052,7 @@ def _evaluate_conflict_and_hazard_rules(
                 {"frame": fr, "count": cnt, "max_ms": hotspot_max.get(fr)}
                 for fr, cnt in hotspot_counts.most_common(8)
             ],
-            "mod_cpu_plugins": mod_cpu_latest[:8],
+            "mod_cpu_plugins": merged_mod_cpu[:8],
         }
         if total_freezes > 0:
             top_fr = hangs_agg["top_hotspots"][0]["frame"] if hangs_agg["top_hotspots"] else "unknown"
@@ -1852,6 +2062,20 @@ def _evaluate_conflict_and_hazard_rules(
                 f"Freeze & Hitch Watchdog recorded {total_freezes} freeze(s) and {total_hitches} hitch(es)",
                 f"Worst stall: {_fmt(worst_hang_ms, 1)} ms. Top stack hotspot: `{top_fr}`.",
                 f"Investigate the top watchdog stack (`{top_fr}`) for main-thread blocking I/O, locks, or heavy mod loops.",
+            )
+        if total_bursts > 0:
+            top_mod = merged_mod_cpu[0] if merged_mod_cpu else None
+            mod_hint = (
+                f" Top sampled plugin: `{top_mod['guid']}` ({top_mod['main_inclusive_pct']:.1f}% main incl)."
+                if top_mod
+                else ""
+            )
+            _add(
+                "WATCHDOG_LOW_FPS_BURSTS_DETECTED",
+                "MEDIUM",
+                f"Sustained Low-FPS Stack Burst triggered {total_bursts} time(s)",
+                f"Detected sustained low-FPS episodes across {hang_sessions} session(s).{mod_hint}",
+                "Inspect `snapshots/hangs.json` (`low_fps_burst` events and `mod_cpu_summary`) or run `telem probe --preset mods` during the slowdown.",
             )
 
     findings.sort(key=lambda f: (_SEVERITY_RANK.get(f["severity"], 9), f["id"]))
@@ -1923,11 +2147,36 @@ def _render_triage_markdown(data: dict[str, Any]) -> str:
     if gfx_parts:
         lines.append(f"- **Graphics Settings**: {' | '.join(gfx_parts)}")
 
+    env_parts: list[str] = []
+    aff = hw.get("cpu_affinity") if isinstance(hw.get("cpu_affinity"), dict) else None
+    if aff and aff.get("process_affinity_hex"):
+        env_parts.append(
+            f"Affinity `{aff['process_affinity_hex']}` ({aff.get('allowed_logical_cores', '?')}/{aff.get('system_logical_cores', '?')} cores, "
+            f"onlyPhysical={aff.get('only_physical_cores_setting')})"
+        )
+    bc = hw.get("boot_config") if isinstance(hw.get("boot_config"), dict) else None
+    if bc:
+        jt = bc.get("job-worker-count") or bc.get("job_worker_count")
+        gfx_jobs = bc.get("gfx-enable-gfx-jobs") or bc.get("gfx_enable_gfx_jobs")
+        if jt is not None or gfx_jobs is not None:
+            env_parts.append(f"boot.config jobs=`{jt}`, gfx-jobs=`{gfx_jobs}`")
+    gl = hw.get("gpu_live") if isinstance(hw.get("gpu_live"), dict) else None
+    if gl and gl.get("available"):
+        throt = gl.get("throttle_reasons_text") or "none"
+        env_parts.append(
+            f"GPU live `{gl.get('gpu_util_pct', '?')}%` @ `{gl.get('gpu_clock_mhz', '?')} MHz`, "
+            f"`{gl.get('temp_c', '?')} C`, throttle=`{throt}`"
+        )
+    if env_parts:
+        lines.append(f"- **CPU/GPU Telemetry Snapshot**: {' | '.join(env_parts)}")
+
     # 2. Chronological Trend Table
     lines.append("")
     lines.append("## 2. Chronological Trend Table")
+    any_bursts = any(isinstance(r.get("hangs"), dict) and int(r["hangs"].get("burst_count") or 0) > 0 for r in replays)
+    hang_col_hdr = "Hangs (F/H/B)" if any_bursts else "Hangs (F/H)"
     lines.append(
-        "| # | Timestamp (UTC) | Map | Raid | FPS (mean/p50) | p95 ms | Hitches (>=50/>=100) | Mono MB | Private MB | WS MB | NonStream / GPU Est MB | RT MB | Tex2D | Bots | Errs | Hangs (F/H) |"
+        f"| # | Timestamp (UTC) | Map | Raid | FPS (mean/p50) | p95 ms | Hitches (>=50/>=100) | Mono MB | Private MB | WS MB | NonStream / GPU Est MB | RT MB | Tex2D | Bots | Errs | {hang_col_hdr} |"
     )
     lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for idx, r in enumerate(replays, start=1):
@@ -1941,7 +2190,14 @@ def _render_triage_markdown(data: dict[str, Any]) -> str:
         tex_s = str(r["tex2d_count"]) if r.get("tex2d_count") is not None else "-"
         bots_s = str(r["bots_alive"]) if r.get("bots_alive") is not None else "-"
         hg = r.get("hangs")
-        hang_s = f"{int(hg.get('freeze_count') or 0)}/{int(hg.get('hitch_count') or 0)}" if isinstance(hg, dict) else "-"
+        if isinstance(hg, dict):
+            hang_s = (
+                f"{int(hg.get('freeze_count') or 0)}/{int(hg.get('hitch_count') or 0)}/{int(hg.get('burst_count') or 0)}"
+                if any_bursts
+                else f"{int(hg.get('freeze_count') or 0)}/{int(hg.get('hitch_count') or 0)}"
+            )
+        else:
+            hang_s = "-"
         lines.append(
             f"| {idx} | `{ts}` | `{r['map']}` | {raid_s} | {fps_s} | {_fmt(r.get('p95_dt_ms'), 1)} | "
             f"{hitch_s} | {_fmt(r.get('mono_heap_mb'), 0)} | {_fmt(r.get('private_ram_mb'), 0)} | "
@@ -2047,21 +2303,29 @@ def _render_triage_markdown(data: dict[str, Any]) -> str:
                 f"Worker incl `{_fmt(mp.get('worker_inclusive_pct'), 1)}%`"
             )
 
-    # Compact active client plugins, root graphics hooks, and mod GPU footprints from latest replay
+    # Compact active client plugins, patchers, root graphics hooks, and mod GPU/UI footprints from latest replay
     cms = data.get("client_mods_summary") if isinstance(data.get("client_mods_summary"), dict) else {}
     latest_mods = cms.get("client_mods") or []
+    latest_patchers = cms.get("patchers") or []
     latest_gfx_dlls = cms.get("root_graphics_dlls") or []
     latest_gpu_fp = cms.get("mod_gpu_footprint") or []
-    if latest_mods or latest_gfx_dlls or latest_gpu_fp:
+    latest_ui_canvases = cms.get("mod_ui_canvases") or []
+    if latest_mods or latest_patchers or latest_gfx_dlls or latest_gpu_fp or latest_ui_canvases:
         lines.append("")
         lines.append(f"### Active Client Plugins ({len(latest_mods)})")
         if latest_mods:
-            mod_tags = [
-                f"`{m.get('guid') or m.get('name')}` ({m.get('product_version') or m.get('version') or '?'})"
-                for m in latest_mods
-                if isinstance(m, dict)
-            ]
+            mod_tags: list[str] = []
+            for m in latest_mods:
+                if not isinstance(m, dict):
+                    continue
+                ver = m.get("product_version") or m.get("version") or "?"
+                dis = " [disabled]" if m.get("enabled") is False else ""
+                mod_tags.append(f"`{m.get('guid') or m.get('name')}` ({ver}){dis}")
             lines.append("- " + ", ".join(mod_tags))
+        if latest_patchers:
+            ptags = [f"`{p.get('name')}`" for p in latest_patchers if isinstance(p, dict) and p.get("name")]
+            if ptags:
+                lines.append("- **BepInEx Patchers**: " + ", ".join(ptags))
         if latest_gfx_dlls:
             dll_tags = [f"`{d.get('name')}`" for d in latest_gfx_dlls if isinstance(d, dict) and d.get("name")]
             if dll_tags:
@@ -2071,10 +2335,20 @@ def _render_triage_markdown(data: dict[str, Any]) -> str:
                 if not isinstance(gfp, dict):
                     continue
                 hooks = ", ".join(gfp.get("render_hooks") or []) or "none"
+                effects = ", ".join(gfp.get("post_process_effects") or [])
+                fx_s = f", post_process=`{effects}`" if effects else ""
                 lines.append(
                     f"- **Mod GPU Footprint**: `{gfp.get('mod_guid')}` "
-                    f"(cameras=`{gfp.get('active_cameras', 0)}`, target_rt=`{_fmt(gfp.get('target_rt_mb'), 1)} MB`, hooks=`{hooks}`)"
+                    f"(cameras=`{gfp.get('active_cameras', 0)}`, target_rt=`{_fmt(gfp.get('target_rt_mb'), 1)} MB`, hooks=`{hooks}`{fx_s})"
                 )
+        if latest_ui_canvases:
+            uc_tags = [
+                f"`{u.get('mod_guid')}`:{u.get('canvas_name')} (nested={u.get('nested_canvases', 0)})"
+                for u in latest_ui_canvases[:8]
+                if isinstance(u, dict)
+            ]
+            if uc_tags:
+                lines.append("- **Mod UI Root Canvases**: " + ", ".join(uc_tags))
 
     # 6. Actionable Findings / Next Steps
     lines.append("")
@@ -2141,17 +2415,28 @@ def run_triage(paths: Sequence[str | Path]) -> dict[str, Any]:
         for pat in r.get("periodic_hitches") or []:
             periodic_all.append({"capture_id": r["capture_id"], "pattern": pat})
 
-    # Collect active client mods, root graphics hook DLLs, and mod GPU footprints from latest replay.
+    # Collect active client mods, patchers, root graphics hook DLLs, and mod GPU/UI footprints from the latest
+    # replay that actually contains each snapshot (so an explicit empty list [] in the latest replay is respected).
     latest_mods: list[dict[str, Any]] = []
+    latest_patchers: list[dict[str, Any]] = []
     latest_gfx_dlls: list[dict[str, Any]] = []
     latest_gpu_fp: list[dict[str, Any]] = []
+    latest_ui_canvases: list[dict[str, Any]] = []
+    seen_mods_snap = False
+    seen_scene_snap = False
+    seen_ui_snap = False
     for r in reversed(loaded):
-        if not latest_mods and r.get("_mods"):
-            latest_mods = list(r["_mods"])
-        if not latest_gfx_dlls and r.get("_root_graphics_dlls"):
-            latest_gfx_dlls = list(r["_root_graphics_dlls"])
-        if not latest_gpu_fp and r.get("_mod_gpu_footprint"):
-            latest_gpu_fp = list(r["_mod_gpu_footprint"])
+        if not seen_mods_snap and r.get("_has_mods_snap"):
+            seen_mods_snap = True
+            latest_mods = list(r.get("_mods") or [])
+            latest_patchers = list(r.get("_mods_patchers") or [])
+            latest_gfx_dlls = list(r.get("_root_graphics_dlls") or [])
+        if not seen_scene_snap and r.get("_has_scene_snap"):
+            seen_scene_snap = True
+            latest_gpu_fp = list(r.get("_mod_gpu_footprint") or [])
+        if not seen_ui_snap and r.get("_has_ui_snap"):
+            seen_ui_snap = True
+            latest_ui_canvases = list(r.get("_mod_ui_canvases") or [])
 
     # Strip private raw fields before returning JSON-serializable dict.
     public_replays = [
@@ -2167,8 +2452,10 @@ def run_triage(paths: Sequence[str | Path]) -> dict[str, Any]:
         "session_raids": session_raids,
         "client_mods_summary": {
             "client_mods": latest_mods,
+            "patchers": latest_patchers,
             "root_graphics_dlls": latest_gfx_dlls,
             "mod_gpu_footprint": latest_gpu_fp,
+            "mod_ui_canvases": latest_ui_canvases,
         },
         "periodic_hitches": periodic_all,
         "findings": findings,

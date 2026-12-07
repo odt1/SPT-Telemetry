@@ -809,17 +809,19 @@ internal sealed class HangWatchdog
                     {
                         if (frames[i] is not JObject f) continue;
                         string sym = f.Value<string>("symbol") ?? "?";
-                        string mod = f.Value<string>("module") ?? string.Empty;
+                        string mod = f.Value<string>("module");
+                        if (string.IsNullOrWhiteSpace(mod)) mod = null;
                         string asm = f.Value<string>("assembly");
+                        if (string.IsNullOrWhiteSpace(asm)) asm = null;
                         string guid = f.Value<string>("mod_guid");
                         string modName = f.Value<string>("mod_name");
                         string cat = f.Value<string>("category") ?? "other";
 
                         bool isNoise = cat == "os" || cat == "runtime" ||
                             sym.StartsWith("(wrapper ", StringComparison.Ordinal) ||
-                            mod.Equals("mono-2.0-bdwgc.dll", StringComparison.OrdinalIgnoreCase);
+                            (mod != null && mod.Equals("mono-2.0-bdwgc.dll", StringComparison.OrdinalIgnoreCase));
 
-                        if (!string.IsNullOrEmpty(guid))
+                        if (!string.IsNullOrEmpty(guid) && !isNoise)
                         {
                             if (seenPlugins.Add(guid))
                             {
@@ -840,7 +842,7 @@ internal sealed class HangWatchdog
                                 pr.Methods.TryGetValue(sym, out long prevM);
                                 pr.Methods[sym] = prevM + cnt;
                             }
-                            if (!sawNonNoiseFrame && !isNoise)
+                            if (!sawNonNoiseFrame)
                             {
                                 selfPluginGuid = guid;
                             }

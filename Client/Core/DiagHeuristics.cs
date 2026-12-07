@@ -61,9 +61,9 @@ internal static class DiagHeuristics
         int clampedQuality = expectedQualityBias < 0 ? 0 : (expectedQualityBias > 2 ? 2 : expectedQualityBias);
         int clampedGlobal = globalMipLimit > 0 ? globalMipLimit : 0;
         int baseBias = clampedQuality >= clampedGlobal ? clampedQuality : clampedGlobal;
-        int effectiveBias = baseBias + (isLowHeadroom ? 1 : 0);
-        int threshold = effectiveBias + 1;
-        return threshold >= 2 ? threshold : 2;
+        int baseThreshold = baseBias + 1;
+        if (baseThreshold < 2) baseThreshold = 2;
+        return baseThreshold + (isLowHeadroom ? 1 : 0);
     }
 
     public static bool IsTextureManagedByExplicitMip(
@@ -99,11 +99,20 @@ internal static class DiagHeuristics
         bool isLoading,
         int gpuiExclusiveBlind,
         int impostorsExclusiveBlind,
-        int windowsExclusiveBlind)
+        int windowsExclusiveBlind,
+        bool engineFixesMipActive = false,
+        int gpuiManagedCount = 0,
+        int impostorsManagedCount = 0,
+        int windowsManagedCount = 0)
     {
         if (!streamingActive || !inRaid || isHeadless || isLoading)
             return false;
-        return gpuiExclusiveBlind > 0 || impostorsExclusiveBlind > 0 || windowsExclusiveBlind > 0;
+        // When EngineFixes actively manages a GPU-driven source (ManagedCount > 0), remaining unmanaged
+        // textures at Unity's default reduction floor are intentionally cleared distant/half-detail assets.
+        bool gpuiBlind = gpuiExclusiveBlind > 0 && (!engineFixesMipActive || gpuiManagedCount == 0);
+        bool impBlind = impostorsExclusiveBlind > 0 && (!engineFixesMipActive || impostorsManagedCount == 0);
+        bool winBlind = windowsExclusiveBlind > 0 && (!engineFixesMipActive || windowsManagedCount == 0);
+        return gpuiBlind || impBlind || winBlind;
     }
 
     public static int ComputeFirstPersonMaxExpectedMip(

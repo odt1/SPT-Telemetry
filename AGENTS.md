@@ -27,7 +27,7 @@ Inspect the JSON output to determine:
 
 - **[`skills/spt-telemetry/SKILL.md`](skills/spt-telemetry/SKILL.md)**: Full operational runbook (every CLI command, domain, mutator, DuckDB view, confound interpretation, and step-by-step workflows). Load this before running captures or benchmarks.
 - **[`docs/HTTP_API.md`](docs/HTTP_API.md)**: Exact REST endpoints, snapshot query parameters, action payloads, mutator prefixes, `ExperimentSpec`, and `ProbeSpec` schemas.
-- **[`docs/DATA_SCHEMA.md`](docs/DATA_SCHEMA.md)**: All 57 `frames.csv` columns, `capture.duckdb` tables/views, `report.json` schema, and parsing patterns.
+- **[`docs/DATA_SCHEMA.md`](docs/DATA_SCHEMA.md)**: All 66 `frames.csv` columns, `capture.duckdb` tables/views, `report.json` schema, and parsing patterns.
 - **[`docs/WORKFLOWS.md`](docs/WORKFLOWS.md)**: Detailed recipes for shadows, scopes, bots, UI rebuilds, 150-mod audits, and offline Unity/Mono PDB setup.
 - **[`examples/`](examples/)**: Copy-ready preset templates, SQL cookbook, PowerShell script, and Python parser.
 
@@ -55,7 +55,7 @@ dotnet build Client\Telemetry.Client.csproj -c Debug -p:SptDeploy=false
 # Required before Release builds if either DLL is missing or after editing Native/*.c (verifies zero msvcrt.dll imports)
 & 'C:\Program Files\Git\bin\bash.exe' Native/build.sh
 
-# Offline C# contract self-checks (57-column CSV alignment, presets, ETW GUID, numeric BepInVersion, M3/M6 wiring)
+# Offline C# contract self-checks (66-column CSV alignment, presets, ETW GUID, numeric BepInVersion, M3/M6 & v0.21.4 wiring)
 # Pass -p:SptPath="D:\Games\SPT" when SPT is not in C:\Games\SPT
 dotnet run --project Tests\Telemetry.Tests\Telemetry.Tests.csproj
 

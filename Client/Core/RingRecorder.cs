@@ -162,6 +162,7 @@ internal sealed class RingRecorder
     private long _accOpticCullTicks;
     private long _accOpticDrawTicks;
     private long _accOtherCamsTicks;
+    private long _accFinishRenderCamsTicks;
     private int _accCamCount;
 
     private bool _hasPrevMainRot;
@@ -203,7 +204,7 @@ internal sealed class RingRecorder
     private bool _alwaysTimeLoop;
 
     // Cached 2 Hz scalars
-    private WorldScalars _scalars;
+    private WorldScalars _scalars = WorldScalars.CreateDefault();
     private float _next2HzAt;
     private float _lastAutoHitchAt = -100f;
     private volatile bool _suppressNextHitchFrame;
@@ -313,11 +314,13 @@ internal sealed class RingRecorder
         long stageUpdate = _phaseTicks[2];
         long stagePreLate = _phaseTicks[3];
         long stagePostLate = _phaseTicks[4];
+        long totalLoopTicks = stageEarly + stageFixed + stageUpdate + stagePreLate + stagePostLate;
+        bool hasLoopSample = _playerLoopActive && totalLoopTicks > 0;
         float stagePresentWaitMs = -1f;
-        if (_playerLoopActive && _hasFinishRenderMarkers)
+        if (hasLoopSample && _hasFinishRenderMarkers && _finishRenderTicks > 0)
         {
             double finishMs = _finishRenderTicks * TicksToMs;
-            double camsMs = (_accMainTotalTicks + _accOpticTotalTicks + _accOtherCamsTicks) * TicksToMs;
+            double camsMs = _accFinishRenderCamsTicks * TicksToMs;
             stagePresentWaitMs = (float)Math.Max(0.0, finishMs - camsMs);
         }
 
@@ -347,11 +350,11 @@ internal sealed class RingRecorder
             OpticDrawMs = (float)(_accOpticDrawTicks * TicksToMs),
             OtherCamsMs = (float)(_accOtherCamsTicks * TicksToMs),
 
-            StageEarlyMs = _playerLoopActive ? (float)(stageEarly * TicksToMs) : -1f,
-            StageFixedMs = _playerLoopActive ? (float)(stageFixed * TicksToMs) : -1f,
-            StageUpdateMs = _playerLoopActive ? (float)(stageUpdate * TicksToMs) : -1f,
-            StagePreLateMs = _playerLoopActive ? (float)(stagePreLate * TicksToMs) : -1f,
-            StagePostLateMs = _playerLoopActive ? (float)(stagePostLate * TicksToMs) : -1f,
+            StageEarlyMs = hasLoopSample ? (float)(stageEarly * TicksToMs) : -1f,
+            StageFixedMs = hasLoopSample ? (float)(stageFixed * TicksToMs) : -1f,
+            StageUpdateMs = hasLoopSample ? (float)(stageUpdate * TicksToMs) : -1f,
+            StagePreLateMs = hasLoopSample ? (float)(stagePreLate * TicksToMs) : -1f,
+            StagePostLateMs = hasLoopSample ? (float)(stagePostLate * TicksToMs) : -1f,
 
             GcGen0Delta = gcDelta,
             MonoHeapMb = (float)(UnityEngine.Profiling.Profiler.GetMonoUsedSizeLong() / (1024.0 * 1024.0)),
@@ -442,7 +445,8 @@ internal sealed class RingRecorder
 
         if (_playerLoopActive)
         {
-            CheckPlayerLoopAlive(stageEarly + stageFixed + stageUpdate + stagePreLate + stagePostLate);
+            bool postLateOk = stagePostLate > 0 && (!_hasFinishRenderMarkers || _accCamCount == 0 || _finishRenderTicks > 0);
+            CheckPlayerLoopAlive(totalLoopTicks > 0 && postLateOk);
         }
     }
 
@@ -488,6 +492,7 @@ internal sealed class RingRecorder
         _accOpticCullTicks = 0;
         _accOpticDrawTicks = 0;
         _accOtherCamsTicks = 0;
+        _accFinishRenderCamsTicks = 0;
         _accCamCount = 0;
         for (int i = 0; i < _camDepth; i++)
         {
@@ -1022,6 +1027,10 @@ internal sealed class RingRecorder
         {
             _accOtherCamsTicks += total;
         }
+        if (_finishRenderStartQpc > 0)
+        {
+            _accFinishRenderCamsTicks += total;
+        }
     }
 
     internal void EnablePlayerLoopTiming(bool on)
@@ -1207,9 +1216,9 @@ internal sealed class RingRecorder
         }
     };
 
-    private void CheckPlayerLoopAlive(long totalLoopTicks)
+    private void CheckPlayerLoopAlive(bool markersAlive)
     {
-        if (totalLoopTicks > 0)
+        if (markersAlive)
         {
             _loopSilentFrames = 0;
             return;

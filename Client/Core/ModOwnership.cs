@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using BepInEx.Bootstrap;
 
 namespace OdtTelemetry.Core;
@@ -29,24 +30,42 @@ internal readonly struct ModOwnerInfo
 // UiDiagDomain (Canvas ownership), CoreDomain (mods snapshot), and SurgicalProbeRunner (probe mods).
 internal static class ModOwnership
 {
-    private static readonly object CacheLock = new();
-    private static int _cachedPluginCount = -1;
-    private static Dictionary<string, (string Guid, string Name, string AssemblyName)> _byAssembly =
-        new(StringComparer.OrdinalIgnoreCase);
-    private static Dictionary<string, (string Guid, string Name)> _byNativeDll =
-        new(StringComparer.OrdinalIgnoreCase);
+    private sealed class CacheSnapshot
+    {
+        public readonly int PluginCount;
+        public readonly Dictionary<string, (string Guid, string Name, string AssemblyName)> ByAssembly;
+        public readonly Dictionary<string, (string Guid, string Name)> ByNativeDll;
 
-    private static void EnsureFresh()
+        public CacheSnapshot(
+            int pluginCount,
+            Dictionary<string, (string Guid, string Name, string AssemblyName)> byAssembly,
+            Dictionary<string, (string Guid, string Name)> byNativeDll)
+        {
+            PluginCount = pluginCount;
+            ByAssembly = byAssembly;
+            ByNativeDll = byNativeDll;
+        }
+    }
+
+    private static readonly object CacheLock = new();
+    private static CacheSnapshot _snapshot = new(
+        -1,
+        new Dictionary<string, (string Guid, string Name, string AssemblyName)>(StringComparer.OrdinalIgnoreCase),
+        new Dictionary<string, (string Guid, string Name)>(StringComparer.OrdinalIgnoreCase));
+
+    private static CacheSnapshot GetSnapshot()
     {
         var plugins = Chainloader.PluginInfos;
         int count = plugins?.Count ?? 0;
-        if (count == _cachedPluginCount && count > 0) return;
+        var snap = Volatile.Read(ref _snapshot);
+        if (snap.PluginCount == count) return snap;
 
         lock (CacheLock)
         {
             plugins = Chainloader.PluginInfos;
             count = plugins?.Count ?? 0;
-            if (count == _cachedPluginCount && count > 0) return;
+            snap = _snapshot;
+            if (snap.PluginCount == count) return snap;
 
             var byAsm = new Dictionary<string, (string Guid, string Name, string AssemblyName)>(StringComparer.OrdinalIgnoreCase);
             var byNative = new Dictionary<string, (string Guid, string Name)>(StringComparer.OrdinalIgnoreCase);
@@ -71,9 +90,11 @@ internal static class ModOwnership
                     string asmName = null;
                     try
                     {
-                        if (info?.Instance != null)
+                        // Reference check avoids UnityEngine.Object.op_Inequality returning false on plugins that Destroy(this) in Awake.
+                        object rawInst = info?.Instance;
+                        if (rawInst != null)
                         {
-                            asmName = info.Instance.GetType().Assembly.GetName().Name;
+                            asmName = rawInst.GetType().Assembly.GetName().Name;
                         }
                     }
                     catch { }
@@ -113,9 +134,9 @@ internal static class ModOwnership
                 }
             }
 
-            _byAssembly = byAsm;
-            _byNativeDll = byNative;
-            _cachedPluginCount = count;
+            snap = new CacheSnapshot(count, byAsm, byNative);
+            Volatile.Write(ref _snapshot, snap);
+            return snap;
         }
     }
 
@@ -148,8 +169,8 @@ internal static class ModOwnership
             clean = clean.Substring(0, clean.Length - 4);
         }
 
-        EnsureFresh();
-        if (_byAssembly.TryGetValue(clean, out var plug))
+        var snap = GetSnapshot();
+        if (snap.ByAssembly.TryGetValue(clean, out var plug))
         {
             return new ModOwnerInfo(plug.Guid, plug.Name, plug.AssemblyName, "plugin");
         }
@@ -170,8 +191,8 @@ internal static class ModOwnership
         }
 
         string clean = moduleName.Trim();
-        EnsureFresh();
-        if (_byNativeDll.TryGetValue(clean, out var plug))
+        var snap = GetSnapshot();
+        if (snap.ByNativeDll.TryGetValue(clean, out var plug))
         {
             return new ModOwnerInfo(plug.Guid, plug.Name, clean, "plugin");
         }

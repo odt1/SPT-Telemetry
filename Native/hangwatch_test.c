@@ -735,20 +735,28 @@ int main(void) {
             (unsigned long long)bsamples);
         OdtHang_FreeString(json);
 
-        // Test 11: On-demand manual burst during steady fast heartbeats
-        printf("[Test 11] On-demand OdtHang_TriggerBurst...\n");
+        // Test 11: On-demand manual burst + busy rejection while active
+        printf("[Test 11] On-demand OdtHang_TriggerBurst + busy guard...\n");
         OdtHang_ConfigureLowFps(0u, 3000u, 30u, 16u, 40u); // disable auto trigger
-        if (OdtHang_TriggerBurst(6u, 25u) != 0) {
+        if (OdtHang_TriggerBurst(8u, 35u) != 0) {
             fprintf(stderr, "FAIL[11]: OdtHang_TriggerBurst failed\n");
             OdtHang_Stop();
             return 1;
         }
-        for (int f = 100; f < 125; ++f) {
+        // Wait briefly so watchdog enters WATCH_BURST, then confirm second trigger returns 1 (already in progress).
+        Sleep(30);
+        int32_t busy_rc = OdtHang_TriggerBurst(6u, 25u);
+        if (busy_rc != 1) {
+            fprintf(stderr, "FAIL[11]: expected busy rc=1 while burst active, got %d\n", busy_rc);
+            OdtHang_Stop();
+            return 1;
+        }
+        for (int f = 100; f < 140; ++f) {
             OdtHang_Heartbeat(f, 0, 0);
             Sleep(15);
             if (OdtHang_GetPendingEventCount() > 0) break;
         }
-        if (!wait_for_pending(1, 1000)) {
+        if (!wait_for_pending(1, 1200)) {
             fprintf(stderr, "FAIL[11]: timed out waiting for manual burst\n");
             OdtHang_Stop();
             return 1;
@@ -761,7 +769,45 @@ int main(void) {
         }
         OdtHang_FreeString(json);
         OdtHang_Stop();
-        printf("  PASS[11]: manual OdtHang_TriggerBurst completed cleanly during steady heartbeats\n");
+        printf("  PASS[11]: manual OdtHang_TriggerBurst completed cleanly and rejected overlapping trigger\n");
+
+        // Test 11b: Discrete hitch/freeze must NOT poison low-FPS streak into a false low_fps_burst
+        printf("[Test 11b] Discrete stall does not trigger false low_fps_burst...\n");
+        OdtHang_ConfigureLowFps(40u, 220u, 1u, 6u, 25u);
+        OdtHang_SetLowFpsArmed(1);
+        if (OdtHang_Start(main_tid, 250, 2000, 40, 0, NULL) != 0) {
+            fprintf(stderr, "FAIL[11b]: OdtHang_Start failed\n");
+            return 1;
+        }
+        OdtHang_Heartbeat(1, 0, 0);
+        Sleep(320); // single discrete hitch (> 250 ms)
+        OdtHang_Heartbeat(2, 0, 0);
+        // Three 60 ms frames (< 220 ms sustain on their own): must NOT trigger a burst by inheriting the 320 ms hitch!
+        for (int f = 3; f <= 5; ++f) {
+            Sleep(55);
+            OdtHang_Heartbeat(f, 0, 0);
+        }
+        for (int f = 6; f <= 12; ++f) {
+            Sleep(12);
+            OdtHang_Heartbeat(f, 0, 0);
+        }
+        Sleep(80);
+        if (OdtHang_PollEventsJson(&json) != 0 || !json) {
+            fprintf(stderr, "FAIL[11b]: PollEventsJson failed\n");
+            OdtHang_Stop();
+            return 1;
+        }
+        uint64_t false_bursts = 99;
+        if (!json_find_u64(json, "total_bursts", &false_bursts) || false_bursts != 0u) {
+            fprintf(stderr, "FAIL[11b]: expected 0 false bursts after discrete hitch, got %llu\nJSON: %.800s\n",
+                (unsigned long long)false_bursts, json);
+            OdtHang_FreeString(json);
+            OdtHang_Stop();
+            return 1;
+        }
+        OdtHang_FreeString(json);
+        OdtHang_Stop();
+        printf("  PASS[11b]: discrete stall reset low-FPS streak (0 false bursts)\n");
     }
 
     // -------------------------------------------------------------------------

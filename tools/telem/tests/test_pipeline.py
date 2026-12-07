@@ -2938,6 +2938,145 @@ class TelemetryPipelineTests(unittest.TestCase):
         self.assertEqual(by_frame.get("MainMod:HotLoopB"), 10)
         self.assertNotIn("RenderThread:Wait", by_frame)
 
+    def test_66col_ubigint_throttle_legacy_duckdb_rebuild_and_burst_stall_separation(self) -> None:
+        from telem.bundle import FRAMES_SCHEMA_COLS, run_duckdb_sql
+        from telem.report import _summarize_hangs
+
+        header_66 = FRAMES_HEADER + [
+            "render_thread_ms",
+            "stage_present_wait_ms",
+            "vram_local_mb",
+            "vram_nonlocal_mb",
+            "vram_budget_mb",
+            "gpu_util_pct",
+            "gpu_clock_mhz",
+            "gpu_temp_c",
+            "gpu_throttle_mask",
+        ]
+        self.assertEqual(len(header_66), FRAMES_SCHEMA_COLS)
+
+        with tempfile.TemporaryDirectory(prefix="odt_telem_66col_") as tmp:
+            cap = Path(tmp) / "cap_66"
+            cap.mkdir(parents=True, exist_ok=True)
+            high_mask = (1 << 63) | 0x204  # > INT64_MAX -> requires UBIGINT!
+            qpc_freq = 10_000_000
+            rows_66 = []
+            for i in range(10):
+                base = _make_frame_row(
+                    qpc=1_000_000 + i * 100_000,
+                    frame=i + 1,
+                    time_s=i * 0.01,
+                    phase_idx=0,
+                    is_settle=0,
+                    dt_ms=12.5,
+                )
+                rows_66.append(base + [4.2, 1.3, 9800.0, 250.0, 14500.0, 96, 2610, 68, high_mask if i == 5 else 0])
+            with (cap / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh, lineterminator="\n")
+                w.writerow(header_66)
+                w.writerows(rows_66)
+            snaps = cap / "snapshots"
+            snaps.mkdir(exist_ok=True)
+            (snaps / "culling.json").write_text(
+                json.dumps({"anomaly_count": 1, "anomalies": ["PERFECT_CULLING_LOD_BIAS_DESYNC"], "perfect_culling": {"exists": True}, "lod_groups": {"total_count": 42}}),
+                encoding="utf-8",
+            )
+            (snaps / "memory.json").write_text(
+                json.dumps({"anomaly_count": 1, "anomalies": ["VRAM_SPILLOVER_HIGH"], "gc": {"current_mode": "Disabled"}, "asset_bundles": {"loaded_count": 1200}, "managed_and_native": {"dxgi_nonlocal_usage_mb": 2048.0}}),
+                encoding="utf-8",
+            )
+            (snaps / "ui.json").write_text(
+                json.dumps({"root_canvas_count": 8, "mod_ui_canvases": [{"mod_guid": "com.example.hud", "canvas_name": "ModHud", "nested_canvases": 2}]}),
+                encoding="utf-8",
+            )
+
+            rep = generate_report(cap, rebuild_bundle=True)
+            ov = rep["data"]["overall"]
+            self.assertAlmostEqual(ov["mean_render_thread_ms"], 4.2, places=2)
+            self.assertAlmostEqual(ov["mean_present_wait_ms"], 1.3, places=2)
+            self.assertEqual(ov["gpu_throttled_frames"], 1)
+            self.assertEqual(int(ov["gpu_throttle_mask_or"]), high_mask)
+            self.assertIn("sw_power_cap", rep["markdown"])
+            self.assertIn("board_limit", rep["markdown"])
+            self.assertIn("PERFECT_CULLING_LOD_BIAS_DESYNC", rep["markdown"])
+            self.assertIn("VRAM_SPILLOVER_HIGH", rep["markdown"])
+            self.assertIn("mod_canvases=`1`", rep["markdown"])
+            # Verify v_phase_summary includes the new 66-col aggregates.
+            ps = rep["data"]["phases_summary"][0]
+            self.assertAlmostEqual(ps["mean_render_thread_ms"], 4.2, places=2)
+            self.assertEqual(ps["gpu_throttled_frames"], 1)
+
+            # Simulate a legacy 57-col pre-existing capture.duckdb WITHOUT rebuild_bundle=True -> must auto-rebuild!
+            legacy_cap = Path(tmp) / "cap_legacy_db"
+            legacy_cap.mkdir(parents=True, exist_ok=True)
+            with (legacy_cap / "frames.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh, lineterminator="\n")
+                w.writerow(FRAMES_HEADER)
+                for i in range(6):
+                    w.writerow(_make_frame_row(qpc=2_000_000 + i * 100_000, frame=i + 1, time_s=i * 0.01, phase_idx=-1, is_settle=0, dt_ms=10.0))
+            build_bundle(legacy_cap)
+            # Strip the 9 new columns from frames & v_frames_gpu and remove frames_schema_cols from manifest.json.
+            legacy_db = legacy_cap / "capture.duckdb"
+            keep_cols = ", ".join(FRAMES_HEADER)
+            run_duckdb_sql(
+                legacy_db,
+                f"CREATE OR REPLACE TABLE frames_old AS SELECT {keep_cols} FROM frames;"
+                "DROP VIEW IF EXISTS v_phase_summary; DROP VIEW IF EXISTS v_frames_gpu; DROP TABLE frames;"
+                "ALTER TABLE frames_old RENAME TO frames;"
+                "CREATE VIEW v_frames_gpu AS SELECT *, NULL::DOUBLE AS cpu_busy_ms, NULL::DOUBLE AS cpu_wait_ms, "
+                "NULL::DOUBLE AS gpu_busy_ms, NULL::DOUBLE AS gpu_wait_ms, NULL::DOUBLE AS gpu_time_ms, "
+                "NULL::DOUBLE AS display_latency_ms, 0::INTEGER AS dropped FROM frames;"
+                "CREATE VIEW v_phase_summary AS SELECT -1::INTEGER AS phase_idx, 'All' AS phase_name, 0::INTEGER AS is_baseline, COUNT(*)::BIGINT AS n FROM frames;",
+            )
+            mf_path = legacy_cap / "manifest.json"
+            mf = json.loads(mf_path.read_text(encoding="utf-8"))
+            mf.pop("frames_schema_cols", None)
+            mf_path.write_text(json.dumps(mf), encoding="utf-8")
+
+            # Case A: frames.csv present -> auto-rebuilds cleanly without Binder Error!
+            rep_legacy_auto = generate_report(legacy_cap, rebuild_bundle=False)
+            self.assertEqual(rep_legacy_auto["data"]["overall"]["n"], 6)
+            self.assertEqual(json.loads(mf_path.read_text(encoding="utf-8")).get("frames_schema_cols"), FRAMES_SCHEMA_COLS)
+
+            # Case B: frames.csv absent on a stripped legacy DB -> PRAGMA table_info fallback succeeds cleanly!
+            run_duckdb_sql(
+                legacy_db,
+                f"CREATE OR REPLACE TABLE frames_old AS SELECT {keep_cols} FROM frames;"
+                "DROP VIEW IF EXISTS v_phase_summary; DROP VIEW IF EXISTS v_frames_gpu; DROP TABLE frames;"
+                "ALTER TABLE frames_old RENAME TO frames;"
+                "CREATE VIEW v_frames_gpu AS SELECT *, NULL::DOUBLE AS cpu_busy_ms, NULL::DOUBLE AS cpu_wait_ms, "
+                "NULL::DOUBLE AS gpu_busy_ms, NULL::DOUBLE AS gpu_wait_ms, NULL::DOUBLE AS gpu_time_ms, "
+                "NULL::DOUBLE AS display_latency_ms, 0::INTEGER AS dropped FROM frames;"
+                "CREATE VIEW v_phase_summary AS SELECT -1::INTEGER AS phase_idx, 'All' AS phase_name, 0::INTEGER AS is_baseline, COUNT(*)::BIGINT AS n FROM frames;",
+            )
+            (legacy_cap / "frames.csv").unlink()
+            rep_legacy_nocsv = generate_report(legacy_cap, rebuild_bundle=False)
+            self.assertEqual(rep_legacy_nocsv["data"]["overall"]["n"], 6)
+            self.assertIsNone(rep_legacy_nocsv["data"]["overall"]["mean_render_thread_ms"])
+
+        # Verify low_fps_burst window duration does NOT contaminate max_duration_ms and standalone hang.json preserves mod_cpu_attribution!
+        burst_and_hitch = {
+            "events": [
+                {"kind": "low_fps_burst", "duration_ms": 9600.0, "threads": [{"role": "main", "unique_stacks": [{"count": 16, "frames": [{"symbol": "Mod:SlowLoop"}]}]}]},
+                {"kind": "hitch", "duration_ms": 310.0, "threads": [{"role": "main", "unique_stacks": [{"count": 2, "frames": [{"symbol": "Mod:HitchSpot"}]}]}]},
+            ]
+        }
+        hg_b = _summarize_hangs(burst_and_hitch)
+        self.assertEqual(hg_b["max_duration_ms"], 310.0)
+        hs_map = {h["frame"]: h for h in hg_b["hotspots"]}
+        self.assertIsNone(hs_map["Mod:SlowLoop"]["max_ms"])
+        self.assertEqual(hs_map["Mod:HitchSpot"]["max_ms"], 310.0)
+
+        standalone_single = {
+            "kind": "freeze",
+            "duration_ms": 2400.0,
+            "threads": [{"role": "main", "unique_stacks": [{"count": 8, "frames": [{"symbol": "FreezeMod:Lock"}]}]}],
+            "mod_cpu_attribution": {"by_plugin": [{"guid": "com.example.freezemod", "name": "FreezeMod", "main_inclusive_pct": 80.0, "main_self_pct": 60.0, "worker_inclusive_pct": 0.0}]},
+        }
+        hg_s = _summarize_hangs(standalone_single)
+        self.assertTrue(hg_s["is_standalone_single"])
+        self.assertEqual(hg_s["mod_cpu_plugins"][0]["guid"], "com.example.freezemod")
+
 
 if __name__ == "__main__":
     unittest.main()

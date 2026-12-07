@@ -461,21 +461,35 @@ internal sealed class UiDiagDomain : ITelemetryDomain
             try
             {
                 var mbs = c.GetComponents<MonoBehaviour>();
+                bool hasGameBehaviour = false;
                 for (int m = 0; m < mbs.Length; m++)
                 {
                     if (mbs[m] == null) continue;
                     var o = ModOwnership.ResolveType(mbs[m].GetType());
-                    if (o.IsPlugin)
+                    if (string.Equals(o.Category, "game", StringComparison.Ordinal))
+                    {
+                        hasGameBehaviour = true;
+                        if (ownerAsm == null && !string.IsNullOrEmpty(o.AssemblyName))
+                        {
+                            ownerAsm = o.AssemblyName;
+                        }
+                        continue;
+                    }
+                    if (!hasGameBehaviour && ownerGuid == null && o.IsPlugin)
                     {
                         ownerGuid = o.ModGuid;
                         ownerName = o.ModName;
                         ownerAsm = o.AssemblyName;
-                        break;
                     }
-                    if (ownerAsm == null && !string.IsNullOrEmpty(o.AssemblyName) && o.Category != "unity")
+                    else if (ownerAsm == null && !string.IsNullOrEmpty(o.AssemblyName) && o.Category != "unity")
                     {
                         ownerAsm = o.AssemblyName;
                     }
+                }
+                if (hasGameBehaviour)
+                {
+                    ownerGuid = null;
+                    ownerName = null;
                 }
             }
             catch { }

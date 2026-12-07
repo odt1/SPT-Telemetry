@@ -1212,6 +1212,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
         // 1. Active cameras + per-mod GPU hook/resource footprint
         var cams = Camera.allCameras;
+        Camera activeMainCam = Camera.main;
         var camList = new List<object>(cams.Length);
         var modGpuCams = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var modGpuHooks = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -1249,19 +1250,37 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
             var scripts = new List<object>();
             var behaviours = cam.GetComponents<MonoBehaviour>();
+            bool isBaseGameCam = cam == activeMainCam ||
+                string.Equals(cam.name, "FPS Camera", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cam.name, "BaseOpticCamera", StringComparison.OrdinalIgnoreCase);
+            if (!isBaseGameCam)
+            {
+                for (int i = 0; i < behaviours.Length; i++)
+                {
+                    var mb = behaviours[i];
+                    if (mb == null) continue;
+                    if (string.Equals(ModOwnership.ResolveType(mb.GetType()).Category, "game", StringComparison.Ordinal))
+                    {
+                        isBaseGameCam = true;
+                        break;
+                    }
+                }
+            }
+
             string camOwnerGuid = null;
             string camOwnerAsm = null;
+            ModOwnerInfo camOwnerInfo = default;
             for (int i = 0; i < behaviours.Length; i++)
             {
                 var mb = behaviours[i];
                 if (mb == null) continue;
                 var mbType = mb.GetType();
                 var mbOwner = ModOwnership.ResolveType(mbType);
-                if (mbOwner.IsPlugin && camOwnerGuid == null)
+                if (!isBaseGameCam && mbOwner.IsPlugin && camOwnerGuid == null)
                 {
                     camOwnerGuid = mbOwner.ModGuid;
                     camOwnerAsm = mbOwner.AssemblyName;
-                    NoteModGpuName(mbOwner);
+                    camOwnerInfo = mbOwner;
                 }
 
                 string[] hooks = GetCameraScriptHooks(mbType);
@@ -1308,6 +1327,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             var rt = cam.targetTexture;
             if (camOwnerGuid != null && cam.enabled)
             {
+                NoteModGpuName(camOwnerInfo);
                 modGpuCams.TryGetValue(camOwnerGuid, out int prevCams);
                 modGpuCams[camOwnerGuid] = prevCams + 1;
                 if (rt != null)
@@ -1447,17 +1467,22 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 try
                 {
                     var vbs = v.GetComponents<MonoBehaviour>();
+                    bool hasGameOnVol = false;
                     for (int vi = 0; vi < vbs.Length; vi++)
                     {
                         if (vbs[vi] == null) continue;
                         var vo = ModOwnership.ResolveType(vbs[vi].GetType());
-                        if (vo.IsPlugin)
+                        if (string.Equals(vo.Category, "game", StringComparison.Ordinal))
                         {
-                            volOwnerGuid = vo.ModGuid;
-                            NoteModGpuName(vo);
+                            hasGameOnVol = true;
                             break;
                         }
+                        if (volOwnerGuid == null && vo.IsPlugin)
+                        {
+                            volOwnerGuid = vo.ModGuid;
+                        }
                     }
+                    if (hasGameOnVol) volOwnerGuid = null;
                 }
                 catch { }
 

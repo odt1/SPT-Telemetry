@@ -1021,6 +1021,143 @@ class TriageTests(unittest.TestCase):
             self.assertIn("Active Client Plugins (2)", md)
             self.assertIn("dxgi.dll", md)
             self.assertIn("Mod GPU Footprint", md)
+            # Burst window duration (640 ms) must not be reported as a stall duration; WATCHDOG_LOW_FPS_BURSTS_DETECTED must fire.
+            self.assertIsNone(res["hangs_summary"]["max_duration_ms"])
+            self.assertIn("Hangs (F/H/B)", md)
+            self.assertTrue(any(f["id"] == "WATCHDOG_LOW_FPS_BURSTS_DETECTED" for f in res["findings"]))
+
+    def test_multi_session_mod_cpu_merge_empty_latest_override_and_new_snapshots(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_triage_multisess_") as tmp:
+            root = Path(tmp)
+            # Session 1: heavy plugin A + dxgi.dll + GPU footprint
+            f1 = _build_replay_files(
+                capture_id="20261207-220000_woods_replay",
+                captured_at_utc="2026-12-07T22:00:00Z",
+                map_name="woods",
+                in_raid=True,
+                mono_mb=2500.0,
+                private_mb=12000.0,
+                ws_mb=10000.0,
+                mods=[
+                    {"guid": "com.example.moda", "name": "ModA", "version": "1.0.0", "enabled": True},
+                    {"guid": "com.example.modb", "name": "ModB", "version": "1.0.0", "enabled": False},
+                ],
+                hangs={
+                    "enabled": True,
+                    "total_freezes": 0,
+                    "total_hitches": 0,
+                    "total_bursts": 1,
+                    "events": [
+                        {
+                            "kind": "low_fps_burst",
+                            "start_qpc": 1000,
+                            "duration_ms": 640.0,
+                            "threads": [
+                                {
+                                    "role": "main",
+                                    "unique_stacks": [
+                                        {
+                                            "count": 12,
+                                            "frames": [
+                                                {"symbol": "ModA.Tick:Update", "module": "", "category": "plugin", "mod_guid": "com.example.moda", "mod_name": "ModA"},
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+            st1 = json.loads(f1["status.json"])
+            st1["system"]["pid"] = 1111
+            st1["system"]["uptime_sec"] = 400.0
+            f1["status.json"] = json.dumps(st1)
+            m1 = json.loads(f1["snapshots/mods.json"])
+            m1["root_graphics_dlls"] = [{"name": "dxgi.dll", "size_bytes": 100}]
+            f1["snapshots/mods.json"] = json.dumps(m1)
+            s1 = json.loads(f1["snapshots/scene.json"])
+            s1["mod_gpu_footprint"] = [{"mod_guid": "com.example.moda", "active_cameras": 1, "target_rt_mb": 16.0, "render_hooks": []}]
+            f1["snapshots/scene.json"] = json.dumps(s1)
+
+            # Session 2 (different PID): heavy plugin B, NO dxgi.dll (explicit empty []), patchers, disabled mod, culling/memory/ui snapshots.
+            f2 = _build_replay_files(
+                capture_id="20261207-230000_customs_replay",
+                captured_at_utc="2026-12-07T23:00:00Z",
+                map_name="customs",
+                in_raid=True,
+                mono_mb=2600.0,
+                private_mb=12500.0,
+                ws_mb=10500.0,
+                mods=[
+                    {"guid": "com.example.moda", "name": "ModA", "version": "1.0.0", "enabled": True},
+                    {"guid": "com.example.modb", "name": "ModB", "version": "1.0.0", "enabled": False},
+                ],
+                hangs={
+                    "enabled": True,
+                    "total_freezes": 0,
+                    "total_hitches": 0,
+                    "total_bursts": 1,
+                    "events": [
+                        {
+                            "kind": "low_fps_burst",
+                            "start_qpc": 2000,
+                            "duration_ms": 640.0,
+                            "threads": [
+                                {
+                                    "role": "main",
+                                    "unique_stacks": [
+                                        {
+                                            "count": 8,
+                                            "frames": [
+                                                {"symbol": "ModB.AI:Scan", "module": "", "category": "plugin", "mod_guid": "com.example.modb", "mod_name": "ModB"},
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+            st2 = json.loads(f2["status.json"])
+            st2["system"]["pid"] = 2222
+            st2["system"]["uptime_sec"] = 500.0
+            f2["status.json"] = json.dumps(st2)
+            m2 = json.loads(f2["snapshots/mods.json"])
+            m2["root_graphics_dlls"] = []
+            m2["patchers"] = [{"name": "SPT.PrePatch.dll"}]
+            f2["snapshots/mods.json"] = json.dumps(m2)
+            s2 = json.loads(f2["snapshots/scene.json"])
+            s2["mod_gpu_footprint"] = []
+            f2["snapshots/scene.json"] = json.dumps(s2)
+            f2["snapshots/culling.json"] = json.dumps({"anomaly_count": 1, "anomalies": ["PERFECT_CULLING_ACTIVE_CELL_NULL"]})
+            f2["snapshots/memory.json"] = json.dumps({"anomaly_count": 1, "anomalies": ["ASSET_BUNDLES_HIGH"]})
+            f2["snapshots/ui.json"] = json.dumps({"mod_ui_canvases": [{"mod_guid": "com.example.moda", "canvas_name": "ModACanvas", "nested_canvases": 1}]})
+
+            z1 = _write_replay_zip(root / "s1.zip", f1)
+            z2 = _write_replay_zip(root / "s2.zip", f2)
+            res = run_triage([z1, z2])
+
+            # Multi-session mod_cpu_plugins must retain BOTH ModA (12/20 = 60%) and ModB (8/20 = 40%).
+            by_g = {p["guid"]: p for p in res["hangs_summary"]["mod_cpu_plugins"]}
+            self.assertIn("com.example.moda", by_g)
+            self.assertIn("com.example.modb", by_g)
+            self.assertAlmostEqual(by_g["com.example.moda"]["main_inclusive_pct"], 60.0, places=1)
+            self.assertAlmostEqual(by_g["com.example.modb"]["main_inclusive_pct"], 40.0, places=1)
+
+            # Explicit empty [] in latest replay must NOT resurrect stale dxgi.dll or mod_gpu_footprint from session 1.
+            self.assertEqual(res["client_mods_summary"]["root_graphics_dlls"], [])
+            self.assertEqual(res["client_mods_summary"]["mod_gpu_footprint"], [])
+            self.assertEqual(len(res["client_mods_summary"]["patchers"]), 1)
+            self.assertEqual(len(res["client_mods_summary"]["mod_ui_canvases"]), 1)
+
+            finding_ids = {f["id"] for f in res["findings"]}
+            self.assertIn("CULLING_DIAG_ANOMALIES", finding_ids)
+            self.assertIn("MEMORY_DIAG_ANOMALIES", finding_ids)
+            self.assertIn("[disabled]", res["markdown"])
+            self.assertIn("SPT.PrePatch.dll", res["markdown"])
+            self.assertIn("ModACanvas", res["markdown"])
 
 
 if __name__ == "__main__":

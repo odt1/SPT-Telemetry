@@ -83,9 +83,10 @@ _FRAMES_COLS = [
     ("gpu_util_pct", "INTEGER"),
     ("gpu_clock_mhz", "INTEGER"),
     ("gpu_temp_c", "INTEGER"),
-    ("gpu_throttle_mask", "BIGINT"),
+    ("gpu_throttle_mask", "UBIGINT"),
 ]
 
+FRAMES_SCHEMA_COLS = len(_FRAMES_COLS)
 _FRAMES_COL_MAP = dict(_FRAMES_COLS)
 _FRAMES_MISSING_DEFAULTS = {
     "distant_shadow_rem": "CAST(-1 AS INTEGER)",
@@ -98,7 +99,7 @@ _FRAMES_MISSING_DEFAULTS = {
     "gpu_util_pct": "CAST(-1 AS INTEGER)",
     "gpu_clock_mhz": "CAST(-1 AS INTEGER)",
     "gpu_temp_c": "CAST(-1 AS INTEGER)",
-    "gpu_throttle_mask": "CAST(0 AS BIGINT)",
+    "gpu_throttle_mask": "CAST(0 AS UBIGINT)",
 }
 
 _PM_COLS = [
@@ -299,8 +300,8 @@ def build_bundle(
     etw_pq = capture_dir / "etw_samples.parquet"
     db_path = capture_dir / "capture.duckdb"
 
-    # Inspect actual frames.csv header so legacy 56-column captures remain 100% compatible with
-    # the 57-column canonical schema (missing newer columns project safe defaults).
+    # Inspect actual frames.csv header so legacy 56/57-column captures remain 100% compatible with
+    # the 66-column canonical schema (missing newer columns project safe defaults).
     # Never interpolate untrusted header strings into DuckDB SQL: only allowlisted canonical
     # column names are emitted verbatim; unknown/duplicate headers receive safe positional names.
     csv_cols = _read_csv_header(frames_csv)
@@ -449,6 +450,17 @@ def build_bundle(
                 AVG(CASE WHEN stage_postlate_ms >= 0 THEN stage_postlate_ms END) AS mean_stage_postlate,
                 AVG(CASE WHEN stage_early_ms >= 0 AND stage_fixed_ms >= 0 AND stage_update_ms >= 0 AND stage_prelate_ms >= 0 AND stage_postlate_ms >= 0 THEN stage_early_ms + stage_fixed_ms + stage_update_ms + stage_prelate_ms + stage_postlate_ms END) AS mean_sim_ms,
                 AVG(CASE WHEN stage_postlate_ms >= 0 THEN GREATEST(0.0, stage_postlate_ms - COALESCE(main_total_ms, 0) - COALESCE(optic_total_ms, 0) - COALESCE(other_cams_ms, 0)) END) AS mean_postlate_wait,
+                AVG(CASE WHEN render_thread_ms >= 0 THEN render_thread_ms END) AS mean_render_thread_ms,
+                AVG(CASE WHEN stage_present_wait_ms >= 0 THEN stage_present_wait_ms END) AS mean_present_wait_ms,
+                AVG(CASE WHEN vram_local_mb >= 0 THEN vram_local_mb END) AS mean_vram_local_mb,
+                MAX(CASE WHEN vram_local_mb >= 0 THEN vram_local_mb END) AS peak_vram_local_mb,
+                MAX(CASE WHEN vram_nonlocal_mb >= 0 THEN vram_nonlocal_mb END) AS peak_vram_nonlocal_mb,
+                AVG(CASE WHEN vram_budget_mb > 0 THEN vram_budget_mb END) AS mean_vram_budget_mb,
+                AVG(CASE WHEN gpu_util_pct >= 0 THEN gpu_util_pct END) AS mean_gpu_util_pct,
+                AVG(CASE WHEN gpu_clock_mhz > 0 THEN gpu_clock_mhz END) AS mean_gpu_clock_mhz,
+                MAX(CASE WHEN gpu_temp_c > 0 THEN gpu_temp_c END) AS peak_gpu_temp_c,
+                SUM(CASE WHEN gpu_throttle_mask > 0 THEN 1 ELSE 0 END)::BIGINT AS gpu_throttled_frames,
+                BIT_OR(gpu_throttle_mask) AS gpu_throttle_mask_or,
                 AVG(CASE WHEN shadow_casters >= 0 THEN shadow_casters END) AS mean_shadow_casters,
                 AVG(CASE WHEN draw_calls >= 0 THEN draw_calls END) AS mean_draw_calls,
                 AVG(CASE WHEN setpass >= 0 THEN setpass END) AS mean_setpass,
@@ -652,6 +664,7 @@ def build_bundle(
             "capture_dir": str(capture_dir),
             "bundled_at": datetime.now(timezone.utc).isoformat(),
             "qpc_freq": freq,
+            "frames_schema_cols": FRAMES_SCHEMA_COLS,
             "asof_tolerance_ticks": tol_ticks,
             "has_presentmon": has_presentmon,
             "has_etw": has_etw,

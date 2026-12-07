@@ -28,6 +28,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, bool> PluginEnabledCache =
         new(StringComparer.OrdinalIgnoreCase);
+    private static int _mainThreadId;
 
     private static readonly string[] RootGraphicsDllPatterns =
     {
@@ -36,16 +37,24 @@ internal sealed class CoreDomain : ITelemetryDomain
         "nvngx_dlss*.dll", "sl.*.dll"
     };
 
-    private static readonly string[] ModProbeLifecycleMethods =
+    private static readonly (string Name, Type[] ParamTypes)[] ModProbeLifecycleMethods =
     {
-        "Update", "LateUpdate", "FixedUpdate", "OnGUI",
-        "OnPreCull", "OnPreRender", "OnPostRender", "OnRenderImage", "OnRenderObject"
+        ("Update", Type.EmptyTypes),
+        ("LateUpdate", Type.EmptyTypes),
+        ("FixedUpdate", Type.EmptyTypes),
+        ("OnGUI", Type.EmptyTypes),
+        ("OnPreCull", Type.EmptyTypes),
+        ("OnPreRender", Type.EmptyTypes),
+        ("OnPostRender", Type.EmptyTypes),
+        ("OnRenderImage", new[] { typeof(RenderTexture), typeof(RenderTexture) }),
+        ("OnRenderObject", Type.EmptyTypes)
     };
 
     public string Name => "core";
 
     public void Register(TelemetryRegistry registry)
     {
+        _mainThreadId = Environment.CurrentManagedThreadId;
         registry.RegisterMutator(new BepInExConfigMutator());
 
         registry.RegisterSnapshot("mods", SnapshotMods);
@@ -78,7 +87,6 @@ internal sealed class CoreDomain : ITelemetryDomain
         if (HangWatchdog.TryQueryGpuInfo(out var gpu))
         {
             scalars.GpuUtilPct = (short)gpu.GpuUtilPct;
-            scalars.GpuMemUtilPct = (short)gpu.MemUtilPct;
             scalars.GpuClockMhz = (short)gpu.GpuClockMhz;
             scalars.GpuTempC = (short)gpu.TempC;
             scalars.GpuThrottleMask = gpu.ThrottleReasons;
@@ -86,7 +94,6 @@ internal sealed class CoreDomain : ITelemetryDomain
         else
         {
             scalars.GpuUtilPct = -1;
-            scalars.GpuMemUtilPct = -1;
             scalars.GpuClockMhz = -1;
             scalars.GpuTempC = -1;
             scalars.GpuThrottleMask = 0UL;
@@ -97,15 +104,31 @@ internal sealed class CoreDomain : ITelemetryDomain
     {
         var plugins = Chainloader.PluginInfos;
         if (plugins == null) return;
+        var activeKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in plugins)
         {
             var inst = kv.Value?.Instance;
-            if (inst == null) continue;
+            if (inst == null)
+            {
+                PluginEnabledCache.TryRemove(kv.Key, out _);
+                continue;
+            }
             try
             {
                 PluginEnabledCache[kv.Key] = inst.enabled;
+                activeKeys.Add(kv.Key);
             }
-            catch { }
+            catch
+            {
+                PluginEnabledCache.TryRemove(kv.Key, out _);
+            }
+        }
+        foreach (var staleKey in PluginEnabledCache.Keys)
+        {
+            if (!activeKeys.Contains(staleKey))
+            {
+                PluginEnabledCache.TryRemove(staleKey, out _);
+            }
         }
     }
 
@@ -403,6 +426,11 @@ internal sealed class CoreDomain : ITelemetryDomain
         var list = new List<object>(plugins?.Count ?? 0);
         var knownPluginPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        if (_mainThreadId != 0 && Environment.CurrentManagedThreadId == _mainThreadId)
+        {
+            CapturePluginEnabledMapOnMainThread();
+        }
+
         if (plugins != null)
         {
             foreach (var kv in plugins.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
@@ -531,38 +559,48 @@ internal sealed class CoreDomain : ITelemetryDomain
     private static ProbeSpec BuildModsProbe()
     {
         const int MaxTargets = 180;
+        const int LifecycleReserve = 120;
         const int MinIlBytes = 12;
-        var targets = new List<ProbeTargetSpec>();
+        var targets = new List<ProbeTargetSpec>(MaxTargets);
         var seenKeys = new HashSet<string>(StringComparer.Ordinal);
 
-        void TryAddMethod(MethodInfo mi, string guid)
+        bool TryBuildTarget(MethodInfo mi, string guid, out ProbeTargetSpec spec)
         {
-            if (mi == null || targets.Count >= MaxTargets) return;
-            if (mi.IsAbstract || mi.IsGenericMethod || mi.ContainsGenericParameters) return;
+            spec = null;
+            if (mi == null) return false;
+            if (mi.IsAbstract || mi.IsGenericMethod || mi.ContainsGenericParameters) return false;
             var dt = mi.DeclaringType;
-            if (dt == null || dt.IsGenericType || dt.ContainsGenericParameters) return;
+            if (dt == null || dt.IsGenericType || dt.ContainsGenericParameters) return false;
 
             int ilLen = 0;
-            try { ilLen = mi.GetMethodBody()?.GetILAsByteArray()?.Length ?? 0; } catch { return; }
-            if (ilLen < MinIlBytes) return;
+            try { ilLen = mi.GetMethodBody()?.GetILAsByteArray()?.Length ?? 0; } catch { return false; }
+            if (ilLen < MinIlBytes) return false;
 
             string asmName = dt.Assembly?.GetName()?.Name;
-            if (string.IsNullOrEmpty(asmName)) return;
-            string dedup = $"{asmName}|{dt.FullName}|{mi.Name}";
-            if (!seenKeys.Add(dedup)) return;
+            if (string.IsNullOrEmpty(asmName)) return false;
 
-            var pars = mi.GetParameters();
-            string[] paramTypes = pars.Length > 0 ? pars.Select(p => p.ParameterType.FullName ?? p.ParameterType.Name).ToArray() : null;
-            targets.Add(new ProbeTargetSpec
+            ParameterInfo[] pars;
+            try { pars = mi.GetParameters(); } catch { return false; }
+            string[] paramTypes = pars.Length == 0
+                ? Array.Empty<string>()
+                : pars.Select(p => p.ParameterType.AssemblyQualifiedName ?? p.ParameterType.FullName ?? p.ParameterType.Name).ToArray();
+            string dedup = $"{asmName}|{dt.FullName}|{mi.Name}({string.Join(",", paramTypes)})";
+            if (!seenKeys.Add(dedup)) return false;
+
+            spec = new ProbeTargetSpec
             {
                 Assembly = asmName,
                 Type = dt.FullName,
                 Method = mi.Name,
                 ParameterTypes = paramTypes,
                 Label = $"[{guid}] {dt.Name}.{mi.Name}"
-            });
+            };
+            return true;
         }
 
+        // Collect candidate lifecycle methods grouped by plugin GUID so round-robin selection prevents
+        // large early-alphabet plugins from starving late-alphabet mods (SAIN, ORBIT, Waypoints) or Harmony patches.
+        var lifecycleByMod = new List<Queue<ProbeTargetSpec>>();
         var plugins = Chainloader.PluginInfos;
         if (plugins != null)
         {
@@ -571,9 +609,9 @@ internal sealed class CoreDomain : ITelemetryDomain
             {
                 string guid = kv.Value?.Metadata?.GUID ?? kv.Key;
                 if (string.Equals(guid, ModInfo.Guid, StringComparison.OrdinalIgnoreCase)) continue;
-                var inst = kv.Value?.Instance;
-                if (inst == null) continue;
-                Assembly asm = inst.GetType().Assembly;
+                object rawInst = kv.Value?.Instance;
+                if (rawInst == null) continue;
+                Assembly asm = rawInst.GetType().Assembly;
                 if (asm == null || !scannedAsms.Add(asm)) continue;
 
                 Type[] types;
@@ -582,29 +620,45 @@ internal sealed class CoreDomain : ITelemetryDomain
                 catch { continue; }
                 if (types == null) continue;
 
-                for (int i = 0; i < types.Length && targets.Count < MaxTargets; i++)
+                var q = new Queue<ProbeTargetSpec>();
+                for (int i = 0; i < types.Length; i++)
                 {
                     Type t = types[i];
                     if (t == null || t.IsAbstract || t.IsInterface || t.IsGenericType || t.ContainsGenericParameters) continue;
                     if (!typeof(MonoBehaviour).IsAssignableFrom(t)) continue;
 
-                    for (int m = 0; m < ModProbeLifecycleMethods.Length && targets.Count < MaxTargets; m++)
+                    for (int m = 0; m < ModProbeLifecycleMethods.Length; m++)
                     {
-                        var mi = t.GetMethod(
-                            ModProbeLifecycleMethods[m],
-                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-                        TryAddMethod(mi, guid);
+                        MethodInfo mi = null;
+                        try
+                        {
+                            mi = t.GetMethod(
+                                ModProbeLifecycleMethods[m].Name,
+                                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                                null,
+                                ModProbeLifecycleMethods[m].ParamTypes,
+                                null);
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+                        if (TryBuildTarget(mi, guid, out var spec))
+                        {
+                            q.Enqueue(spec);
+                        }
                     }
                 }
+                if (q.Count > 0) lifecycleByMod.Add(q);
             }
         }
 
-        // Also include third-party Harmony prefix/postfix patch methods (skipping ODT-Telemetry & Harmony).
+        // Also collect third-party Harmony prefix/postfix patch methods grouped by plugin GUID.
+        var patchesByModMap = new Dictionary<string, Queue<ProbeTargetSpec>>(StringComparer.OrdinalIgnoreCase);
         try
         {
             foreach (var patched in Harmony.GetAllPatchedMethods())
             {
-                if (targets.Count >= MaxTargets) break;
                 if (patched == null) continue;
                 var info = Harmony.GetPatchInfo(patched);
                 if (info == null) continue;
@@ -614,13 +668,20 @@ internal sealed class CoreDomain : ITelemetryDomain
                     if (list == null) return;
                     foreach (var p in list)
                     {
-                        if (targets.Count >= MaxTargets) break;
                         if (p?.PatchMethod == null) continue;
                         if (!string.IsNullOrEmpty(p.owner) &&
                             p.owner.StartsWith(ModInfo.Guid, StringComparison.OrdinalIgnoreCase)) continue;
                         var owner = ModOwnership.ResolveType(p.PatchMethod.DeclaringType);
                         if (!owner.IsPlugin || string.Equals(owner.ModGuid, ModInfo.Guid, StringComparison.OrdinalIgnoreCase)) continue;
-                        TryAddMethod(p.PatchMethod, owner.ModGuid);
+                        if (TryBuildTarget(p.PatchMethod, owner.ModGuid, out var spec))
+                        {
+                            if (!patchesByModMap.TryGetValue(owner.ModGuid, out var pq))
+                            {
+                                pq = new Queue<ProbeTargetSpec>();
+                                patchesByModMap[owner.ModGuid] = pq;
+                            }
+                            pq.Enqueue(spec);
+                        }
                     }
                 }
 
@@ -629,6 +690,35 @@ internal sealed class CoreDomain : ITelemetryDomain
             }
         }
         catch { }
+
+        void DrainRoundRobin(List<Queue<ProbeTargetSpec>> queues, int limit)
+        {
+            bool progressed = true;
+            while (progressed && targets.Count < limit)
+            {
+                progressed = false;
+                for (int i = 0; i < queues.Count && targets.Count < limit; i++)
+                {
+                    if (queues[i].Count > 0)
+                    {
+                        targets.Add(queues[i].Dequeue());
+                        progressed = true;
+                    }
+                }
+            }
+        }
+
+        var patchQueues = patchesByModMap
+            .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => kv.Value)
+            .ToList();
+
+        // Phase 1: fair round-robin lifecycle methods up to LifecycleReserve (leaving room for Harmony patches).
+        DrainRoundRobin(lifecycleByMod, patchQueues.Count > 0 ? LifecycleReserve : MaxTargets);
+        // Phase 2: fair round-robin Harmony patch methods up to MaxTargets.
+        DrainRoundRobin(patchQueues, MaxTargets);
+        // Phase 3: backfill any leftover capacity with remaining lifecycle methods.
+        DrainRoundRobin(lifecycleByMod, MaxTargets);
 
         return new ProbeSpec
         {

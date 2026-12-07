@@ -242,6 +242,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 isLoading,
                 topN,
                 blindMipThreshold,
+                efState.GateFixMipStreaming == true,
                 quadTreeTexIds,
                 anomalies,
                 out standardRendererTexIds,
@@ -1182,6 +1183,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         bool isLoading,
         int topN,
         int blindMipThreshold,
+        bool engineFixesMipActive,
         HashSet<int> quadTreeTexIds,
         List<string> anomalies,
         out HashSet<int> standardRendererTexIds,
@@ -1274,7 +1276,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 for (int i = 0; i < managers.Count; i++)
                 {
                     GPUInstancerManager mgr = managers[i];
-                    if (mgr == null || !mgr.isActiveAndEnabled) continue;
+                    if (mgr == null || !mgr.isActiveAndEnabled || mgr.isCulled) continue;
                     gpuiManagers++;
 
                     List<GPUInstancerRuntimeData> rdList = mgr.runtimeDataList;
@@ -1452,16 +1454,19 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 if (runtimeMat != null)
                 {
                     impostorsHasRuntimeMat = true;
-                    impostorsAcc.ScanMaterial(
-                        runtimeMat,
-                        "ImpostorsRenderer.DrawInstance",
-                        streamingActive,
-                        blindMipThreshold,
-                        standardRendererTexIds,
-                        quadTreeTexIds,
-                        propIds,
-                        impostorArrayIds,
-                        impostorArrays);
+                    if (impostorsElementCount > 0)
+                    {
+                        impostorsAcc.ScanMaterial(
+                            runtimeMat,
+                            "ImpostorsRenderer.DrawInstance",
+                            streamingActive,
+                            blindMipThreshold,
+                            standardRendererTexIds,
+                            quadTreeTexIds,
+                            propIds,
+                            impostorArrayIds,
+                            impostorArrays);
+                    }
                 }
 
                 ImpostorsMaterialLoader.State loaderState = drawInst?._materialLoader?._state;
@@ -1474,7 +1479,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 }
 
                 Material arrayMat = imp._impostorsArray != null ? imp._impostorsArray.ArrayMaterial : null;
-                if (arrayMat != null)
+                if (arrayMat != null && impostorsElementCount > 0)
                 {
                     impostorsAcc.ScanMaterial(
                         arrayMat,
@@ -1509,7 +1514,11 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             isLoading,
             gpuiAcc.ExclusiveBlindLowResCount,
             impostorsAcc.ExclusiveBlindLowResCount,
-            windowsAcc.ExclusiveBlindLowResCount))
+            windowsAcc.ExclusiveBlindLowResCount,
+            engineFixesMipActive,
+            gpuiAcc.ManagedCount,
+            impostorsAcc.ManagedCount,
+            windowsAcc.ManagedCount))
         {
             anomalies.Add(
                 $"GPU_DRIVEN_STREAMING_BLIND:gpui={gpuiAcc.ExclusiveBlindLowResCount},impostors={impostorsAcc.ExclusiveBlindLowResCount},windows={windowsAcc.ExclusiveBlindLowResCount}");

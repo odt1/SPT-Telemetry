@@ -2,19 +2,23 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using BepInEx.Bootstrap;
+using BepInEx.Configuration;
 using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
 using EFT.Impostors;
 using EFT.Settings;
 using EFT.Settings.Graphics;
+using EFT.UI.Screens;
 using EFT.Visual;
 using GPUInstancer;
 using HarmonyLib;
 using OdtTelemetry.Core;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
 using WindowsManagerUtilities;
 
 namespace OdtTelemetry.Domains;
@@ -32,6 +36,22 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
     private static readonly Func<Texture2D, bool> GetLoadAllMips = BuildLoadAllMipsGetter();
     private static ulong _prevUploadCount;
     private static float _prevUploadSampleAt = -1f;
+    private static string _prevUploadSceneKey;
+
+    private struct EngineFixesMipState
+    {
+        public bool Loaded;
+        public bool? GateFixMipStreaming;
+        public bool? Failed;
+        public bool? Unavailable;
+        public bool? EnableNativePatches;
+        public bool? ProtectFirstPersonWeaponMips;
+        public bool? HasAppliedCameraBias;
+        public float? LastBiasMainOffset;
+        public float? LastBiasOpticOffset;
+        public bool? IsLowHeadroom;
+        public int? ActiveSceneLoads;
+    }
 
     public string Name => "mipstreaming";
 
@@ -47,6 +67,9 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 
     public void OnShutdown()
     {
+        _prevUploadCount = 0;
+        _prevUploadSampleAt = -1f;
+        _prevUploadSceneKey = null;
     }
 
     private static Func<Texture2D, bool> BuildLoadAllMipsGetter()
@@ -90,6 +113,12 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 
         var anomalies = new List<string>();
 
+        GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
+        bool inHideout = gw != null && gw is HideoutGameWorld;
+        bool isHeadless = RaidControlDomain.IsHeadlessRuntime();
+        bool baseIsLoading = IsGameLoadingState();
+
         // 1. Unity QualitySettings & Texture streaming live state
         bool streamingActive = QualitySettings.streamingMipmapsActive;
         float budgetMb = QualitySettings.streamingMipmapsMemoryBudget;
@@ -115,8 +144,8 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             anomalies.Add("DISCARD_UNUSED_MIPS_ON");
         if (streamingActive && nonStreamingMb >= budgetMb)
             anomalies.Add($"BUDGET_STARVED_BY_NON_STREAMING:nonStream={nonStreamingMb:F0}MB,budget={budgetMb:F0}MB");
-        if (streamingActive && desiredTexMb > budgetMb + 1.0)
-            anomalies.Add($"DESIRED_EXCEEDS_BUDGET:desired={desiredTexMb:F0}MB,budget={budgetMb:F0}MB");
+        if (DiagHeuristics.IsDesiredSignificantlyExceedingBudget(streamingActive, desiredTexMb, currentTexMb, budgetMb))
+            anomalies.Add($"DESIRED_EXCEEDS_BUDGET:desired={desiredTexMb:F0}MB,current={currentTexMb:F0}MB,budget={budgetMb:F0}MB");
         if (streamingActive && globalMipLimit != 0)
             anomalies.Add($"SDMODE_GLOBAL_MIP_LIMIT_STUCK:{globalMipLimit}");
 
@@ -137,6 +166,9 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             }
         }
 
+        bool sdModeActive = GraphicsSettingsController.ApplySDModeOnRuntime;
+        int expectedQualityBias = DiagHeuristics.ComputeExpectedQualityBias(eftTexQuality, sdModeActive);
+
         float[] levelBudgets = null;
         if (Singleton<LevelSettings>.Instantiated && Singleton<LevelSettings>.Instance != null)
         {
@@ -145,45 +177,82 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         }
 
         // 3. EngineFixes MipStreamingFix & UnityMipStreamingPatch live reflection audit
-        object engineFixesInfo = InspectEngineFixes(streamingActive, uploadBufMb, anomalies);
+        object engineFixesInfo = InspectEngineFixes(
+            streamingActive,
+            isHeadless,
+            baseIsLoading,
+            uploadBufMb,
+            eftMipBuf,
+            anomalies,
+            out EngineFixesMipState efState);
+        bool isLoading = baseIsLoading || (efState.ActiveSceneLoads ?? 0) > 0;
 
         // 4. Camera StreamingControllers & SSAA upscaler state
-        var cameras = InspectCameras(streamingActive, eftTexQuality, anomalies);
+        var cameras = InspectCameras(streamingActive, isHeadless, expectedQualityBias, efState, anomalies);
 
         // 5. First-person held weapon, attachments, hands, and watches texture audit
-        object firstPersonInfo = InspectFirstPersonTextures(streamingActive, includeAll1p, anomalies);
+        object firstPersonInfo = InspectFirstPersonTextures(
+            streamingActive,
+            inRaid,
+            inHideout,
+            isHeadless,
+            isLoading,
+            globalMipLimit,
+            expectedQualityBias,
+            efState,
+            includeAll1p,
+            anomalies);
 
         // 6. TextureQuadTree static deferred decal audit (collects quadtree Texture2D IDs for world ownership tags)
         var quadTreeTexIds = new HashSet<int>();
-        object quadTreeInfo = InspectTextureQuadTrees(streamingActive, anomalies, quadTreeTexIds);
+        object quadTreeInfo = InspectTextureQuadTrees(
+            streamingActive,
+            fastMode,
+            inRaid,
+            isHeadless,
+            isLoading,
+            anomalies,
+            quadTreeTexIds);
 
-        // 7. GPU-driven renderer cross-check (skipped only when fast=true, e.g. F10 instant replay bundling)
+        // 7. GPU-driven renderer cross-check (skipped when fast=true, e.g. F10 instant replay bundling)
+        bool effectiveLowHeadroom = efState.IsLowHeadroom == true || (streamingActive && headroomMb < 512.0);
+        int blindMipThreshold = DiagHeuristics.ComputeGpuDrivenBlindMipThreshold(
+            expectedQualityBias,
+            globalMipLimit,
+            effectiveLowHeadroom);
+
         HashSet<int> standardRendererTexIds = null;
         HashSet<int> gpuiTexIds = null;
         HashSet<int> windowsTexIds = null;
         HashSet<int> impostorsTexIds = null;
         object gpuDrivenInfo = fastMode
-            ? (object)new { skipped_in_fast_mode = true }
+            ? (object)new { skipped_in_fast_mode = true, blind_mip_threshold = blindMipThreshold }
             : InspectGpuDrivenRenderers(
                 streamingActive,
+                inRaid,
+                isHeadless,
+                isLoading,
                 topN,
-                quadTreeTexIds.Count,
+                blindMipThreshold,
+                quadTreeTexIds,
                 anomalies,
                 out standardRendererTexIds,
                 out gpuiTexIds,
                 out windowsTexIds,
                 out impostorsTexIds);
 
-        // 8. World Texture2D census (streaming vs non-streaming, degraded/low-desired mips, largest/readable non-streaming)
-        object worldCensus = InspectWorldTextures(
-            streamingActive,
-            topN,
-            standardRendererTexIds,
-            gpuiTexIds,
-            windowsTexIds,
-            impostorsTexIds,
-            quadTreeTexIds,
-            out double estimatedTotalGpuMb);
+        // 8. World Texture2D census (fastMode skips full 15k-25k Texture2D + isReadable walk for sub-2 ms F10)
+        object worldCensus = fastMode
+            ? InspectWorldTexturesFast(currentTexMb, nonStreamingMb, out double estimatedTotalGpuMb)
+            : InspectWorldTextures(
+                streamingActive,
+                topN,
+                standardRendererTexIds,
+                gpuiTexIds,
+                windowsTexIds,
+                impostorsTexIds,
+                quadTreeTexIds,
+                out estimatedTotalGpuMb);
 
         // 9. Real WDDM VRAM usage vs budget via DXGI 1.4 (when OdtHangWatch.dll is loaded)
         object dxgiVram = null;
@@ -215,23 +284,20 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         ulong uploadCount = Texture.streamingMipmapUploadCount;
         ulong pendingCount = Texture.streamingTexturePendingLoadCount;
         float nowRt = Time.realtimeSinceStartup;
-        double? uploadRatePerSec = null;
-        if (_prevUploadSampleAt < 0f)
-        {
-            _prevUploadCount = uploadCount;
-            _prevUploadSampleAt = nowRt;
-        }
-        else if (nowRt > _prevUploadSampleAt + 0.25f)
-        {
-            if (uploadCount >= _prevUploadCount)
-            {
-                uploadRatePerSec = (uploadCount - _prevUploadCount) / (nowRt - _prevUploadSampleAt);
-            }
-            _prevUploadCount = uploadCount;
-            _prevUploadSampleAt = nowRt;
-        }
+        string sceneKey = BuildUploadSceneKey(inRaid, inHideout);
+        double? uploadRatePerSec = DiagHeuristics.TryComputeBoundedUploadRate(
+            uploadCount,
+            nowRt,
+            sceneKey,
+            isLoading,
+            ref _prevUploadCount,
+            ref _prevUploadSampleAt,
+            ref _prevUploadSceneKey,
+            out double computedUploadRate)
+            ? computedUploadRate
+            : (double?)null;
 
-        if (streamingActive && ((uploadRatePerSec.HasValue && uploadRatePerSec.Value >= 60.0) || pendingCount >= 128))
+        if (DiagHeuristics.IsHighUploadChurn(streamingActive, isLoading, isHeadless, uploadRatePerSec, pendingCount))
         {
             string rateText = uploadRatePerSec.HasValue ? $"{uploadRatePerSec.Value:F1}/s" : "n/a";
             anomalies.Add($"HIGH_UPLOAD_CHURN:rate={rateText},pending={pendingCount}");
@@ -241,6 +307,11 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         {
             timestamp_utc = DateTime.UtcNow.ToString("O"),
             frame = Time.frameCount,
+            in_raid = inRaid,
+            in_hideout = inHideout,
+            is_headless = isHeadless,
+            is_loading = isLoading,
+            fast_mode = fastMode,
             anomaly_count = anomalies.Count,
             anomalies,
             estimated_total_gpu_mb = estimatedTotalGpuMb,
@@ -297,13 +368,116 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         };
     }
 
-    private static object InspectEngineFixes(bool streamingActive, int uploadBufMb, List<string> anomalies)
+    private static bool IsGameLoadingState()
     {
+        try
+        {
+            if (Singleton<AbstractGame>.Instantiated && Singleton<AbstractGame>.Instance != null)
+            {
+                GameStatus status = Singleton<AbstractGame>.Instance.Status;
+                if (status == GameStatus.Starting || status == GameStatus.Stopping || status == GameStatus.SoftStopping)
+                    return true;
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            var ctrl = EftScreenManager.Instance?.CurrentScreenController;
+            if (ctrl != null)
+            {
+                EEftScreenType screen = ctrl.ScreenType;
+                if (screen == EEftScreenType.None
+                    || screen == EEftScreenType.Login
+                    || screen == EEftScreenType.ProfileLoading
+                    || screen == EEftScreenType.TimeHasCome
+                    || screen == EEftScreenType.FinalCountdown)
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    private static string BuildUploadSceneKey(bool inRaid, bool inHideout)
+    {
+        string sceneName = string.Empty;
+        try
+        {
+            sceneName = SceneManager.GetActiveScene().name ?? string.Empty;
+        }
+        catch
+        {
+        }
+        string mode = inRaid ? "raid" : (inHideout ? "hideout" : "menu");
+        return $"{sceneName}|{mode}";
+    }
+
+    private static bool? ReadConfigEntryBool(Type settingsType, string fieldName, out ConfigEntryBase entry)
+    {
+        entry = null;
+        if (settingsType == null) return null;
+        try
+        {
+            object raw = settingsType.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null);
+            if (raw is ConfigEntryBase ceb)
+            {
+                entry = ceb;
+                if (ceb.BoxedValue is bool b) return b;
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private static string TryReadLegacyFailureReason(Type gateType, ConfigEntryBase entry)
+    {
+        if (gateType == null || entry == null) return null;
+        try
+        {
+            FieldInfo failedField = gateType.GetField("FailedFeatures", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            if (failedField?.GetValue(null) is IEnumerable<KeyValuePair<ConfigEntryBase, string>> failedDict)
+            {
+                foreach (var kv in failedDict)
+                {
+                    if (ReferenceEquals(kv.Key, entry))
+                        return kv.Value;
+                }
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private static object InspectEngineFixes(
+        bool streamingActive,
+        bool isHeadless,
+        bool baseIsLoading,
+        int uploadBufMb,
+        int? eftMipBuf,
+        List<string> anomalies,
+        out EngineFixesMipState state)
+    {
+        state = default;
         if (!Chainloader.PluginInfos.TryGetValue("com.odt.enginefixes", out var info) || info?.Instance == null)
         {
+            if (DiagHeuristics.IsUploadBufferLeaked(streamingActive, baseIsLoading, uploadBufMb, 0, false, null, eftMipBuf))
+                anomalies.Add($"UPLOAD_BUFFER_LEAKED:{uploadBufMb}MB");
             return new { loaded = false };
         }
 
+        state.Loaded = true;
         try
         {
             Assembly asm = info.Instance.GetType().Assembly;
@@ -325,38 +499,112 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             float? lastBiasScaleRatio = ReadStatic<float?>(fixType, "_lastBiasScaleRatio");
             int? lastBiasQuality = ReadStatic<int?>(fixType, "_lastBiasQuality");
             bool? lastBiasSdMode = ReadStatic<bool?>(fixType, "_lastBiasSdMode");
+            float? lastBiasMainOffset = ReadStatic<float?>(fixType, "_lastBiasMainOffset");
+            float? lastBiasOpticOffset = ReadStatic<float?>(fixType, "_lastBiasOpticOffset");
+            int? managedGpuDrivenCount = ReadStatic<int?>(fixType, "ManagedGpuDrivenCount");
+            float? lastDxgiLocalBudgetMb = ReadStatic<float?>(fixType, "_lastDxgiLocalBudgetMb");
+            bool? isLowHeadroom = ReadStatic<bool?>(fixType, "_isLowHeadroom");
 
             int pinnedTotal = ReadStaticCollectionCount(fixType, "PinnedTextures");
             int pinned1p = ReadStaticCollectionCount(fixType, "CurrentFirstPersonTexIds");
             int trackedPreviews = ReadStaticCollectionCount(fixType, "TrackedWeaponPreviewControllers");
 
+            bool? fixMipSetting = ReadConfigEntryBool(settingsType, "FixMipStreaming", out ConfigEntryBase fixEntry);
+            bool? enableNativePatchesSetting = ReadConfigEntryBool(settingsType, "EnableNativePatches", out ConfigEntryBase enableNativeEntry);
+            bool? protect1pSetting = ReadConfigEntryBool(settingsType, "ProtectFirstPersonWeaponMips", out _);
+
             bool? failed = null;
-            if (gateType != null && settingsType != null)
+            bool? unavailable = null;
+            bool? nativeUnavailable = null;
+            if (gateType != null)
             {
-                object fixEntry = settingsType.GetField("FixMipStreaming", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
-                MethodInfo isFailedMi = gateType.GetMethod("IsFailed", BindingFlags.Public | BindingFlags.Static);
-                if (fixEntry != null && isFailedMi != null)
+                const BindingFlags gateMethodFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                Type configEntryBaseType = typeof(ConfigEntryBase);
+                MethodInfo isFailedMi = gateType.GetMethod("IsFailed", gateMethodFlags, null, new[] { configEntryBaseType }, null);
+                MethodInfo isUnavailableMi = gateType.GetMethod("IsUnavailable", gateMethodFlags, null, new[] { configEntryBaseType }, null);
+                bool hasExplicitUnavailable = isUnavailableMi != null;
+
+                if (fixEntry != null)
                 {
-                    failed = (bool)isFailedMi.Invoke(null, new[] { fixEntry });
+                    bool? rawFailed = isFailedMi != null ? (bool)isFailedMi.Invoke(null, new object[] { fixEntry }) : (bool?)null;
+                    bool? rawUnavailable = isUnavailableMi != null ? (bool)isUnavailableMi.Invoke(null, new object[] { fixEntry }) : (bool?)null;
+                    bool legacyIsFailure = !hasExplicitUnavailable && !isHeadless && rawFailed == true
+                        && MemoryDiagDomain.IsRuntimeFailureEntry(fixEntry, TryReadLegacyFailureReason(gateType, fixEntry));
+
+                    RuntimeGateToggleState fixState = DiagHeuristics.ClassifyRuntimeGateToggle(
+                        rawFailed,
+                        rawUnavailable,
+                        hasExplicitUnavailable,
+                        legacyIsFailure);
+                    failed = fixState == RuntimeGateToggleState.Failed;
+                    unavailable = fixState == RuntimeGateToggleState.Unavailable || (isHeadless && !hasExplicitUnavailable && rawFailed == true);
+                }
+
+                if (enableNativeEntry != null)
+                {
+                    bool? rawNatFailed = isFailedMi != null ? (bool)isFailedMi.Invoke(null, new object[] { enableNativeEntry }) : (bool?)null;
+                    bool? rawNatUnavailable = isUnavailableMi != null ? (bool)isUnavailableMi.Invoke(null, new object[] { enableNativeEntry }) : (bool?)null;
+                    bool legacyNatFailure = !hasExplicitUnavailable && !isHeadless && rawNatFailed == true
+                        && MemoryDiagDomain.IsRuntimeFailureEntry(enableNativeEntry, TryReadLegacyFailureReason(gateType, enableNativeEntry));
+
+                    RuntimeGateToggleState natState = DiagHeuristics.ClassifyRuntimeGateToggle(
+                        rawNatFailed,
+                        rawNatUnavailable,
+                        hasExplicitUnavailable,
+                        legacyNatFailure);
+                    nativeUnavailable = natState == RuntimeGateToggleState.Unavailable;
                 }
             }
 
-            if (failed == true)
+            state.GateFixMipStreaming = gateOn;
+            state.Failed = failed;
+            state.Unavailable = unavailable;
+            state.EnableNativePatches = enableNativePatchesSetting;
+            state.ProtectFirstPersonWeaponMips = protect1pSetting;
+            state.HasAppliedCameraBias = hasAppliedCameraBias;
+            state.LastBiasMainOffset = lastBiasMainOffset;
+            state.LastBiasOpticOffset = lastBiasOpticOffset;
+            state.IsLowHeadroom = isLowHeadroom;
+            state.ActiveSceneLoads = activeSceneLoads;
+
+            if (DiagHeuristics.ShouldFlagEngineFixesMipStreamingFailed(failed, unavailable, isHeadless))
                 anomalies.Add("ENGINEFIXES_MIPSTREAMING_FAILED");
-            if (streamingActive && gateOn == true && nativeActive != true)
+
+            bool combinedNativeUnavailable = unavailable == true || nativeUnavailable == true;
+            if (DiagHeuristics.ShouldFlagNativeDistSqPatchInactive(
+                streamingActive,
+                isHeadless,
+                gateOn,
+                enableNativePatchesSetting,
+                combinedNativeUnavailable,
+                nativeActive))
+            {
                 anomalies.Add("NATIVE_DISTSQ_PATCH_INACTIVE");
-            int maxExpectedBufMb = (streamingActive && gateOn == true && targetUploadBufMb.HasValue && targetUploadBufMb.Value > 64)
-                ? targetUploadBufMb.Value
-                : 64;
-            if (uploadBufMb > maxExpectedBufMb && (activeSceneLoads ?? 0) == 0)
+            }
+
+            bool isLoading = baseIsLoading || (activeSceneLoads ?? 0) > 0;
+            if (DiagHeuristics.IsUploadBufferLeaked(
+                streamingActive,
+                isLoading,
+                uploadBufMb,
+                activeSceneLoads ?? 0,
+                gateOn == true,
+                targetUploadBufMb,
+                eftMipBuf))
+            {
                 anomalies.Add($"UPLOAD_BUFFER_LEAKED:{uploadBufMb}MB");
+            }
 
             return new
             {
                 loaded = true,
                 version = info.Metadata?.Version?.ToString(),
+                fix_mip_streaming_setting = fixMipSetting,
+                enable_native_patches_setting = enableNativePatchesSetting,
+                protect_1p_weapon_mips_setting = protect1pSetting,
                 gate_fix_mip_streaming = gateOn,
                 failed,
+                unavailable,
                 native_distsq_active = nativeActive,
                 applied_overrides = appliedOverrides,
                 active_scene_loads = activeSceneLoads,
@@ -364,11 +612,16 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 has_active_map_budgets = hasMapBudgets,
                 vanilla_budget_mb = vanillaBudgetMb.HasValue ? Math.Round(vanillaBudgetMb.Value, 2) : (double?)null,
                 target_upload_buffer_mb = targetUploadBufMb,
+                last_dxgi_local_budget_mb = lastDxgiLocalBudgetMb.HasValue ? Math.Round(lastDxgiLocalBudgetMb.Value, 2) : (double?)null,
+                is_low_headroom = isLowHeadroom,
+                managed_gpu_driven_count = managedGpuDrivenCount,
                 has_applied_camera_bias = hasAppliedCameraBias,
                 last_bias_upscaler_active = lastBiasUpscalerActive,
                 last_bias_scale_ratio = lastBiasScaleRatio.HasValue ? Math.Round(lastBiasScaleRatio.Value, 4) : (double?)null,
                 last_bias_quality = lastBiasQuality,
                 last_bias_sd_mode = lastBiasSdMode,
+                last_bias_main_offset = lastBiasMainOffset.HasValue ? Math.Round(lastBiasMainOffset.Value, 3) : (double?)null,
+                last_bias_optic_offset = lastBiasOpticOffset.HasValue ? Math.Round(lastBiasOpticOffset.Value, 3) : (double?)null,
                 pinned_textures_count = pinnedTotal,
                 pinned_1p_count = pinned1p,
                 tracked_preview_cameras = trackedPreviews
@@ -380,7 +633,12 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         }
     }
 
-    private static List<object> InspectCameras(bool streamingActive, int? eftTexQuality, List<string> anomalies)
+    private static List<object> InspectCameras(
+        bool streamingActive,
+        bool isHeadless,
+        int expectedQualityBias,
+        EngineFixesMipState efState,
+        List<string> anomalies)
     {
         var list = new List<object>();
         Camera[] allCams = UnityEngine.Object.FindObjectsByType<Camera>(FindObjectsInactive.Include, FindObjectsSortMode.None);
@@ -390,9 +648,9 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             ? CameraManager.Instance.OpticCameraManager.Camera
             : null;
 
-        int quality = eftTexQuality ?? 2;
-        bool sdMode = GraphicsSettingsController.ApplySDModeOnRuntime;
-        int expectedQualityBias = Math.Clamp(2 - quality + (sdMode ? 1 : 0), 0, 2);
+        bool efBiasApplied = efState.Loaded
+            && efState.GateFixMipStreaming == true
+            && efState.HasAppliedCameraBias == true;
 
         for (int i = 0; i < allCams.Length; i++)
         {
@@ -421,14 +679,28 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 outputW = ssaa.GetOutputWidth();
             }
 
-            if (streamingActive && sc != null && ReferenceEquals(cam, opticCam) && sc.streamingMipmapBias < -0.5f)
+            if (sc != null && ReferenceEquals(cam, opticCam)
+                && DiagHeuristics.IsOpticCameraOverbiased(
+                    streamingActive,
+                    isHeadless,
+                    sc.streamingMipmapBias,
+                    expectedQualityBias,
+                    efBiasApplied,
+                    efState.LastBiasOpticOffset))
             {
                 anomalies.Add($"OPTIC_CAMERA_OVERBIASED:{sc.streamingMipmapBias:F2}");
             }
 
-            if (streamingActive && sc != null && mainCam != null && ReferenceEquals(cam, mainCam)
-                && upscaler && ssRatio > 0.05f && ssRatio < 0.999f
-                && sc.streamingMipmapBias >= expectedQualityBias - 0.05f)
+            if (sc != null && mainCam != null && ReferenceEquals(cam, mainCam)
+                && DiagHeuristics.IsMainCameraUpscalerBiasMissing(
+                    streamingActive,
+                    isHeadless,
+                    upscaler,
+                    ssRatio,
+                    sc.streamingMipmapBias,
+                    expectedQualityBias,
+                    efBiasApplied,
+                    efState.LastBiasMainOffset))
             {
                 anomalies.Add($"MAIN_CAMERA_UPSCALER_BIAS_MISSING:bias={sc.streamingMipmapBias:F2},expected_quality_bias={expectedQualityBias},ratio={ssRatio:F3}");
             }
@@ -450,13 +722,70 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         return list;
     }
 
-    private static object InspectFirstPersonTextures(bool streamingActive, bool includeAll, List<string> anomalies)
+    private static object InspectFirstPersonTextures(
+        bool streamingActive,
+        bool inRaid,
+        bool inHideout,
+        bool isHeadless,
+        bool isLoading,
+        int globalMipLimit,
+        int expectedQualityBias,
+        EngineFixesMipState efState,
+        bool includeAll,
+        List<string> anomalies)
     {
         GameWorld world = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         Player player = world != null ? world.MainPlayer : null;
         if (player == null)
         {
             return new { player_present = false };
+        }
+
+        bool playerAlive = true;
+        bool isFirstPerson = true;
+        string povName = null;
+        try
+        {
+            if (player.HealthController != null)
+            {
+                playerAlive = player.HealthController.IsAlive;
+            }
+            EPointOfView pov = player.PointOfView;
+            povName = pov.ToString();
+            isFirstPerson = pov == EPointOfView.FirstPerson;
+        }
+        catch
+        {
+        }
+
+        bool ef1pPinningActive = efState.Loaded
+            && efState.GateFixMipStreaming == true
+            && efState.ProtectFirstPersonWeaponMips == true
+            && efState.Failed != true
+            && efState.Unavailable != true;
+        int expectedMaxMip = DiagHeuristics.ComputeFirstPersonMaxExpectedMip(
+            ef1pPinningActive,
+            globalMipLimit,
+            expectedQualityBias);
+
+        if (!inRaid || inHideout || isHeadless || isLoading || !playerAlive || !isFirstPerson)
+        {
+            return new
+            {
+                player_present = true,
+                skipped = true,
+                in_raid = inRaid,
+                in_hideout = inHideout,
+                player_alive = playerAlive,
+                point_of_view = povName,
+                ef_1p_pinning_active = ef1pPinningActive,
+                expected_max_mip = expectedMaxMip,
+                total_textures = 0,
+                streaming_count = 0,
+                non_streaming_count = 0,
+                at_mip0_count = 0,
+                blurred_count = 0
+            };
         }
 
         GameObject handsRoot = player.HandsController != null ? player.HandsController.ControllerGameObject : null;
@@ -474,14 +803,14 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         void ScanRoot(GameObject root, string sourceLabel)
         {
             if (root == null) return;
-            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(true);
+            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(false);
             var mats = new List<Material>(8);
             var propIds = new List<int>(16);
 
             for (int r = 0; r < renderers.Length; r++)
             {
                 Renderer rend = renderers[r];
-                if (rend == null) continue;
+                if (rend == null || !rend.enabled || !rend.gameObject.activeInHierarchy) continue;
                 mats.Clear();
                 rend.GetSharedMaterials(mats);
 
@@ -513,7 +842,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                         int minMip = isStream ? tex.minimumMipmapLevel : 0;
                         bool loadAll = isStream && ReadLoadAllMips(tex);
 
-                        bool blurred = streamingActive && isStream && loaded > 0;
+                        bool blurred = DiagHeuristics.IsFirstPersonTextureBlurred(streamingActive, isStream, loaded, expectedMaxMip);
                         if (isStream && loaded == 0) atMip0Count++;
                         if (blurred) blurredCount++;
 
@@ -556,7 +885,15 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             }
         }
 
-        if (blurredCount > 0)
+        if (DiagHeuristics.ShouldFlagFirstPersonWeaponBlurred(
+            streamingActive,
+            inRaid,
+            inHideout,
+            isHeadless,
+            isLoading,
+            playerAlive,
+            isFirstPerson,
+            blurredCount))
         {
             anomalies.Add($"FIRST_PERSON_WEAPON_BLURRED:{blurredCount}");
         }
@@ -564,6 +901,11 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         return new
         {
             player_present = true,
+            skipped = false,
+            player_alive = playerAlive,
+            point_of_view = povName,
+            ef_1p_pinning_active = ef1pPinningActive,
+            expected_max_mip = expectedMaxMip,
             hands_root = handsRoot != null ? handsRoot.name : null,
             total_textures = totalCount,
             streaming_count = streamingCount,
@@ -620,6 +962,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         public int MinMip;
         public bool LoadAllMips;
         public bool AlsoOnStandardRenderer;
+        public bool OnQuadTree;
         public string Owner;
         public long Score;
     }
@@ -632,6 +975,9 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         public int Total2D;
         public int Streaming2D;
         public int ExclusiveStreaming2D;
+        public int ManagedCount;
+        public int ManagedByMinMipCount;
+        public int ManagedByRequestedMipCount;
         public int BlindLowResCount;
         public int ExclusiveBlindLowResCount;
         public int DegradedCount;
@@ -639,7 +985,13 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         public long FullEstBytes;
         public string Error;
 
-        public void RecordTexture(Texture2D tex, string owner, bool streamingActive, HashSet<int> standardTexIds)
+        public void RecordTexture(
+            Texture2D tex,
+            string owner,
+            bool streamingActive,
+            int blindMipThreshold,
+            HashSet<int> standardTexIds,
+            HashSet<int> quadTreeTexIds)
         {
             if (tex == null) return;
             int id = tex.GetInstanceID();
@@ -662,21 +1014,38 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 
             Streaming2D++;
             bool alsoOnStd = standardTexIds != null && standardTexIds.Contains(id);
-            if (!alsoOnStd) ExclusiveStreaming2D++;
+            bool onQuadTree = quadTreeTexIds != null && quadTreeTexIds.Contains(id);
+            bool alsoExternallyTracked = alsoOnStd || onQuadTree;
+            if (!alsoExternallyTracked) ExclusiveStreaming2D++;
 
             int loaded = tex.loadedMipmapLevel;
             int desired = tex.desiredMipmapLevel;
+            int requested = tex.requestedMipmapLevel;
+            int minMip = tex.minimumMipmapLevel;
+            bool loadAll = ReadLoadAllMips(tex);
             LoadedEstBytes += Estimate2DMipChainBytes(w, h, fmt, mips, Math.Max(0, loaded));
 
             if (desired >= 0 && loaded > desired) DegradedCount++;
 
-            if (streamingActive && desired >= 2)
+            bool explicitManaged = DiagHeuristics.IsTextureManagedByExplicitMip(requested, minMip, out bool byReq, out bool byMin);
+            if (byReq) ManagedByRequestedMipCount++;
+            if (byMin) ManagedByMinMipCount++;
+            if (explicitManaged || loadAll) ManagedCount++;
+
+            bool isBlind = DiagHeuristics.IsGpuDrivenTextureBlind(
+                streamingActive,
+                desired,
+                requested,
+                minMip,
+                loadAll,
+                blindMipThreshold);
+            if (isBlind)
             {
                 BlindLowResCount++;
-                if (!alsoOnStd) ExclusiveBlindLowResCount++;
+                if (!alsoExternallyTracked) ExclusiveBlindLowResCount++;
             }
 
-            if (streamingActive && (desired >= 2 || loaded >= 2))
+            if (streamingActive && (isBlind || (desired >= blindMipThreshold && loaded >= blindMipThreshold)))
             {
                 LowRes.Add(new GpuDrivenLowResEntry
                 {
@@ -686,10 +1055,11 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                     MipCount = mips,
                     LoadedMip = loaded,
                     DesiredMip = desired,
-                    RequestedMip = tex.requestedMipmapLevel,
-                    MinMip = tex.minimumMipmapLevel,
-                    LoadAllMips = ReadLoadAllMips(tex),
+                    RequestedMip = requested,
+                    MinMip = minMip,
+                    LoadAllMips = loadAll,
                     AlsoOnStandardRenderer = alsoOnStd,
+                    OnQuadTree = onQuadTree,
                     Owner = owner ?? string.Empty,
                     Score = (long)w * h * loaded
                 });
@@ -700,7 +1070,9 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             Material mat,
             string owner,
             bool streamingActive,
+            int blindMipThreshold,
             HashSet<int> standardTexIds,
+            HashSet<int> quadTreeTexIds,
             List<int> propIds,
             HashSet<int> seenArrayIds = null,
             List<Texture2DArray> arraysOut = null)
@@ -715,7 +1087,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 if (raw == null) continue;
                 if (raw.dimension == TextureDimension.Tex2D && raw is Texture2D tex2d)
                 {
-                    RecordTexture(tex2d, owner, streamingActive, standardTexIds);
+                    RecordTexture(tex2d, owner, streamingActive, blindMipThreshold, standardTexIds, quadTreeTexIds);
                 }
                 else if (arraysOut != null && raw.dimension == TextureDimension.Tex2DArray && raw is Texture2DArray arr)
                 {
@@ -747,6 +1119,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 min_mip = x.MinMip,
                 load_all_mips = x.LoadAllMips,
                 also_on_standard_renderer = x.AlsoOnStandardRenderer,
+                on_quadtree = x.OnQuadTree,
                 owner = x.Owner
             }).ToList();
         }
@@ -769,14 +1142,19 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 
     private static object InspectGpuDrivenRenderers(
         bool streamingActive,
+        bool inRaid,
+        bool isHeadless,
+        bool isLoading,
         int topN,
-        int quadTree2DCount,
+        int blindMipThreshold,
+        HashSet<int> quadTreeTexIds,
         List<string> anomalies,
         out HashSet<int> standardRendererTexIds,
         out HashSet<int> gpuiTexIds,
         out HashSet<int> windowsTexIds,
         out HashSet<int> impostorsTexIds)
     {
+        int quadTree2DCount = quadTreeTexIds != null ? quadTreeTexIds.Count : 0;
         standardRendererTexIds = new HashSet<int>(1024);
         var mats = new List<Material>(8);
         var propIds = new List<int>(16);
@@ -871,7 +1249,8 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                         GPUInstancerRuntimeData rd = rdList[r];
                         if (rd == null) continue;
                         gpuiPrototypes++;
-                        if (rd.instanceCount > 0) gpuiInstances += rd.instanceCount;
+                        if (rd.instanceCount <= 0) continue;
+                        gpuiInstances += rd.instanceCount;
 
                         string owner = rd.prototype != null && !string.IsNullOrEmpty(rd.prototype.name)
                             ? rd.prototype.name
@@ -890,7 +1269,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                                     if (grend == null || grend.materials == null) continue;
                                     for (int m = 0; m < grend.materials.Count; m++)
                                     {
-                                        gpuiAcc.ScanMaterial(grend.materials[m], owner, streamingActive, standardRendererTexIds, propIds);
+                                        gpuiAcc.ScanMaterial(grend.materials[m], owner, streamingActive, blindMipThreshold, standardRendererTexIds, quadTreeTexIds, propIds);
                                     }
                                 }
                             }
@@ -898,28 +1277,28 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 
                         if (rd.shadowCasterMaterial != null)
                         {
-                            gpuiAcc.ScanMaterial(rd.shadowCasterMaterial, owner, streamingActive, standardRendererTexIds, propIds);
+                            gpuiAcc.ScanMaterial(rd.shadowCasterMaterial, owner, streamingActive, blindMipThreshold, standardRendererTexIds, quadTreeTexIds, propIds);
                         }
 
                         if (rd.prototype is GPUInstancerDetailPrototype detailProto)
                         {
-                            gpuiAcc.RecordTexture(detailProto.prototypeTexture, owner, streamingActive, standardRendererTexIds);
-                            gpuiAcc.RecordTexture(detailProto.bumpMap, owner, streamingActive, standardRendererTexIds);
-                            gpuiAcc.RecordTexture(detailProto.healthyDryNoiseTexture, owner, streamingActive, standardRendererTexIds);
+                            gpuiAcc.RecordTexture(detailProto.prototypeTexture, owner, streamingActive, blindMipThreshold, standardRendererTexIds, quadTreeTexIds);
+                            gpuiAcc.RecordTexture(detailProto.bumpMap, owner, streamingActive, blindMipThreshold, standardRendererTexIds, quadTreeTexIds);
+                            gpuiAcc.RecordTexture(detailProto.healthyDryNoiseTexture, owner, streamingActive, blindMipThreshold, standardRendererTexIds, quadTreeTexIds);
                             if (detailProto.textureDetailCustomMaterial != null)
                             {
-                                gpuiAcc.ScanMaterial(detailProto.textureDetailCustomMaterial, owner, streamingActive, standardRendererTexIds, propIds);
+                                gpuiAcc.ScanMaterial(detailProto.textureDetailCustomMaterial, owner, streamingActive, blindMipThreshold, standardRendererTexIds, quadTreeTexIds, propIds);
                             }
                         }
 
                         if (rd.prototype != null && rd.prototype.billboard != null)
                         {
                             GPUInstancerBillboard bb = rd.prototype.billboard;
-                            gpuiAcc.RecordTexture(bb.albedoAtlasTexture, owner, streamingActive, standardRendererTexIds);
-                            gpuiAcc.RecordTexture(bb.normalAtlasTexture, owner, streamingActive, standardRendererTexIds);
+                            gpuiAcc.RecordTexture(bb.albedoAtlasTexture, owner, streamingActive, blindMipThreshold, standardRendererTexIds, quadTreeTexIds);
+                            gpuiAcc.RecordTexture(bb.normalAtlasTexture, owner, streamingActive, blindMipThreshold, standardRendererTexIds, quadTreeTexIds);
                             if (bb.customBillboardMaterial != null)
                             {
-                                gpuiAcc.ScanMaterial(bb.customBillboardMaterial, owner, streamingActive, standardRendererTexIds, propIds);
+                                gpuiAcc.ScanMaterial(bb.customBillboardMaterial, owner, streamingActive, blindMipThreshold, standardRendererTexIds, quadTreeTexIds, propIds);
                             }
                         }
                     }
@@ -943,47 +1322,58 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             {
                 WindowsManager wm = WindowsManager.Instance;
                 windowsActiveCount = 1;
-                windowsInstanceCount = wm._instancesGeometry?._allTransforms?.Count ?? 0;
+                windowsInstanceCount = (wm._instancesGeometry != null && wm._instancesGeometry._allTransforms != null)
+                    ? wm._instancesGeometry._allTransforms.Count
+                    : 0;
 
-                if (wm.WindowsMaterial != null)
+                if (windowsInstanceCount > 0)
                 {
-                    windowsAcc.ScanMaterial(
-                        wm.WindowsMaterial,
-                        "WindowsManager.WindowsMaterial",
-                        streamingActive,
-                        standardRendererTexIds,
-                        propIds,
-                        windowsArrayIds,
-                        windowsArrays);
-                }
-
-                if (wm._commandBuffers != null)
-                {
-                    foreach (CameraRenderData crd in wm._commandBuffers.Values)
+                    if (wm.WindowsMaterial != null)
                     {
-                        if (crd != null && crd.WindowsMaterial != null)
+                        windowsAcc.ScanMaterial(
+                            wm.WindowsMaterial,
+                            "WindowsManager.WindowsMaterial",
+                            streamingActive,
+                            blindMipThreshold,
+                            standardRendererTexIds,
+                            quadTreeTexIds,
+                            propIds,
+                            windowsArrayIds,
+                            windowsArrays);
+                    }
+
+                    if (wm._commandBuffers != null)
+                    {
+                        foreach (CameraRenderData crd in wm._commandBuffers.Values)
                         {
-                            windowsAcc.ScanMaterial(
-                                crd.WindowsMaterial,
-                                "WindowsManager.CameraRenderData",
-                                streamingActive,
-                                standardRendererTexIds,
-                                propIds,
-                                windowsArrayIds,
-                                windowsArrays);
+                            if (crd != null && crd.WindowsMaterial != null)
+                            {
+                                windowsAcc.ScanMaterial(
+                                    crd.WindowsMaterial,
+                                    "WindowsManager.CameraRenderData",
+                                    streamingActive,
+                                    blindMipThreshold,
+                                    standardRendererTexIds,
+                                    quadTreeTexIds,
+                                    propIds,
+                                    windowsArrayIds,
+                                    windowsArrays);
+                            }
                         }
                     }
-                }
 
-                if (wm._requiredTexturesList != null)
-                {
-                    for (int i = 0; i < wm._requiredTexturesList.Count; i++)
+                    if (wm._requiredTexturesList != null)
                     {
-                        windowsAcc.RecordTexture(
-                            wm._requiredTexturesList[i],
-                            "WindowsManager._requiredTexturesList",
-                            streamingActive,
-                            standardRendererTexIds);
+                        for (int i = 0; i < wm._requiredTexturesList.Count; i++)
+                        {
+                            windowsAcc.RecordTexture(
+                                wm._requiredTexturesList[i],
+                                "WindowsManager._requiredTexturesList",
+                                streamingActive,
+                                blindMipThreshold,
+                                standardRendererTexIds,
+                                quadTreeTexIds);
+                        }
                     }
                 }
 
@@ -1031,7 +1421,9 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                         runtimeMat,
                         "ImpostorsRenderer.DrawInstance",
                         streamingActive,
+                        blindMipThreshold,
                         standardRendererTexIds,
+                        quadTreeTexIds,
                         propIds,
                         impostorArrayIds,
                         impostorArrays);
@@ -1053,7 +1445,9 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                         arrayMat,
                         "AmplifyImpostorsArray.ArrayMaterial",
                         streamingActive,
+                        blindMipThreshold,
                         standardRendererTexIds,
+                        quadTreeTexIds,
                         propIds,
                         impostorArrayIds,
                         impostorArrays);
@@ -1073,9 +1467,14 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 impostorArrayEstBytes += Estimate2DMipChainBytes(a.width, a.height, a.format, a.mipmapCount, 0) * Math.Max(1, a.depth);
         }
 
-        if (streamingActive && (gpuiAcc.ExclusiveBlindLowResCount > 0
-            || impostorsAcc.ExclusiveBlindLowResCount > 0
-            || windowsAcc.ExclusiveBlindLowResCount > 0))
+        if (DiagHeuristics.ShouldFlagGpuDrivenStreamingBlind(
+            streamingActive,
+            inRaid,
+            isHeadless,
+            isLoading,
+            gpuiAcc.ExclusiveBlindLowResCount,
+            impostorsAcc.ExclusiveBlindLowResCount,
+            windowsAcc.ExclusiveBlindLowResCount))
         {
             anomalies.Add(
                 $"GPU_DRIVEN_STREAMING_BLIND:gpui={gpuiAcc.ExclusiveBlindLowResCount},impostors={impostorsAcc.ExclusiveBlindLowResCount},windows={windowsAcc.ExclusiveBlindLowResCount}");
@@ -1088,6 +1487,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         return new
         {
             skipped_in_fast_mode = false,
+            blind_mip_threshold = blindMipThreshold,
             standard_renderer_2d_count = standardRendererTexIds.Count,
             quadtree_2d_count = quadTree2DCount,
             gpu_instancer = new
@@ -1098,6 +1498,9 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 total_2d = gpuiAcc.Total2D,
                 streaming_2d = gpuiAcc.Streaming2D,
                 exclusive_streaming_2d = gpuiAcc.ExclusiveStreaming2D,
+                managed_count = gpuiAcc.ManagedCount,
+                managed_by_min_mip = gpuiAcc.ManagedByMinMipCount,
+                managed_by_requested_mip = gpuiAcc.ManagedByRequestedMipCount,
                 blind_low_res_count = gpuiAcc.BlindLowResCount,
                 exclusive_blind_low_res_count = gpuiAcc.ExclusiveBlindLowResCount,
                 degraded_count = gpuiAcc.DegradedCount,
@@ -1115,6 +1518,9 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 total_2d = windowsAcc.Total2D,
                 streaming_2d = windowsAcc.Streaming2D,
                 exclusive_streaming_2d = windowsAcc.ExclusiveStreaming2D,
+                managed_count = windowsAcc.ManagedCount,
+                managed_by_min_mip = windowsAcc.ManagedByMinMipCount,
+                managed_by_requested_mip = windowsAcc.ManagedByRequestedMipCount,
                 blind_low_res_count = windowsAcc.BlindLowResCount,
                 exclusive_blind_low_res_count = windowsAcc.ExclusiveBlindLowResCount,
                 degraded_count = windowsAcc.DegradedCount,
@@ -1134,6 +1540,9 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 total_2d = impostorsAcc.Total2D,
                 streaming_2d = impostorsAcc.Streaming2D,
                 exclusive_streaming_2d = impostorsAcc.ExclusiveStreaming2D,
+                managed_count = impostorsAcc.ManagedCount,
+                managed_by_min_mip = impostorsAcc.ManagedByMinMipCount,
+                managed_by_requested_mip = impostorsAcc.ManagedByRequestedMipCount,
                 blind_low_res_count = impostorsAcc.BlindLowResCount,
                 exclusive_blind_low_res_count = impostorsAcc.ExclusiveBlindLowResCount,
                 degraded_count = impostorsAcc.DegradedCount,
@@ -1200,6 +1609,41 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             }
         }
         return total;
+    }
+
+    private static object InspectWorldTexturesFast(
+        double currentTexMb,
+        double nonStreamingMb,
+        out double estimatedTotalGpuMb)
+    {
+        long rtEstBytes = 0;
+        int createdRtCount = 0;
+        RenderTexture[] sharedRts = RenderShadowsDomain.SharedRenderTexturesForBundle;
+        if (sharedRts != null)
+        {
+            for (int i = 0; i < sharedRts.Length; i++)
+            {
+                RenderTexture rt = sharedRts[i];
+                if (rt == null || !rt.IsCreated()) continue;
+                createdRtCount++;
+                rtEstBytes += UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(rt);
+            }
+        }
+
+        double rtEstMb = Math.Round(rtEstBytes / BytesPerMb, 2);
+        estimatedTotalGpuMb = Math.Round(currentTexMb + rtEstMb, 2);
+
+        return new
+        {
+            world_textures_skipped_fast = true,
+            skipped_in_fast_mode = true,
+            streaming_texture_count = Texture.streamingTextureCount,
+            non_streaming_texture_count = Texture.nonStreamingTextureCount,
+            current_texture_mb = currentTexMb,
+            non_streaming_mb = nonStreamingMb,
+            render_texture_created_count = sharedRts != null ? createdRtCount : (int?)null,
+            render_texture_est_mb = sharedRts != null ? rtEstMb : (double?)null
+        };
     }
 
     private static object InspectWorldTextures(
@@ -1421,6 +1865,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 
         return new
         {
+            world_textures_skipped_fast = false,
             total_2d = total2d,
             streaming_2d = streaming2d,
             non_streaming_2d = nonStreaming2d,
@@ -1446,33 +1891,58 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         };
     }
 
-    private static object InspectTextureQuadTrees(bool streamingActive, List<string> anomalies, HashSet<int> outTexIds)
+    private static object InspectTextureQuadTrees(
+        bool streamingActive,
+        bool fastMode,
+        bool inRaid,
+        bool isHeadless,
+        bool isLoading,
+        List<string> anomalies,
+        HashSet<int> outTexIds)
     {
         int treeCount = 0;
         int invalidBoundsCount = 0;
         int explicitRequestCount = 0;
         int clearedRequestCount = 0;
+        bool lockContended = false;
 
         try
         {
-            if (TextureQuadTree._treesLock != null && TextureQuadTree._trees != null)
+            object treesLock = TextureQuadTree._treesLock;
+            if (treesLock != null && TextureQuadTree._trees != null)
             {
-                lock (TextureQuadTree._treesLock)
+                bool lockTaken = false;
+                try
                 {
-                    treeCount = TextureQuadTree._trees.Count;
-                    foreach (TextureQuadTree tree in TextureQuadTree._trees)
+                    Monitor.TryEnter(treesLock, fastMode ? 0 : 10, ref lockTaken);
+                    if (lockTaken)
                     {
-                        if (tree == null) continue;
-                        if (tree.Bounds.width <= 0f || tree.Bounds.height <= 0f)
-                            invalidBoundsCount++;
-                        if (tree._texture != null)
+                        treeCount = TextureQuadTree._trees.Count;
+                        foreach (TextureQuadTree tree in TextureQuadTree._trees)
                         {
-                            outTexIds?.Add(tree._texture.GetInstanceID());
-                            if (tree._texture.requestedMipmapLevel >= 0)
-                                explicitRequestCount++;
-                            else
-                                clearedRequestCount++;
+                            if (tree == null) continue;
+                            if (tree.Bounds.width <= 0f || tree.Bounds.height <= 0f)
+                                invalidBoundsCount++;
+                            if (tree._texture != null)
+                            {
+                                outTexIds?.Add(tree._texture.GetInstanceID());
+                                if (tree._texture.requestedMipmapLevel >= 0)
+                                    explicitRequestCount++;
+                                else
+                                    clearedRequestCount++;
+                            }
                         }
+                    }
+                    else
+                    {
+                        lockContended = true;
+                    }
+                }
+                finally
+                {
+                    if (lockTaken)
+                    {
+                        Monitor.Exit(treesLock);
                     }
                 }
             }
@@ -1484,13 +1954,24 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         if (invalidBoundsCount > 0)
             anomalies.Add($"QUADTREE_INVALID_BOUNDS:{invalidBoundsCount}");
 
-        bool workerAlive = TextureQuadTree._workThreads != null && TextureQuadTree._workThreads.IsAlive;
+        Thread workerThread = TextureQuadTree._workThreads;
+        bool workerAlive = workerThread != null && workerThread.IsAlive;
         bool ctsCancelled = TextureQuadTree._terminateToken.IsCancellationRequested;
-        if (streamingActive && treeCount > 0 && !workerAlive)
+        if (DiagHeuristics.ShouldFlagQuadTreeWorkerDead(
+            streamingActive,
+            inRaid,
+            isHeadless,
+            isLoading,
+            lockContended,
+            treeCount,
+            workerAlive))
+        {
             anomalies.Add("QUADTREE_WORKER_DEAD");
+        }
 
         return new
         {
+            lock_contended = lockContended,
             tree_count = treeCount,
             worker_alive = workerAlive,
             cts_cancelled = ctsCancelled,

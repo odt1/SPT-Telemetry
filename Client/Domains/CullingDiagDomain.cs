@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using BepInEx.Bootstrap;
 using Comfort.Common;
 using EFT;
@@ -50,30 +51,48 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
             && (string.Equals(fastVal, "true", StringComparison.OrdinalIgnoreCase) || fastVal == "1");
 
         var anomalies = new List<string>();
+        var infoNotes = new List<string>();
 
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
+        bool isHeadless = RaidControlDomain.IsHeadlessRuntime();
 
         Camera mainCam = CameraManager.Exist && CameraManager.Instance != null ? CameraManager.Instance.Camera : Camera.main;
-        Vector3 refPos = mainCam != null
-            ? mainCam.transform.position
-            : (gw != null && gw.MainPlayer != null ? gw.MainPlayer.Position : Vector3.zero);
+        Vector3 refPos = Vector3.zero;
+        try
+        {
+            if (mainCam != null)
+            {
+                refPos = mainCam.transform.position;
+            }
+            else if (gw != null && gw.MainPlayer != null && gw.MainPlayer.PlayerBones != null && gw.MainPlayer.Transform != null)
+            {
+                refPos = gw.MainPlayer.Position;
+            }
+        }
+        catch
+        {
+            refPos = Vector3.zero;
+        }
 
         float qualityLodBias = QualitySettings.lodBias;
 
-        object perfectCulling = InspectPerfectCulling(inRaid, qualityLodBias, anomalies);
-        object screenSwitchers = InspectScreenDistanceSwitchers(refPos, topN, anomalies);
+        object perfectCulling = InspectPerfectCulling(inRaid, isHeadless, qualityLodBias, anomalies);
+        object screenSwitchers = InspectScreenDistanceSwitchers(inRaid, isHeadless, refPos, topN, anomalies);
         object lodGroups = InspectLodGroups(mainCam, qualityLodBias, fastMode, anomalies);
-        object engineFixes = InspectEngineFixesCulling(anomalies);
+        object engineFixes = InspectEngineFixesCulling(infoNotes);
 
         return new
         {
             timestamp_utc = DateTime.UtcNow.ToString("O"),
             frame = Time.frameCount,
             in_raid = inRaid,
+            is_headless = isHeadless,
             fast_mode = fastMode,
             anomaly_count = anomalies.Count,
             anomalies,
+            info_note_count = infoNotes.Count,
+            info_notes = infoNotes,
             perfect_culling = perfectCulling,
             screen_distance_switchers = screenSwitchers,
             lod_groups = lodGroups,
@@ -81,58 +100,95 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         };
     }
 
-    private static object InspectPerfectCulling(bool inRaid, float qualityLodBias, List<string> anomalies)
+    private static object InspectPerfectCulling(bool inRaid, bool isHeadless, float qualityLodBias, List<string> anomalies)
     {
         bool samplerExists = false;
+        bool adaptiveGridReady = false;
         bool isUpdating = false;
+        bool jobInFlight = false;
+        bool cellLockContended = false;
+        int crossGroupsLockContended = 0;
         bool disableWorkThread = false;
         bool disableSampling = false;
-        float samplerLodBias = 0f;
-        int cullingCellId = 0;
-        bool activeCellNull = true;
+        float? samplerLodBias = null;
+        int? cullingCellId = null;
+        bool? activeCellNull = null;
         int numOverlapCells = 0;
-        int snapAllowedCount = 0;
-        int snapInsideCount = 0;
+        int? snapAllowedCount = null;
+        int? snapInsideCount = null;
         float gridQueryRadius = 0f;
-        int recomputeMs = 0;
+        int? recomputeMs = null;
         var crossGroupRows = new List<object>();
 
         try
         {
             samplerExists = PerfectCullingCrossSceneSampler.Exists;
             PerfectCullingCrossSceneSampler sampler = samplerExists ? PerfectCullingCrossSceneSampler.Instance : null;
+            PerfectCullingAdaptiveGrid adaptiveGrid = PerfectCullingAdaptiveGrid.Instance;
+            adaptiveGridReady = adaptiveGrid != null && adaptiveGrid.RuntimeBVH != null;
             isUpdating = sampler != null && sampler.IsUpdatingVisibility;
+            // Passive snapshot: check IsCompleted only, never call .Complete().
+            jobInFlight = sampler != null && !sampler._recomputeVisibilityJobHandle.IsCompleted;
             disableWorkThread = PerfectCullingCrossSceneSampler.disableWorkThread;
             disableSampling = PerfectCullingCrossSceneSampler.disableSampling;
-            samplerLodBias = PerfectCullingCrossSceneSampler._lodBias;
             gridQueryRadius = PerfectCullingCrossSceneSampler.GRID_QUERY_RADIUS;
 
-            if (samplerExists)
+            if (inRaid && !isHeadless && samplerExists && adaptiveGridReady)
             {
+                samplerLodBias = PerfectCullingCrossSceneSampler._lodBias;
                 cullingCellId = PerfectCullingCrossSceneSampler._cullingCellId;
-                activeCellNull = PerfectCullingCrossSceneSampler._activeCell == null;
-                int rawOverlap = PerfectCullingCrossSceneSampler._numOverlapCells;
-                numOverlapCells = rawOverlap > 0 ? rawOverlap : 0;
                 recomputeMs = PerfectCullingCrossSceneSampler._recomputeVisibilityJobTimeMs;
 
-                bool[] snapAllowedArr = PerfectCullingCrossSceneSampler.kTempOverlapSnapAllowed;
-                if (snapAllowedArr != null && numOverlapCells > 0)
+                object cellLock = PerfectCullingCrossSceneSampler.kSetCullingCellLock;
+                if (cellLock != null)
                 {
-                    int n = Math.Min(numOverlapCells, snapAllowedArr.Length);
-                    for (int i = 0; i < n; i++)
+                    bool lockTaken = false;
+                    try
                     {
-                        if (snapAllowedArr[i]) snapAllowedCount++;
+                        Monitor.TryEnter(cellLock, 0, ref lockTaken);
+                        if (lockTaken)
+                        {
+                            activeCellNull = PerfectCullingCrossSceneSampler._activeCell == null;
+                        }
+                        else
+                        {
+                            cellLockContended = true;
+                        }
+                    }
+                    finally
+                    {
+                        if (lockTaken) Monitor.Exit(cellLock);
                     }
                 }
 
-                bool[] snapInsideArr = PerfectCullingCrossSceneSampler._snapTestInsideFlag;
-                if (snapInsideArr != null && numOverlapCells > 0)
+                if (!jobInFlight)
                 {
-                    int n = Math.Min(numOverlapCells, snapInsideArr.Length);
-                    for (int i = 0; i < n; i++)
+                    int rawOverlap = PerfectCullingCrossSceneSampler._numOverlapCells;
+                    numOverlapCells = rawOverlap > 0 ? rawOverlap : 0;
+
+                    int allowed = 0;
+                    bool[] snapAllowedArr = PerfectCullingCrossSceneSampler.kTempOverlapSnapAllowed;
+                    if (snapAllowedArr != null && numOverlapCells > 0)
                     {
-                        if (snapInsideArr[i]) snapInsideCount++;
+                        int n = Math.Min(numOverlapCells, snapAllowedArr.Length);
+                        for (int i = 0; i < n; i++)
+                        {
+                            if (snapAllowedArr[i]) allowed++;
+                        }
                     }
+                    snapAllowedCount = allowed;
+
+                    int inside = 0;
+                    bool[] snapInsideArr = PerfectCullingCrossSceneSampler._snapTestInsideFlag;
+                    if (snapInsideArr != null && numOverlapCells > 0)
+                    {
+                        int n = Math.Min(numOverlapCells, snapInsideArr.Length);
+                        for (int i = 0; i < n; i++)
+                        {
+                            if (snapInsideArr[i]) inside++;
+                        }
+                    }
+                    snapInsideCount = inside;
                 }
             }
 
@@ -143,18 +199,54 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                 {
                     PerfectCullingCrossSceneGroup grp = allCrossGroups[i];
                     if (grp == null) continue;
-                    (int onCount, int offCount) switchStats = grp.SwitchStats;
+
+                    bool grpContended = false;
+                    int? queueActivate = null;
+                    int? queueDeactivate = null;
+                    int? switchStatsOn = null;
+                    int? switchStatsOff = null;
+                    bool? isReady = null;
+
+                    object qLock = grp.lockUpdateVisibilityQueues;
+                    if (qLock != null)
+                    {
+                        bool lockTaken = false;
+                        try
+                        {
+                            Monitor.TryEnter(qLock, 0, ref lockTaken);
+                            if (lockTaken)
+                            {
+                                (int onCount, int offCount) switchStats = grp.SwitchStats;
+                                queueActivate = grp._queueActivate != null ? grp._queueActivate.Count : 0;
+                                queueDeactivate = grp._queueDeactivate != null ? grp._queueDeactivate.Count : 0;
+                                switchStatsOn = switchStats.onCount;
+                                switchStatsOff = switchStats.offCount;
+                                isReady = grp.IsCullingReady;
+                            }
+                            else
+                            {
+                                grpContended = true;
+                                crossGroupsLockContended++;
+                            }
+                        }
+                        finally
+                        {
+                            if (lockTaken) Monitor.Exit(qLock);
+                        }
+                    }
+
                     crossGroupRows.Add(new
                     {
                         name = grp.name,
                         scene = grp.gameObject != null && grp.gameObject.scene.IsValid() ? grp.gameObject.scene.name : null,
                         disable_on_runtime = grp.disableOnRuntime,
                         bake_group_count = grp.bakeGroups != null ? grp.bakeGroups.Length : 0,
-                        queue_activate = grp._queueActivate != null ? grp._queueActivate.Count : 0,
-                        queue_deactivate = grp._queueDeactivate != null ? grp._queueDeactivate.Count : 0,
-                        switch_stats_on = switchStats.onCount,
-                        switch_stats_off = switchStats.offCount,
-                        is_ready = grp.IsCullingReady
+                        lock_contended = grpContended,
+                        queue_activate = queueActivate,
+                        queue_deactivate = queueDeactivate,
+                        switch_stats_on = switchStatsOn,
+                        switch_stats_off = switchStatsOff,
+                        is_ready = isReady
                     });
                 }
             }
@@ -163,15 +255,35 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         {
         }
 
-        if (samplerExists && isUpdating && activeCellNull && inRaid)
+        if (DiagHeuristics.ShouldFlagPerfectCullingActiveCellNull(
+            inRaid,
+            isHeadless,
+            samplerExists,
+            adaptiveGridReady,
+            isUpdating,
+            cellLockContended,
+            activeCellNull))
         {
             anomalies.Add("PERFECT_CULLING_ACTIVE_CELL_NULL");
         }
-        if (samplerExists && numOverlapCells > 0 && snapAllowedCount == 0)
+        if (DiagHeuristics.ShouldFlagPerfectCullingAllSnapRaysBlocked(
+            inRaid,
+            isHeadless,
+            samplerExists,
+            adaptiveGridReady,
+            jobInFlight,
+            numOverlapCells,
+            snapAllowedCount))
         {
             anomalies.Add("PERFECT_CULLING_ALL_SNAP_RAYS_BLOCKED");
         }
-        if (samplerExists && inRaid && Math.Abs(samplerLodBias - qualityLodBias) > 0.01f)
+        if (samplerLodBias.HasValue && DiagHeuristics.ShouldFlagPerfectCullingLodBiasDesync(
+            inRaid,
+            isHeadless,
+            samplerExists,
+            adaptiveGridReady,
+            samplerLodBias.Value,
+            qualityLodBias))
         {
             anomalies.Add("PERFECT_CULLING_LOD_BIAS_DESYNC");
         }
@@ -179,10 +291,14 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         return new
         {
             sampler_exists = samplerExists,
+            adaptive_grid_ready = adaptiveGridReady,
             is_updating = isUpdating,
+            job_in_flight = jobInFlight,
+            cell_lock_contended = cellLockContended,
+            cross_groups_lock_contended = crossGroupsLockContended,
             disable_work_thread = disableWorkThread,
             disable_sampling = disableSampling,
-            sampler_lod_bias = Math.Round(samplerLodBias, 4),
+            sampler_lod_bias = samplerLodBias.HasValue ? Math.Round(samplerLodBias.Value, 4) : (double?)null,
             quality_lod_bias = Math.Round(qualityLodBias, 4),
             culling_cell_id = cullingCellId,
             active_cell_null = activeCellNull,
@@ -209,7 +325,7 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         public int HiddenBakeGroups;
     }
 
-    private static object InspectScreenDistanceSwitchers(Vector3 refPos, int topN, List<string> anomalies)
+    private static object InspectScreenDistanceSwitchers(bool inRaid, bool isHeadless, Vector3 refPos, int topN, List<string> anomalies)
     {
         bool allowRuntimeUpdate = false;
         int total = 0;
@@ -233,6 +349,7 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
 
                     total++;
                     bool isEnabled = sw._enableSwitch;
+                    bool isComponentActive = sw.gameObject.activeInHierarchy && sw.enabled;
                     if (isEnabled) enabledCount++;
                     if (sw.IsBakedAutocullVisible) bakedVisibleCount++;
                     if (sw.IsAutocullVisible) autocullVisibleCount++;
@@ -257,7 +374,7 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                             }
                         }
 
-                        if (isEnabled && activeProxy == 0)
+                        if (isComponentActive && isEnabled && activeProxy == 0)
                         {
                             proxyMissingRenderersCount++;
                         }
@@ -268,11 +385,24 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                         {
                             for (int d = 0; d < delegates.Length; d++)
                             {
+                                // Exclude no-op BakedLodContent subclasses so distant proxies are not double-counted.
+                                if (delegates[d] is BakedLodContent) continue;
                                 if (delegates[d] is PerfectCullingCrossSceneContent content
                                     && content != null
+                                    && content.RuntimeCullingGroup != null
                                     && content._bakeGroups != null)
                                 {
-                                    hiddenBakeGroups += content._bakeGroups.Length;
+                                    for (int b = 0; b < content._bakeGroups.Length; b++)
+                                    {
+                                        PerfectCullingBakeGroup bg = content._bakeGroups[b];
+                                        if (bg != null
+                                            && bg.groupType != PerfectCullingBakeGroup.GroupType.BakedLod
+                                            && bg.renderers != null
+                                            && bg.renderers.Length > 0)
+                                        {
+                                            hiddenBakeGroups++;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -298,7 +428,7 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         {
         }
 
-        if (proxyMissingRenderersCount > 0)
+        if (inRaid && !isHeadless && proxyMissingRenderersCount > 0)
         {
             anomalies.Add("SCREEN_SWITCHER_MISSING_PROXY");
         }
@@ -426,7 +556,7 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         };
     }
 
-    private static object InspectEngineFixesCulling(List<string> anomalies)
+    private static object InspectEngineFixesCulling(List<string> infoNotes)
     {
         if (!Chainloader.PluginInfos.TryGetValue("com.odt.enginefixes", out var info) || info?.Instance == null)
         {
@@ -437,6 +567,7 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         {
             Assembly asm = info.Instance.GetType().Assembly;
             Type lodNativeType = asm.GetType("EngineFixes.Core.LodGroupNative");
+            Type lodLoopV2Type = asm.GetType("EngineFixes.NativePatches.UnityLodLoopV2Patch");
             Type staticLodType = asm.GetType("EngineFixes.Systems.StaticLodCuller");
             Type shadowType = asm.GetType("EngineFixes.Systems.ShadowCasterCuller");
             Type idleGateType = shadowType?.GetNestedType("DistantShadowIdleGate", BindingFlags.Public | BindingFlags.NonPublic);
@@ -446,6 +577,8 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
             int? lodBitsetCapacity = ReadStatic<int?>(lodNativeType, "_bitCapacity");
             bool? lodBitsetControlNonNull = ReadStaticNonNullIntPtr(lodNativeType, "_bitsetControlPtr");
             bool? lodBitsNonNull = ReadStaticNonNullIntPtr(lodNativeType, "_bitsPtr");
+            bool? lodLoopV2Applied = ReadStatic<bool?>(lodLoopV2Type, "Applied")
+                ?? ReadStatic<bool?>(lodLoopV2Type, "IsActive");
 
             int? staticLodManaged = ReadStatic<int?>(staticLodType, "ManagedGroups");
             int? staticLodCells = ReadStatic<int?>(staticLodType, "CellCount");
@@ -477,13 +610,15 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
             bool? multiCamSuspended = ReadStatic<bool?>(camTrackerType, "IsMultiCameraSuspended");
             if (multiCamSuspended == true)
             {
-                anomalies.Add("ENGINEFIXES_MULTI_CAM_SUSPENDED");
+                // Expected during PiP scope ADS or secondary cameras; record as informational note rather than anomaly.
+                infoNotes.Add("ENGINEFIXES_MULTI_CAM_SUSPENDED");
             }
 
             return new
             {
                 loaded = true,
                 lod_native_ready = lodNativeReady,
+                lod_loop_v2_applied = lodLoopV2Applied,
                 lod_bitset_capacity = lodBitsetCapacity,
                 lod_bitset_control_nonnull = lodBitsetControlNonNull,
                 lod_bits_nonnull = lodBitsNonNull,

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
@@ -1452,10 +1453,21 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         // 5. Culling & camera-anchor diagnostics (occlusion culling, active terrains, DisablerCullingObject, cam-to-player distance)
         Camera mainCam = CameraManager.Exist && CameraManager.Instance != null ? CameraManager.Instance.Camera : Camera.main;
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
+        bool isHeadless = RaidControlDomain.IsHeadlessRuntime();
         Player mainPlayer = gw != null ? gw.MainPlayer : null;
-        double? camToPlayerDistM = (mainCam != null && mainPlayer != null)
-            ? Math.Round(Vector3.Distance(mainCam.transform.position, mainPlayer.Position), 2)
-            : (double?)null;
+        double? camToPlayerDistM = null;
+        try
+        {
+            if (mainCam != null && mainPlayer != null && mainPlayer.PlayerBones != null && mainPlayer.Transform != null)
+            {
+                camToPlayerDistM = Math.Round(Vector3.Distance(mainCam.transform.position, mainPlayer.Position), 2);
+            }
+        }
+        catch
+        {
+            camToPlayerDistM = null;
+        }
 
         var activeTerrains = new List<object>();
         try
@@ -1539,30 +1551,65 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         catch { }
 
         bool pcExists = false;
+        bool pcAdaptiveGridReady = false;
+        bool pcJobInFlight = false;
+        bool pcLockContended = false;
         int? pcCellId = null;
         bool? pcActiveCellNull = null;
         int pcOverlapCells = 0;
-        int pcSnapAllowed = 0;
+        int? pcSnapAllowed = null;
         double? pcLodBias = null;
         int screenSwitchersTotal = 0;
         int screenSwitchersShowingProxy = 0;
         try
         {
             pcExists = PerfectCullingCrossSceneSampler.Exists;
-            if (pcExists)
+            PerfectCullingCrossSceneSampler sampler = pcExists ? PerfectCullingCrossSceneSampler.Instance : null;
+            PerfectCullingAdaptiveGrid adaptiveGrid = PerfectCullingAdaptiveGrid.Instance;
+            pcAdaptiveGridReady = adaptiveGrid != null && adaptiveGrid.RuntimeBVH != null;
+            // Passive snapshot: check IsCompleted only, never call .Complete().
+            pcJobInFlight = sampler != null && !sampler._recomputeVisibilityJobHandle.IsCompleted;
+
+            if (inRaid && !isHeadless && pcExists && pcAdaptiveGridReady)
             {
                 pcCellId = PerfectCullingCrossSceneSampler._cullingCellId;
-                pcActiveCellNull = PerfectCullingCrossSceneSampler._activeCell == null;
-                int rawOverlap = PerfectCullingCrossSceneSampler._numOverlapCells;
-                pcOverlapCells = rawOverlap > 0 ? rawOverlap : 0;
-                bool[] snapArr = PerfectCullingCrossSceneSampler.kTempOverlapSnapAllowed;
-                if (snapArr != null && pcOverlapCells > 0)
+                object cellLock = PerfectCullingCrossSceneSampler.kSetCullingCellLock;
+                if (cellLock != null)
                 {
-                    int n = Math.Min(pcOverlapCells, snapArr.Length);
-                    for (int i = 0; i < n; i++)
+                    bool lockTaken = false;
+                    try
                     {
-                        if (snapArr[i]) pcSnapAllowed++;
+                        System.Threading.Monitor.TryEnter(cellLock, 0, ref lockTaken);
+                        if (lockTaken)
+                        {
+                            pcActiveCellNull = PerfectCullingCrossSceneSampler._activeCell == null;
+                        }
+                        else
+                        {
+                            pcLockContended = true;
+                        }
                     }
+                    finally
+                    {
+                        if (lockTaken) System.Threading.Monitor.Exit(cellLock);
+                    }
+                }
+
+                if (!pcJobInFlight)
+                {
+                    int rawOverlap = PerfectCullingCrossSceneSampler._numOverlapCells;
+                    pcOverlapCells = rawOverlap > 0 ? rawOverlap : 0;
+                    int allowed = 0;
+                    bool[] snapArr = PerfectCullingCrossSceneSampler.kTempOverlapSnapAllowed;
+                    if (snapArr != null && pcOverlapCells > 0)
+                    {
+                        int n = Math.Min(pcOverlapCells, snapArr.Length);
+                        for (int i = 0; i < n; i++)
+                        {
+                            if (snapArr[i]) allowed++;
+                        }
+                    }
+                    pcSnapAllowed = allowed;
                 }
                 pcLodBias = Math.Round(PerfectCullingCrossSceneSampler._lodBias, 4);
             }
@@ -1599,6 +1646,9 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     locked_count = dcoLocked
                 },
                 perfect_culling_exists = pcExists,
+                perfect_culling_adaptive_grid_ready = pcAdaptiveGridReady,
+                perfect_culling_job_in_flight = pcJobInFlight,
+                perfect_culling_lock_contended = pcLockContended,
                 perfect_culling_cell_id = pcCellId,
                 perfect_culling_active_cell_null = pcActiveCellNull,
                 perfect_culling_overlap_cells = pcOverlapCells,

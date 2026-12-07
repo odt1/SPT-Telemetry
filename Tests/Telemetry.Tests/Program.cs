@@ -40,6 +40,9 @@ internal static class Program
         Run("Milestone M6: Native HangWatchdog DLL staging, config defaults, suppression, and debug/hang action", () => TestMilestoneM6Watchdog(repoRoot));
         Run("Code-review hardening invariants across Native, Core, Domains, and Packaging", () => TestCodeReviewHardening(repoRoot));
         Run("Culling & memory on-demand snapshots, O(1) scene.culling summary, and MipStreaming LUT guard", () => TestCullingAndMemorySnapshots(repoRoot));
+        Run("DiagHeuristics behavioral tests: MipStreaming calibration, upload-rate bounds, 1P & GPU-driven gating", TestMipStreamingHeuristics);
+        Run("DiagHeuristics behavioral tests: Culling gating, Memory thresholds, AssetBundle prefixes, RaidGc wait window, RuntimeGate", TestCullingAndMemoryHeuristics);
+        Run("Telemetry review hardening invariants: non-blocking locks, job_in_flight, fastMode, exact reflection signatures", () => TestTelemetryReviewHardeningInvariants(repoRoot));
 
         Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -764,5 +767,283 @@ internal static class Program
         string cliPy = File.ReadAllText(Path.Combine(modRoot, "tools", "telem", "cli.py"), Encoding.UTF8);
         Assert(cliPy.Contains("culling, memory"),
             "tools/telem/cli.py snap domain help text must include culling and memory.");
+    }
+
+    private static void TestMipStreamingHeuristics()
+    {
+        // Quality bias & GPU-driven blind mip threshold (TEL-H3)
+        Assert(DiagHeuristics.ComputeExpectedQualityBias(2, false) == 0, "High without SDMode must have quality bias 0");
+        Assert(DiagHeuristics.ComputeExpectedQualityBias(1, false) == 1, "Medium without SDMode must have quality bias 1");
+        Assert(DiagHeuristics.ComputeExpectedQualityBias(0, false) == 2, "Low without SDMode must have quality bias 2");
+        Assert(DiagHeuristics.ComputeExpectedQualityBias(1, true) == 2, "Medium + SDMode must clamp quality bias to 2");
+
+        Assert(DiagHeuristics.ComputeGpuDrivenBlindMipThreshold(0, 0, false) == 2, "High normal headroom blind threshold must be 2");
+        Assert(DiagHeuristics.ComputeGpuDrivenBlindMipThreshold(1, 0, false) == 2, "Medium normal headroom blind threshold must be 2");
+        Assert(DiagHeuristics.ComputeGpuDrivenBlindMipThreshold(2, 0, false) == 3, "Low/SDMode blind threshold must be 3");
+        Assert(DiagHeuristics.ComputeGpuDrivenBlindMipThreshold(1, 0, true) == 3, "Medium + low headroom blind threshold must be 3");
+        Assert(DiagHeuristics.ComputeGpuDrivenBlindMipThreshold(0, 2, false) == 3, "globalMipLimit=2 must raise blind threshold to 3");
+
+        // Unity cleared sentinel minMip == 8 vs EngineFixes minimumMipmapLevel (< 8) vs requestedMipmapLevel (>= 0)
+        Assert(!DiagHeuristics.IsTextureManagedByExplicitMip(-1, 8, out bool req0, out bool min0) && !req0 && !min0,
+            "requested=-1, minMip=8 (Unity cleared sentinel) must be unmanaged");
+        Assert(DiagHeuristics.IsTextureManagedByExplicitMip(-1, 0, out bool req1, out bool min1) && !req1 && min1,
+            "requested=-1, minMip=0 must be managed_by_min_mip");
+        Assert(DiagHeuristics.IsTextureManagedByExplicitMip(-1, 1, out _, out bool min2) && min2,
+            "requested=-1, minMip=1 must be managed_by_min_mip");
+        Assert(DiagHeuristics.IsTextureManagedByExplicitMip(0, 8, out bool req3, out bool min3) && req3 && !min3,
+            "requested=0, minMip=8 must be managed_by_requested_mip");
+
+        Assert(DiagHeuristics.IsGpuDrivenTextureBlind(true, desiredMip: 2, requestedMip: -1, minMip: 8, loadAllMips: false, blindMipThreshold: 2),
+            "Unmanaged GPU-driven texture at desired=2, minMip=8 on High must be flagged blind");
+        Assert(!DiagHeuristics.IsGpuDrivenTextureBlind(true, desiredMip: 2, requestedMip: -1, minMip: 1, loadAllMips: false, blindMipThreshold: 2),
+            "EngineFixes minimumMipmapLevel=1 managed texture must NOT be flagged blind");
+        Assert(!DiagHeuristics.IsGpuDrivenTextureBlind(true, desiredMip: 2, requestedMip: 1, minMip: 8, loadAllMips: false, blindMipThreshold: 2),
+            "requestedMipmapLevel=1 managed texture must NOT be flagged blind");
+        Assert(!DiagHeuristics.IsGpuDrivenTextureBlind(true, desiredMip: 2, requestedMip: -1, minMip: 8, loadAllMips: false, blindMipThreshold: 3),
+            "Low/SDMode desired=2 below threshold=3 must NOT be flagged blind");
+
+        Assert(!DiagHeuristics.ShouldFlagGpuDrivenStreamingBlind(true, inRaid: false, isHeadless: false, isLoading: false, 5, 0, 0),
+            "GPU_DRIVEN_STREAMING_BLIND must not fire outside raid");
+        Assert(!DiagHeuristics.ShouldFlagGpuDrivenStreamingBlind(true, inRaid: true, isHeadless: true, isLoading: false, 5, 0, 0),
+            "GPU_DRIVEN_STREAMING_BLIND must not fire on Headless");
+        Assert(DiagHeuristics.ShouldFlagGpuDrivenStreamingBlind(true, inRaid: true, isHeadless: false, isLoading: false, 0, 1, 0),
+            "GPU_DRIVEN_STREAMING_BLIND must fire in raid with unmanaged exclusive blind textures");
+
+        // 1P weapon blur calibration (TEL-M1)
+        Assert(DiagHeuristics.ComputeFirstPersonMaxExpectedMip(engineFixes1pPinningActive: true, globalMipLimit: 0, expectedQualityBias: 2) == 0,
+            "With EngineFixes 1P pinning ON and globalMipLimit=0, expected max mip is 0 even on Low");
+        Assert(DiagHeuristics.ComputeFirstPersonMaxExpectedMip(engineFixes1pPinningActive: true, globalMipLimit: 1, expectedQualityBias: 0) == 1,
+            "With globalMipLimit=1, Unity cannot load mip 0 even with loadAllMips");
+        Assert(DiagHeuristics.ComputeFirstPersonMaxExpectedMip(engineFixes1pPinningActive: false, globalMipLimit: 0, expectedQualityBias: 1) == 1,
+            "Without 1P pinning on Medium, mip 1 is expected (not blurred)");
+        Assert(!DiagHeuristics.IsFirstPersonTextureBlurred(true, true, loadedMip: 1, expectedMaxMip: 1),
+            "loaded=1 on Medium without 1P pinning must not be flagged blurred");
+        Assert(DiagHeuristics.IsFirstPersonTextureBlurred(true, true, loadedMip: 2, expectedMaxMip: 1),
+            "loaded=2 on Medium without 1P pinning must be flagged blurred");
+        Assert(!DiagHeuristics.ShouldFlagFirstPersonWeaponBlurred(true, true, false, false, false, playerAlive: false, isFirstPerson: true, blurredCount: 3),
+            "Dead player must not trigger FIRST_PERSON_WEAPON_BLURRED");
+        Assert(!DiagHeuristics.ShouldFlagFirstPersonWeaponBlurred(true, true, false, false, false, playerAlive: true, isFirstPerson: false, blurredCount: 3),
+            "Spectator/3P player must not trigger FIRST_PERSON_WEAPON_BLURRED");
+        Assert(!DiagHeuristics.ShouldFlagFirstPersonWeaponBlurred(true, false, true, false, false, playerAlive: true, isFirstPerson: true, blurredCount: 3),
+            "Hideout must not trigger FIRST_PERSON_WEAPON_BLURRED");
+
+        // Tightened DESIRED_EXCEEDS_BUDGET (TEL-M2)
+        Assert(!DiagHeuristics.IsDesiredSignificantlyExceedingBudget(true, desiredMb: 4800, currentMb: 4500, budgetMb: 4500),
+            "Healthy 8 GB card (+300 MB desired over 4500 MB budget) must not false-positive DESIRED_EXCEEDS_BUDGET");
+        Assert(!DiagHeuristics.IsDesiredSignificantlyExceedingBudget(true, desiredMb: 5200, currentMb: 5150, budgetMb: 4500),
+            "No unmet demand (desired - current <= 128 MB) must not flag DESIRED_EXCEEDS_BUDGET");
+        Assert(DiagHeuristics.IsDesiredSignificantlyExceedingBudget(true, desiredMb: 5200, currentMb: 4450, budgetMb: 4500),
+            "Desired > budget + 512 MB with unmet demand must flag DESIRED_EXCEEDS_BUDGET");
+        Assert(DiagHeuristics.IsDesiredSignificantlyExceedingBudget(true, desiredMb: 2500, currentMb: 1024, budgetMb: 1024),
+            "Desired > 1.35x budget with unmet demand must flag DESIRED_EXCEEDS_BUDGET");
+
+        // Bounded upload rate & scene transition reset (TEL-M2)
+        ulong prevCnt = 0;
+        float prevAt = -1f;
+        string prevScene = null;
+        Assert(!DiagHeuristics.TryComputeBoundedUploadRate(100, 10.0f, "menu|menu", false, ref prevCnt, ref prevAt, ref prevScene, out _),
+            "First sample should establish baseline without producing rate");
+        Assert(!DiagHeuristics.TryComputeBoundedUploadRate(110, 10.1f, "menu|menu", false, ref prevCnt, ref prevAt, ref prevScene, out _),
+            "dt < 0.25 s should skip without losing baseline");
+        Assert(DiagHeuristics.TryComputeBoundedUploadRate(160, 11.0f, "menu|menu", false, ref prevCnt, ref prevAt, ref prevScene, out double rate1)
+            && Math.Abs(rate1 - 60.0) < 0.01,
+            "1.0 s delta of 60 uploads on same scene should report 60.0/s");
+        Assert(!DiagHeuristics.TryComputeBoundedUploadRate(5000, 15.0f, "tarkovstreets|raid", false, ref prevCnt, ref prevAt, ref prevScene, out _),
+            "Scene transition must reset baseline and not compute cross-scene raid-load burst rate");
+        Assert(!DiagHeuristics.TryComputeBoundedUploadRate(8000, 60.0f, "tarkovstreets|raid", false, ref prevCnt, ref prevAt, ref prevScene, out _),
+            "dt > 30 s must reset baseline and not report stale average rate");
+        Assert(!DiagHeuristics.TryComputeBoundedUploadRate(9000, 62.0f, "tarkovstreets|raid", true, ref prevCnt, ref prevAt, ref prevScene, out _),
+            "Loading state must invalidate baseline");
+        Assert(!DiagHeuristics.IsHighUploadChurn(true, isLoading: true, isHeadless: false, uploadRatePerSec: 200.0, pendingCount: 500),
+            "HIGH_UPLOAD_CHURN must not fire while loading");
+
+        // UPLOAD_BUFFER_LEAKED gating (TEL-M2)
+        Assert(!DiagHeuristics.IsUploadBufferLeaked(true, isLoading: true, uploadBufMb: 128, activeSceneLoads: 0, engineFixesMipActive: false, targetUploadBufMb: null, eftMipBufferSetting: 64),
+            "UPLOAD_BUFFER_LEAKED must not fire during scene loading when FixMipStreaming is OFF");
+        Assert(!DiagHeuristics.IsUploadBufferLeaked(true, isLoading: false, uploadBufMb: 128, activeSceneLoads: 0, engineFixesMipActive: true, targetUploadBufMb: 128, eftMipBufferSetting: 64),
+            "UPLOAD_BUFFER_LEAKED must not fire when buffer matches EngineFixes 128 MB target");
+        Assert(DiagHeuristics.IsUploadBufferLeaked(true, isLoading: false, uploadBufMb: 256, activeSceneLoads: 0, engineFixesMipActive: true, targetUploadBufMb: 128, eftMipBufferSetting: 64),
+            "UPLOAD_BUFFER_LEAKED must fire outside loading when buffer exceeds target");
+
+        // EngineFixes failure / native patch / quadtree worker gating (TEL-H4)
+        Assert(!DiagHeuristics.ShouldFlagEngineFixesMipStreamingFailed(failed: true, unavailable: true, isHeadless: false),
+            "Unavailable toggle must not fire ENGINEFIXES_MIPSTREAMING_FAILED");
+        Assert(!DiagHeuristics.ShouldFlagEngineFixesMipStreamingFailed(failed: true, unavailable: false, isHeadless: true),
+            "Headless must not fire ENGINEFIXES_MIPSTREAMING_FAILED");
+        Assert(DiagHeuristics.ShouldFlagEngineFixesMipStreamingFailed(failed: true, unavailable: false, isHeadless: false),
+            "Real non-headless failure must fire ENGINEFIXES_MIPSTREAMING_FAILED");
+
+        Assert(!DiagHeuristics.ShouldFlagNativeDistSqPatchInactive(true, false, gateFixMipStreaming: true, enableNativePatches: false, unavailable: false, nativeActive: false),
+            "EnableNativePatches=false must not fire NATIVE_DISTSQ_PATCH_INACTIVE");
+        Assert(!DiagHeuristics.ShouldFlagNativeDistSqPatchInactive(true, false, gateFixMipStreaming: true, enableNativePatches: true, unavailable: true, nativeActive: false),
+            "Unavailable native patch must not fire NATIVE_DISTSQ_PATCH_INACTIVE");
+        Assert(DiagHeuristics.ShouldFlagNativeDistSqPatchInactive(true, false, gateFixMipStreaming: true, enableNativePatches: true, unavailable: false, nativeActive: false),
+            "Missing native distSq patch when EnableNativePatches=true & FixMipStreaming=true must fire");
+
+        Assert(!DiagHeuristics.ShouldFlagQuadTreeWorkerDead(true, inRaid: false, isHeadless: false, isLoading: false, lockContended: false, treeCount: 10, workerAlive: false),
+            "QUADTREE_WORKER_DEAD must not fire out of raid");
+        Assert(!DiagHeuristics.ShouldFlagQuadTreeWorkerDead(true, inRaid: true, isHeadless: true, isLoading: false, lockContended: false, treeCount: 10, workerAlive: false),
+            "QUADTREE_WORKER_DEAD must not fire on Headless");
+        Assert(!DiagHeuristics.ShouldFlagQuadTreeWorkerDead(true, inRaid: true, isHeadless: false, isLoading: true, lockContended: false, treeCount: 10, workerAlive: false),
+            "QUADTREE_WORKER_DEAD must not fire while loading");
+        Assert(DiagHeuristics.ShouldFlagQuadTreeWorkerDead(true, inRaid: true, isHeadless: false, isLoading: false, lockContended: false, treeCount: 10, workerAlive: false),
+            "QUADTREE_WORKER_DEAD must fire in raid when active quadtrees have no live worker");
+
+        // Camera bias offset calibration (TEL-H5)
+        Assert(!DiagHeuristics.IsOpticCameraOverbiased(true, false, actualBias: -1.0f, expectedQualityBias: 0, engineFixesBiasApplied: true, opticOffset: -1.0f),
+            "User OpticCameraMipBiasOffset=-1.0 must not trigger OPTIC_CAMERA_OVERBIASED");
+        Assert(DiagHeuristics.IsOpticCameraOverbiased(true, false, actualBias: -1.6f, expectedQualityBias: 0, engineFixesBiasApplied: true, opticOffset: -1.0f),
+            "Optic bias far below user offset must still trigger OPTIC_CAMERA_OVERBIASED");
+        Assert(DiagHeuristics.IsOpticCameraOverbiased(true, false, actualBias: -1.5f, expectedQualityBias: 0, engineFixesBiasApplied: false, opticOffset: null),
+            "Vanilla -1.5 optic overbias must trigger OPTIC_CAMERA_OVERBIASED");
+
+        Assert(!DiagHeuristics.IsMainCameraUpscalerBiasMissing(true, false, true, 0.667f, actualBias: 0.16f, expectedQualityBias: 0, engineFixesBiasApplied: true, mainOffset: 1.0f),
+            "DLSS Quality + user MainCameraMipBiasOffset=+1.0 (actual +0.16) must not trigger MAIN_CAMERA_UPSCALER_BIAS_MISSING");
+        Assert(DiagHeuristics.IsMainCameraUpscalerBiasMissing(true, false, true, 0.667f, actualBias: 1.0f, expectedQualityBias: 0, engineFixesBiasApplied: true, mainOffset: 1.0f),
+            "Missing upscaler negative bias at offset=+1.0 (actual 1.0) must trigger MAIN_CAMERA_UPSCALER_BIAS_MISSING");
+        Assert(DiagHeuristics.IsMainCameraUpscalerBiasMissing(true, false, true, 0.667f, actualBias: 0.0f, expectedQualityBias: 0, engineFixesBiasApplied: false, mainOffset: null),
+            "Vanilla DLSS with bias=0 must trigger MAIN_CAMERA_UPSCALER_BIAS_MISSING");
+    }
+
+    private static void TestCullingAndMemoryHeuristics()
+    {
+        // PerfectCulling gating & job_in_flight (TEL-C2, TEL-H1)
+        Assert(!DiagHeuristics.ShouldFlagPerfectCullingActiveCellNull(false, false, true, true, true, false, true),
+            "PERFECT_CULLING_ACTIVE_CELL_NULL must not fire out of raid");
+        Assert(!DiagHeuristics.ShouldFlagPerfectCullingActiveCellNull(true, false, true, adaptiveGridReady: false, true, false, true),
+            "PERFECT_CULLING_ACTIVE_CELL_NULL must not fire when adaptiveGridReady is false");
+        Assert(!DiagHeuristics.ShouldFlagPerfectCullingActiveCellNull(true, false, true, true, true, cellLockContended: true, true),
+            "PERFECT_CULLING_ACTIVE_CELL_NULL must not fire when kSetCullingCellLock was contended");
+        Assert(DiagHeuristics.ShouldFlagPerfectCullingActiveCellNull(true, false, true, true, true, false, true),
+            "PERFECT_CULLING_ACTIVE_CELL_NULL must fire in raid with ready grid and confirmed null cell");
+
+        Assert(!DiagHeuristics.ShouldFlagPerfectCullingAllSnapRaysBlocked(true, false, true, true, jobInFlight: true, numOverlapCells: 12, snapAllowedCount: 0),
+            "PERFECT_CULLING_ALL_SNAP_RAYS_BLOCKED must be suppressed while RecomputeVisibilityJob is in flight");
+        Assert(!DiagHeuristics.ShouldFlagPerfectCullingAllSnapRaysBlocked(true, false, true, adaptiveGridReady: false, jobInFlight: false, numOverlapCells: 12, snapAllowedCount: 0),
+            "PERFECT_CULLING_ALL_SNAP_RAYS_BLOCKED must not fire when adaptiveGridReady is false");
+        Assert(DiagHeuristics.ShouldFlagPerfectCullingAllSnapRaysBlocked(true, false, true, true, jobInFlight: false, numOverlapCells: 12, snapAllowedCount: 0),
+            "PERFECT_CULLING_ALL_SNAP_RAYS_BLOCKED must fire when job completed and 0 snap rays allowed");
+
+        Assert(!DiagHeuristics.ShouldFlagPerfectCullingLodBiasDesync(true, false, true, true, 2.02f, 2.0f),
+            "Small 0.02 float diff must stay within 0.05 tolerance");
+        Assert(DiagHeuristics.ShouldFlagPerfectCullingLodBiasDesync(true, false, true, true, 2.5f, 2.0f),
+            "0.5 delta in raid with ready grid must fire PERFECT_CULLING_LOD_BIAS_DESYNC");
+        Assert(!DiagHeuristics.ShouldFlagPerfectCullingLodBiasDesync(true, true, true, true, 2.5f, 2.0f),
+            "Headless must not fire PERFECT_CULLING_LOD_BIAS_DESYNC");
+
+        // ASSET_BUNDLES_HIGH calibration (TEL-H2)
+        Assert(DiagHeuristics.GetAssetBundlesHighThreshold(inRaid: true) == 3500, "In-raid AssetBundle threshold must be 3500");
+        Assert(DiagHeuristics.GetAssetBundlesHighThreshold(inRaid: false) == 1000, "Out-of-raid AssetBundle threshold must be 1000");
+        Assert(!DiagHeuristics.IsAssetBundlesHigh(1527, inRaid: true), "Normal Streets 1527 bundles must not fire ASSET_BUNDLES_HIGH");
+        Assert(DiagHeuristics.IsAssetBundlesHigh(3500, inRaid: true), "3500 bundles in raid must fire ASSET_BUNDLES_HIGH");
+        Assert(!DiagHeuristics.IsAssetBundlesHigh(999, inRaid: false), "999 bundles on menu must not fire ASSET_BUNDLES_HIGH");
+        Assert(DiagHeuristics.IsAssetBundlesHigh(1000, inRaid: false), "1000 bundles on menu must fire ASSET_BUNDLES_HIGH");
+
+        // VRAM_SPILLOVER_HIGH calibration (TEL-H2)
+        Assert(!DiagHeuristics.IsVramSpilloverHigh(localUsageMb: 4000, localBudgetMb: 14000, nonlocalUsageMb: 700),
+            "Normal D3D11 staging (700 MB nonlocal with low local utilization) must not fire VRAM_SPILLOVER_HIGH");
+        Assert(!DiagHeuristics.IsVramSpilloverHigh(localUsageMb: 12000, localBudgetMb: 14000, nonlocalUsageMb: 900),
+            "High local usage with nonlocal < 1024 MB must not fire VRAM_SPILLOVER_HIGH");
+        Assert(DiagHeuristics.IsVramSpilloverHigh(localUsageMb: 11900, localBudgetMb: 14000, nonlocalUsageMb: 1024),
+            "localUsage >= 85% budget AND nonlocal >= 1024 MB must fire VRAM_SPILLOVER_HIGH");
+        Assert(DiagHeuristics.IsVramSpilloverHigh(localUsageMb: 2000, localBudgetMb: 14000, nonlocalUsageMb: 4096),
+            "Extreme nonlocal >= 4096 MB must fire VRAM_SPILLOVER_HIGH regardless of local usage");
+
+        // AssetBundle top-prefix grouping (TEL-L3)
+        Assert(DiagHeuristics.ExtractAssetBundleTopPrefix("assets/content/weapons/ak74.bundle") == "assets", "Slash prefix extraction failed");
+        Assert(DiagHeuristics.ExtractAssetBundleTopPrefix(@"maps\streets\city.bundle") == "maps", "Backslash prefix extraction failed");
+        Assert(DiagHeuristics.ExtractAssetBundleTopPrefix("shaders") == "shaders", "Leaf bundle name should return itself");
+        var prefixes = DiagHeuristics.SummarizeAssetBundlePrefixes(new[]
+        {
+            "assets/a.bundle", "assets/b.bundle", "assets/c.bundle",
+            "maps/streets/1.bundle", "maps\\streets\\2.bundle",
+            "shaders"
+        }, topN: 2);
+        Assert(prefixes.Count == 2 && prefixes[0].Prefix == "assets" && prefixes[0].Count == 3
+            && prefixes[1].Prefix == "maps" && prefixes[1].Count == 2,
+            "SummarizeAssetBundlePrefixes must group case-insensitively and sort by count descending");
+
+        // RaidGcController transient external-enable wait window (TEL-M4)
+        Assert(DiagHeuristics.EvaluateRaidGcPauseState(true, true, true, true, hasSufficientRam: false, externalEnabledUnchangedChecks: 5)
+            == RaidGcPauseAnomalyState.None,
+            "Insufficient RAM must suppress GC_MODE_ENABLED_WITH_PAUSE_RAID_GC");
+        Assert(DiagHeuristics.EvaluateRaidGcPauseState(true, true, true, true, hasSufficientRam: true, externalEnabledUnchangedChecks: 0, maxExternalEnabledChecks: 2)
+            == RaidGcPauseAnomalyState.TransientExternalWait,
+            "Checks=0 inside 2-check wait window must be TransientExternalWait");
+        Assert(DiagHeuristics.EvaluateRaidGcPauseState(true, true, true, true, hasSufficientRam: true, externalEnabledUnchangedChecks: 1, maxExternalEnabledChecks: 2)
+            == RaidGcPauseAnomalyState.TransientExternalWait,
+            "Checks=1 inside 2-check wait window must be TransientExternalWait");
+        Assert(DiagHeuristics.EvaluateRaidGcPauseState(true, true, true, true, hasSufficientRam: true, externalEnabledUnchangedChecks: 2, maxExternalEnabledChecks: 2)
+            == RaidGcPauseAnomalyState.StuckEnabled,
+            "Checks>=2 past wait window must flag StuckEnabled");
+        Assert(DiagHeuristics.EvaluateRaidGcPauseState(true, true, true, true, hasSufficientRam: true, externalEnabledUnchangedChecks: null, maxExternalEnabledChecks: 2)
+            == RaidGcPauseAnomalyState.StuckEnabled,
+            "Null checks (legacy EngineFixes) must fall back to StuckEnabled");
+
+        // RuntimeGate explicit IsUnavailable vs legacy fallback (TEL-M7)
+        Assert(DiagHeuristics.ClassifyRuntimeGateToggle(isFailed: false, isUnavailable: true, hasExplicitUnavailableApi: true, legacyFailureHeuristic: true)
+            == RuntimeGateToggleState.Unavailable,
+            "Explicit IsUnavailable=true must classify as Unavailable");
+        Assert(DiagHeuristics.ClassifyRuntimeGateToggle(isFailed: true, isUnavailable: false, hasExplicitUnavailableApi: true, legacyFailureHeuristic: false)
+            == RuntimeGateToggleState.Failed,
+            "Explicit IsFailed=true with IsUnavailable=false must classify as Failed");
+        Assert(DiagHeuristics.ClassifyRuntimeGateToggle(isFailed: true, isUnavailable: null, hasExplicitUnavailableApi: false, legacyFailureHeuristic: false)
+            == RuntimeGateToggleState.Unavailable,
+            "Legacy IsFailed=true without failure heuristic must classify as Unavailable");
+        Assert(DiagHeuristics.ClassifyRuntimeGateToggle(isFailed: true, isUnavailable: null, hasExplicitUnavailableApi: false, legacyFailureHeuristic: true)
+            == RuntimeGateToggleState.Failed,
+            "Legacy IsFailed=true with failure heuristic must classify as Failed");
+    }
+
+    private static void TestTelemetryReviewHardeningInvariants(string modRoot)
+    {
+        string mip = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"), Encoding.UTF8);
+        Assert(!mip.Contains("lock (TextureQuadTree._treesLock)"),
+            "TEL-C1: MipStreamingDomain must use Monitor.TryEnter instead of unbounded lock (TextureQuadTree._treesLock).");
+        Assert(mip.Contains("Monitor.TryEnter(treesLock, fastMode ? 0 : 10") && mip.Contains("lock_contended = lockContended"),
+            "TEL-C1: MipStreamingDomain must use Monitor.TryEnter(treesLock, fastMode ? 0 : 10) and report lock_contended.");
+        Assert(mip.Contains("Thread workerThread = TextureQuadTree._workThreads;"),
+            "TEL-L2: MipStreamingDomain must snapshot TextureQuadTree._workThreads locally.");
+        Assert(mip.Contains("if (rd.instanceCount <= 0) continue;"),
+            "TEL-H3: MipStreamingDomain must skip 0-instance GPUInstancer prototypes.");
+        Assert(mip.Contains("wm._instancesGeometry != null && wm._instancesGeometry._allTransforms != null"),
+            "TEL-L1: MipStreamingDomain must use Unity null check on wm._instancesGeometry.");
+        Assert(mip.Contains("GetMethod(\"IsFailed\", gateMethodFlags, null, new[] { configEntryBaseType }, null)")
+            && mip.Contains("GetMethod(\"IsUnavailable\", gateMethodFlags, null, new[] { configEntryBaseType }, null)"),
+            "TEL-M7: MipStreamingDomain must pass exact parameter array new[] { configEntryBaseType } to IsFailed and IsUnavailable.");
+        foreach (string efField in new[] { "ManagedGpuDrivenCount", "_lastDxgiLocalBudgetMb", "_isLowHeadroom", "_lastBiasMainOffset", "_lastBiasOpticOffset", "world_textures_skipped_fast", "managed_by_min_mip", "managed_by_requested_mip" })
+        {
+            Assert(mip.Contains(efField), $"MipStreamingDomain.cs missing '{efField}'.");
+        }
+
+        string culling = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "CullingDiagDomain.cs"), Encoding.UTF8);
+        Assert(culling.Contains("_recomputeVisibilityJobHandle.IsCompleted") && !culling.Contains("_recomputeVisibilityJobHandle.Complete("),
+            "TEL-C2: CullingDiagDomain must check _recomputeVisibilityJobHandle.IsCompleted and never call .Complete().");
+        Assert(culling.Contains("Monitor.TryEnter(cellLock, 0") && culling.Contains("Monitor.TryEnter(qLock, 0"),
+            "TEL-C2: CullingDiagDomain must use Monitor.TryEnter(..., 0) on kSetCullingCellLock and lockUpdateVisibilityQueues.");
+        Assert(culling.Contains("adaptive_grid_ready = adaptiveGridReady") && culling.Contains("job_in_flight = jobInFlight"),
+            "TEL-C2/TEL-H1: CullingDiagDomain must expose adaptive_grid_ready and job_in_flight.");
+        Assert(culling.Contains("if (delegates[d] is BakedLodContent) continue;"),
+            "TEL-M3: CullingDiagDomain must exclude no-op BakedLodContent subclasses from hidden_bake_groups.");
+        Assert(culling.Contains("UnityLodLoopV2Patch") && culling.Contains("lod_loop_v2_applied"),
+            "TEL-M5: CullingDiagDomain must reflect EngineFixes.NativePatches.UnityLodLoopV2Patch.Applied.");
+        Assert(culling.Contains("infoNotes.Add(\"ENGINEFIXES_MULTI_CAM_SUSPENDED\")") && !culling.Contains("anomalies.Add(\"ENGINEFIXES_MULTI_CAM_SUSPENDED\")"),
+            "TEL-L4: ENGINEFIXES_MULTI_CAM_SUSPENDED must be reported in info_notes, not anomalies.");
+
+        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs"), Encoding.UTF8);
+        Assert(render.Contains("_recomputeVisibilityJobHandle.IsCompleted") && !render.Contains("_recomputeVisibilityJobHandle.Complete("),
+            "TEL-C2: RenderShadowsDomain must check _recomputeVisibilityJobHandle.IsCompleted and never call .Complete().");
+        Assert(render.Contains("perfect_culling_adaptive_grid_ready") && render.Contains("perfect_culling_job_in_flight") && render.Contains("Monitor.TryEnter(cellLock, 0"),
+            "TEL-C2/TEL-H1: RenderShadowsDomain scene.culling must gate on adaptiveGridReady, expose job_in_flight, and TryEnter kSetCullingCellLock.");
+
+        string mem = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MemoryDiagDomain.cs"), Encoding.UTF8);
+        Assert(mem.Contains("GetMethod(\"IsFailed\", gateMethodFlags, null, new[] { configEntryBaseType }, null)")
+            && mem.Contains("GetMethod(\"IsUnavailable\", gateMethodFlags, null, new[] { configEntryBaseType }, null)")
+            && mem.Contains("UnavailableFeatures"),
+            "TEL-M7: MemoryDiagDomain must reflect IsFailed/IsUnavailable with exact parameter arrays and check UnavailableFeatures.");
+        foreach (string memField in new[] { "pause_raid_gc_setting", "has_sufficient_ram", "external_enabled_unchanged_checks", "external_enable_transient_wait", "top_prefixes", "HasSufficientRam", "_externalEnabledUnchangedChecks" })
+        {
+            Assert(mem.Contains(memField), $"MemoryDiagDomain.cs missing '{memField}'.");
+        }
     }
 }

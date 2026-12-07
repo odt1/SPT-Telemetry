@@ -47,13 +47,14 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         }
 
         var anomalies = new List<string>();
+        var infoNotes = new List<string>();
 
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
 
         object managedAndNative = InspectManagedAndNative(anomalies);
-        object gcInfo = InspectGc(inRaid, anomalies);
-        object assetBundles = InspectAssetBundles(topN, anomalies);
+        object gcInfo = InspectGc(inRaid, anomalies, infoNotes);
+        object assetBundles = InspectAssetBundles(inRaid, topN, anomalies);
         object engineFixesHealth = InspectEngineFixesHealth(anomalies);
 
         return new
@@ -63,6 +64,8 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
             in_raid = inRaid,
             anomaly_count = anomalies.Count,
             anomalies,
+            info_note_count = infoNotes.Count,
+            info_notes = infoNotes,
             managed_and_native = managedAndNative,
             gc = gcInfo,
             asset_bundles = assetBundles,
@@ -104,7 +107,7 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
                 nonlocal_budget_mb = nonlocalBudgetMb,
                 utilization_pct = localBudgetMb > 0.1 ? Math.Round(100.0 * localUsageMb / localBudgetMb, 1) : 0.0
             };
-            if (nonlocalUsageMb >= 512.0)
+            if (DiagHeuristics.IsVramSpilloverHigh(localUsageMb, localBudgetMb, nonlocalUsageMb))
             {
                 anomalies.Add("VRAM_SPILLOVER_HIGH");
             }
@@ -125,7 +128,7 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         };
     }
 
-    private static object InspectGc(bool inRaid, List<string> anomalies)
+    private static object InspectGc(bool inRaid, List<string> anomalies, List<string> infoNotes)
     {
         GarbageCollector.Mode gcMode = GarbageCollector.GCMode;
         bool isIncremental = GarbageCollector.isIncremental;
@@ -139,6 +142,7 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
             {
                 Assembly asm = info.Instance.GetType().Assembly;
                 Type gcCtrlType = asm.GetType("EngineFixes.Systems.RaidGcController");
+                Type gcMathType = asm.GetType("EngineFixes.Systems.RaidGcMath");
                 Type settingsType = asm.GetType("EngineFixes.Config.Settings");
 
                 bool? wePausedGc = ReadStatic<bool?>(gcCtrlType, "_wePausedGc");
@@ -148,10 +152,16 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
                 long? raidBaselineBytes = ReadStatic<long?>(gcCtrlType, "_raidBaselineBytes");
                 long? invBaselineBytes = ReadStatic<long?>(gcCtrlType, "_invBaselineBytes");
                 int? lastGcCount = ReadStatic<int?>(gcCtrlType, "_lastGcCount");
+                int? externalEnabledUnchangedChecks = ReadStatic<int?>(gcCtrlType, "_externalEnabledUnchangedChecks");
+                int maxExternalEnabledChecks = ReadStatic<int?>(gcMathType, "MaxExternalEnabledChecksBeforeRepause")
+                    ?? DiagHeuristics.DefaultMaxExternalEnabledChecks;
                 long? safetyCollectionsRun = ReadStatic<long?>(gcCtrlType, "SafetyCollectionsRun");
                 long? inventorySlicesRun = ReadStatic<long?>(gcCtrlType, "InventorySlicesRun");
                 long? inventorySlicesSkipped = ReadStatic<long?>(gcCtrlType, "InventorySlicesSkipped");
                 long? inventoryCyclesCompleted = ReadStatic<long?>(gcCtrlType, "InventoryCyclesCompleted");
+
+                bool? hasSufficientRam = InvokeStaticBoolMethod(gcCtrlType, "HasSufficientRam")
+                    ?? ReadStatic<bool?>(gcCtrlType, "_hasSufficientRam");
 
                 bool? pauseRaidGcSetting = null;
                 if (settingsType != null)
@@ -163,14 +173,31 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
                     }
                 }
 
-                if (inRaid && pauseRaidGcSetting == true && wePausedGc == true && gcMode == GarbageCollector.Mode.Enabled)
+                RaidGcPauseAnomalyState pauseState = DiagHeuristics.EvaluateRaidGcPauseState(
+                    inRaid,
+                    pauseRaidGcSetting,
+                    wePausedGc,
+                    gcMode == GarbageCollector.Mode.Enabled,
+                    hasSufficientRam,
+                    externalEnabledUnchangedChecks,
+                    maxExternalEnabledChecks);
+
+                if (pauseState == RaidGcPauseAnomalyState.StuckEnabled)
                 {
                     anomalies.Add("GC_MODE_ENABLED_WITH_PAUSE_RAID_GC");
+                }
+                else if (pauseState == RaidGcPauseAnomalyState.TransientExternalWait)
+                {
+                    infoNotes.Add("GC_MODE_EXTERNAL_ENABLE_TRANSIENT_WAIT");
                 }
 
                 raidGcController = new
                 {
+                    pause_raid_gc_setting = pauseRaidGcSetting,
+                    has_sufficient_ram = hasSufficientRam,
                     we_paused_gc = wePausedGc,
+                    external_enabled_unchanged_checks = externalEnabledUnchangedChecks,
+                    external_enable_transient_wait = pauseState == RaidGcPauseAnomalyState.TransientExternalWait,
                     in_inventory_screen = inInventoryScreen,
                     cycle_in_progress = cycleInProgress,
                     inventory_target_resolved = inventoryTargetResolved,
@@ -199,7 +226,7 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         };
     }
 
-    private static object InspectAssetBundles(int topN, List<string> anomalies)
+    private static object InspectAssetBundles(bool inRaid, int topN, List<string> anomalies)
     {
         int loadedCount = 0;
         int unnamedCount = 0;
@@ -230,10 +257,15 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         {
         }
 
-        if (loadedCount >= 400)
+        int threshold = DiagHeuristics.GetAssetBundlesHighThreshold(inRaid);
+        if (DiagHeuristics.IsAssetBundlesHigh(loadedCount, inRaid))
         {
             anomalies.Add("ASSET_BUNDLES_HIGH");
         }
+
+        var topPrefixes = DiagHeuristics.SummarizeAssetBundlePrefixes(names, topN)
+            .Select(p => new { prefix = p.Prefix, count = p.Count })
+            .ToList();
 
         names.Sort(StringComparer.OrdinalIgnoreCase);
 
@@ -241,6 +273,8 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         {
             loaded_count = loadedCount,
             unnamed_count = unnamedCount,
+            threshold,
+            top_prefixes = topPrefixes,
             sample_names = names.Take(topN).ToList()
         };
     }
@@ -301,12 +335,39 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
             var unavailableToggles = new List<object>();
             try
             {
+                const BindingFlags gateMethodFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                Type configEntryBaseType = typeof(ConfigEntryBase);
+                MethodInfo isFailedMi = gateType?.GetMethod("IsFailed", gateMethodFlags, null, new[] { configEntryBaseType }, null);
+                MethodInfo isUnavailableMi = gateType?.GetMethod("IsUnavailable", gateMethodFlags, null, new[] { configEntryBaseType }, null);
+                bool hasExplicitUnavailableApi = isUnavailableMi != null;
+                var seenEntries = new HashSet<ConfigEntryBase>();
+
+                // Newer EngineFixes separates expected yields into UnavailableFeatures + IsUnavailable(ConfigEntryBase).
+                FieldInfo unavailableField = gateType?.GetField("UnavailableFeatures", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+                if (unavailableField?.GetValue(null) is IEnumerable<KeyValuePair<ConfigEntryBase, string>> unavailDict)
+                {
+                    foreach (var kv in unavailDict)
+                    {
+                        ConfigEntryBase entry = kv.Key;
+                        if (entry != null) seenEntries.Add(entry);
+                        unavailableToggles.Add(new
+                        {
+                            section = entry?.Definition?.Section,
+                            key = entry?.Definition?.Key ?? "(unknown)",
+                            reason = kv.Value ?? string.Empty
+                        });
+                    }
+                }
+
                 FieldInfo failedField = gateType?.GetField("FailedFeatures", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
                 if (failedField?.GetValue(null) is IEnumerable<KeyValuePair<ConfigEntryBase, string>> failedDict)
                 {
                     foreach (var kv in failedDict)
                     {
                         ConfigEntryBase entry = kv.Key;
+                        if (entry != null && !seenEntries.Add(entry))
+                            continue;
+
                         string reason = kv.Value ?? string.Empty;
                         var toggleDto = new
                         {
@@ -315,7 +376,21 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
                             reason
                         };
 
-                        if (IsRuntimeFailureEntry(entry, reason))
+                        bool? rawFailed = (entry != null && isFailedMi != null) ? (bool)isFailedMi.Invoke(null, new object[] { entry }) : (bool?)true;
+                        bool? rawUnavailable = (entry != null && isUnavailableMi != null) ? (bool)isUnavailableMi.Invoke(null, new object[] { entry }) : (bool?)null;
+                        bool legacyIsFailure = IsRuntimeFailureEntry(entry, reason);
+
+                        RuntimeGateToggleState state = DiagHeuristics.ClassifyRuntimeGateToggle(
+                            rawFailed,
+                            rawUnavailable,
+                            hasExplicitUnavailableApi,
+                            legacyIsFailure);
+
+                        if (state == RuntimeGateToggleState.Unavailable)
+                        {
+                            unavailableToggles.Add(toggleDto);
+                        }
+                        else if (state == RuntimeGateToggleState.Failed || legacyIsFailure)
                         {
                             failedToggles.Add(toggleDto);
                         }
@@ -370,7 +445,7 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         }
     }
 
-    private static bool IsRuntimeFailureEntry(ConfigEntryBase entry, string reason)
+    internal static bool IsRuntimeFailureEntry(ConfigEntryBase entry, string reason)
     {
         if (entry?.Description?.Tags != null)
         {
@@ -401,6 +476,28 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         }
 
         return false;
+    }
+
+    private static bool? InvokeStaticBoolMethod(Type type, string methodName)
+    {
+        if (type == null) return null;
+        try
+        {
+            MethodInfo mi = type.GetMethod(
+                methodName,
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                null,
+                Type.EmptyTypes,
+                null);
+            if (mi != null && mi.ReturnType == typeof(bool))
+            {
+                return (bool)mi.Invoke(null, null);
+            }
+        }
+        catch
+        {
+        }
+        return null;
     }
 
     private static T ReadStatic<T>(Type type, string memberName)

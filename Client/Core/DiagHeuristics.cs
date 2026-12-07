@@ -275,14 +275,29 @@ internal static class DiagHeuristics
         bool? gateFixMipStreaming,
         bool? enableNativePatches,
         bool? unavailable,
-        bool? nativeActive)
+        bool? nativeActive,
+        bool? fastUnityMipStreaming = null)
     {
         return streamingActive
             && !isHeadless
             && gateFixMipStreaming == true
             && enableNativePatches == true
+            && fastUnityMipStreaming != false
             && unavailable != true
             && nativeActive != true;
+    }
+
+    public static bool ShouldFlagDiscardUnusedMipsOn(
+        bool streamingActive,
+        bool discardUnused,
+        bool? gateFixMipStreaming,
+        bool? retainUnusedMips)
+    {
+        if (!streamingActive || !discardUnused)
+            return false;
+        if (gateFixMipStreaming == true && retainUnusedMips == false)
+            return false;
+        return true;
     }
 
     public static bool ShouldFlagQuadTreeWorkerDead(

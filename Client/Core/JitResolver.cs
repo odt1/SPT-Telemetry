@@ -31,6 +31,15 @@ internal static class JitResolver
     private static extern IntPtr mono_method_full_name(IntPtr method, int signature);
 
     [DllImport(MonoDll, ExactSpelling = true)]
+    private static extern IntPtr mono_method_get_class(IntPtr method);
+
+    [DllImport(MonoDll, ExactSpelling = true)]
+    private static extern IntPtr mono_class_get_image(IntPtr klass);
+
+    [DllImport(MonoDll, ExactSpelling = true)]
+    private static extern IntPtr mono_image_get_name(IntPtr image);
+
+    [DllImport(MonoDll, ExactSpelling = true)]
     private static extern void mono_free(IntPtr ptr);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -67,6 +76,8 @@ internal static class JitResolver
         public int Requested { get; set; }
         public int Found { get; set; }
         public Dictionary<string, string> Resolved { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        [Newtonsoft.Json.JsonIgnore]
+        public Dictionary<string, string> Assemblies { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
     internal static ResolveResult ResolveBatch(IEnumerable<string> hexAddresses, bool includeSignature = false)
@@ -102,11 +113,15 @@ internal static class JitResolver
                 continue;
             }
 
-            string name = ResolveOne(domain, addr, sigFlag);
+            string name = ResolveOne(domain, addr, sigFlag, out string asmName);
             if (!string.IsNullOrEmpty(name) && name != "?")
             {
                 result.Found++;
                 result.Resolved[key] = name;
+                if (!string.IsNullOrEmpty(asmName))
+                {
+                    result.Assemblies[key] = asmName;
+                }
                 continue;
             }
 
@@ -115,6 +130,14 @@ internal static class JitResolver
             {
                 result.Found++;
                 result.Resolved[key] = caveName;
+                if (caveName.StartsWith("NativeCave!EngineFixes:", StringComparison.Ordinal))
+                {
+                    result.Assemblies[key] = "ODT-EngineFixes";
+                }
+                else if (caveName.StartsWith("NativeCave!Smoothie", StringComparison.Ordinal))
+                {
+                    result.Assemblies[key] = "Smoothie";
+                }
                 continue;
             }
 
@@ -392,14 +415,39 @@ internal static class JitResolver
         return null;
     }
 
-    private static string ResolveOne(IntPtr domain, ulong addr, int sigFlag)
+    private static string ResolveOne(IntPtr domain, ulong addr, int sigFlag, out string assemblyName)
     {
+        assemblyName = null;
         try
         {
             IntPtr info = mono_jit_info_table_find(domain, unchecked((IntPtr)(long)addr));
             if (info == IntPtr.Zero) return "?";
             IntPtr method = mono_jit_info_get_method(info);
             if (method == IntPtr.Zero) return "?";
+
+            try
+            {
+                IntPtr klass = mono_method_get_class(method);
+                if (klass != IntPtr.Zero)
+                {
+                    IntPtr image = mono_class_get_image(klass);
+                    if (image != IntPtr.Zero)
+                    {
+                        // mono_image_get_name returns an image-owned C string (do NOT mono_free).
+                        IntPtr imgNamePtr = mono_image_get_name(image);
+                        if (imgNamePtr != IntPtr.Zero)
+                        {
+                            string imgName = ReadUtf8CString(imgNamePtr);
+                            if (!string.IsNullOrEmpty(imgName))
+                            {
+                                assemblyName = imgName;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
             IntPtr namePtr = mono_method_full_name(method, sigFlag);
             if (namePtr == IntPtr.Zero) return "?";
             try

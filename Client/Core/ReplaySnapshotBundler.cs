@@ -118,6 +118,13 @@ internal static class ReplaySnapshotBundler
         out ProcessMemoryCountersEx ppsmemCounters,
         uint cb);
 
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessAffinityMask(
+        IntPtr hProcess,
+        out UIntPtr lpProcessAffinityMask,
+        out UIntPtr lpSystemAffinityMask);
+
     private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly SemaphoreSlim WriteGate = new(2, 2);
     private static readonly object PendingWritesSync = new();
@@ -138,6 +145,8 @@ internal static class ReplaySnapshotBundler
         ("harmony", "harmony.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), true),
         ("leaks", "leaks.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("mipstreaming", "mipstreaming.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
+        ("culling", "culling.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
+        ("memory", "memory.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("shadows", "shadows.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
         ("scene", "scene.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
         ("ui", "ui.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false)
@@ -178,6 +187,7 @@ internal static class ReplaySnapshotBundler
 
         if (includeDiagnostics)
         {
+            try { CoreDomain.CapturePluginEnabledMapOnMainThread(); } catch { }
             try { payload.Status = statusProvider?.Invoke(); }
             catch (Exception ex) { payload.Status = new { error = ex.Message }; }
 
@@ -866,11 +876,34 @@ internal static class ReplaySnapshotBundler
 
         double? dxgiVramUsageMb = null;
         double? dxgiVramBudgetMb = null;
-        if (HangWatchdog.TryQueryVramInfo(out double lu, out double lb, out _, out _))
+        double? dxgiVramNonlocalUsageMb = null;
+        double? dxgiVramNonlocalBudgetMb = null;
+        if (HangWatchdog.TryQueryVramInfo(out double lu, out double lb, out double nlu, out double nlb))
         {
             dxgiVramUsageMb = lu;
             dxgiVramBudgetMb = lb;
+            dxgiVramNonlocalUsageMb = nlu;
+            dxgiVramNonlocalBudgetMb = nlb;
         }
+
+        object gpuLive = null;
+        if (HangWatchdog.TryQueryGpuInfo(out var gpuInfo))
+        {
+            gpuLive = new
+            {
+                gpu_util_pct = gpuInfo.HasUtil ? (int?)gpuInfo.GpuUtilPct : null,
+                mem_util_pct = gpuInfo.HasUtil ? (int?)gpuInfo.MemUtilPct : null,
+                gpu_clock_mhz = gpuInfo.HasGfxClock ? (int?)gpuInfo.GpuClockMhz : null,
+                mem_clock_mhz = gpuInfo.HasMemClock ? (int?)gpuInfo.MemClockMhz : null,
+                temp_c = gpuInfo.HasTemp ? (int?)gpuInfo.TempC : null,
+                power_w = gpuInfo.HasPower ? (double?)gpuInfo.PowerW : null,
+                throttle_reasons = gpuInfo.HasThrottle ? (ulong?)gpuInfo.ThrottleReasons : null,
+                throttle_labels = gpuInfo.HasThrottle ? HangWatchdog.FormatThrottleReasons(gpuInfo.ThrottleReasons) : Array.Empty<string>()
+            };
+        }
+
+        object cpuAffinity = BuildCpuAffinityInfo();
+        Dictionary<string, string> bootConfig = ReadBootConfig(scrubCtx);
 
         string[] cmdArgs = Array.Empty<string>();
         try
@@ -939,6 +972,9 @@ internal static class ReplaySnapshotBundler
             pid,
             is_headless = isHeadless,
             command_line_args = cmdArgs,
+            boot_config = bootConfig,
+            cpu_affinity = cpuAffinity,
+            gpu_live = gpuLive,
             uptime_sec = Math.Round(Time.realtimeSinceStartup, 2),
             frame = Time.frameCount,
             app_version = Application.version,
@@ -974,6 +1010,8 @@ internal static class ReplaySnapshotBundler
                 commit_charge_mb = commitChargeMb,
                 dxgi_vram_usage_mb = dxgiVramUsageMb,
                 dxgi_vram_budget_mb = dxgiVramBudgetMb,
+                dxgi_vram_nonlocal_usage_mb = dxgiVramNonlocalUsageMb,
+                dxgi_vram_nonlocal_budget_mb = dxgiVramNonlocalBudgetMb,
                 unity_total_allocated_mb = Math.Round(Profiler.GetTotalAllocatedMemoryLong() / mb, 2),
                 unity_total_reserved_mb = Math.Round(Profiler.GetTotalReservedMemoryLong() / mb, 2),
                 mono_used_mb = Math.Round(Profiler.GetMonoUsedSizeLong() / mb, 2),
@@ -986,6 +1024,80 @@ internal static class ReplaySnapshotBundler
                 gc_gen2_count = GC.CollectionCount(2)
             }
         };
+    }
+
+    private static int PopCountU64(ulong v)
+    {
+        int c = 0;
+        while (v != 0UL) { v &= v - 1UL; c++; }
+        return c;
+    }
+
+    private static object BuildCpuAffinityInfo()
+    {
+        string procMaskHex = null;
+        string sysMaskHex = null;
+        int? activeCores = null;
+        int? totalCores = null;
+        try
+        {
+            if (GetProcessAffinityMask(GetCurrentProcess(), out UIntPtr pm, out UIntPtr sm))
+            {
+                ulong p = pm.ToUInt64();
+                ulong s = sm.ToUInt64();
+                procMaskHex = $"0x{p:X}";
+                sysMaskHex = $"0x{s:X}";
+                activeCores = PopCountU64(p);
+                totalCores = PopCountU64(s);
+            }
+        }
+        catch { }
+
+        bool? eftOnlyPhys = null;
+        try
+        {
+            if (Singleton<SettingsManager>.Instantiated)
+            {
+                eftOnlyPhys = Singleton<SettingsManager>.Instance?.Game?.Settings?.SetAffinityToLogicalCores?.Value;
+            }
+        }
+        catch { }
+
+        return new
+        {
+            process_mask_hex = procMaskHex,
+            system_mask_hex = sysMaskHex,
+            active_logical_cores = activeCores,
+            total_logical_cores = totalCores,
+            eft_only_physical_cores_setting = eftOnlyPhys
+        };
+    }
+
+    private static Dictionary<string, string> ReadBootConfig(ScrubContext scrubCtx)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            string dataPath = Application.dataPath;
+            if (string.IsNullOrWhiteSpace(dataPath)) return result;
+            string bootPath = Path.Combine(dataPath, "boot.config");
+            if (!File.Exists(bootPath)) return result;
+
+            foreach (string rawLine in File.ReadLines(bootPath))
+            {
+                if (result.Count >= 64) break;
+                string line = rawLine?.Trim();
+                if (string.IsNullOrEmpty(line) || line.StartsWith("#", StringComparison.Ordinal)) continue;
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = line.Substring(0, eq).Trim();
+                string v = line.Substring(eq + 1).Trim();
+                if (string.IsNullOrEmpty(k)) continue;
+                result[k] = PrivacyScrubber.ScrubText(v, scrubCtx, isJson: false);
+            }
+        }
+        catch { }
+        return result;
     }
 
     private static object BuildPlayerStateSnapshot()
@@ -1524,10 +1636,13 @@ internal static class ReplaySnapshotBundler
         int? harmonyGshared = null;
         int? harmonyAsyncTranspilers = null;
         int? mipAnomalies = null;
+        int? cullingAnomalies = null;
+        int? memoryAnomalies = null;
         bool vramOversubscribed = false;
         int? loadedMods = null;
         long? hangsCount = null;
         long? hitchesSampled = null;
+        long? lowFpsBursts = null;
         bool ramCommitExceedsPhysical = false;
         bool workingSetTrimmed = false;
         bool isHeadless = false;
@@ -1579,6 +1694,17 @@ internal static class ReplaySnapshotBundler
         {
             hangsCount = hangsObj.Value<long?>("total_freezes");
             hitchesSampled = hangsObj.Value<long?>("total_hitches");
+            lowFpsBursts = hangsObj.Value<long?>("total_bursts");
+        }
+
+        if (TryParseObj(serializedByKey, "culling", out var cullObj))
+        {
+            cullingAnomalies = cullObj.Value<int?>("anomaly_count");
+        }
+
+        if (TryParseObj(serializedByKey, "memory", out var memSnapObj))
+        {
+            memoryAnomalies = memSnapObj.Value<int?>("anomaly_count");
         }
 
         if (TryParseObj(serializedByKey, "bots", out var botsObj))
@@ -1634,11 +1760,14 @@ internal static class ReplaySnapshotBundler
             harmony_gshared_hazards = harmonyGshared,
             harmony_async_transpiler_hazards = harmonyAsyncTranspilers,
             mipstreaming_anomalies = mipAnomalies,
+            culling_anomalies = cullingAnomalies,
+            memory_anomalies = memoryAnomalies,
             vram_oversubscribed = vramOversubscribed,
             ram_commit_exceeds_physical = ramCommitExceedsPhysical,
             working_set_trimmed = workingSetTrimmed,
             hangs_count = hangsCount,
-            hitches_sampled = hitchesSampled
+            hitches_sampled = hitchesSampled,
+            low_fps_bursts = lowFpsBursts
         };
     }
 
@@ -1717,10 +1846,30 @@ internal static class ReplaySnapshotBundler
                 .Append("/").Append(mem.Value<double?>("commit_limit_mb") ?? 0.0).Append(" MB\n");
             double? dxgiUse = mem.Value<double?>("dxgi_vram_usage_mb");
             double? dxgiBud = mem.Value<double?>("dxgi_vram_budget_mb");
+            double? dxgiNonlocal = mem.Value<double?>("dxgi_vram_nonlocal_usage_mb");
             if (dxgiUse.HasValue && dxgiBud.HasValue)
             {
-                sb.Append("- **GPU VRAM (DXGI)**: ").Append(dxgiUse.Value).Append(" / ").Append(dxgiBud.Value).Append(" MB\n");
+                sb.Append("- **GPU VRAM (DXGI)**: Local=").Append(dxgiUse.Value).Append(" / ").Append(dxgiBud.Value).Append(" MB");
+                if (dxgiNonlocal.HasValue)
+                {
+                    sb.Append(", Non-Local (Shared RAM)=").Append(dxgiNonlocal.Value).Append(" MB");
+                }
+                sb.Append('\n');
             }
+        }
+
+        var gpuLiveObj = sys?["gpu_live"] as JObject;
+        if (gpuLiveObj != null)
+        {
+            sb.Append("- **GPU Live (NVML)**: Util=").Append(gpuLiveObj["gpu_util_pct"]?.ToString() ?? "?")
+                .Append("%, Clock=").Append(gpuLiveObj["gpu_clock_mhz"]?.ToString() ?? "?")
+                .Append(" MHz, Temp=").Append(gpuLiveObj["temp_c"]?.ToString() ?? "?")
+                .Append(" C");
+            if (gpuLiveObj["throttle_labels"] is JArray thArr && thArr.Count > 0)
+            {
+                sb.Append(", Throttle=[").Append(string.Join(", ", thArr.Select(x => x.ToString()))).Append(']');
+            }
+            sb.Append('\n');
         }
 
         if (TryParseObj(serializedByKey, "mipstreaming", out var mipObj))
@@ -1748,8 +1897,9 @@ internal static class ReplaySnapshotBundler
 
         long freezes = tr.Value<long?>("hangs_count") ?? 0;
         long hitches = tr.Value<long?>("hitches_sampled") ?? 0;
-        if (freezes > 0 || hitches > 0)
-            flags.Add($"**Freeze & Hitch Watchdog**: {freezes} freeze(s), {hitches} sampled hitch(es) (see `snapshots/hangs.json`).");
+        long bursts = tr.Value<long?>("low_fps_bursts") ?? 0;
+        if (freezes > 0 || hitches > 0 || bursts > 0)
+            flags.Add($"**Freeze & Hitch Watchdog**: {freezes} freeze(s), {hitches} sampled hitch(es), {bursts} sustained low-FPS burst(s) (see `snapshots/hangs.json`).");
 
         int gshared = tr.Value<int?>("harmony_gshared_hazards") ?? 0;
         int asyncTr = tr.Value<int?>("harmony_async_transpiler_hazards") ?? 0;
@@ -1788,6 +1938,42 @@ internal static class ReplaySnapshotBundler
             }
         }
 
+        if (TryParseObj(serializedByKey, "hangs", out var hangSnapObj))
+        {
+            var byPlug = hangSnapObj["mod_cpu_summary"]?["by_plugin"] as JArray;
+            if (byPlug != null && byPlug.Count > 0)
+            {
+                sb.Append('\n').Append("## Sampled Per-Mod CPU Attribution (Hitches / Freezes / Low-FPS Bursts)\n\n");
+                for (int i = 0; i < Math.Min(8, byPlug.Count); i++)
+                {
+                    if (byPlug[i] is not JObject p) continue;
+                    sb.Append("- **").Append(p.Value<string>("name") ?? p.Value<string>("guid") ?? "?")
+                        .Append("** (`").Append(p.Value<string>("guid") ?? "?").Append("`): Main incl=")
+                        .Append(p.Value<double?>("main_inclusive_pct") ?? 0.0).Append("%, self=")
+                        .Append(p.Value<double?>("main_self_pct") ?? 0.0).Append("%, Worker incl=")
+                        .Append(p.Value<double?>("worker_inclusive_pct") ?? 0.0).Append("%\n");
+                }
+            }
+        }
+
+        if (TryParseObj(serializedByKey, "mods", out var modsSnapObj))
+        {
+            var modsArr = modsSnapObj["mods"] as JArray;
+            if (modsArr != null && modsArr.Count > 0)
+            {
+                sb.Append('\n').Append("## Active Client Plugins (").Append(modsArr.Count).Append(")\n\n");
+                for (int i = 0; i < modsArr.Count; i++)
+                {
+                    if (modsArr[i] is not JObject m) continue;
+                    string enTag = m.Value<bool?>("enabled") == false ? " [disabled]" : string.Empty;
+                    sb.Append("- `").Append(m.Value<string>("guid") ?? "?").Append("` ")
+                        .Append(m.Value<string>("name") ?? "?").Append(" `")
+                        .Append(m.Value<string>("product_version") ?? m.Value<string>("version") ?? "?")
+                        .Append('`').Append(enTag).Append('\n');
+                }
+            }
+        }
+
         if (TryParseObj(serializedByKey, "session_raids", out var ledgerObj))
         {
             int completed = ledgerObj.Value<int?>("raids_completed") ?? 0;
@@ -1801,7 +1987,7 @@ internal static class ReplaySnapshotBundler
         sb.Append('\n').Append("## Bundle Files\n\n");
         sb.Append("- `frames.csv` + `events.jsonl`: per-frame timing, memory, bots, weather, and event timeline.\n");
         sb.Append("- `status.json` + `replay_manifest.json`: hardware, EFT graphics settings, server mods, and triage summary.\n");
-        sb.Append("- `snapshots/`: live domain JSON snapshots (`errors`, `hangs`, `session_raids`, `bots`, `mods`, `configs_changed`, `harmony`, `leaks`, `mipstreaming`, `shadows`, `scene`, `ui`, `player_state`).\n");
+        sb.Append("- `snapshots/`: live domain JSON snapshots (`errors`, `hangs`, `session_raids`, `bots`, `mods`, `configs_changed`, `harmony`, `leaks`, `mipstreaming`, `culling`, `memory`, `shadows`, `scene`, `ui`, `player_state`).\n");
         sb.Append("- `logs/`: head+tail preserved `Player.log`, `LogOutput.log`, and latest EFT `Logs/log_*` files.\n");
         return sb.ToString();
     }

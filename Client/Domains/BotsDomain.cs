@@ -22,6 +22,9 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
     private static volatile bool _aiPaused;
     private static Harmony _pauseHarmony;
     private bool _wasInRaid;
+    private int _prevBotsLoading;
+    private int _peakBotsLoading;
+    private long _botLoadStartQpc;
 
     private readonly Plane[] _frustumPlanes = new Plane[6];
 
@@ -112,7 +115,11 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         {
             // FIKA peer-client fallback: remote bots/players exist as IPlayer (ObservedPlayerView) in GameWorld.RegisteredPlayers.
             var registered = gw != null ? gw.RegisteredPlayers : null;
-            if (registered == null || registered.Count == 0) return;
+            if (registered == null || registered.Count == 0)
+            {
+                EmitBotLoadBreadcrumbs(scalars.BotsLoading, scalars.BotsDelayed, 0);
+                return;
+            }
 
             int obsAlive = 0;
             int obsVisible = 0;
@@ -165,6 +172,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             scalars.BotsVisible = obsVisible;
             scalars.BotsWithin30m = obs30;
             scalars.BotsWithin80m = obs80;
+            EmitBotLoadBreadcrumbs(scalars.BotsLoading, scalars.BotsDelayed, obsAlive);
             return;
         }
 
@@ -224,6 +232,46 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         scalars.BotsWithin30m = within30;
         scalars.BotsWithin80m = within80;
         scalars.AnimatorsActive = animActive;
+
+        EmitBotLoadBreadcrumbs(scalars.BotsLoading, scalars.BotsDelayed, alive);
+    }
+
+    private void EmitBotLoadBreadcrumbs(int loading, int delayed, int alive)
+    {
+        if (loading > 0)
+        {
+            if (_prevBotsLoading <= 0)
+            {
+                _botLoadStartQpc = QpcClock.Now();
+                _peakBotsLoading = loading;
+                EventBus.Emit("bot_load_start", "bots", new
+                {
+                    loading,
+                    delayed,
+                    bots_alive = alive
+                });
+            }
+            else if (loading > _peakBotsLoading)
+            {
+                _peakBotsLoading = loading;
+            }
+        }
+        else if (_prevBotsLoading > 0)
+        {
+            double durMs = _botLoadStartQpc > 0
+                ? Math.Round((QpcClock.Now() - _botLoadStartQpc) * 1000.0 / QpcClock.Frequency, 1)
+                : 0.0;
+            EventBus.Emit("bot_load_end", "bots", new
+            {
+                duration_ms = durMs,
+                peak_loading = _peakBotsLoading,
+                delayed,
+                bots_alive = alive
+            });
+            _botLoadStartQpc = 0;
+            _peakBotsLoading = 0;
+        }
+        _prevBotsLoading = loading;
     }
 
     internal void ClearRemoteOverrides()

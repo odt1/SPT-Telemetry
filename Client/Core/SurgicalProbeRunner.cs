@@ -303,24 +303,75 @@ internal sealed class SurgicalProbeRunner
 
         var rows = buckets
             .OrderByDescending(b => b.InclusiveTicks)
-            .Select(b => new
+            .Select(b =>
             {
-                label = b.Label,
-                assembly = b.Assembly,
-                method = b.FullName,
-                il_size = b.IlSize,
-                maybe_inlined = b.MaybeInlined,
-                calls = b.Calls,
-                calls_per_frame = Math.Round((double)b.Calls / frames, 3),
-                off_thread_calls = Interlocked.Read(ref b.OffThreadCalls),
-                inclusive_ms_total = Math.Round(b.InclusiveTicks * TicksToMs, 3),
-                inclusive_ms_per_frame = Math.Round(b.InclusiveTicks * TicksToMs / frames, 4),
-                self_ms_per_frame = Math.Round(b.SelfTicks * TicksToMs / frames, 4),
-                avg_us_per_call = b.Calls > 0 ? Math.Round(b.InclusiveTicks * TicksToUs / b.Calls, 3) : 0.0,
-                max_frame_ms = Math.Round(b.MaxFrameTicks * TicksToMs, 3),
-                top_callers = b.Callers.OrderByDescending(kv => kv.Value).Take(12)
-                    .Select(kv => new { caller = kv.Key, calls = kv.Value }).ToArray()
+                var owner = ModOwnership.ResolveAssemblyName(b.Assembly);
+                return new
+                {
+                    label = b.Label,
+                    assembly = b.Assembly,
+                    mod_guid = owner.IsPlugin ? owner.ModGuid : null,
+                    mod_name = owner.IsPlugin ? owner.ModName : null,
+                    method = b.FullName,
+                    il_size = b.IlSize,
+                    maybe_inlined = b.MaybeInlined,
+                    calls = b.Calls,
+                    calls_per_frame = Math.Round((double)b.Calls / frames, 3),
+                    off_thread_calls = Interlocked.Read(ref b.OffThreadCalls),
+                    inclusive_ms_total = Math.Round(b.InclusiveTicks * TicksToMs, 3),
+                    inclusive_ms_per_frame = Math.Round(b.InclusiveTicks * TicksToMs / frames, 4),
+                    self_ms_per_frame = Math.Round(b.SelfTicks * TicksToMs / frames, 4),
+                    avg_us_per_call = b.Calls > 0 ? Math.Round(b.InclusiveTicks * TicksToUs / b.Calls, 3) : 0.0,
+                    max_frame_ms = Math.Round(b.MaxFrameTicks * TicksToMs, 3),
+                    top_callers = b.Callers.OrderByDescending(kv => kv.Value).Take(12)
+                        .Select(kv => new { caller = kv.Key, calls = kv.Value }).ToArray()
+                };
             })
+            .ToArray();
+
+        // Roll up per-mod / per-assembly exact CPU timings (most useful for `probe mods`).
+        var byMod = buckets
+            .GroupBy(b =>
+            {
+                var o = ModOwnership.ResolveAssemblyName(b.Assembly);
+                return o.IsPlugin ? o.ModGuid : (b.Assembly ?? "?");
+            }, StringComparer.OrdinalIgnoreCase)
+            .Select(g =>
+            {
+                var firstOwner = ModOwnership.ResolveAssemblyName(g.First().Assembly);
+                long incTicks = g.Sum(x => x.InclusiveTicks);
+                long selfTicks = g.Sum(x => x.SelfTicks);
+                long calls = g.Sum(x => x.Calls);
+                long maxTicks = g.Max(x => x.MaxFrameTicks);
+                return new
+                {
+                    key = g.Key,
+                    mod_guid = firstOwner.IsPlugin ? firstOwner.ModGuid : null,
+                    mod_name = firstOwner.IsPlugin ? firstOwner.ModName : null,
+                    assembly = g.First().Assembly,
+                    category = firstOwner.Category,
+                    methods_instrumented = g.Count(),
+                    methods_hit = g.Count(x => x.Calls > 0),
+                    calls,
+                    calls_per_frame = Math.Round((double)calls / frames, 3),
+                    inclusive_ms_per_frame = Math.Round(incTicks * TicksToMs / frames, 4),
+                    self_ms_per_frame = Math.Round(selfTicks * TicksToMs / frames, 4),
+                    max_frame_ms = Math.Round(maxTicks * TicksToMs, 3),
+                    top_methods = g.Where(x => x.Calls > 0)
+                        .OrderByDescending(x => x.InclusiveTicks)
+                        .Take(3)
+                        .Select(x => new
+                        {
+                            method = x.FullName,
+                            inclusive_ms_per_frame = Math.Round(x.InclusiveTicks * TicksToMs / frames, 4),
+                            self_ms_per_frame = Math.Round(x.SelfTicks * TicksToMs / frames, 4),
+                            calls_per_frame = Math.Round((double)x.Calls / frames, 3)
+                        })
+                        .ToArray()
+                };
+            })
+            .OrderByDescending(m => m.inclusive_ms_per_frame)
+            .ThenByDescending(m => m.calls)
             .ToArray();
 
         _lastResult = new
@@ -331,6 +382,7 @@ internal sealed class SurgicalProbeRunner
             frames,
             stack_walks = stackWalks,
             warnings = _warnings.ToArray(),
+            by_mod = byMod,
             methods = rows
         };
 

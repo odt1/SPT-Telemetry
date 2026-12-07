@@ -1210,9 +1210,21 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             (fastVal == "1" || string.Equals(fastVal, "true", StringComparison.OrdinalIgnoreCase));
         var refPos = GetReferencePosition();
 
-        // 1. Active cameras
+        // 1. Active cameras + per-mod GPU hook/resource footprint
         var cams = Camera.allCameras;
         var camList = new List<object>(cams.Length);
+        var modGpuCams = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var modGpuHooks = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var modGpuEffects = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var modGpuRtBytes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var modGpuNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        void NoteModGpuName(ModOwnerInfo o)
+        {
+            if (o.IsPlugin && !modGpuNames.ContainsKey(o.ModGuid))
+                modGpuNames[o.ModGuid] = o.ModName ?? o.ModGuid;
+        }
+
         foreach (var cam in cams.OrderBy(c => c.depth))
         {
             if (cam == null) continue;
@@ -1237,15 +1249,38 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
             var scripts = new List<object>();
             var behaviours = cam.GetComponents<MonoBehaviour>();
+            string camOwnerGuid = null;
+            string camOwnerAsm = null;
             for (int i = 0; i < behaviours.Length; i++)
             {
                 var mb = behaviours[i];
                 if (mb == null) continue;
-                string[] hooks = GetCameraScriptHooks(mb.GetType());
+                var mbType = mb.GetType();
+                var mbOwner = ModOwnership.ResolveType(mbType);
+                if (mbOwner.IsPlugin && camOwnerGuid == null)
+                {
+                    camOwnerGuid = mbOwner.ModGuid;
+                    camOwnerAsm = mbOwner.AssemblyName;
+                    NoteModGpuName(mbOwner);
+                }
+
+                string[] hooks = GetCameraScriptHooks(mbType);
                 if (hooks.Length == 0) continue;
+                if (mbOwner.IsPlugin && mb.enabled)
+                {
+                    NoteModGpuName(mbOwner);
+                    if (!modGpuHooks.TryGetValue(mbOwner.ModGuid, out var hlist))
+                    {
+                        hlist = new List<string>();
+                        modGpuHooks[mbOwner.ModGuid] = hlist;
+                    }
+                    hlist.Add($"{cam.name}:{mbType.Name}({string.Join(",", hooks)})");
+                }
                 scripts.Add(new
                 {
-                    type = mb.GetType().FullName,
+                    type = mbType.FullName,
+                    assembly = mbOwner.AssemblyName,
+                    mod_guid = mbOwner.IsPlugin ? mbOwner.ModGuid : null,
                     enabled = mb.enabled,
                     hooks
                 });
@@ -1271,11 +1306,25 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             }
 
             var rt = cam.targetTexture;
+            if (camOwnerGuid != null && cam.enabled)
+            {
+                modGpuCams.TryGetValue(camOwnerGuid, out int prevCams);
+                modGpuCams[camOwnerGuid] = prevCams + 1;
+                if (rt != null)
+                {
+                    long rtBytes = UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(rt);
+                    modGpuRtBytes.TryGetValue(camOwnerGuid, out long prevBytes);
+                    modGpuRtBytes[camOwnerGuid] = prevBytes + rtBytes;
+                }
+            }
+
             camList.Add(new
             {
                 name = cam.name,
                 path = CoreDomain.GetTransformPath(cam.transform),
                 enabled = cam.enabled,
+                owner_mod_guid = camOwnerGuid,
+                owner_assembly = camOwnerAsm,
                 depth = cam.depth,
                 pixel_width = cam.pixelWidth,
                 pixel_height = cam.pixelHeight,
@@ -1368,20 +1417,55 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 object[] effects = (prof != null && prof.settings != null)
                     ? prof.settings
                         .Where(s => s != null)
-                        .Select(s => (object)new
+                        .Select(s =>
                         {
-                            type = s.GetType().Name,
-                            active = s.active,
-                            enabled = s.enabled != null && s.enabled.value,
-                            override_state = s.enabled != null && s.enabled.overrideState
+                            var eo = ModOwnership.ResolveType(s.GetType());
+                            if (eo.IsPlugin && v.enabled && s.active && s.enabled != null && s.enabled.value)
+                            {
+                                NoteModGpuName(eo);
+                                if (!modGpuEffects.TryGetValue(eo.ModGuid, out var elist))
+                                {
+                                    elist = new List<string>();
+                                    modGpuEffects[eo.ModGuid] = elist;
+                                }
+                                elist.Add(s.GetType().Name);
+                            }
+                            return (object)new
+                            {
+                                type = s.GetType().Name,
+                                assembly = eo.AssemblyName,
+                                mod_guid = eo.IsPlugin ? eo.ModGuid : null,
+                                active = s.active,
+                                enabled = s.enabled != null && s.enabled.value,
+                                override_state = s.enabled != null && s.enabled.overrideState
+                            };
                         })
                         .ToArray()
                     : Array.Empty<object>();
+
+                string volOwnerGuid = null;
+                try
+                {
+                    var vbs = v.GetComponents<MonoBehaviour>();
+                    for (int vi = 0; vi < vbs.Length; vi++)
+                    {
+                        if (vbs[vi] == null) continue;
+                        var vo = ModOwnership.ResolveType(vbs[vi].GetType());
+                        if (vo.IsPlugin)
+                        {
+                            volOwnerGuid = vo.ModGuid;
+                            NoteModGpuName(vo);
+                            break;
+                        }
+                    }
+                }
+                catch { }
 
                 return new
                 {
                     game_object = v.gameObject.name,
                     enabled = v.enabled,
+                    owner_mod_guid = volOwnerGuid,
                     layer = v.gameObject.layer,
                     layer_name = LayerMask.LayerToName(v.gameObject.layer),
                     is_global = v.isGlobal,
@@ -1668,6 +1752,18 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 total_mb = Math.Round(totalRtBytes / (1024.0 * 1024.0), 2),
                 top_20_largest = rtRows.Take(20).Select(x => x.Info).ToArray()
             },
+            mod_gpu_footprint = modGpuNames.Keys
+                .OrderBy(g => g, StringComparer.OrdinalIgnoreCase)
+                .Select(g => new
+                {
+                    mod_guid = g,
+                    mod_name = modGpuNames[g],
+                    active_cameras = modGpuCams.TryGetValue(g, out int cc) ? cc : 0,
+                    target_rt_mb = modGpuRtBytes.TryGetValue(g, out long rb) ? Math.Round(rb / (1024.0 * 1024.0), 2) : 0.0,
+                    render_hooks = modGpuHooks.TryGetValue(g, out var hl) ? hl.Take(12).ToArray() : Array.Empty<string>(),
+                    post_process_effects = modGpuEffects.TryGetValue(g, out var el) ? el.Distinct().Take(12).ToArray() : Array.Empty<string>()
+                })
+                .ToArray(),
             graphics_mods = ReflectionBridge.GetGraphicsModStates()
         };
     }

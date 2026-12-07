@@ -26,7 +26,7 @@ internal static class Program
 
         Run("Preset JSON files parse and validate", () => TestPresets(repoRoot));
         Run("Directory.Build.props Version maps to valid numeric BepInPlugin Version and matches Python packaging", () => TestBepInVersionNumeric(repoRoot));
-        Run("CSV header matches 57-column Python bundle schema", () => TestCsvHeaderMatch(repoRoot));
+        Run("CSV header matches 66-column Python bundle schema", () => TestCsvHeaderMatch(repoRoot));
         Run("ETW provider GUID matches eft_cpu.wprp", () => TestEtwGuidMatch(repoRoot));
         Run("Bench phase interleaving expands flanking baselines", TestBenchExpansion);
         Run("BepInEx mutator key splitting handles colons", TestMutatorKeyParsing);
@@ -43,6 +43,7 @@ internal static class Program
         Run("DiagHeuristics behavioral tests: MipStreaming calibration, upload-rate bounds, 1P & GPU-driven gating", TestMipStreamingHeuristics);
         Run("DiagHeuristics behavioral tests: Culling gating, Memory thresholds, AssetBundle prefixes, RaidGc wait window, RuntimeGate", TestCullingAndMemoryHeuristics);
         Run("Telemetry review hardening invariants: non-blocking locks, job_in_flight, fastMode, exact reflection signatures", () => TestTelemetryReviewHardeningInvariants(repoRoot));
+        Run("EngineFixes v0.21.4 escape-hatch compatibility + sustained low-FPS burst, NVML/VRAM, opt-in freeze dumps, and per-mod CPU/GPU attribution", () => TestV0214CompatAndDropDiagnostics(repoRoot));
 
         Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -207,9 +208,9 @@ internal static class Program
         }
         string header = string.Concat(parts);
         string[] cols = header.Split(',');
-        Assert(cols.Length == 57, $"Expected 57 CSV columns in RingRecorder.cs, found {cols.Length}");
+        Assert(cols.Length == 66, $"Expected 66 CSV columns in RingRecorder.cs, found {cols.Length}");
         Assert(cols[0] == "qpc_ticks", "First column must be qpc_ticks");
-        Assert(cols[cols.Length - 1] == "distant_shadow_rem", "Last column must be distant_shadow_rem");
+        Assert(cols[cols.Length - 1] == "gpu_throttle_mask", "Last column must be gpu_throttle_mask");
 
         // Also read tools/telem/bundle.py `_FRAMES_COLS` and verify all 57 columns match 1-to-1 in exact order.
         string bundlePath = Path.Combine(modRoot, "tools", "telem", "bundle.py");
@@ -879,6 +880,23 @@ internal static class Program
             "Unavailable native patch must not fire NATIVE_DISTSQ_PATCH_INACTIVE");
         Assert(DiagHeuristics.ShouldFlagNativeDistSqPatchInactive(true, false, gateFixMipStreaming: true, enableNativePatches: true, unavailable: false, nativeActive: false),
             "Missing native distSq patch when EnableNativePatches=true & FixMipStreaming=true must fire");
+        // EngineFixes 0.21.4+ escape hatches: FastUnityMipStreaming & MipStreamingRetainUnusedMips
+        Assert(!DiagHeuristics.ShouldFlagNativeDistSqPatchInactive(true, false, gateFixMipStreaming: true, enableNativePatches: true, unavailable: false, nativeActive: false, fastUnityMipStreaming: false),
+            "FastUnityMipStreaming=false with EnableNativePatches=true & FixMipStreaming=true must NOT fire NATIVE_DISTSQ_PATCH_INACTIVE");
+        Assert(!DiagHeuristics.ShouldFlagNativeDistSqPatchInactive(true, false, gateFixMipStreaming: true, enableNativePatches: true, unavailable: true, nativeActive: false, fastUnityMipStreaming: true),
+            "FastUnityMipStreaming marked Unavailable (e.g. UnityPlayer mismatch) must NOT fire NATIVE_DISTSQ_PATCH_INACTIVE");
+        Assert(DiagHeuristics.ShouldFlagNativeDistSqPatchInactive(true, false, gateFixMipStreaming: true, enableNativePatches: true, unavailable: false, nativeActive: false, fastUnityMipStreaming: null),
+            "FastUnityMipStreaming=null (older EngineFixes DLL) must preserve legacy firing behavior");
+        Assert(!DiagHeuristics.ShouldFlagDiscardUnusedMipsOn(streamingActive: true, discardUnused: true, gateFixMipStreaming: true, retainUnusedMips: false),
+            "MipStreamingRetainUnusedMips=false with GateFixMipStreaming=true must suppress DISCARD_UNUSED_MIPS_ON");
+        Assert(DiagHeuristics.ShouldFlagDiscardUnusedMipsOn(streamingActive: true, discardUnused: true, gateFixMipStreaming: true, retainUnusedMips: true),
+            "MipStreamingRetainUnusedMips=true with discardUnused=true must still fire DISCARD_UNUSED_MIPS_ON");
+        Assert(DiagHeuristics.ShouldFlagDiscardUnusedMipsOn(streamingActive: true, discardUnused: true, gateFixMipStreaming: true, retainUnusedMips: null),
+            "MipStreamingRetainUnusedMips=null (older EngineFixes) with discardUnused=true must still fire DISCARD_UNUSED_MIPS_ON");
+        Assert(DiagHeuristics.ShouldFlagDiscardUnusedMipsOn(streamingActive: true, discardUnused: true, gateFixMipStreaming: false, retainUnusedMips: false),
+            "FixMipStreaming=false with discardUnused=true must still fire DISCARD_UNUSED_MIPS_ON");
+        Assert(DiagHeuristics.ShouldFlagDiscardUnusedMipsOn(streamingActive: true, discardUnused: true, gateFixMipStreaming: null, retainUnusedMips: null),
+            "EngineFixes absent with discardUnused=true must still fire DISCARD_UNUSED_MIPS_ON");
 
         Assert(!DiagHeuristics.ShouldFlagQuadTreeWorkerDead(true, inRaid: false, isHeadless: false, isLoading: false, lockContended: false, treeCount: 10, workerAlive: false),
             "QUADTREE_WORKER_DEAD must not fire out of raid");
@@ -1045,5 +1063,77 @@ internal static class Program
         {
             Assert(mem.Contains(memField), $"MemoryDiagDomain.cs missing '{memField}'.");
         }
+    }
+
+    private static void TestV0214CompatAndDropDiagnostics(string modRoot)
+    {
+        // 1. EngineFixes v0.21.4 escape-hatch reflection in MipStreamingDomain
+        string mip = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"), Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "FastUnityMipStreaming", "MipStreamingUseDxgiBudget", "MipStreamingRetainUnusedMips",
+            "IsCombineActive", "fast_unity_mip_streaming_setting", "native_combine_active",
+            "ShouldFlagDiscardUnusedMipsOn"
+        })
+        {
+            Assert(mip.Contains(expected), $"MipStreamingDomain.cs missing v0.21.4 compat construct '{expected}'.");
+        }
+
+        // 2. Opt-in freeze disk dumps & HUD toasts, plus PlayerLoop default ON and low-FPS burst defaults
+        string cfg = File.ReadAllText(Path.Combine(modRoot, "Client", "Config", "TelemetryConfig.cs"), Encoding.UTF8);
+        Assert(Regex.IsMatch(cfg, @"AutoSaveFreezeDumps\s*=\s*config\.Bind\([\s\S]*?""Auto Save Freeze Dumps To Disk""\s*,\s*false\s*,"),
+            "AutoSaveFreezeDumps must default to false so routine SPT stalls stay in memory for F10 without spamming disk/HUD.");
+        Assert(Regex.IsMatch(cfg, @"EnablePlayerLoopTiming\s*=\s*config\.Bind\([\s\S]*?""Always Time PlayerLoop Stages""\s*,\s*true\s*,"),
+            "EnablePlayerLoopTiming must default to true so F10 captures always include stage/present-wait splits.");
+        Assert(Regex.IsMatch(cfg, @"EnableLowFpsStackBurst\s*=\s*config\.Bind\([\s\S]*?""Enable Sustained Low-FPS Stack Burst""\s*,\s*true\s*,"),
+            "EnableLowFpsStackBurst must default to true.");
+
+        // 3. HangWatchdog opt-in gating, NVML/burst exports, and per-mod CPU attribution
+        string hangCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "HangWatchdog.cs"), Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "OdtHang_ConfigureLowFps", "OdtHang_SetLowFpsArmed", "OdtHang_TriggerBurst", "OdtHang_QueryGpuInfo",
+            "AutoSaveFreezeDumps", "ActionDebugBurst", "mod_cpu_summary", "mod_cpu_attribution"
+        })
+        {
+            Assert(hangCs.Contains(expected), $"HangWatchdog.cs missing '{expected}'.");
+        }
+
+        // 4. RingRecorder RenderThread + FinishFrameRendering present wait split
+        string ring = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "RingRecorder.cs"), Encoding.UTF8);
+        foreach (string expected in new[] { "\"Render Thread\"", "FinishFrameRendering", "stage_present_wait_ms", "vram_nonlocal_mb", "gpu_throttle_mask" })
+        {
+            Assert(ring.Contains(expected), $"RingRecorder.cs missing '{expected}'.");
+        }
+
+        // 5. F10 replay bundler wires memory.json, culling.json, boot_config, cpu_affinity, gpu_live, nonlocal VRAM
+        string bundler = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "ReplaySnapshotBundler.cs"), Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "\"culling\"", "\"memory\"", "boot_config", "cpu_affinity", "gpu_live",
+            "dxgi_vram_nonlocal_usage_mb", "SetAffinityToLogicalCores", "GetProcessAffinityMask"
+        })
+        {
+            Assert(bundler.Contains(expected), $"ReplaySnapshotBundler.cs missing '{expected}'.");
+        }
+
+        // 6. Expanded client mods inventory, probe mods preset, and GPU/UI plugin ownership attribution
+        string core = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "CoreDomain.cs"), Encoding.UTF8);
+        foreach (string expected in new[] { "RegisterProbePreset(\"mods\"", "patchers", "extra_plugin_dlls", "root_graphics_dlls", "TryQueryGpuInfo" })
+        {
+            Assert(core.Contains(expected), $"CoreDomain.cs missing '{expected}'.");
+        }
+
+        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs"), Encoding.UTF8);
+        Assert(render.Contains("mod_gpu_footprint") && render.Contains("owner_mod_guid"),
+            "RenderShadowsDomain.cs must attribute cameras/hooks/post-process effects to plugin GUIDs.");
+
+        string ui = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "UiDiagDomain.cs"), Encoding.UTF8);
+        Assert(ui.Contains("mod_ui_canvases") && ui.Contains("owner_mod_guid"),
+            "UiDiagDomain.cs must attribute root canvases and canvas subscribers to plugin GUIDs.");
+
+        string probe = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
+        Assert(probe.Contains("by_mod = byMod"),
+            "SurgicalProbeRunner.cs must emit per-mod CPU rollup in by_mod.");
     }
 }

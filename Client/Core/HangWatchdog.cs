@@ -71,6 +71,61 @@ internal sealed class HangWatchdog
         out ulong outNonlocalUsageBytes,
         out ulong outNonlocalBudgetBytes);
 
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void OdtHang_ConfigureLowFps(
+        uint thresholdMs,
+        uint sustainMs,
+        uint cooldownSec,
+        uint samples,
+        uint intervalMs);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void OdtHang_SetLowFpsArmed(int armed);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int OdtHang_TriggerBurst(uint samples, uint intervalMs);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeGpuInfo
+    {
+        public uint GpuUtilPct;
+        public uint MemUtilPct;
+        public uint GpuClockMhz;
+        public uint MemClockMhz;
+        public uint TempC;
+        public uint PowerMw;
+        public ulong ThrottleReasons;
+        public uint Flags;
+        public uint Pad;
+    }
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int OdtHang_QueryGpuInfo(out NativeGpuInfo outInfo);
+
+    internal struct GpuLiveInfo
+    {
+        public bool HasUtil;
+        public bool HasGfxClock;
+        public bool HasMemClock;
+        public bool HasTemp;
+        public bool HasPower;
+        public bool HasThrottle;
+        public int GpuUtilPct;
+        public int MemUtilPct;
+        public int GpuClockMhz;
+        public int MemClockMhz;
+        public int TempC;
+        public double PowerW;
+        public ulong ThrottleReasons;
+    }
+
+    private const uint GpuFlagUtil     = 0x01u;
+    private const uint GpuFlagGfxClk   = 0x02u;
+    private const uint GpuFlagMemClk   = 0x04u;
+    private const uint GpuFlagTemp     = 0x08u;
+    private const uint GpuFlagPower    = 0x10u;
+    private const uint GpuFlagThrottle = 0x20u;
+
     private static readonly object _nativeLoadLock = new();
     private readonly object _sync = new();
     private readonly List<JObject> _recentEvents = new();
@@ -85,8 +140,11 @@ internal sealed class HangWatchdog
     private int _suppressDepth;
     private long _totalHitches;
     private long _totalFreezes;
+    private long _totalBursts;
     private int _freezeDumpsWritten;
     private float _lastFreezeDumpAt = -100f;
+    private int _lastLowFpsArmed = -1;
+    private int _cachedLowFpsThreshMs = 50;
 
     internal bool IsRunning => _running;
     internal static bool IsNativeLoaded => _nativeLoaded;
@@ -150,6 +208,50 @@ internal sealed class HangWatchdog
         return false;
     }
 
+    internal static bool TryQueryGpuInfo(out GpuLiveInfo info)
+    {
+        info = default;
+        if (!EnsureNativeLoaded()) return false;
+        try
+        {
+            if (OdtHang_QueryGpuInfo(out NativeGpuInfo raw) == 0 && raw.Flags != 0u)
+            {
+                info.HasUtil = (raw.Flags & GpuFlagUtil) != 0u;
+                info.HasGfxClock = (raw.Flags & GpuFlagGfxClk) != 0u;
+                info.HasMemClock = (raw.Flags & GpuFlagMemClk) != 0u;
+                info.HasTemp = (raw.Flags & GpuFlagTemp) != 0u;
+                info.HasPower = (raw.Flags & GpuFlagPower) != 0u;
+                info.HasThrottle = (raw.Flags & GpuFlagThrottle) != 0u;
+                info.GpuUtilPct = info.HasUtil ? (int)raw.GpuUtilPct : -1;
+                info.MemUtilPct = info.HasUtil ? (int)raw.MemUtilPct : -1;
+                info.GpuClockMhz = info.HasGfxClock ? (int)raw.GpuClockMhz : -1;
+                info.MemClockMhz = info.HasMemClock ? (int)raw.MemClockMhz : -1;
+                info.TempC = info.HasTemp ? (int)raw.TempC : -1;
+                info.PowerW = info.HasPower ? Math.Round(raw.PowerMw / 1000.0, 1) : -1.0;
+                info.ThrottleReasons = info.HasThrottle ? raw.ThrottleReasons : 0UL;
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    internal static string[] FormatThrottleReasons(ulong mask)
+    {
+        if (mask == 0UL) return Array.Empty<string>();
+        var list = new List<string>(4);
+        if ((mask & 0x001UL) != 0UL) list.Add("gpu_idle");
+        if ((mask & 0x002UL) != 0UL) list.Add("applications_clocks");
+        if ((mask & 0x004UL) != 0UL) list.Add("sw_power_cap");
+        if ((mask & 0x008UL) != 0UL) list.Add("hw_slowdown");
+        if ((mask & 0x010UL) != 0UL) list.Add("sync_boost");
+        if ((mask & 0x020UL) != 0UL) list.Add("sw_thermal_slowdown");
+        if ((mask & 0x040UL) != 0UL) list.Add("hw_thermal_slowdown");
+        if ((mask & 0x080UL) != 0UL) list.Add("hw_power_brake_slowdown");
+        if ((mask & 0x100UL) != 0UL) list.Add("display_clock_setting");
+        return list.ToArray();
+    }
+
     internal void Initialize(RingRecorder recorder, string capturesDir)
     {
         _recorder = recorder;
@@ -173,17 +275,27 @@ internal sealed class HangWatchdog
             return;
         }
 
+        bool autoSave = TelemetryConfig.AutoSaveFreezeDumps?.Value ?? false;
         uint hitchMs = (uint)Math.Max(0, TelemetryConfig.HitchSampleThresholdMs?.Value ?? 250);
         uint freezeMs = (uint)Math.Max(0, TelemetryConfig.FreezeCaptureThresholdMs?.Value ?? 2000);
-        uint unrecSec = (uint)Math.Max(0, TelemetryConfig.FreezeUnrecoveredDumpSec?.Value ?? 15);
+        uint unrecSec = autoSave ? (uint)Math.Max(0, TelemetryConfig.FreezeUnrecoveredDumpSec?.Value ?? 15) : 0u;
         if (freezeMs > 0 && hitchMs > freezeMs)
         {
             hitchMs = freezeMs;
         }
 
+        bool lowFpsEnabled = TelemetryConfig.EnableLowFpsStackBurst?.Value ?? true;
+        uint lowFpsThreshMs = lowFpsEnabled
+            ? (uint)Math.Clamp(TelemetryConfig.LowFpsBurstThresholdMs?.Value ?? 50, 20, 500)
+            : 0u;
+        uint lowFpsSustainMs = (uint)Math.Clamp(TelemetryConfig.LowFpsBurstSustainMs?.Value ?? 3000, 500, 30000);
+        _cachedLowFpsThreshMs = (int)lowFpsThreshMs;
+        _lastLowFpsArmed = -1;
+
         try
         {
-            byte[] dirBytes = ToUtf8Z(_capturesDir ?? string.Empty);
+            OdtHang_ConfigureLowFps(lowFpsThreshMs, lowFpsSustainMs, 30u, 16u, 40u);
+            byte[] dirBytes = ToUtf8Z(autoSave ? (_capturesDir ?? string.Empty) : string.Empty);
             int rc = OdtHang_Start(_mainTid, hitchMs, freezeMs, 50u, unrecSec, dirBytes);
             if (rc == 0)
             {
@@ -234,8 +346,22 @@ internal sealed class HangWatchdog
         long qpc = QpcClock.Now();
         int suppress = Volatile.Read(ref _suppressDepth) > 0 ? 1 : 0;
 
+        // Disarm sustained low-FPS bursts while unfocused, during startup, or when user intentionally capped FPS near threshold.
+        int wantArmed = 0;
+        if (_cachedLowFpsThreshMs > 0 && Application.isFocused && frame >= 120)
+        {
+            int tfr = Application.targetFrameRate;
+            bool capTooLow = tfr > 0 && (1000.0 / tfr) >= _cachedLowFpsThreshMs * 0.85;
+            wantArmed = capTooLow ? 0 : 1;
+        }
+
         try
         {
+            if (wantArmed != _lastLowFpsArmed)
+            {
+                _lastLowFpsArmed = wantArmed;
+                OdtHang_SetLowFpsArmed(wantArmed);
+            }
             OdtHang_Heartbeat(frame, (ulong)qpc, suppress);
             if (OdtHang_GetPendingEventCount() > 0)
             {
@@ -299,14 +425,18 @@ internal sealed class HangWatchdog
         List<JObject> eventsCopy;
         long totalHitches;
         long totalFreezes;
+        long totalBursts;
         int dumpsWritten;
         lock (_sync)
         {
             eventsCopy = _recentEvents.Select(e => (JObject)e.DeepClone()).ToList();
             totalHitches = _totalHitches;
             totalFreezes = _totalFreezes;
+            totalBursts = _totalBursts;
             dumpsWritten = _freezeDumpsWritten;
         }
+
+        object modCpuSummary = BuildCpuAttribution(eventsCopy);
 
         return new
         {
@@ -314,14 +444,40 @@ internal sealed class HangWatchdog
             native_loaded = _nativeLoaded,
             native_error = _nativeLoadError,
             running = _running,
+            auto_save_freeze_dumps = TelemetryConfig.AutoSaveFreezeDumps?.Value ?? false,
             hitch_threshold_ms = TelemetryConfig.HitchSampleThresholdMs?.Value ?? 250,
             freeze_threshold_ms = TelemetryConfig.FreezeCaptureThresholdMs?.Value ?? 2000,
             unrecovered_dump_sec = TelemetryConfig.FreezeUnrecoveredDumpSec?.Value ?? 15,
+            low_fps_burst_enabled = TelemetryConfig.EnableLowFpsStackBurst?.Value ?? true,
+            low_fps_threshold_ms = TelemetryConfig.LowFpsBurstThresholdMs?.Value ?? 50,
+            low_fps_sustain_ms = TelemetryConfig.LowFpsBurstSustainMs?.Value ?? 3000,
             total_hitches = totalHitches,
             total_freezes = totalFreezes,
+            total_bursts = totalBursts,
             freeze_dumps_written = dumpsWritten,
+            mod_cpu_summary = modCpuSummary,
             native_stats = nativeStats,
             events = eventsCopy
+        };
+    }
+
+    // Opt-in on-demand multi-thread stack burst (/action/debug/burst) for zero-detour per-mod CPU attribution at any FPS.
+    internal object ActionDebugBurst(JObject body)
+    {
+        if (!_running)
+        {
+            throw new InvalidOperationException("HangWatchdog is not running.");
+        }
+        uint samples = (uint)Math.Clamp(body?.Value<int?>("samples") ?? 20, 4, 48);
+        uint intervalMs = (uint)Math.Clamp(body?.Value<int?>("interval_ms") ?? 30, 20, 200);
+        int rc = OdtHang_TriggerBurst(samples, intervalMs);
+        return new
+        {
+            status = rc == 0 ? "queued" : (rc == 1 ? "already_in_progress" : "failed"),
+            rc,
+            samples,
+            interval_ms = intervalMs,
+            est_duration_ms = samples * intervalMs
         };
     }
 
@@ -447,34 +603,39 @@ internal sealed class HangWatchdog
         }
 
         Dictionary<string, string> resolvedMap = null;
+        Dictionary<string, string> assemblyMap = null;
         if (jitAddrs.Count > 0)
         {
             try
             {
                 var batch = JitResolver.ResolveBatch(jitAddrs.ToList(), includeSignature: false);
                 resolvedMap = batch?.Resolved;
+                assemblyMap = batch?.Assemblies;
             }
             catch { }
         }
 
+        bool autoSaveDumps = TelemetryConfig.AutoSaveFreezeDumps?.Value ?? false;
         string nowUtc = DateTime.UtcNow.ToString("O");
         foreach (var tok in events)
         {
             if (tok is not JObject ev) continue;
             ev["captured_at_utc"] = nowUtc;
-            AttachResolvedSymbols(ev, resolvedMap);
+            AttachResolvedSymbols(ev, resolvedMap, assemblyMap);
+            ev["mod_cpu_attribution"] = JObject.FromObject(BuildCpuAttribution(new[] { ev }));
 
             string kind = ev.Value<string>("kind") ?? "hitch";
             double durationMs = ev.Value<double?>("duration_ms") ?? 0.0;
             int frame = ev.Value<int?>("frame") ?? Time.frameCount;
             string topSym = ExtractTopSymbol(ev);
+            bool isFreeze = string.Equals(kind, "freeze", StringComparison.OrdinalIgnoreCase);
+            bool isBurst = string.Equals(kind, "low_fps_burst", StringComparison.OrdinalIgnoreCase);
 
             lock (_sync)
             {
-                if (string.Equals(kind, "freeze", StringComparison.OrdinalIgnoreCase))
-                    _totalFreezes++;
-                else
-                    _totalHitches++;
+                if (isFreeze) _totalFreezes++;
+                else if (isBurst) _totalBursts++;
+                else _totalHitches++;
 
                 if (_recentEvents.Count >= MaxStoredEvents)
                 {
@@ -483,8 +644,9 @@ internal sealed class HangWatchdog
                 _recentEvents.Add(ev);
             }
 
+            string eventType = isFreeze ? "hang_freeze" : (isBurst ? "hang_low_fps_burst" : "hang_hitch");
             EventBus.Emit(
-                string.Equals(kind, "freeze", StringComparison.OrdinalIgnoreCase) ? "hang_freeze" : "hang_hitch",
+                eventType,
                 "hangwatch",
                 new
                 {
@@ -497,17 +659,28 @@ internal sealed class HangWatchdog
                 frame,
                 mirrorEtw: true);
 
-            if (string.Equals(kind, "freeze", StringComparison.OrdinalIgnoreCase))
+            if (isFreeze)
             {
-                Plugin.Log?.LogWarning(
-                    $"[ODT-Telemetry] Main-thread freeze captured ({durationMs:0} ms, top={topSym})");
-                HudBanner.Flash($"Freeze captured ({durationMs / 1000.0:0.0}s) -> {topSym}", 5.0f);
-                WriteFreezeCaptureAsync(ev);
+                if (autoSaveDumps)
+                {
+                    Plugin.Log?.LogWarning(
+                        $"[ODT-Telemetry] Main-thread freeze captured ({durationMs:0} ms, top={topSym})");
+                    HudBanner.Flash($"Freeze captured ({durationMs / 1000.0:0.0}s) -> {topSym}", 5.0f);
+                    WriteFreezeCaptureAsync(ev);
+                }
+                else
+                {
+                    Plugin.Log?.LogDebug(
+                        $"[ODT-Telemetry] Main-thread freeze buffered in memory for F10 ({durationMs:0} ms, top={topSym})");
+                }
             }
         }
     }
 
-    private static void AttachResolvedSymbols(JObject ev, Dictionary<string, string> resolvedMap)
+    private static void AttachResolvedSymbols(
+        JObject ev,
+        Dictionary<string, string> resolvedMap,
+        Dictionary<string, string> assemblyMap)
     {
         var threads = ev["threads"] as JArray;
         if (threads == null) return;
@@ -527,23 +700,263 @@ internal sealed class HangWatchdog
                     string mod = fObj.Value<string>("module");
                     string rva = fObj.Value<string>("rva");
 
+                    string asmName = null;
+                    if (assemblyMap != null && !string.IsNullOrEmpty(ip) &&
+                        assemblyMap.TryGetValue(ip, out string resolvedAsm) &&
+                        !string.IsNullOrEmpty(resolvedAsm))
+                    {
+                        asmName = resolvedAsm;
+                    }
+
+                    ModOwnerInfo owner;
                     if (resolvedMap != null && !string.IsNullOrEmpty(ip) &&
                         resolvedMap.TryGetValue(ip, out string sym) &&
                         !string.IsNullOrEmpty(sym) && sym != "?")
                     {
                         fObj["symbol"] = sym;
+                        owner = !string.IsNullOrEmpty(asmName)
+                            ? ModOwnership.ResolveAssemblyName(asmName)
+                            : (!string.IsNullOrEmpty(mod) ? ModOwnership.ResolveNativeModule(mod) : new ModOwnerInfo(null, null, null, "other"));
                     }
                     else if (!string.IsNullOrEmpty(mod))
                     {
                         fObj["symbol"] = !string.IsNullOrEmpty(rva) ? $"{mod}+{rva}" : mod;
+                        owner = ModOwnership.ResolveNativeModule(mod);
                     }
                     else
                     {
                         fObj["symbol"] = ip ?? "?";
+                        owner = new ModOwnerInfo(null, null, null, "other");
+                    }
+
+                    if (!string.IsNullOrEmpty(owner.AssemblyName))
+                    {
+                        fObj["assembly"] = owner.AssemblyName;
+                    }
+                    if (owner.IsPlugin)
+                    {
+                        fObj["mod_guid"] = owner.ModGuid;
+                        if (!string.IsNullOrEmpty(owner.ModName))
+                        {
+                            fObj["mod_name"] = owner.ModName;
+                        }
+                    }
+                    fObj["category"] = owner.Category;
+                }
+            }
+        }
+    }
+
+    private sealed class CpuAttribRow
+    {
+        public string Key;
+        public string Guid;
+        public string Name;
+        public string Assembly;
+        public string Category;
+        public long MainInclusive;
+        public long MainSelf;
+        public long WorkerInclusive;
+        public long WorkerSelf;
+        public readonly Dictionary<string, long> Methods = new(StringComparer.Ordinal);
+    }
+
+    private static object BuildCpuAttribution(IEnumerable<JObject> events)
+    {
+        long totalMainSamples = 0;
+        long totalWorkerSamples = 0;
+        var plugins = new Dictionary<string, CpuAttribRow>(StringComparer.OrdinalIgnoreCase);
+        var buckets = new Dictionary<string, CpuAttribRow>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var ev in events)
+        {
+            var threads = ev?["threads"] as JArray;
+            if (threads == null) continue;
+            foreach (var tTok in threads)
+            {
+                if (tTok is not JObject tObj) continue;
+                string role = tObj.Value<string>("role") ?? "worker";
+                bool isMain = string.Equals(role, "main", StringComparison.OrdinalIgnoreCase);
+                var stacks = tObj["unique_stacks"] as JArray;
+                if (stacks == null) continue;
+
+                foreach (var sTok in stacks)
+                {
+                    if (sTok is not JObject sObj) continue;
+                    long cnt = sObj.Value<long?>("count") ?? 0;
+                    if (cnt <= 0) continue;
+
+                    if (isMain) totalMainSamples += cnt;
+                    else totalWorkerSamples += cnt;
+
+                    var frames = sObj["frames"] as JArray;
+                    if (frames == null || frames.Count == 0) continue;
+
+                    var seenPlugins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var seenBuckets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    string selfPluginGuid = null;
+                    string selfBucketKey = null;
+
+                    for (int i = 0; i < frames.Count; i++)
+                    {
+                        if (frames[i] is not JObject f) continue;
+                        string sym = f.Value<string>("symbol") ?? "?";
+                        string mod = f.Value<string>("module") ?? string.Empty;
+                        string asm = f.Value<string>("assembly");
+                        string guid = f.Value<string>("mod_guid");
+                        string modName = f.Value<string>("mod_name");
+                        string cat = f.Value<string>("category") ?? "other";
+
+                        bool isNoise = cat == "os" || cat == "runtime" ||
+                            sym.StartsWith("(wrapper ", StringComparison.Ordinal) ||
+                            mod.Equals("mono-2.0-bdwgc.dll", StringComparison.OrdinalIgnoreCase);
+
+                        if (!string.IsNullOrEmpty(guid))
+                        {
+                            if (seenPlugins.Add(guid))
+                            {
+                                if (!plugins.TryGetValue(guid, out var pr))
+                                {
+                                    pr = new CpuAttribRow
+                                    {
+                                        Key = guid,
+                                        Guid = guid,
+                                        Name = modName ?? guid,
+                                        Assembly = asm ?? mod,
+                                        Category = "plugin"
+                                    };
+                                    plugins[guid] = pr;
+                                }
+                                if (isMain) pr.MainInclusive += cnt;
+                                else pr.WorkerInclusive += cnt;
+                                pr.Methods.TryGetValue(sym, out long prevM);
+                                pr.Methods[sym] = prevM + cnt;
+                            }
+                            if (selfPluginGuid == null && !isNoise)
+                            {
+                                selfPluginGuid = guid;
+                            }
+                        }
+
+                        string bucketKey;
+                        string bucketName;
+                        if (!string.IsNullOrEmpty(guid))
+                        {
+                            bucketKey = "plugin:" + guid;
+                            bucketName = modName ?? guid;
+                        }
+                        else if (cat == "game")
+                        {
+                            bucketKey = "game:" + (asm ?? "Assembly-CSharp");
+                            bucketName = asm ?? "Assembly-CSharp";
+                        }
+                        else if (cat == "gpu_driver")
+                        {
+                            bucketKey = "gpu_driver:" + (mod ?? "d3d11");
+                            bucketName = mod ?? "gpu_driver";
+                        }
+                        else if (cat == "engine")
+                        {
+                            bucketKey = "engine:" + (mod ?? "UnityPlayer.dll");
+                            bucketName = mod ?? "UnityPlayer.dll";
+                        }
+                        else if (cat == "unity")
+                        {
+                            bucketKey = "unity:" + (asm ?? "UnityEngine");
+                            bucketName = asm ?? "UnityEngine";
+                        }
+                        else
+                        {
+                            bucketKey = cat + ":" + (asm ?? mod ?? "unknown");
+                            bucketName = asm ?? mod ?? "unknown";
+                        }
+
+                        if (!isNoise && seenBuckets.Add(bucketKey))
+                        {
+                            if (!buckets.TryGetValue(bucketKey, out var br))
+                            {
+                                br = new CpuAttribRow
+                                {
+                                    Key = bucketKey,
+                                    Guid = guid,
+                                    Name = bucketName,
+                                    Assembly = asm ?? mod,
+                                    Category = cat
+                                };
+                                buckets[bucketKey] = br;
+                            }
+                            if (isMain) br.MainInclusive += cnt;
+                            else br.WorkerInclusive += cnt;
+                            br.Methods.TryGetValue(sym, out long prevBm);
+                            br.Methods[sym] = prevBm + cnt;
+                        }
+
+                        if (selfBucketKey == null && !isNoise)
+                        {
+                            selfBucketKey = bucketKey;
+                        }
+                    }
+
+                    if (selfPluginGuid != null && plugins.TryGetValue(selfPluginGuid, out var sp))
+                    {
+                        if (isMain) sp.MainSelf += cnt;
+                        else sp.WorkerSelf += cnt;
+                    }
+                    if (selfBucketKey != null && buckets.TryGetValue(selfBucketKey, out var sb))
+                    {
+                        if (isMain) sb.MainSelf += cnt;
+                        else sb.WorkerSelf += cnt;
                     }
                 }
             }
         }
+
+        double mainDenom = totalMainSamples > 0 ? (double)totalMainSamples : 1.0;
+        double workerDenom = totalWorkerSamples > 0 ? (double)totalWorkerSamples : 1.0;
+
+        var byPlugin = plugins.Values
+            .OrderByDescending(r => r.MainInclusive + r.WorkerInclusive)
+            .ThenByDescending(r => r.MainSelf + r.WorkerSelf)
+            .Take(20)
+            .Select(r => new
+            {
+                guid = r.Guid,
+                name = r.Name,
+                assembly = r.Assembly,
+                main_inclusive_samples = r.MainInclusive,
+                main_inclusive_pct = totalMainSamples > 0 ? Math.Round(100.0 * r.MainInclusive / mainDenom, 1) : 0.0,
+                main_self_pct = totalMainSamples > 0 ? Math.Round(100.0 * r.MainSelf / mainDenom, 1) : 0.0,
+                worker_inclusive_samples = r.WorkerInclusive,
+                worker_inclusive_pct = totalWorkerSamples > 0 ? Math.Round(100.0 * r.WorkerInclusive / workerDenom, 1) : 0.0,
+                top_methods = r.Methods.OrderByDescending(kv => kv.Value).Take(5)
+                    .Select(kv => new { method = kv.Key, samples = kv.Value }).ToArray()
+            })
+            .ToArray();
+
+        var byBucket = buckets.Values
+            .OrderByDescending(r => r.MainInclusive + r.WorkerInclusive)
+            .ThenByDescending(r => r.MainSelf + r.WorkerSelf)
+            .Take(16)
+            .Select(r => new
+            {
+                bucket = r.Key,
+                category = r.Category,
+                name = r.Name,
+                main_inclusive_pct = totalMainSamples > 0 ? Math.Round(100.0 * r.MainInclusive / mainDenom, 1) : 0.0,
+                main_self_pct = totalMainSamples > 0 ? Math.Round(100.0 * r.MainSelf / mainDenom, 1) : 0.0,
+                worker_inclusive_pct = totalWorkerSamples > 0 ? Math.Round(100.0 * r.WorkerInclusive / workerDenom, 1) : 0.0,
+                top_methods = r.Methods.OrderByDescending(kv => kv.Value).Take(3)
+                    .Select(kv => new { method = kv.Key, samples = kv.Value }).ToArray()
+            })
+            .ToArray();
+
+        return new
+        {
+            total_main_samples = totalMainSamples,
+            total_worker_samples = totalWorkerSamples,
+            by_plugin = byPlugin,
+            by_bucket = byBucket
+        };
     }
 
     private static bool IsOsWaitModule(string mod)

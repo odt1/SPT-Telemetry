@@ -144,6 +144,15 @@ def _query_overall_metrics(db_path: Path) -> dict[str, Any]:
             AVG(CASE WHEN stage_postlate_ms >= 0 THEN stage_postlate_ms END) AS stage_postlate_ms,
             AVG(CASE WHEN stage_early_ms >= 0 AND stage_fixed_ms >= 0 AND stage_update_ms >= 0 AND stage_prelate_ms >= 0 AND stage_postlate_ms >= 0 THEN stage_early_ms + stage_fixed_ms + stage_update_ms + stage_prelate_ms + stage_postlate_ms END) AS mean_sim_ms,
             AVG(CASE WHEN stage_postlate_ms >= 0 THEN GREATEST(0.0, stage_postlate_ms - COALESCE(main_total_ms, 0) - COALESCE(optic_total_ms, 0) - COALESCE(other_cams_ms, 0)) END) AS mean_postlate_wait,
+            AVG(CASE WHEN render_thread_ms >= 0 THEN render_thread_ms END) AS mean_render_thread_ms,
+            AVG(CASE WHEN stage_present_wait_ms >= 0 THEN stage_present_wait_ms END) AS mean_present_wait_ms,
+            AVG(CASE WHEN vram_local_mb >= 0 THEN vram_local_mb END) AS mean_vram_local_mb,
+            MAX(CASE WHEN vram_local_mb >= 0 THEN vram_local_mb END) AS peak_vram_local_mb,
+            MAX(CASE WHEN vram_nonlocal_mb >= 0 THEN vram_nonlocal_mb END) AS peak_vram_nonlocal_mb,
+            AVG(CASE WHEN vram_budget_mb > 0 THEN vram_budget_mb END) AS mean_vram_budget_mb,
+            AVG(CASE WHEN gpu_util_pct >= 0 THEN gpu_util_pct END) AS mean_gpu_util_pct,
+            AVG(CASE WHEN gpu_clock_mhz > 0 THEN gpu_clock_mhz END) AS mean_gpu_clock_mhz,
+            MAX(CASE WHEN gpu_temp_c > 0 THEN gpu_temp_c END) AS peak_gpu_temp_c,
             AVG(CASE WHEN draw_calls >= 0 THEN draw_calls END) AS mean_draw_calls,
             AVG(CASE WHEN setpass >= 0 THEN setpass END) AS mean_setpass,
             AVG(CASE WHEN shadow_casters >= 0 THEN shadow_casters END) AS mean_shadow_casters,
@@ -1517,9 +1526,17 @@ def _summarize_hangs(data: Any) -> dict[str, Any]:
                 if isinstance(e, dict) and str(e.get("kind") or e.get("severity") or "").lower() == "hitch"
             )
 
+    burst_count = data.get("total_bursts", data.get("burst_count"))
+    if burst_count is None:
+        burst_count = sum(
+            1
+            for e in events
+            if isinstance(e, dict) and str(e.get("kind") or e.get("severity") or "").lower() == "low_fps_burst"
+        )
+
     total_events = data.get("total_events", data.get("event_count", data.get("total_count")))
     if total_events is None:
-        total_events = max(len(events), int(freeze_count or 0) + int(hitch_count or 0))
+        total_events = max(len(events), int(freeze_count or 0) + int(hitch_count or 0) + int(burst_count or 0))
 
     max_ms = data.get(
         "max_duration_ms",
@@ -1581,13 +1598,18 @@ def _summarize_hangs(data: Any) -> dict[str, Any]:
         for key, cnt in counts.most_common(10):
             hotspots.append({"frame": key, "count": cnt, "max_ms": max_by_frame.get(key), "total_ms": None})
 
+    mod_cpu = data.get("mod_cpu_summary") if isinstance(data.get("mod_cpu_summary"), dict) else None
+    mod_cpu_plugins = mod_cpu.get("by_plugin") if isinstance(mod_cpu, dict) and isinstance(mod_cpu.get("by_plugin"), list) else []
+
     return {
         "enabled": data.get("enabled", True),
         "freeze_count": int(freeze_count or 0),
         "hitch_count": int(hitch_count or 0),
+        "burst_count": int(burst_count or 0),
         "total_events": int(total_events or 0),
         "max_duration_ms": round(float(max_ms), 1) if max_ms is not None else None,
         "hotspots": hotspots[:8],
+        "mod_cpu_plugins": mod_cpu_plugins[:10],
     }
 
 
@@ -1704,11 +1726,27 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
     if ov.get("stage_update_ms") is not None:
         sim_part = f" | Sim ms `{_fmt(ov.get('mean_sim_ms'))}`" if ov.get("mean_sim_ms") is not None else ""
         plw_part = f" | PostLateWait `{_fmt(ov.get('mean_postlate_wait'))}`" if ov.get("mean_postlate_wait") is not None else ""
+        pw_part = f" | PresentWait `{_fmt(ov.get('mean_present_wait_ms'))}`" if ov.get("mean_present_wait_ms") is not None else ""
+        rt_part = f" | RenderThread `{_fmt(ov.get('mean_render_thread_ms'))}`" if ov.get("mean_render_thread_ms") is not None else ""
         lines.append(
             f"- **PlayerLoop Stages (mean ms)**: Early `{_fmt(ov.get('stage_early_ms'))}` | "
             f"Fixed `{_fmt(ov.get('stage_fixed_ms'))}` | Update `{_fmt(ov.get('stage_update_ms'))}` | "
-            f"PreLate `{_fmt(ov.get('stage_prelate_ms'))}` | PostLate `{_fmt(ov.get('stage_postlate_ms'))}`{sim_part}{plw_part}"
+            f"PreLate `{_fmt(ov.get('stage_prelate_ms'))}` | PostLate `{_fmt(ov.get('stage_postlate_ms'))}`{sim_part}{plw_part}{pw_part}{rt_part}"
         )
+
+    gpu_vram_parts: list[str] = []
+    if ov.get("peak_vram_local_mb") is not None:
+        bud_s = f"/{_fmt(ov.get('mean_vram_budget_mb'), 0)}" if ov.get("mean_vram_budget_mb") is not None else ""
+        nl_s = f", NonLocal peak `{_fmt(ov.get('peak_vram_nonlocal_mb'), 0)} MB`" if ov.get("peak_vram_nonlocal_mb") is not None else ""
+        gpu_vram_parts.append(f"DXGI Local peak `{_fmt(ov.get('peak_vram_local_mb'), 0)}{bud_s} MB`{nl_s}")
+    if ov.get("mean_gpu_util_pct") is not None or ov.get("mean_gpu_clock_mhz") is not None:
+        gpu_vram_parts.append(
+            f"NVML GPU util `{_fmt(ov.get('mean_gpu_util_pct'), 0)}%`, "
+            f"clock `{_fmt(ov.get('mean_gpu_clock_mhz'), 0)} MHz`, "
+            f"peak temp `{_fmt(ov.get('peak_gpu_temp_c'), 0)} C`"
+        )
+    if gpu_vram_parts:
+        lines.append(f"- **2 Hz GPU & VRAM**: {' | '.join(gpu_vram_parts)}")
 
     lines.append(
         f"- **Cameras (mean ms)**: Main `{_fmt(ov.get('mean_main_total'))}` "
@@ -2048,8 +2086,9 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
             lines.append("")
             lines.append("### Freeze & Hitch Watchdog")
             max_part = f", max_stall=`{hg['max_duration_ms']:.1f} ms`" if hg.get("max_duration_ms") is not None else ""
+            burst_part = f", low_fps_bursts=`{hg.get('burst_count', 0)}`" if hg.get("burst_count") else ""
             lines.append(
-                f"- **Counts**: freezes=`{hg.get('freeze_count', 0)}`, hitches=`{hg.get('hitch_count', 0)}`, "
+                f"- **Counts**: freezes=`{hg.get('freeze_count', 0)}`, hitches=`{hg.get('hitch_count', 0)}`{burst_part}, "
                 f"total_events=`{hg.get('total_events', 0)}`{max_part}"
             )
             hotspots = hg.get("hotspots") or []
@@ -2062,6 +2101,16 @@ def _render_markdown(r: dict[str, Any], manifest: dict[str, Any]) -> str:
                         fr = fr[:87] + "..."
                     lines.append(
                         f"| {idx} | `{fr}` | {int(hs.get('count') or 0)} | {_fmt(hs.get('max_ms'), 1)} |"
+                    )
+            mod_cpu_plugins = hg.get("mod_cpu_plugins") or []
+            if mod_cpu_plugins:
+                lines.append("")
+                lines.append("Per-Mod Sampled CPU Attribution:")
+                for mp in mod_cpu_plugins[:6]:
+                    lines.append(
+                        f"- **{mp.get('name') or mp.get('guid')}** (`{mp.get('guid')}`): "
+                        f"Main incl `{_fmt(mp.get('main_inclusive_pct'), 1)}%` (self `{_fmt(mp.get('main_self_pct'), 1)}%`), "
+                        f"Worker incl `{_fmt(mp.get('worker_inclusive_pct'), 1)}%`"
                     )
         if "session_raids" in doms and len(doms["session_raids"]) >= 1:
             lines.append("")

@@ -60,6 +60,8 @@ public sealed class Plugin : BaseUnityPlugin
     private volatile bool _hangConfigDirty;
     private volatile bool _recorderConfigDirty;
     private float _nextLedgerTickAt;
+    private object _lastScreenController;
+    private string _lastScreenType;
     private readonly Dictionary<string, float> _lastUpdateErrAt = new(StringComparer.Ordinal);
 
     private void Awake()
@@ -120,6 +122,7 @@ public sealed class Plugin : BaseUnityPlugin
         _hangWatchdog.Initialize(_recorder, CapturesDir);
         _registry.RegisterSnapshot("hangs", _ => _hangWatchdog.BuildSnapshot());
         _registry.RegisterAction("debug", "hang", _hangWatchdog.ActionDebugHang);
+        _registry.RegisterAction("debug", "burst", _hangWatchdog.ActionDebugBurst);
 
         _remoteControlEnabled = TelemetryConfig.EnableRemoteControl.Value;
         _server = new LoopbackServer(
@@ -139,9 +142,13 @@ public sealed class Plugin : BaseUnityPlugin
         TelemetryConfig.ListenPort.SettingChanged += OnControlPlaneSettingChanged;
         TelemetryConfig.EnableRemoteControl.SettingChanged += OnRemoteControlSettingChanged;
         TelemetryConfig.EnableHangWatchdog.SettingChanged += OnHangConfigSettingChanged;
+        TelemetryConfig.AutoSaveFreezeDumps.SettingChanged += OnHangConfigSettingChanged;
         TelemetryConfig.HitchSampleThresholdMs.SettingChanged += OnHangConfigSettingChanged;
         TelemetryConfig.FreezeCaptureThresholdMs.SettingChanged += OnHangConfigSettingChanged;
         TelemetryConfig.FreezeUnrecoveredDumpSec.SettingChanged += OnHangConfigSettingChanged;
+        TelemetryConfig.EnableLowFpsStackBurst.SettingChanged += OnHangConfigSettingChanged;
+        TelemetryConfig.LowFpsBurstThresholdMs.SettingChanged += OnHangConfigSettingChanged;
+        TelemetryConfig.LowFpsBurstSustainMs.SettingChanged += OnHangConfigSettingChanged;
         TelemetryConfig.EnablePlayerLoopTiming.SettingChanged += OnRecorderConfigSettingChanged;
         TelemetryConfig.EnableFlightRecorder.SettingChanged += OnRecorderConfigSettingChanged;
 
@@ -313,6 +320,9 @@ public sealed class Plugin : BaseUnityPlugin
         try { _recorder.BeginNextFrame(_registry, TelemetryConfig.EnableFlightRecorder.Value); }
         catch (Exception ex) { LogUpdateError("BeginNextFrame", ex); }
 
+        try { PollScreenBreadcrumb(); }
+        catch { }
+
         float now = Time.realtimeSinceStartup;
         if (now >= _nextLedgerTickAt)
         {
@@ -332,6 +342,25 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 _hudBannerHost.enabled = wantHud;
             }
+        }
+    }
+
+    private void PollScreenBreadcrumb()
+    {
+        var ctrl = EftScreenManager.Instance?.CurrentScreenController;
+        if (ReferenceEquals(ctrl, _lastScreenController)) return;
+        _lastScreenController = ctrl;
+        string nextType = ctrl != null ? ctrl.ScreenType.ToString() : "None";
+        if (string.Equals(nextType, _lastScreenType, StringComparison.Ordinal)) return;
+        string prevType = _lastScreenType;
+        _lastScreenType = nextType;
+        if (prevType != null)
+        {
+            EventBus.Emit("screen_change", "core", new
+            {
+                from = prevType,
+                to = nextType
+            }, Time.frameCount, mirrorEtw: true);
         }
     }
 
@@ -355,12 +384,20 @@ public sealed class Plugin : BaseUnityPlugin
             TelemetryConfig.EnableRemoteControl.SettingChanged -= OnRemoteControlSettingChanged;
         if (TelemetryConfig.EnableHangWatchdog != null)
             TelemetryConfig.EnableHangWatchdog.SettingChanged -= OnHangConfigSettingChanged;
+        if (TelemetryConfig.AutoSaveFreezeDumps != null)
+            TelemetryConfig.AutoSaveFreezeDumps.SettingChanged -= OnHangConfigSettingChanged;
         if (TelemetryConfig.HitchSampleThresholdMs != null)
             TelemetryConfig.HitchSampleThresholdMs.SettingChanged -= OnHangConfigSettingChanged;
         if (TelemetryConfig.FreezeCaptureThresholdMs != null)
             TelemetryConfig.FreezeCaptureThresholdMs.SettingChanged -= OnHangConfigSettingChanged;
         if (TelemetryConfig.FreezeUnrecoveredDumpSec != null)
             TelemetryConfig.FreezeUnrecoveredDumpSec.SettingChanged -= OnHangConfigSettingChanged;
+        if (TelemetryConfig.EnableLowFpsStackBurst != null)
+            TelemetryConfig.EnableLowFpsStackBurst.SettingChanged -= OnHangConfigSettingChanged;
+        if (TelemetryConfig.LowFpsBurstThresholdMs != null)
+            TelemetryConfig.LowFpsBurstThresholdMs.SettingChanged -= OnHangConfigSettingChanged;
+        if (TelemetryConfig.LowFpsBurstSustainMs != null)
+            TelemetryConfig.LowFpsBurstSustainMs.SettingChanged -= OnHangConfigSettingChanged;
         if (TelemetryConfig.EnablePlayerLoopTiming != null)
             TelemetryConfig.EnablePlayerLoopTiming.SettingChanged -= OnRecorderConfigSettingChanged;
         if (TelemetryConfig.EnableFlightRecorder != null)
@@ -606,7 +643,9 @@ public sealed class Plugin : BaseUnityPlugin
             hang_watchdog = new
             {
                 running = _hangWatchdog?.IsRunning ?? false,
-                native_loaded = HangWatchdog.IsNativeLoaded
+                native_loaded = HangWatchdog.IsNativeLoaded,
+                auto_save_freeze_dumps = TelemetryConfig.AutoSaveFreezeDumps?.Value ?? false,
+                low_fps_burst_enabled = TelemetryConfig.EnableLowFpsStackBurst?.Value ?? true
             }
         };
     }

@@ -33,9 +33,13 @@ internal static class TelemetryConfig
     internal static ConfigEntry<bool> EnablePassiveWatchdogs;
     internal static ConfigEntry<bool> EnablePostRaidLeakScan;
     internal static ConfigEntry<bool> EnableHangWatchdog;
+    internal static ConfigEntry<bool> AutoSaveFreezeDumps;
     internal static ConfigEntry<int> HitchSampleThresholdMs;
     internal static ConfigEntry<int> FreezeCaptureThresholdMs;
     internal static ConfigEntry<int> FreezeUnrecoveredDumpSec;
+    internal static ConfigEntry<bool> EnableLowFpsStackBurst;
+    internal static ConfigEntry<int> LowFpsBurstThresholdMs;
+    internal static ConfigEntry<int> LowFpsBurstSustainMs;
 
     internal static void Bind(ConfigFile config)
     {
@@ -118,8 +122,8 @@ internal static class TelemetryConfig
         EnablePlayerLoopTiming = config.Bind(
             SectionRecorder,
             "Always Time PlayerLoop Stages",
-            false,
-            "Keep Unity PlayerLoop stage markers active continuously (otherwise attached only during captures/benchmarks).");
+            true,
+            "Keep lightweight Unity PlayerLoop stage markers (Early/Fixed/Update/PreLate/PostLate + FinishFrameRendering present wait) active continuously so F10 replays always isolate CPU simulation vs RenderThread/GPU present waits.");
 
         ShowHudBanner = config.Bind(
             SectionRecorder,
@@ -167,14 +171,20 @@ internal static class TelemetryConfig
             SectionWatchdogs,
             "Enable Freeze And Hitch Watchdog",
             true,
-            "Run the low-overhead native watchdog thread (OdtHangWatch.dll) to capture MainThread stacks on hitches (>= Hitch Sample Threshold Ms) and multi-thread stack histograms on freezes (>= Freeze Capture Threshold Ms). Toggleable live in F12.");
+            "Run the low-overhead native watchdog thread (OdtHangWatch.dll) to capture MainThread stacks on hitches, multi-thread stack histograms on freezes, and sustained low-FPS bursts in memory (included in F10 replays). Toggleable live in F12.");
+
+        AutoSaveFreezeDumps = config.Bind(
+            SectionWatchdogs,
+            "Auto Save Freeze Dumps To Disk",
+            false,
+            "Off by default so routine SPT loading/GC stalls stay in memory (included in F10 replays) without flooding captures/ with *_hang folders or HUD popups. Enable to automatically write standalone captures/<ts>_hang folders, raw unrecovered crash dumps, and HUD freeze toasts.");
 
         HitchSampleThresholdMs = config.Bind(
             SectionWatchdogs,
             "Hitch Sample Threshold Ms",
             250,
             new ConfigDescription(
-                "Main-thread stall duration in ms that triggers a single lightweight stack sample (0 = disable light hitch sampling, keep freeze capture only).",
+                "Main-thread stall duration in ms that triggers a single lightweight stack sample in memory (0 = disable light hitch sampling, keep freeze/low-FPS capture only).",
                 new AcceptableValueRange<int>(0, 5000)));
 
         FreezeCaptureThresholdMs = config.Bind(
@@ -182,7 +192,7 @@ internal static class TelemetryConfig
             "Freeze Capture Threshold Ms",
             2000,
             new ConfigDescription(
-                "Main-thread freeze duration in ms that triggers 50 ms multi-thread stack polling and writes captures/<ts>_hang/hang.json on recovery (0 = off).",
+                "Main-thread freeze duration in ms that triggers 50 ms multi-thread stack polling in memory (also writes captures/<ts>_hang/hang.json and shows a HUD toast when 'Auto Save Freeze Dumps To Disk' is enabled; 0 = off).",
                 new AcceptableValueRange<int>(0, 30000)));
 
         FreezeUnrecoveredDumpSec = config.Bind(
@@ -190,7 +200,29 @@ internal static class TelemetryConfig
             "Unrecovered Freeze Raw Dump Sec",
             15,
             new ConfigDescription(
-                "If the main thread stays completely frozen for this many seconds without recovering, write a raw native stack dump directly to captures/ so force-closing the game does not lose the stacks (0 = off).",
+                "When 'Auto Save Freeze Dumps To Disk' is enabled and the main thread stays completely frozen for this many seconds without recovering, write a raw native stack dump directly to captures/ so force-closing the game does not lose the stacks (0 = off).",
                 new AcceptableValueRange<int>(0, 120)));
+
+        EnableLowFpsStackBurst = config.Bind(
+            SectionWatchdogs,
+            "Enable Sustained Low-FPS Stack Burst",
+            true,
+            "When frame times stay above 'Low-FPS Burst Frame Threshold Ms' continuously for 'Low-FPS Burst Sustain Duration Ms' (while the game window is focused), capture a rate-limited multi-thread stack burst across Main, RenderThread, and Job.Workers in memory for per-mod CPU attribution in F10 replays.");
+
+        LowFpsBurstThresholdMs = config.Bind(
+            SectionWatchdogs,
+            "Low-FPS Burst Frame Threshold Ms",
+            50,
+            new ConfigDescription(
+                "Sustained per-frame duration in ms (50 ms = 20 FPS) that arms the sustained low-FPS multi-thread stack burst sampler.",
+                new AcceptableValueRange<int>(20, 500)));
+
+        LowFpsBurstSustainMs = config.Bind(
+            SectionWatchdogs,
+            "Low-FPS Burst Sustain Duration Ms",
+            3000,
+            new ConfigDescription(
+                "How long frame times must stay above the low-FPS threshold (in ms) before firing a rate-limited stack burst (30 s cooldown).",
+                new AcceptableValueRange<int>(500, 30000)));
     }
 }

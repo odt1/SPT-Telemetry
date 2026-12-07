@@ -83,6 +83,16 @@ internal struct FrameSample
     public short AnimatorsActive;
     public int SmoothieLodSkipped;
     public int DistantShadowRemaining;
+
+    public float RenderThreadMs;
+    public float StagePresentWaitMs;
+    public float VramLocalMb;
+    public float VramNonlocalMb;
+    public float VramBudgetMb;
+    public short GpuUtilPct;
+    public short GpuClockMhz;
+    public short GpuTempC;
+    public ulong GpuThrottleMask;
 }
 
 internal sealed class CaptureHandle
@@ -125,6 +135,7 @@ internal sealed class RingRecorder
 
     private bool _recordersActive;
     private ProfilerRecorder _recMainThread;
+    private ProfilerRecorder _recRenderThread;
     private ProfilerRecorder _recDrawCalls;
     private ProfilerRecorder _recSetPass;
     private ProfilerRecorder _recShadowCasters;
@@ -179,9 +190,12 @@ internal sealed class RingRecorder
     private volatile int _currentPhaseIdx = -1;
     private volatile byte _currentIsSettle;
 
-    // Optional PlayerLoop 5-phase timing (surgical attach/detach; never replaces other mods' loops)
+    // Optional PlayerLoop 5-phase timing + FinishFrameRendering/Present split (surgical attach/detach; never replaces other mods' loops)
     private bool _playerLoopActive;
+    private bool _hasFinishRenderMarkers;
     private readonly long[] _phaseTicks = new long[5]; // Early, Fixed, Update, PreLate, PostLate
+    private long _finishRenderTicks;
+    private long _finishRenderStartQpc;
     private int _activeLoopPhase = -1;
     private long _loopPhaseStartQpc;
     private int _loopSilentFrames;
@@ -299,6 +313,13 @@ internal sealed class RingRecorder
         long stageUpdate = _phaseTicks[2];
         long stagePreLate = _phaseTicks[3];
         long stagePostLate = _phaseTicks[4];
+        float stagePresentWaitMs = -1f;
+        if (_playerLoopActive && _hasFinishRenderMarkers)
+        {
+            double finishMs = _finishRenderTicks * TicksToMs;
+            double camsMs = (_accMainTotalTicks + _accOpticTotalTicks + _accOtherCamsTicks) * TicksToMs;
+            stagePresentWaitMs = (float)Math.Max(0.0, finishMs - camsMs);
+        }
 
         var sample = new FrameSample
         {
@@ -367,7 +388,17 @@ internal sealed class RingRecorder
             RagdollsActive = (short)Math.Min(_scalars.RagdollsActive, short.MaxValue),
             AnimatorsActive = (short)Math.Min(_scalars.AnimatorsActive, short.MaxValue),
             SmoothieLodSkipped = _scalars.SmoothieLodSkipped,
-            DistantShadowRemaining = _scalars.DistantShadowRemaining
+            DistantShadowRemaining = _scalars.DistantShadowRemaining,
+
+            RenderThreadMs = (_recRenderThread.Valid && _recRenderThread.Count > 0) ? (float)(_recRenderThread.LastValue * 1e-6) : -1f,
+            StagePresentWaitMs = stagePresentWaitMs,
+            VramLocalMb = _scalars.VramLocalMb,
+            VramNonlocalMb = _scalars.VramNonlocalMb,
+            VramBudgetMb = _scalars.VramBudgetMb,
+            GpuUtilPct = _scalars.GpuUtilPct,
+            GpuClockMhz = _scalars.GpuClockMhz,
+            GpuTempC = _scalars.GpuTempC,
+            GpuThrottleMask = _scalars.GpuThrottleMask
         };
 
         lock (_sync)
@@ -472,6 +503,8 @@ internal sealed class RingRecorder
         _nextStageEarlyTicks = 0;
         _nextStageFixedTicks = 0;
         for (int i = 0; i < 5; i++) _phaseTicks[i] = 0;
+        _finishRenderTicks = 0;
+        _finishRenderStartQpc = 0;
 
         _pendingStartQpc = QpcClock.Now();
         _pendingFrame = Time.frameCount;
@@ -794,6 +827,7 @@ internal sealed class RingRecorder
         if (active)
         {
             _recMainThread = ProfilerRecorder.StartNew(ProfilerCategory.Internal, "Main Thread", 15);
+            try { _recRenderThread = ProfilerRecorder.StartNew(ProfilerCategory.Internal, "Render Thread", 15); } catch { }
             _recDrawCalls = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Draw Calls Count", 15);
             _recSetPass = ProfilerRecorder.StartNew(ProfilerCategory.Render, "SetPass Calls Count", 15);
             _recShadowCasters = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Shadow Casters Count", 15);
@@ -804,6 +838,7 @@ internal sealed class RingRecorder
         else
         {
             if (_recMainThread.Valid) _recMainThread.Dispose();
+            if (_recRenderThread.Valid) _recRenderThread.Dispose();
             if (_recDrawCalls.Valid) _recDrawCalls.Dispose();
             if (_recSetPass.Valid) _recSetPass.Dispose();
             if (_recShadowCasters.Valid) _recShadowCasters.Dispose();
@@ -996,7 +1031,9 @@ internal sealed class RingRecorder
         {
             DetachPlayerLoopSurgical();
             _playerLoopActive = false;
+            _hasFinishRenderMarkers = false;
             _activeLoopPhase = -1;
+            _finishRenderStartQpc = 0;
             return;
         }
 
@@ -1067,6 +1104,7 @@ internal sealed class RingRecorder
             var phases = loop.subSystemList ?? Array.Empty<PlayerLoopSystem>();
             var wrapped = new PlayerLoopSystem[phases.Length];
 
+            bool foundFinishRender = false;
             for (int i = 0; i < phases.Length; i++)
             {
                 var phase = phases[i];
@@ -1078,12 +1116,26 @@ internal sealed class RingRecorder
                     continue;
                 }
 
-                var list = new List<PlayerLoopSystem>(steps.Length + 2);
+                var list = new List<PlayerLoopSystem>(steps.Length + 6);
                 list.Add(MakeLoopMarker(slot));
                 for (int s = 0; s < steps.Length; s++)
                 {
                     if (steps[s].type == typeof(RingRecorder)) continue;
-                    list.Add(steps[s]);
+                    string stepName = steps[s].type?.Name;
+                    bool isFinishOrPresent = slot == 4 &&
+                        (string.Equals(stepName, "FinishFrameRendering", StringComparison.Ordinal) ||
+                         string.Equals(stepName, "PresentAfterDraw", StringComparison.Ordinal));
+                    if (isFinishOrPresent)
+                    {
+                        foundFinishRender = true;
+                        list.Add(MakeFinishRenderBeginMarker());
+                        list.Add(steps[s]);
+                        list.Add(MakeFinishRenderEndMarker());
+                    }
+                    else
+                    {
+                        list.Add(steps[s]);
+                    }
                 }
                 list.Add(MakeLoopMarker(-1));
                 phase.subSystemList = list.ToArray();
@@ -1093,7 +1145,9 @@ internal sealed class RingRecorder
             loop.subSystemList = wrapped;
             PlayerLoop.SetPlayerLoop(loop);
             _playerLoopActive = true;
+            _hasFinishRenderMarkers = foundFinishRender;
             _activeLoopPhase = -1;
+            _finishRenderStartQpc = 0;
             _loopSilentFrames = 0;
         }
         catch (Exception ex)
@@ -1126,6 +1180,30 @@ internal sealed class RingRecorder
             }
             _activeLoopPhase = slot;
             _loopPhaseStartQpc = now;
+        }
+    };
+
+    private PlayerLoopSystem MakeFinishRenderBeginMarker() => new()
+    {
+        type = typeof(RingRecorder),
+        updateDelegate = () =>
+        {
+            _finishRenderStartQpc = QpcClock.Now();
+        }
+    };
+
+    private PlayerLoopSystem MakeFinishRenderEndMarker() => new()
+    {
+        type = typeof(RingRecorder),
+        updateDelegate = () =>
+        {
+            long start = _finishRenderStartQpc;
+            _finishRenderStartQpc = 0;
+            if (start > 0)
+            {
+                long dt = QpcClock.Now() - start;
+                if (dt > 0) _finishRenderTicks += dt;
+            }
         }
     };
 
@@ -1181,7 +1259,8 @@ internal sealed class RingRecorder
                     "gc_gen0_delta,mono_heap_mb,gc_mode,is_scoped,cam_turn_deg," +
                     "pos_x,pos_y,pos_z,yaw,pitch," +
                     "sun_alt,clouds,fog,rain,sun_intensity,sun_shadows,shadow_cascades,shadow_dist,lod_bias,indoor," +
-                    "bots_alive,bots_active,bots_combat,bots_visible,bots_30m,bots_80m,bots_loading,bots_delayed,ragdolls_active,animators_active,smoothie_lod_skipped,distant_shadow_rem");
+                    "bots_alive,bots_active,bots_combat,bots_visible,bots_30m,bots_80m,bots_loading,bots_delayed,ragdolls_active,animators_active,smoothie_lod_skipped,distant_shadow_rem," +
+                    "render_thread_ms,stage_present_wait_ms,vram_local_mb,vram_nonlocal_mb,vram_budget_mb,gpu_util_pct,gpu_clock_mhz,gpu_temp_c,gpu_throttle_mask");
 
                 var ic = CultureInfo.InvariantCulture;
                 var sb = new StringBuilder(512);
@@ -1245,7 +1324,16 @@ internal sealed class RingRecorder
                       .Append(s.RagdollsActive).Append(',')
                       .Append(s.AnimatorsActive).Append(',')
                       .Append(s.SmoothieLodSkipped).Append(',')
-                      .Append(s.DistantShadowRemaining);
+                      .Append(s.DistantShadowRemaining).Append(',')
+                      .Append(s.RenderThreadMs.ToString("F4", ic)).Append(',')
+                      .Append(s.StagePresentWaitMs.ToString("F4", ic)).Append(',')
+                      .Append(s.VramLocalMb.ToString("F1", ic)).Append(',')
+                      .Append(s.VramNonlocalMb.ToString("F1", ic)).Append(',')
+                      .Append(s.VramBudgetMb.ToString("F1", ic)).Append(',')
+                      .Append(s.GpuUtilPct).Append(',')
+                      .Append(s.GpuClockMhz).Append(',')
+                      .Append(s.GpuTempC).Append(',')
+                      .Append(s.GpuThrottleMask);
                     sw.WriteLine(sb.ToString());
                 }
             }

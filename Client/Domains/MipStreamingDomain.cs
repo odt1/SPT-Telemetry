@@ -51,6 +51,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         public float? LastBiasOpticOffset;
         public bool? IsLowHeadroom;
         public int? ActiveSceneLoads;
+        public bool? RetainUnusedMips;
     }
 
     public string Name => "mipstreaming";
@@ -140,8 +141,6 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         double headroomMb = Math.Round(budgetMb - nonStreamingMb, 2);
         double deficitMb = Math.Round(Math.Max(0.0, desiredTexMb - budgetMb), 2);
 
-        if (streamingActive && discardUnused)
-            anomalies.Add("DISCARD_UNUSED_MIPS_ON");
         if (streamingActive && nonStreamingMb >= budgetMb)
             anomalies.Add($"BUDGET_STARVED_BY_NON_STREAMING:nonStream={nonStreamingMb:F0}MB,budget={budgetMb:F0}MB");
         if (DiagHeuristics.IsDesiredSignificantlyExceedingBudget(streamingActive, desiredTexMb, currentTexMb, budgetMb))
@@ -186,6 +185,15 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             anomalies,
             out EngineFixesMipState efState);
         bool isLoading = baseIsLoading || (efState.ActiveSceneLoads ?? 0) > 0;
+
+        if (DiagHeuristics.ShouldFlagDiscardUnusedMipsOn(
+            streamingActive,
+            discardUnused,
+            efState.GateFixMipStreaming,
+            efState.RetainUnusedMips))
+        {
+            anomalies.Add("DISCARD_UNUSED_MIPS_ON");
+        }
 
         // 4. Camera StreamingControllers & SSAA upscaler state
         var cameras = InspectCameras(streamingActive, isHeadless, expectedQualityBias, efState, anomalies);
@@ -488,6 +496,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 
             bool? gateOn = ReadStatic<bool?>(gateType, "GateFixMipStreaming");
             bool? nativeActive = ReadStatic<bool?>(nativeType, "IsActive");
+            bool? nativeCombineActive = ReadStatic<bool?>(nativeType, "IsCombineActive");
             bool? appliedOverrides = ReadStatic<bool?>(fixType, "_appliedStreamingOverrides");
             int? activeSceneLoads = ReadStatic<int?>(fixType, "_activeSceneLoads");
             int? quadTreeMode = ReadStatic<int?>(fixType, "_quadTreeWorkerMode");
@@ -511,11 +520,15 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 
             bool? fixMipSetting = ReadConfigEntryBool(settingsType, "FixMipStreaming", out ConfigEntryBase fixEntry);
             bool? enableNativePatchesSetting = ReadConfigEntryBool(settingsType, "EnableNativePatches", out ConfigEntryBase enableNativeEntry);
+            bool? fastUnityMipSetting = ReadConfigEntryBool(settingsType, "FastUnityMipStreaming", out ConfigEntryBase fastUnityMipEntry);
+            bool? useDxgiBudgetSetting = ReadConfigEntryBool(settingsType, "MipStreamingUseDxgiBudget", out _);
+            bool? retainUnusedMipsSetting = ReadConfigEntryBool(settingsType, "MipStreamingRetainUnusedMips", out _);
             bool? protect1pSetting = ReadConfigEntryBool(settingsType, "ProtectFirstPersonWeaponMips", out _);
 
             bool? failed = null;
             bool? unavailable = null;
             bool? nativeUnavailable = null;
+            bool? fastUnityMipUnavailable = null;
             if (gateType != null)
             {
                 const BindingFlags gateMethodFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
@@ -554,6 +567,21 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                         legacyNatFailure);
                     nativeUnavailable = natState == RuntimeGateToggleState.Unavailable;
                 }
+
+                if (fastUnityMipEntry != null)
+                {
+                    bool? rawFastFailed = isFailedMi != null ? (bool)isFailedMi.Invoke(null, new object[] { fastUnityMipEntry }) : (bool?)null;
+                    bool? rawFastUnavailable = isUnavailableMi != null ? (bool)isUnavailableMi.Invoke(null, new object[] { fastUnityMipEntry }) : (bool?)null;
+                    bool legacyFastFailure = !hasExplicitUnavailable && !isHeadless && rawFastFailed == true
+                        && MemoryDiagDomain.IsRuntimeFailureEntry(fastUnityMipEntry, TryReadLegacyFailureReason(gateType, fastUnityMipEntry));
+
+                    RuntimeGateToggleState fastState = DiagHeuristics.ClassifyRuntimeGateToggle(
+                        rawFastFailed,
+                        rawFastUnavailable,
+                        hasExplicitUnavailable,
+                        legacyFastFailure);
+                    fastUnityMipUnavailable = fastState == RuntimeGateToggleState.Unavailable;
+                }
             }
 
             state.GateFixMipStreaming = gateOn;
@@ -566,18 +594,20 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             state.LastBiasOpticOffset = lastBiasOpticOffset;
             state.IsLowHeadroom = isLowHeadroom;
             state.ActiveSceneLoads = activeSceneLoads;
+            state.RetainUnusedMips = retainUnusedMipsSetting;
 
             if (DiagHeuristics.ShouldFlagEngineFixesMipStreamingFailed(failed, unavailable, isHeadless))
                 anomalies.Add("ENGINEFIXES_MIPSTREAMING_FAILED");
 
-            bool combinedNativeUnavailable = unavailable == true || nativeUnavailable == true;
+            bool combinedNativeUnavailable = unavailable == true || nativeUnavailable == true || fastUnityMipUnavailable == true;
             if (DiagHeuristics.ShouldFlagNativeDistSqPatchInactive(
                 streamingActive,
                 isHeadless,
                 gateOn,
                 enableNativePatchesSetting,
                 combinedNativeUnavailable,
-                nativeActive))
+                nativeActive,
+                fastUnityMipSetting))
             {
                 anomalies.Add("NATIVE_DISTSQ_PATCH_INACTIVE");
             }
@@ -601,11 +631,16 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 version = info.Metadata?.Version?.ToString(),
                 fix_mip_streaming_setting = fixMipSetting,
                 enable_native_patches_setting = enableNativePatchesSetting,
+                fast_unity_mip_streaming_setting = fastUnityMipSetting,
+                fast_unity_mip_unavailable = fastUnityMipUnavailable,
+                mip_use_dxgi_budget_setting = useDxgiBudgetSetting,
+                mip_retain_unused_mips_setting = retainUnusedMipsSetting,
                 protect_1p_weapon_mips_setting = protect1pSetting,
                 gate_fix_mip_streaming = gateOn,
                 failed,
                 unavailable,
                 native_distsq_active = nativeActive,
+                native_combine_active = nativeCombineActive,
                 applied_overrides = appliedOverrides,
                 active_scene_loads = activeSceneLoads,
                 quadtree_worker_mode = quadTreeMode,

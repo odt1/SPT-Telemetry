@@ -936,6 +936,92 @@ class TriageTests(unittest.TestCase):
             self.assertIn(10.0, periods, f"Expected 10s timer in {periods}")
             self.assertIn(20.0, periods, f"Expected disjoint 20s timer to survive harmonic dedup in {periods}")
 
+    def test_low_fps_burst_per_mod_cpu_and_client_mod_gpu_inventory_in_triage(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="odt_triage_burst_mods_") as tmp:
+            root = Path(tmp)
+            files = _build_replay_files(
+                capture_id="20261207-230000_woods_replay",
+                captured_at_utc="2026-12-07T23:00:00Z",
+                map_name="woods",
+                in_raid=True,
+                mono_mb=3200.0,
+                private_mb=16000.0,
+                ws_mb=13000.0,
+                mods=[
+                    {"guid": "com.odt.enginefixes", "name": "ODT-EngineFixes", "version": "0.21.4", "enabled": True},
+                    {"guid": "com.example.heavyradar", "name": "HeavyRadar", "version": "1.2.0", "enabled": True},
+                ],
+                hangs={
+                    "enabled": True,
+                    "total_freezes": 0,
+                    "total_hitches": 0,
+                    "total_bursts": 2,
+                    "mod_cpu_summary": {
+                        "total_main_samples": 32,
+                        "total_worker_samples": 64,
+                        "by_plugin": [
+                            {
+                                "guid": "com.example.heavyradar",
+                                "name": "HeavyRadar",
+                                "assembly": "HeavyRadar",
+                                "main_inclusive_pct": 62.5,
+                                "main_self_pct": 43.8,
+                                "worker_inclusive_pct": 0.0,
+                            }
+                        ],
+                    },
+                    "events": [
+                        {
+                            "kind": "low_fps_burst",
+                            "duration_ms": 640.0,
+                            "frame": 5000,
+                            "sample_count": 16,
+                            "threads": [
+                                {
+                                    "tid": 100,
+                                    "role": "main",
+                                    "sample_count": 16,
+                                    "unique_stacks": [
+                                        {
+                                            "count": 10,
+                                            "pct": 62.5,
+                                            "frames": [
+                                                {"ip": "0x1", "module": None, "is_jit": True, "symbol": "HeavyRadar.Overlay:Update", "mod_guid": "com.example.heavyradar"}
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+            mods_obj = json.loads(files["snapshots/mods.json"])
+            mods_obj["root_graphics_dlls"] = [{"name": "dxgi.dll", "size_bytes": 123456}]
+            files["snapshots/mods.json"] = json.dumps(mods_obj)
+            scene_obj = json.loads(files["snapshots/scene.json"])
+            scene_obj["mod_gpu_footprint"] = [
+                {
+                    "mod_guid": "com.example.heavyradar",
+                    "mod_name": "HeavyRadar",
+                    "active_cameras": 1,
+                    "target_rt_mb": 32.0,
+                    "render_hooks": ["RadarCam:Overlay(OnRenderImage)"],
+                }
+            ]
+            files["snapshots/scene.json"] = json.dumps(scene_obj)
+
+            zpath = _write_replay_zip(root / "woods_burst.zip", files)
+            res = run_triage([zpath])
+            self.assertEqual(res["hangs_summary"]["burst_count"], 2)
+            self.assertEqual(res["hangs_summary"]["mod_cpu_plugins"][0]["guid"], "com.example.heavyradar")
+            md = res["markdown"]
+            self.assertIn("low_fps_bursts=`2`", md)
+            self.assertIn("com.example.heavyradar", md)
+            self.assertIn("Active Client Plugins (2)", md)
+            self.assertIn("dxgi.dll", md)
+            self.assertIn("Mod GPU Footprint", md)
+
 
 if __name__ == "__main__":
     unittest.main()

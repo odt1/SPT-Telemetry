@@ -670,6 +670,124 @@ int main(void) {
     }
     printf("  PASS[9]: clock LRU module cache eviction, Start reset, and epilog bare-jmp guard verified\n");
 
+    // -------------------------------------------------------------------------
+    // Test 10: Sustained low-FPS burst + Job.Worker auto-discovery
+    // -------------------------------------------------------------------------
+    printf("[Test 10] Sustained low-FPS burst + Job.Worker thread capture...\n");
+    {
+        InterlockedExchange(&g_bg_stop, 0);
+        HANDLE hJob = CreateThread(NULL, 0, bg_render_worker, NULL, 0, NULL);
+        int named_job = 0;
+        HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+        if (hJob && hK32) {
+            fn_SetThreadDescription_t pSetDesc =
+                (fn_SetThreadDescription_t)(void *)GetProcAddress(hK32, "SetThreadDescription");
+            if (pSetDesc && SUCCEEDED(pSetDesc(hJob, L"Job.Worker 0"))) {
+                named_job = 1;
+            }
+        }
+
+        OdtHang_ConfigureLowFps(40u, 220u, 5u, 8u, 25u);
+        OdtHang_SetLowFpsArmed(1);
+        if (OdtHang_Start(main_tid, 500, 2000, 40, 0, NULL) != 0) {
+            fprintf(stderr, "FAIL[10]: OdtHang_Start failed\n");
+            return 1;
+        }
+
+        // Simulate sustained ~15 FPS (65 ms/frame for ~1 s -> well below 500 ms hitch threshold, triggers burst).
+        for (int f = 1; f <= 16; ++f) {
+            OdtHang_Heartbeat(f, 0, 0);
+            Sleep(65);
+        }
+        OdtHang_Heartbeat(17, 0, 0);
+
+        int got = wait_for_pending(1, 1500);
+        InterlockedExchange(&g_bg_stop, 1);
+        if (hJob) {
+            WaitForSingleObject(hJob, 2000);
+            CloseHandle(hJob);
+        }
+        if (!got) {
+            fprintf(stderr, "FAIL[10]: timed out waiting for low_fps_burst event\n");
+            OdtHang_Stop();
+            return 1;
+        }
+        if (OdtHang_PollEventsJson(&json) != 0 || !json || !json_validate_structure(json)) {
+            fprintf(stderr, "FAIL[10]: PollEventsJson invalid\n");
+            OdtHang_Stop();
+            return 1;
+        }
+        uint64_t bsamples = 0;
+        uint64_t tbursts = 0;
+        int has_job_role = (!named_job) || (strstr(json, "\"role\":\"Job.Worker 0\"") != NULL);
+        if (!strstr(json, "\"kind\":\"low_fps_burst\"") ||
+            !json_find_u64(json, "sample_count", &bsamples) || bsamples < 8u ||
+            !json_find_u64(json, "total_bursts", &tbursts) || tbursts < 1u ||
+            !strstr(json, "\"role\":\"main\"") ||
+            !has_job_role) {
+            fprintf(stderr, "FAIL[10]: low_fps_burst assertions failed (samples=%llu, bursts=%llu, job=%d)\nJSON: %.1200s\n",
+                (unsigned long long)bsamples, (unsigned long long)tbursts, has_job_role, json);
+            OdtHang_FreeString(json);
+            OdtHang_Stop();
+            return 1;
+        }
+        printf("  PASS[10]: sustained low_fps_burst captured (samples=%llu, main+Job.Worker 0 captured)\n",
+            (unsigned long long)bsamples);
+        OdtHang_FreeString(json);
+
+        // Test 11: On-demand manual burst during steady fast heartbeats
+        printf("[Test 11] On-demand OdtHang_TriggerBurst...\n");
+        OdtHang_ConfigureLowFps(0u, 3000u, 30u, 16u, 40u); // disable auto trigger
+        if (OdtHang_TriggerBurst(6u, 25u) != 0) {
+            fprintf(stderr, "FAIL[11]: OdtHang_TriggerBurst failed\n");
+            OdtHang_Stop();
+            return 1;
+        }
+        for (int f = 100; f < 125; ++f) {
+            OdtHang_Heartbeat(f, 0, 0);
+            Sleep(15);
+            if (OdtHang_GetPendingEventCount() > 0) break;
+        }
+        if (!wait_for_pending(1, 1000)) {
+            fprintf(stderr, "FAIL[11]: timed out waiting for manual burst\n");
+            OdtHang_Stop();
+            return 1;
+        }
+        if (OdtHang_PollEventsJson(&json) != 0 || !json || !strstr(json, "\"kind\":\"low_fps_burst\"")) {
+            fprintf(stderr, "FAIL[11]: manual burst event missing: %.800s\n", json ? json : "(null)");
+            OdtHang_FreeString(json);
+            OdtHang_Stop();
+            return 1;
+        }
+        OdtHang_FreeString(json);
+        OdtHang_Stop();
+        printf("  PASS[11]: manual OdtHang_TriggerBurst completed cleanly during steady heartbeats\n");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 12: Dynamic NVML GPU telemetry (OdtHang_QueryGpuInfo)
+    // -------------------------------------------------------------------------
+    printf("[Test 12] Dynamic NVML GPU query (OdtHang_QueryGpuInfo)...\n");
+    {
+        OdtGpuInfo gpu;
+        int32_t grc = OdtHang_QueryGpuInfo(&gpu);
+        if (grc == 0) {
+            if (gpu.flags == 0u || ((gpu.flags & ODT_GPU_FLAG_GFX_CLK) && gpu.gpu_clock_mhz == 0u)) {
+                fprintf(stderr, "FAIL[12]: NVML returned 0 but empty flags/clock (flags=0x%x, clk=%u)\n",
+                    gpu.flags, gpu.gpu_clock_mhz);
+                return 1;
+            }
+            printf("  PASS[12]: NVML ok (util=%u%%, mem=%u%%, gfx=%u MHz, mem_clk=%u MHz, temp=%u C, power=%.1f W, throttle=0x%llx, flags=0x%x)\n",
+                gpu.gpu_util_pct, gpu.mem_util_pct, gpu.gpu_clock_mhz, gpu.mem_clock_mhz,
+                gpu.temp_c, (double)gpu.power_mw / 1000.0, (unsigned long long)gpu.throttle_reasons, gpu.flags);
+        } else if (grc == -2) {
+            printf("  PASS[12]: NVML not installed/non-NVIDIA (graceful rc=-2)\n");
+        } else {
+            fprintf(stderr, "FAIL[12]: unexpected OdtHang_QueryGpuInfo rc=%d\n", grc);
+            return 1;
+        }
+    }
+
     printf("OK: all OdtHangWatch tests passed!\n");
     return 0;
 }

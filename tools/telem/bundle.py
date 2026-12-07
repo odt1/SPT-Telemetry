@@ -15,7 +15,7 @@ from .presentmon import normalize_presentmon_csv
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-# Explicit 57-column schema matching Client/Core/RingRecorder.cs verbatim so 0-row
+# Explicit 66-column schema matching Client/Core/RingRecorder.cs verbatim so 0-row
 # header-only frames.csv never fails DuckDB type inference with Binder Error.
 _FRAMES_COLS = [
     ("qpc_ticks", "BIGINT"),
@@ -75,12 +75,30 @@ _FRAMES_COLS = [
     ("animators_active", "INTEGER"),
     ("smoothie_lod_skipped", "INTEGER"),
     ("distant_shadow_rem", "INTEGER"),
+    ("render_thread_ms", "DOUBLE"),
+    ("stage_present_wait_ms", "DOUBLE"),
+    ("vram_local_mb", "DOUBLE"),
+    ("vram_nonlocal_mb", "DOUBLE"),
+    ("vram_budget_mb", "DOUBLE"),
+    ("gpu_util_pct", "INTEGER"),
+    ("gpu_clock_mhz", "INTEGER"),
+    ("gpu_temp_c", "INTEGER"),
+    ("gpu_throttle_mask", "BIGINT"),
 ]
 
 _FRAMES_COL_MAP = dict(_FRAMES_COLS)
 _FRAMES_MISSING_DEFAULTS = {
     "distant_shadow_rem": "CAST(-1 AS INTEGER)",
     "smoothie_lod_skipped": "CAST(0 AS INTEGER)",
+    "render_thread_ms": "CAST(-1.0 AS DOUBLE)",
+    "stage_present_wait_ms": "CAST(-1.0 AS DOUBLE)",
+    "vram_local_mb": "CAST(-1.0 AS DOUBLE)",
+    "vram_nonlocal_mb": "CAST(-1.0 AS DOUBLE)",
+    "vram_budget_mb": "CAST(-1.0 AS DOUBLE)",
+    "gpu_util_pct": "CAST(-1 AS INTEGER)",
+    "gpu_clock_mhz": "CAST(-1 AS INTEGER)",
+    "gpu_temp_c": "CAST(-1 AS INTEGER)",
+    "gpu_throttle_mask": "CAST(0 AS BIGINT)",
 }
 
 _PM_COLS = [

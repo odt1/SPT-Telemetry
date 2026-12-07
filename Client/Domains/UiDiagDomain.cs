@@ -147,7 +147,7 @@ internal sealed class UiDiagDomain : ITelemetryDomain
     {
         var willRenderSubs = SnapshotCanvasSubscribers("willRenderCanvases");
         var preWillRenderSubs = SnapshotCanvasSubscribers("preWillRenderCanvases");
-        var rootCanvases = BuildRootCanvasCensus();
+        var rootCanvases = BuildRootCanvasCensus(out var modUiCanvases);
 
         return new
         {
@@ -157,6 +157,7 @@ internal sealed class UiDiagDomain : ITelemetryDomain
             pre_will_render_canvases_subscribers = preWillRenderSubs,
             root_canvas_count = rootCanvases.Count,
             root_canvases = rootCanvases,
+            mod_ui_canvases = modUiCanvases,
             last_capture = _lastCapture
         };
     }
@@ -416,9 +417,10 @@ internal sealed class UiDiagDomain : ITelemetryDomain
 
     // --- Canvas Census & Subscribers ---
 
-    private static List<object> BuildRootCanvasCensus()
+    private static List<object> BuildRootCanvasCensus(out List<object> modUiCanvases)
     {
         var result = new List<object>();
+        modUiCanvases = new List<object>();
         Canvas[] allCanvases;
         try { allCanvases = UnityEngine.Object.FindObjectsByType<Canvas>(FindObjectsInactive.Exclude, FindObjectsSortMode.None); }
         catch { return result; }
@@ -452,10 +454,39 @@ internal sealed class UiDiagDomain : ITelemetryDomain
             var c = roots[i];
             int id = c.GetInstanceID();
             nestedCounts.TryGetValue(id, out int nested);
+
+            string ownerGuid = null;
+            string ownerName = null;
+            string ownerAsm = null;
+            try
+            {
+                var mbs = c.GetComponents<MonoBehaviour>();
+                for (int m = 0; m < mbs.Length; m++)
+                {
+                    if (mbs[m] == null) continue;
+                    var o = ModOwnership.ResolveType(mbs[m].GetType());
+                    if (o.IsPlugin)
+                    {
+                        ownerGuid = o.ModGuid;
+                        ownerName = o.ModName;
+                        ownerAsm = o.AssemblyName;
+                        break;
+                    }
+                    if (ownerAsm == null && !string.IsNullOrEmpty(o.AssemblyName) && o.Category != "unity")
+                    {
+                        ownerAsm = o.AssemblyName;
+                    }
+                }
+            }
+            catch { }
+
+            string path = BuildTransformPathNoCache(c.transform);
             result.Add(new
             {
                 name = c.name,
-                path = BuildTransformPathNoCache(c.transform),
+                path,
+                owner_mod_guid = ownerGuid,
+                owner_assembly = ownerAsm,
                 render_mode = c.renderMode.ToString(),
                 sorting_order = c.sortingOrder,
                 override_sorting = c.overrideSorting,
@@ -464,6 +495,19 @@ internal sealed class UiDiagDomain : ITelemetryDomain
                 world_camera = c.worldCamera != null ? c.worldCamera.name : null,
                 nested_canvases = nested
             });
+
+            if (!string.IsNullOrEmpty(ownerGuid))
+            {
+                modUiCanvases.Add(new
+                {
+                    mod_guid = ownerGuid,
+                    mod_name = ownerName,
+                    assembly = ownerAsm,
+                    canvas_name = c.name,
+                    render_mode = c.renderMode.ToString(),
+                    nested_canvases = nested
+                });
+            }
         }
 
         return result;
@@ -491,7 +535,7 @@ internal sealed class UiDiagDomain : ITelemetryDomain
                 return new { total = 0, handlers = Array.Empty<object>() };
             }
 
-            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            var counts = new Dictionary<string, (int Count, string Assembly, string ModGuid)>(StringComparer.Ordinal);
             var order = new List<string>();
             int total = 0;
             foreach (var handler in multicast.GetInvocationList())
@@ -502,13 +546,31 @@ internal sealed class UiDiagDomain : ITelemetryDomain
 
                 string typeName = declaringType?.FullName ?? declaringType?.Name;
                 string name = typeName != null ? $"{typeName}.{method.Name}" : method.Name;
-                if (!counts.TryGetValue(name, out int n)) order.Add(name);
-                counts[name] = n + 1;
+                var owner = ModOwnership.ResolveType(declaringType);
+                if (!counts.TryGetValue(name, out var cur))
+                {
+                    order.Add(name);
+                    counts[name] = (1, owner.AssemblyName, owner.IsPlugin ? owner.ModGuid : null);
+                }
+                else
+                {
+                    counts[name] = (cur.Count + 1, cur.Assembly, cur.ModGuid);
+                }
                 total++;
             }
 
             var handlers = order
-                .Select(name => new { handler = name, count = counts[name] })
+                .Select(name =>
+                {
+                    var entry = counts[name];
+                    return new
+                    {
+                        handler = name,
+                        count = entry.Count,
+                        assembly = entry.Assembly,
+                        mod_guid = entry.ModGuid
+                    };
+                })
                 .ToArray();
 
             return new { total, handlers };

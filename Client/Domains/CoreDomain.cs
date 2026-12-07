@@ -26,6 +26,21 @@ internal sealed class CoreDomain : ITelemetryDomain
     private const string ModProfilerGuid = "com.maschine.ModProfiler";
     private static readonly ConcurrentDictionary<string, (string ProductVersion, string FileVersion)> VersionInfoCache =
         new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, bool> PluginEnabledCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly string[] RootGraphicsDllPatterns =
+    {
+        "dxgi.dll", "d3d11.dll", "d3d12.dll", "dinput8.dll", "opengl32.dll",
+        "winhttp.dll", "version.dll", "ReShade*.dll", "SpecialK*.dll",
+        "nvngx_dlss*.dll", "sl.*.dll"
+    };
+
+    private static readonly string[] ModProbeLifecycleMethods =
+    {
+        "Update", "LateUpdate", "FixedUpdate", "OnGUI",
+        "OnPreCull", "OnPreRender", "OnPostRender", "OnRenderImage", "OnRenderObject"
+    };
 
     public string Name => "core";
 
@@ -40,11 +55,58 @@ internal sealed class CoreDomain : ITelemetryDomain
         registry.RegisterAction("core", "inspect", ActionInspect);
         registry.RegisterAction("core", "screenshot", ActionScreenshot);
         registry.RegisterAction("core", "modprofiler", ActionModProfiler);
+
+        registry.RegisterProbePreset("mods", BuildModsProbe);
     }
 
     public void OnTick2Hz(ref WorldScalars scalars)
     {
-        // Core domain has no per-tick world scalars.
+        // 2 Hz DXGI 1.4 local/non-local VRAM & optional NVML GPU telemetry (~15 us, zero admin).
+        if (HangWatchdog.TryQueryVramInfo(out double localMb, out double budgetMb, out double nonlocalMb, out _))
+        {
+            scalars.VramLocalMb = (float)localMb;
+            scalars.VramNonlocalMb = (float)nonlocalMb;
+            scalars.VramBudgetMb = (float)budgetMb;
+        }
+        else
+        {
+            scalars.VramLocalMb = -1f;
+            scalars.VramNonlocalMb = -1f;
+            scalars.VramBudgetMb = -1f;
+        }
+
+        if (HangWatchdog.TryQueryGpuInfo(out var gpu))
+        {
+            scalars.GpuUtilPct = (short)gpu.GpuUtilPct;
+            scalars.GpuMemUtilPct = (short)gpu.MemUtilPct;
+            scalars.GpuClockMhz = (short)gpu.GpuClockMhz;
+            scalars.GpuTempC = (short)gpu.TempC;
+            scalars.GpuThrottleMask = gpu.ThrottleReasons;
+        }
+        else
+        {
+            scalars.GpuUtilPct = -1;
+            scalars.GpuMemUtilPct = -1;
+            scalars.GpuClockMhz = -1;
+            scalars.GpuTempC = -1;
+            scalars.GpuThrottleMask = 0UL;
+        }
+    }
+
+    internal static void CapturePluginEnabledMapOnMainThread()
+    {
+        var plugins = Chainloader.PluginInfos;
+        if (plugins == null) return;
+        foreach (var kv in plugins)
+        {
+            var inst = kv.Value?.Instance;
+            if (inst == null) continue;
+            try
+            {
+                PluginEnabledCache[kv.Key] = inst.enabled;
+            }
+            catch { }
+        }
     }
 
     public void OnShutdown()
@@ -317,61 +379,263 @@ internal sealed class CoreDomain : ITelemetryDomain
     // Snapshots: mods, configs
     // -------------------------------------------------------------------------
 
+    private static (string ProductVersion, string FileVersion) ReadCachedVersionInfo(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return (null, null);
+        if (VersionInfoCache.TryGetValue(path, out var cached)) return cached;
+        if (!File.Exists(path)) return (null, null);
+        try
+        {
+            var fvi = FileVersionInfo.GetVersionInfo(path);
+            var tup = (fvi.ProductVersion, fvi.FileVersion);
+            VersionInfoCache[path] = tup;
+            return tup;
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
+
     private object SnapshotMods(Dictionary<string, string> query)
     {
         var plugins = Chainloader.PluginInfos;
-        if (plugins == null)
-        {
-            return new { count = 0, mods = Array.Empty<object>() };
-        }
+        var list = new List<object>(plugins?.Count ?? 0);
+        var knownPluginPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        var list = new List<object>(plugins.Count);
-        foreach (var kv in plugins.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+        if (plugins != null)
         {
-            var info = kv.Value;
-            string location = info?.Location;
-            string productVersion = null;
-            string fileVersion = null;
-            if (!string.IsNullOrEmpty(location))
+            foreach (var kv in plugins.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
             {
-                if (VersionInfoCache.TryGetValue(location, out var cached))
+                var info = kv.Value;
+                string location = info?.Location;
+                if (!string.IsNullOrEmpty(location))
                 {
-                    productVersion = cached.ProductVersion;
-                    fileVersion = cached.FileVersion;
+                    try { knownPluginPaths.Add(Path.GetFullPath(location)); } catch { }
                 }
-                else if (File.Exists(location))
+
+                var (productVersion, fileVersion) = ReadCachedVersionInfo(location);
+                string asmName = null;
+                try
                 {
-                    try
+                    if (info?.Instance != null)
                     {
-                        var fvi = FileVersionInfo.GetVersionInfo(location);
-                        productVersion = fvi.ProductVersion;
-                        fileVersion = fvi.FileVersion;
-                        VersionInfoCache[location] = (productVersion, fileVersion);
-                    }
-                    catch
-                    {
-                        // Ignore unreadable file metadata.
+                        asmName = info.Instance.GetType().Assembly.GetName().Name;
                     }
                 }
+                catch { }
+                if (string.IsNullOrEmpty(asmName) && !string.IsNullOrEmpty(location))
+                {
+                    try { asmName = Path.GetFileNameWithoutExtension(location); } catch { }
+                }
+
+                bool? enabled = PluginEnabledCache.TryGetValue(kv.Key, out bool en) ? en : (bool?)null;
+
+                list.Add(new
+                {
+                    guid = info?.Metadata?.GUID ?? kv.Key,
+                    name = info?.Metadata?.Name ?? kv.Key,
+                    assembly_name = asmName,
+                    version = info?.Metadata?.Version?.ToString(),
+                    product_version = productVersion,
+                    file_version = fileVersion,
+                    location,
+                    config_count = info?.Instance?.Config?.Count ?? 0,
+                    has_instance = info?.Instance != null,
+                    enabled
+                });
             }
-
-            list.Add(new
-            {
-                guid = info?.Metadata?.GUID ?? kv.Key,
-                name = info?.Metadata?.Name ?? kv.Key,
-                version = info?.Metadata?.Version?.ToString(),
-                product_version = productVersion,
-                file_version = fileVersion,
-                location,
-                config_count = info?.Instance?.Config?.Count ?? 0,
-                has_instance = info?.Instance != null
-            });
         }
+
+        // Background-safe inventory of BepInEx preloader patchers, non-plugin/native DLLs under plugins/,
+        // and graphics hook DLLs in the game root (ReShade, SpecialK, DXGI proxies, DLSS overrides).
+        var patchers = ScanDllDirectory(BepInEx.Paths.PatcherPluginPath, excludePaths: null);
+        var extraPluginDlls = ScanDllDirectory(BepInEx.Paths.PluginPath, excludePaths: knownPluginPaths);
+        var rootGraphicsDlls = ScanRootGraphicsDlls(BepInEx.Paths.GameRootPath);
 
         return new
         {
             count = list.Count,
-            mods = list
+            mods = list,
+            patcher_count = patchers.Count,
+            patchers,
+            extra_plugin_dll_count = extraPluginDlls.Count,
+            extra_plugin_dlls = extraPluginDlls,
+            root_graphics_dlls = rootGraphicsDlls
+        };
+    }
+
+    private static List<object> ScanDllDirectory(string rootDir, HashSet<string> excludePaths)
+    {
+        var items = new List<object>();
+        if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir)) return items;
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(rootDir, "*.dll", SearchOption.AllDirectories))
+            {
+                if (items.Count >= 256) break;
+                string full;
+                try { full = Path.GetFullPath(file); } catch { continue; }
+                if (excludePaths != null && excludePaths.Contains(full)) continue;
+                var (pv, fv) = ReadCachedVersionInfo(full);
+                long size = 0;
+                try { size = new FileInfo(full).Length; } catch { }
+                items.Add(new
+                {
+                    name = Path.GetFileName(full),
+                    location = full,
+                    size_bytes = size,
+                    product_version = pv,
+                    file_version = fv
+                });
+            }
+        }
+        catch { }
+        return items;
+    }
+
+    private static List<object> ScanRootGraphicsDlls(string gameRoot)
+    {
+        var items = new List<object>();
+        if (string.IsNullOrWhiteSpace(gameRoot) || !Directory.Exists(gameRoot)) return items;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            for (int i = 0; i < RootGraphicsDllPatterns.Length; i++)
+            {
+                foreach (string file in Directory.EnumerateFiles(gameRoot, RootGraphicsDllPatterns[i], SearchOption.TopDirectoryOnly))
+                {
+                    string fname = Path.GetFileName(file);
+                    if (string.IsNullOrEmpty(fname) || !seen.Add(fname)) continue;
+                    var (pv, fv) = ReadCachedVersionInfo(file);
+                    long size = 0;
+                    try { size = new FileInfo(file).Length; } catch { }
+                    items.Add(new
+                    {
+                        name = fname,
+                        location = file,
+                        size_bytes = size,
+                        product_version = pv,
+                        file_version = fv
+                    });
+                }
+            }
+        }
+        catch { }
+        return items;
+    }
+
+    // On-demand opt-in Harmony micro-profiler preset ("mods"): instruments third-party plugin Unity
+    // lifecycle callbacks (Update/LateUpdate/FixedUpdate/OnGUI/render hooks) + active Harmony patch
+    // methods for a few seconds and unpatches cleanly with zero permanent overhead.
+    private static ProbeSpec BuildModsProbe()
+    {
+        const int MaxTargets = 180;
+        const int MinIlBytes = 12;
+        var targets = new List<ProbeTargetSpec>();
+        var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        void TryAddMethod(MethodInfo mi, string guid)
+        {
+            if (mi == null || targets.Count >= MaxTargets) return;
+            if (mi.IsAbstract || mi.IsGenericMethod || mi.ContainsGenericParameters) return;
+            var dt = mi.DeclaringType;
+            if (dt == null || dt.IsGenericType || dt.ContainsGenericParameters) return;
+
+            int ilLen = 0;
+            try { ilLen = mi.GetMethodBody()?.GetILAsByteArray()?.Length ?? 0; } catch { return; }
+            if (ilLen < MinIlBytes) return;
+
+            string asmName = dt.Assembly?.GetName()?.Name;
+            if (string.IsNullOrEmpty(asmName)) return;
+            string dedup = $"{asmName}|{dt.FullName}|{mi.Name}";
+            if (!seenKeys.Add(dedup)) return;
+
+            var pars = mi.GetParameters();
+            string[] paramTypes = pars.Length > 0 ? pars.Select(p => p.ParameterType.FullName ?? p.ParameterType.Name).ToArray() : null;
+            targets.Add(new ProbeTargetSpec
+            {
+                Assembly = asmName,
+                Type = dt.FullName,
+                Method = mi.Name,
+                ParameterTypes = paramTypes,
+                Label = $"[{guid}] {dt.Name}.{mi.Name}"
+            });
+        }
+
+        var plugins = Chainloader.PluginInfos;
+        if (plugins != null)
+        {
+            var scannedAsms = new HashSet<Assembly>();
+            foreach (var kv in plugins.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                string guid = kv.Value?.Metadata?.GUID ?? kv.Key;
+                if (string.Equals(guid, ModInfo.Guid, StringComparison.OrdinalIgnoreCase)) continue;
+                var inst = kv.Value?.Instance;
+                if (inst == null) continue;
+                Assembly asm = inst.GetType().Assembly;
+                if (asm == null || !scannedAsms.Add(asm)) continue;
+
+                Type[] types;
+                try { types = asm.GetTypes(); }
+                catch (ReflectionTypeLoadException rtle) { types = rtle.Types; }
+                catch { continue; }
+                if (types == null) continue;
+
+                for (int i = 0; i < types.Length && targets.Count < MaxTargets; i++)
+                {
+                    Type t = types[i];
+                    if (t == null || t.IsAbstract || t.IsInterface || t.IsGenericType || t.ContainsGenericParameters) continue;
+                    if (!typeof(MonoBehaviour).IsAssignableFrom(t)) continue;
+
+                    for (int m = 0; m < ModProbeLifecycleMethods.Length && targets.Count < MaxTargets; m++)
+                    {
+                        var mi = t.GetMethod(
+                            ModProbeLifecycleMethods[m],
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                        TryAddMethod(mi, guid);
+                    }
+                }
+            }
+        }
+
+        // Also include third-party Harmony prefix/postfix patch methods (skipping ODT-Telemetry & Harmony).
+        try
+        {
+            foreach (var patched in Harmony.GetAllPatchedMethods())
+            {
+                if (targets.Count >= MaxTargets) break;
+                if (patched == null) continue;
+                var info = Harmony.GetPatchInfo(patched);
+                if (info == null) continue;
+
+                void CollectPatches(IEnumerable<Patch> list)
+                {
+                    if (list == null) return;
+                    foreach (var p in list)
+                    {
+                        if (targets.Count >= MaxTargets) break;
+                        if (p?.PatchMethod == null) continue;
+                        if (!string.IsNullOrEmpty(p.owner) &&
+                            p.owner.StartsWith(ModInfo.Guid, StringComparison.OrdinalIgnoreCase)) continue;
+                        var owner = ModOwnership.ResolveType(p.PatchMethod.DeclaringType);
+                        if (!owner.IsPlugin || string.Equals(owner.ModGuid, ModInfo.Guid, StringComparison.OrdinalIgnoreCase)) continue;
+                        TryAddMethod(p.PatchMethod, owner.ModGuid);
+                    }
+                }
+
+                CollectPatches(info.Prefixes);
+                CollectPatches(info.Postfixes);
+            }
+        }
+        catch { }
+
+        return new ProbeSpec
+        {
+            Name = "mods",
+            DurationSec = 5.0f,
+            CaptureCallers = false,
+            Targets = targets
         };
     }
 

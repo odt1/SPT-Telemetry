@@ -47,6 +47,16 @@ internal struct WorldScalars
     // Optional external mod counters (Smoothie / DERP) & DistantShadow progress
     public int SmoothieLodSkipped;
     public int DistantShadowRemaining;
+
+    // 2 Hz DXGI 1.4 VRAM & optional NVML GPU telemetry (-1 = unavailable)
+    public float VramLocalMb;
+    public float VramNonlocalMb;
+    public float VramBudgetMb;
+    public short GpuUtilPct;
+    public short GpuMemUtilPct;
+    public short GpuClockMhz;
+    public short GpuTempC;
+    public ulong GpuThrottleMask;
 }
 
 internal interface ITelemetryDomain

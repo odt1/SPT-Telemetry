@@ -38,7 +38,8 @@
 #define STACK_COPY_BYTES     32768u
 #define MAX_STACK_DEPTH      32u
 #define MAX_UNIQUE_STACKS    64u
-#define MAX_SECONDARY_THRDS  8u
+#define MAX_SECONDARY_THRDS  12u
+#define MAX_JOB_WORKERS      4u
 #define MAX_WATCHED_THREADS  (1u + MAX_SECONDARY_THRDS)
 #define EVENT_RING_CAP       64u
 #define MOD_CACHE_CAP        512u
@@ -126,8 +127,9 @@ typedef struct ThreadSamples {
 } ThreadSamples;
 
 typedef enum EventKind {
-    EVENT_KIND_HITCH  = 1,
-    EVENT_KIND_FREEZE = 2
+    EVENT_KIND_HITCH   = 1,
+    EVENT_KIND_FREEZE  = 2,
+    EVENT_KIND_LOW_FPS = 3
 } EventKind;
 
 typedef struct HangEvent {
@@ -175,11 +177,29 @@ static volatile LONGLONG g_resume_qpc      = 0;
 
 static volatile LONGLONG g_total_hitches     = 0;
 static volatile LONGLONG g_total_freezes     = 0;
+static volatile LONGLONG g_total_bursts      = 0;
 static volatile LONGLONG g_total_samples     = 0;
 static volatile LONGLONG g_suspend_us_max    = 0;
 static volatile LONGLONG g_unrecovered_dumps = 0;
 static volatile LONGLONG g_dropped_events    = 0;
 static volatile LONG     g_watched_threads   = 0;
+
+static volatile LONG     g_low_fps_ms          = 50;
+static volatile LONG     g_low_fps_sustain_ms  = 3000;
+static volatile LONG     g_low_fps_cooldown_s  = 30;
+static volatile LONG     g_low_fps_samples     = 16;
+static volatile LONG     g_low_fps_interval_ms = 40;
+static volatile LONG     g_low_fps_armed       = 1;
+static volatile LONG     g_burst_req           = 0;
+static volatile LONG     g_burst_req_samples   = 16;
+static volatile LONG     g_burst_req_interval  = 40;
+
+// Main-thread-only low-FPS streak state (touched exclusively in OdtHang_Heartbeat & OdtHang_Start).
+static int64_t  g_hb_prev_qpc    = 0;
+static int64_t  g_slow_since_qpc = 0;
+static uint32_t g_slow_frames    = 0;
+static uint32_t g_fast_frames    = 0;
+static int64_t  g_last_burst_qpc = 0;
 
 static int64_t  g_qpc_freq        = 10000000;
 static uint32_t g_main_tid        = 0;
@@ -1071,13 +1091,22 @@ static int wcs_contains_ci(const WCHAR *hay, const WCHAR *needle) {
     return 0;
 }
 
-static int match_interesting_thread_desc(const WCHAR *wdesc) {
+static int match_priority_thread_desc(const WCHAR *wdesc) {
     if (!wdesc || wdesc[0] == L'\0') return 0;
     if (wcs_contains_ci(wdesc, L"UnityGfxDeviceWorker")) return 1;
     if (wcs_contains_ci(wdesc, L"Render")) return 1;
     if (wcs_contains_ci(wdesc, L"FMOD")) return 1;
     if (wcs_contains_ci(wdesc, L"Audio")) return 1;
     if (wcsstr(wdesc, L"GC") != NULL) return 1;
+    return 0;
+}
+
+static int match_worker_thread_desc(const WCHAR *wdesc) {
+    if (!wdesc || wdesc[0] == L'\0') return 0;
+    if (wcs_contains_ci(wdesc, L"Job.Worker")) return 1;
+    if (wcs_contains_ci(wdesc, L"Background Job")) return 1;
+    if (wcs_contains_ci(wdesc, L"Loading.Preload")) return 1;
+    if (wcs_contains_ci(wdesc, L"AsyncReadManager")) return 1;
     return 0;
 }
 
@@ -1140,8 +1169,12 @@ static uint32_t build_freeze_watched_threads(WatchedThread *list) {
     }
 
     // Auto-discover remaining slots via Toolhelp32 + GetThreadDescription.
+    // Two-tier priority: always keep Gfx/Render/GC/Audio slots first, then up to MAX_JOB_WORKERS job/loading workers.
     resolve_thread_desc_api();
     if (g_pGetThreadDescription && n < MAX_WATCHED_THREADS) {
+        RegisteredThread deferred_workers[MAX_JOB_WORKERS];
+        uint32_t deferred_count = 0;
+
         DWORD pid = GetCurrentProcessId();
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap != INVALID_HANDLE_VALUE) {
@@ -1149,7 +1182,6 @@ static uint32_t build_freeze_watched_threads(WatchedThread *list) {
             te.dwSize = sizeof(te);
             if (Thread32First(snap, &te)) {
                 do {
-                    if (n >= MAX_WATCHED_THREADS) break;
                     if (te.th32OwnerProcessID != pid) continue;
                     uint32_t tid = (uint32_t)te.th32ThreadID;
                     if (tid == g_main_tid || tid == g_watchdog_tid) continue;
@@ -1167,7 +1199,11 @@ static uint32_t build_freeze_watched_threads(WatchedThread *list) {
                     CloseHandle(hq);
 
                     if (SUCCEEDED(hr) && wdesc) {
-                        if (match_interesting_thread_desc(wdesc)) {
+                        int is_prio = match_priority_thread_desc(wdesc);
+                        int is_wrk  = (!is_prio && deferred_count < MAX_JOB_WORKERS)
+                            ? match_worker_thread_desc(wdesc)
+                            : 0;
+                        if (is_prio && n < MAX_WATCHED_THREADS) {
                             HANDLE hs = open_sampleable_thread(tid);
                             if (hs) {
                                 char role_utf8[ROLE_BUF_LEN];
@@ -1185,12 +1221,36 @@ static uint32_t build_freeze_watched_threads(WatchedThread *list) {
                                 copy_cstr(list[n].role, sizeof(list[n].role), role_utf8);
                                 n += 1u;
                             }
+                        } else if (is_wrk) {
+                            char role_utf8[ROLE_BUF_LEN];
+                            int rn = WideCharToMultiByte(
+                                CP_UTF8, 0, wdesc, -1,
+                                role_utf8, (int)sizeof(role_utf8), NULL, NULL);
+                            if (rn <= 0) {
+                                copy_cstr(role_utf8, sizeof(role_utf8), "Job.Worker");
+                            } else {
+                                role_utf8[sizeof(role_utf8) - 1u] = '\0';
+                            }
+                            deferred_workers[deferred_count].tid = tid;
+                            copy_cstr(deferred_workers[deferred_count].role,
+                                sizeof(deferred_workers[deferred_count].role), role_utf8);
+                            deferred_count += 1u;
                         }
                         LocalFree(wdesc);
                     }
                 } while (Thread32Next(snap, &te));
             }
             CloseHandle(snap);
+        }
+
+        for (uint32_t w = 0; w < deferred_count && n < MAX_WATCHED_THREADS; ++w) {
+            HANDLE hs = open_sampleable_thread(deferred_workers[w].tid);
+            if (!hs) continue;
+            list[n].tid = deferred_workers[w].tid;
+            list[n].handle = hs;
+            list[n].owns_handle = 1;
+            copy_cstr(list[n].role, sizeof(list[n].role), deferred_workers[w].role);
+            n += 1u;
         }
     }
 
@@ -1326,7 +1386,9 @@ static void jw_json_str(JsonWriter *w, const char *s) {
 }
 
 static void write_event_json(JsonWriter *w, const HangEvent *ev) {
-    const char *kind_str = (ev->kind == EVENT_KIND_FREEZE) ? "freeze" : "hitch";
+    const char *kind_str = (ev->kind == EVENT_KIND_FREEZE) ? "freeze"
+                         : (ev->kind == EVENT_KIND_LOW_FPS) ? "low_fps_burst"
+                         : "hitch";
     jw_printf(w,
         "{\"kind\":\"%s\",\"duration_ms\":%.2f,\"frame\":%d,"
         "\"start_qpc\":%llu,\"end_qpc\":%llu,\"qpc_freq\":%llu,"
@@ -1562,7 +1624,8 @@ static void push_completed_event(const HangEvent *ev) {
 typedef enum WatchState {
     WATCH_IDLE   = 0,
     WATCH_HITCH  = 1,
-    WATCH_FREEZE = 2
+    WATCH_FREEZE = 2,
+    WATCH_BURST  = 3
 } WatchState;
 
 static DWORD WINAPI watchdog_thread_proc(LPVOID arg) {
@@ -1574,24 +1637,28 @@ static DWORD WINAPI watchdog_thread_proc(LPVOID arg) {
     uint32_t freeze_thread_count = 0;
 
     WatchState state = WATCH_IDLE;
-    int64_t last_seen_seq = InterlockedCompareExchange64(&g_hb_seq, 0, 0);
-    int64_t episode_start_qpc = 0;
-    int32_t episode_frame = 0;
-    int64_t hitch_sample1_qpc = 0;
-    int     hitch_samples_taken = 0;
-    int     unrecovered_dumped = 0;
-    int64_t next_poll_qpc = 0;
+    int64_t  last_seen_seq = InterlockedCompareExchange64(&g_hb_seq, 0, 0);
+    int64_t  episode_start_qpc = 0;
+    int32_t  episode_frame = 0;
+    int64_t  hitch_sample1_qpc = 0;
+    int      hitch_samples_taken = 0;
+    uint32_t burst_samples_taken = 0;
+    uint32_t burst_target_samples = 16u;
+    uint32_t burst_interval_ms = 40u;
+    int      unrecovered_dumped = 0;
+    int64_t  next_poll_qpc = 0;
 
     InterlockedExchange(&g_watched_threads, 1);
 
     for (;;) {
         DWORD wait_ms = 10u;
-        if (state == WATCH_FREEZE) {
+        if (state == WATCH_FREEZE || state == WATCH_BURST) {
+            uint32_t cap_ms = (state == WATCH_BURST) ? burst_interval_ms : g_poll_ms;
             int64_t now_for_wait = qpc_now();
             if (next_poll_qpc > now_for_wait) {
                 int64_t rem_ms = ((next_poll_qpc - now_for_wait) * 1000LL) / g_qpc_freq;
                 if (rem_ms < 1) rem_ms = 1;
-                if (rem_ms > (int64_t)g_poll_ms) rem_ms = (int64_t)g_poll_ms;
+                if (rem_ms > (int64_t)cap_ms) rem_ms = (int64_t)cap_ms;
                 wait_ms = (DWORD)rem_ms;
             } else {
                 wait_ms = 1u;
@@ -1620,11 +1687,13 @@ static DWORD WINAPI watchdog_thread_proc(LPVOID arg) {
                 InterlockedExchange64(&g_resume_qpc, 0);
                 state = WATCH_IDLE;
             }
+            InterlockedExchange(&g_burst_req, 0);
             last_seen_seq = hb_seq;
             continue;
         }
 
         // Did heartbeat resume while we were tracking a hitch or freeze?
+        // Note: during WATCH_BURST the main thread is still ticking (slowly), so heartbeats do NOT abort the burst.
         if (hb_seq != last_seen_seq) {
             if (state == WATCH_HITCH || state == WATCH_FREEZE) {
                 int64_t resume_qpc = InterlockedExchange64(&g_resume_qpc, 0);
@@ -1662,10 +1731,17 @@ static DWORD WINAPI watchdog_thread_proc(LPVOID arg) {
                 state = WATCH_IDLE;
             }
             last_seen_seq = hb_seq;
-            continue;
+            if (state != WATCH_BURST) {
+                // Check whether a sustained low-FPS or on-demand stack burst was requested while idle.
+                if (state == WATCH_IDLE && InterlockedCompareExchange(&g_burst_req, 0, 0) != 0) {
+                    // Fall through to WATCH_IDLE burst arming below.
+                } else {
+                    continue;
+                }
+            }
         }
 
-        // No new heartbeat yet; check stall duration.
+        // Check stall age (zero if heartbeat just updated this iteration).
         double age_ms = (now_qpc > hb_qpc && g_qpc_freq > 0)
             ? ((double)(now_qpc - hb_qpc) * 1000.0 / (double)g_qpc_freq)
             : 0.0;
@@ -1709,6 +1785,82 @@ static DWORD WINAPI watchdog_thread_proc(LPVOID arg) {
                     stack_buf, sizeof(stack_buf));
                 hitch_sample1_qpc = qpc_now();
                 hitch_samples_taken = 1;
+            } else if (InterlockedExchange(&g_burst_req, 0) != 0) {
+                LONG req_s = InterlockedCompareExchange(&g_burst_req_samples, 0, 0);
+                LONG req_iv = InterlockedCompareExchange(&g_burst_req_interval, 0, 0);
+                if (req_s < 4) req_s = 4;
+                if (req_s > 48) req_s = 48;
+                if (req_iv < 20) req_iv = 20;
+                if (req_iv > 200) req_iv = 200;
+
+                burst_target_samples = (uint32_t)req_s;
+                burst_interval_ms = (uint32_t)req_iv;
+                burst_samples_taken = 0u;
+
+                memset(g_cur_event, 0, sizeof(*g_cur_event));
+                episode_start_qpc = now_qpc;
+                episode_frame = hb_frame;
+                unrecovered_dumped = 0;
+
+                freeze_thread_count = build_freeze_watched_threads(freeze_threads);
+                state = WATCH_BURST;
+
+                g_cur_event->sample_count += 1u;
+                for (uint32_t t = 0; t < freeze_thread_count; ++t) {
+                    sample_one_thread(
+                        g_cur_event,
+                        freeze_threads[t].tid,
+                        freeze_threads[t].handle,
+                        freeze_threads[t].role,
+                        stack_buf,
+                        sizeof(stack_buf));
+                }
+                burst_samples_taken = 1u;
+                next_poll_qpc = qpc_now() + ((int64_t)burst_interval_ms * g_qpc_freq) / 1000LL;
+            }
+        } else if (state == WATCH_BURST) {
+            if (g_freeze_ms > 0u && age_ms >= (double)g_freeze_ms) {
+                // Main thread transitioned from slow FPS into a full freeze mid-burst: promote seamlessly.
+                episode_start_qpc = hb_qpc;
+                episode_frame = hb_frame;
+                InterlockedExchange64(&g_resume_qpc, 0);
+                InterlockedExchange(&g_in_stall, 1);
+                state = WATCH_FREEZE;
+                next_poll_qpc = qpc_now() + ((int64_t)g_poll_ms * g_qpc_freq) / 1000LL;
+            } else if (now_qpc >= next_poll_qpc) {
+                g_cur_event->sample_count += 1u;
+                for (uint32_t t = 0; t < freeze_thread_count; ++t) {
+                    sample_one_thread(
+                        g_cur_event,
+                        freeze_threads[t].tid,
+                        freeze_threads[t].handle,
+                        freeze_threads[t].role,
+                        stack_buf,
+                        sizeof(stack_buf));
+                }
+                burst_samples_taken += 1u;
+                if (burst_samples_taken >= burst_target_samples) {
+                    int64_t end_qpc = qpc_now();
+                    HangEvent *ev = g_cur_event;
+                    ev->kind = EVENT_KIND_LOW_FPS;
+                    ev->start_qpc = (uint64_t)episode_start_qpc;
+                    ev->end_qpc = (uint64_t)end_qpc;
+                    ev->qpc_freq = (uint64_t)g_qpc_freq;
+                    ev->frame = episode_frame;
+                    ev->recovered = 1u;
+                    ev->duration_ms = (end_qpc > episode_start_qpc && g_qpc_freq > 0)
+                        ? ((double)(end_qpc - episode_start_qpc) * 1000.0 / (double)g_qpc_freq)
+                        : 0.0;
+                    push_completed_event(ev);
+                    InterlockedIncrement64(&g_total_bursts);
+                    if (freeze_thread_count > 0u) {
+                        release_watched_threads(freeze_threads, &freeze_thread_count);
+                        InterlockedExchange(&g_watched_threads, 1);
+                    }
+                    state = WATCH_IDLE;
+                } else {
+                    next_poll_qpc = qpc_now() + ((int64_t)burst_interval_ms * g_qpc_freq) / 1000LL;
+                }
             }
         } else if (state == WATCH_HITCH) {
             if (g_freeze_ms > 0u && age_ms >= (double)g_freeze_ms) {
@@ -1879,12 +2031,19 @@ ODT_EXPORT int32_t OdtHang_Start(
 
     InterlockedExchange64(&g_total_hitches, 0);
     InterlockedExchange64(&g_total_freezes, 0);
+    InterlockedExchange64(&g_total_bursts, 0);
     InterlockedExchange64(&g_total_samples, 0);
     InterlockedExchange64(&g_suspend_us_max, 0);
     InterlockedExchange64(&g_unrecovered_dumps, 0);
     InterlockedExchange64(&g_dropped_events, 0);
     InterlockedExchange(&g_in_stall, 0);
     InterlockedExchange64(&g_resume_qpc, 0);
+    InterlockedExchange(&g_burst_req, 0);
+    g_hb_prev_qpc    = 0;
+    g_slow_since_qpc = 0;
+    g_slow_frames    = 0;
+    g_fast_frames    = 0;
+    g_last_burst_qpc = 0;
 
     int64_t now = qpc_now();
     InterlockedExchange(&g_hb_frame, 0);
@@ -1916,6 +2075,10 @@ ODT_EXPORT void OdtHang_Heartbeat(int32_t frame, uint64_t qpc_ticks, int32_t sup
         InterlockedExchange(&g_hb_frame, (LONG)frame);
         InterlockedExchange64(&g_hb_qpc, (LONGLONG)ticks);
         InterlockedIncrement64(&g_hb_seq);
+        g_hb_prev_qpc    = 0;
+        g_slow_since_qpc = 0;
+        g_slow_frames    = 0;
+        g_fast_frames    = 0;
     } else {
         if (InterlockedCompareExchange(&g_in_stall, 0, 0) != 0) {
             InterlockedCompareExchange64(&g_resume_qpc, (LONGLONG)ticks, 0);
@@ -1924,7 +2087,100 @@ ODT_EXPORT void OdtHang_Heartbeat(int32_t frame, uint64_t qpc_ticks, int32_t sup
         InterlockedExchange64(&g_hb_qpc, (LONGLONG)ticks);
         InterlockedExchange(&g_hb_suppress, 0);
         InterlockedIncrement64(&g_hb_seq);
+
+        // Lock-free sustained low-FPS streak detector (~10 ns/frame on main thread).
+        LONG thresh_ms = InterlockedCompareExchange(&g_low_fps_ms, 0, 0);
+        LONG armed = InterlockedCompareExchange(&g_low_fps_armed, 0, 0);
+        if (thresh_ms > 0 && armed != 0 && g_qpc_freq > 0) {
+            if (g_hb_prev_qpc > 0 && ticks > g_hb_prev_qpc) {
+                int64_t dt_ms = ((ticks - g_hb_prev_qpc) * 1000LL) / g_qpc_freq;
+                if (dt_ms >= (int64_t)thresh_ms) {
+                    if (g_slow_since_qpc == 0) {
+                        g_slow_since_qpc = g_hb_prev_qpc;
+                        g_slow_frames = 1u;
+                        g_fast_frames = 0u;
+                    } else {
+                        g_slow_frames += 1u;
+                    }
+                    LONG sustain_ms = InterlockedCompareExchange(&g_low_fps_sustain_ms, 0, 0);
+                    if (sustain_ms < 200) sustain_ms = 200;
+                    int64_t slow_dur_ms = ((ticks - g_slow_since_qpc) * 1000LL) / g_qpc_freq;
+                    if (g_slow_frames >= 4u && slow_dur_ms >= (int64_t)sustain_ms) {
+                        LONG cooldown_s = InterlockedCompareExchange(&g_low_fps_cooldown_s, 0, 0);
+                        int64_t cooldown_ticks = (int64_t)cooldown_s * g_qpc_freq;
+                        if (g_last_burst_qpc == 0 || (ticks - g_last_burst_qpc) >= cooldown_ticks) {
+                            LONG bs = InterlockedCompareExchange(&g_low_fps_samples, 0, 0);
+                            LONG bi = InterlockedCompareExchange(&g_low_fps_interval_ms, 0, 0);
+                            InterlockedExchange(&g_burst_req_samples, bs);
+                            InterlockedExchange(&g_burst_req_interval, bi);
+                            if (InterlockedCompareExchange(&g_burst_req, 1, 0) == 0) {
+                                g_last_burst_qpc = ticks;
+                            }
+                            g_slow_since_qpc = 0;
+                            g_slow_frames = 0u;
+                            g_fast_frames = 0u;
+                        }
+                    }
+                } else if (g_slow_since_qpc != 0) {
+                    g_fast_frames += 1u;
+                    if (g_fast_frames >= 4u) {
+                        g_slow_since_qpc = 0;
+                        g_slow_frames = 0u;
+                        g_fast_frames = 0u;
+                    }
+                }
+            }
+            g_hb_prev_qpc = ticks;
+        } else {
+            g_hb_prev_qpc    = 0;
+            g_slow_since_qpc = 0;
+            g_slow_frames    = 0u;
+            g_fast_frames    = 0u;
+        }
     }
+}
+
+ODT_EXPORT void OdtHang_ConfigureLowFps(
+    uint32_t threshold_ms,
+    uint32_t sustain_ms,
+    uint32_t cooldown_sec,
+    uint32_t samples,
+    uint32_t interval_ms)
+{
+    if (sustain_ms < 200u) sustain_ms = 200u;
+    if (sustain_ms > 60000u) sustain_ms = 60000u;
+    if (cooldown_sec > 600u) cooldown_sec = 600u;
+    if (samples < 4u) samples = 4u;
+    if (samples > 48u) samples = 48u;
+    if (interval_ms < 20u) interval_ms = 20u;
+    if (interval_ms > 200u) interval_ms = 200u;
+
+    InterlockedExchange(&g_low_fps_ms, (LONG)threshold_ms);
+    InterlockedExchange(&g_low_fps_sustain_ms, (LONG)sustain_ms);
+    InterlockedExchange(&g_low_fps_cooldown_s, (LONG)cooldown_sec);
+    InterlockedExchange(&g_low_fps_samples, (LONG)samples);
+    InterlockedExchange(&g_low_fps_interval_ms, (LONG)interval_ms);
+}
+
+ODT_EXPORT void OdtHang_SetLowFpsArmed(int32_t armed) {
+    InterlockedExchange(&g_low_fps_armed, armed ? 1 : 0);
+}
+
+ODT_EXPORT int32_t OdtHang_TriggerBurst(uint32_t samples, uint32_t interval_ms) {
+    if (InterlockedCompareExchange(&g_running, 0, 0) == 0) return -1;
+    if (samples == 0u) samples = (uint32_t)InterlockedCompareExchange(&g_low_fps_samples, 0, 0);
+    if (interval_ms == 0u) interval_ms = (uint32_t)InterlockedCompareExchange(&g_low_fps_interval_ms, 0, 0);
+    if (samples < 4u) samples = 4u;
+    if (samples > 48u) samples = 48u;
+    if (interval_ms < 20u) interval_ms = 20u;
+    if (interval_ms > 200u) interval_ms = 200u;
+
+    InterlockedExchange(&g_burst_req_samples, (LONG)samples);
+    InterlockedExchange(&g_burst_req_interval, (LONG)interval_ms);
+    if (InterlockedCompareExchange(&g_burst_req, 2, 0) != 0) {
+        return 1; // burst already queued
+    }
+    return 0;
 }
 
 static int is_thread_alive(uint32_t tid) {
@@ -1993,17 +2249,19 @@ ODT_EXPORT int32_t OdtHang_PollEventsJson(char **out_json) {
 
     uint64_t total_hitches  = (uint64_t)InterlockedCompareExchange64(&g_total_hitches, 0, 0);
     uint64_t total_freezes  = (uint64_t)InterlockedCompareExchange64(&g_total_freezes, 0, 0);
+    uint64_t total_bursts   = (uint64_t)InterlockedCompareExchange64(&g_total_bursts, 0, 0);
     uint64_t dropped_events = (uint64_t)InterlockedCompareExchange64(&g_dropped_events, 0, 0);
 
     jw_printf(&jw,
         "{\"running\":%s,\"main_tid\":%u,\"hitch_ms\":%u,\"freeze_ms\":%u,"
-        "\"total_hitches\":%llu,\"total_freezes\":%llu,\"dropped_events\":%llu,\"events\":[",
+        "\"total_hitches\":%llu,\"total_freezes\":%llu,\"total_bursts\":%llu,\"dropped_events\":%llu,\"events\":[",
         running ? "true" : "false",
         main_tid,
         hitch_ms,
         freeze_ms,
         (unsigned long long)total_hitches,
         (unsigned long long)total_freezes,
+        (unsigned long long)total_bursts,
         (unsigned long long)dropped_events);
 
     AcquireSRWLockExclusive(&g_ring_lock);
@@ -2053,16 +2311,20 @@ ODT_EXPORT int32_t OdtHang_GetStatsJson(char **out_json) {
 
     uint64_t total_hitches     = (uint64_t)InterlockedCompareExchange64(&g_total_hitches, 0, 0);
     uint64_t total_freezes     = (uint64_t)InterlockedCompareExchange64(&g_total_freezes, 0, 0);
+    uint64_t total_bursts      = (uint64_t)InterlockedCompareExchange64(&g_total_bursts, 0, 0);
     uint64_t total_samples     = (uint64_t)InterlockedCompareExchange64(&g_total_samples, 0, 0);
     uint64_t suspend_us_max    = (uint64_t)InterlockedCompareExchange64(&g_suspend_us_max, 0, 0);
     uint64_t unrecovered_dumps = (uint64_t)InterlockedCompareExchange64(&g_unrecovered_dumps, 0, 0);
     uint64_t dropped_events    = (uint64_t)InterlockedCompareExchange64(&g_dropped_events, 0, 0);
     uint32_t watched_threads   = (uint32_t)InterlockedCompareExchange(&g_watched_threads, 0, 0);
+    uint32_t low_fps_ms        = (uint32_t)InterlockedCompareExchange(&g_low_fps_ms, 0, 0);
+    uint32_t low_fps_sustain   = (uint32_t)InterlockedCompareExchange(&g_low_fps_sustain_ms, 0, 0);
 
     jw_printf(&jw,
         "{\"running\":%s,\"main_tid\":%u,\"hitch_ms\":%u,\"freeze_ms\":%u,"
-        "\"poll_ms\":%u,\"unrecovered_sec\":%u,\"total_hitches\":%llu,"
-        "\"total_freezes\":%llu,\"total_samples\":%llu,\"suspend_us_max\":%llu,"
+        "\"poll_ms\":%u,\"unrecovered_sec\":%u,\"low_fps_ms\":%u,\"low_fps_sustain_ms\":%u,"
+        "\"total_hitches\":%llu,\"total_freezes\":%llu,\"total_bursts\":%llu,"
+        "\"total_samples\":%llu,\"suspend_us_max\":%llu,"
         "\"unrecovered_dumps\":%llu,\"dropped_events\":%llu,\"watched_threads\":%u}",
         running ? "true" : "false",
         main_tid,
@@ -2070,8 +2332,11 @@ ODT_EXPORT int32_t OdtHang_GetStatsJson(char **out_json) {
         freeze_ms,
         poll_ms,
         unrecovered_sec,
+        low_fps_ms,
+        low_fps_sustain,
         (unsigned long long)total_hitches,
         (unsigned long long)total_freezes,
+        (unsigned long long)total_bursts,
         (unsigned long long)total_samples,
         (unsigned long long)suspend_us_max,
         (unsigned long long)unrecovered_dumps,
@@ -2192,9 +2457,10 @@ static const GUID kIID_IDXGIAdapter3 = {
     0x645967a4u, 0x1392u, 0x4310u, { 0xa7u, 0x98u, 0x80u, 0x53u, 0xceu, 0x3eu, 0x93u, 0xfdu }
 };
 
-static SRWLOCK          g_dxgi_lock    = SRWLOCK_INIT;
-static HMODULE          g_dxgi_mod     = NULL;
-static OdtDxgiAdapter3 *g_dxgi_adapter = NULL;
+static SRWLOCK          g_dxgi_lock         = SRWLOCK_INIT;
+static HMODULE          g_dxgi_mod          = NULL;
+static OdtDxgiAdapter3 *g_dxgi_adapter      = NULL;
+static uint32_t         g_dxgi_best_vendor  = 0u;
 
 static int acquire_dxgi_adapter_locked(void) {
     if (g_dxgi_adapter) return 1;
@@ -2214,6 +2480,7 @@ static int acquire_dxgi_adapter_locked(void) {
 
     OdtDxgiAdapter3 *best_adapter = NULL;
     uint64_t best_vram = 0;
+    uint32_t best_vendor = 0u;
 
     for (UINT i = 0u; i < 64u; ++i) {
         OdtDxgiAdapter1 *cand = NULL;
@@ -2244,6 +2511,7 @@ static int acquire_dxgi_adapter_locked(void) {
             }
             best_adapter = cand3;
             best_vram = vram;
+            best_vendor = (uint32_t)desc.VendorId;
         } else {
             cand3->lpVtbl->Release(cand3);
         }
@@ -2253,6 +2521,7 @@ static int acquire_dxgi_adapter_locked(void) {
     if (!best_adapter) return 0;
 
     g_dxgi_adapter = best_adapter;
+    g_dxgi_best_vendor = best_vendor;
     return 1;
 }
 
@@ -2298,4 +2567,199 @@ ODT_EXPORT int32_t OdtHang_QueryVramInfo(
 
     ReleaseSRWLockExclusive(&g_dxgi_lock);
     return rc;
+}
+
+// --- Optional dynamic NVML GPU telemetry (zero extra link libs, zero admin on NVIDIA; safe no-op on AMD/Intel) ---
+#define ODT_GPU_FLAG_UTIL      0x01u
+#define ODT_GPU_FLAG_GFX_CLK   0x02u
+#define ODT_GPU_FLAG_MEM_CLK   0x04u
+#define ODT_GPU_FLAG_TEMP      0x08u
+#define ODT_GPU_FLAG_POWER     0x10u
+#define ODT_GPU_FLAG_THROTTLE  0x20u
+
+typedef struct OdtGpuInfo {
+    uint32_t gpu_util_pct;
+    uint32_t mem_util_pct;
+    uint32_t gpu_clock_mhz;
+    uint32_t mem_clock_mhz;
+    uint32_t temp_c;
+    uint32_t power_mw;
+    uint64_t throttle_reasons;
+    uint32_t flags;
+    uint32_t _pad;
+} OdtGpuInfo;
+
+_Static_assert(sizeof(OdtGpuInfo) == 40u, "OdtGpuInfo ABI layout mismatch");
+
+typedef struct OdtNvmlUtilization {
+    unsigned int gpu;
+    unsigned int memory;
+} OdtNvmlUtilization;
+
+typedef struct OdtNvmlMemory {
+    uint64_t total;
+    uint64_t free;
+    uint64_t used;
+} OdtNvmlMemory;
+
+typedef int (*fn_nvmlInit_t)(void);
+typedef int (*fn_nvmlDeviceGetCount_t)(unsigned int *count);
+typedef int (*fn_nvmlDeviceGetHandleByIndex_t)(unsigned int index, void **device);
+typedef int (*fn_nvmlDeviceGetMemoryInfo_t)(void *device, OdtNvmlMemory *mem);
+typedef int (*fn_nvmlDeviceGetUtilizationRates_t)(void *device, OdtNvmlUtilization *util);
+typedef int (*fn_nvmlDeviceGetClockInfo_t)(void *device, unsigned int clock_type, unsigned int *clock_mhz);
+typedef int (*fn_nvmlDeviceGetTemperature_t)(void *device, unsigned int sensor_type, unsigned int *temp_c);
+typedef int (*fn_nvmlDeviceGetPowerUsage_t)(void *device, unsigned int *power_mw);
+typedef int (*fn_nvmlDeviceGetThrottleReasons_t)(void *device, uint64_t *reasons);
+
+static SRWLOCK                            g_nvml_lock = SRWLOCK_INIT;
+static int                                g_nvml_state = 0; // 0=uninit, 1=ready, -1=unavailable
+static HMODULE                            g_nvml_mod = NULL;
+static void                              *g_nvml_dev = NULL;
+static fn_nvmlDeviceGetUtilizationRates_t g_nvml_get_util = NULL;
+static fn_nvmlDeviceGetClockInfo_t        g_nvml_get_clock = NULL;
+static fn_nvmlDeviceGetTemperature_t      g_nvml_get_temp = NULL;
+static fn_nvmlDeviceGetPowerUsage_t       g_nvml_get_power = NULL;
+static fn_nvmlDeviceGetThrottleReasons_t  g_nvml_get_throttle = NULL;
+
+static int init_nvml_locked(void) {
+    if (g_nvml_state != 0) return (g_nvml_state == 1) ? 1 : 0;
+
+    // If DXGI already identified a non-NVIDIA primary discrete GPU, skip NVML.
+    AcquireSRWLockShared(&g_dxgi_lock);
+    uint32_t dxgi_vendor = g_dxgi_best_vendor;
+    ReleaseSRWLockShared(&g_dxgi_lock);
+    if (dxgi_vendor != 0u && dxgi_vendor != 0x10DEu) {
+        g_nvml_state = -1;
+        return 0;
+    }
+
+    HMODULE h = LoadLibraryW(L"nvml.dll");
+    if (!h) {
+        WCHAR fallback[MAX_PATH];
+        DWORD n = ExpandEnvironmentStringsW(L"%ProgramFiles%\\NVIDIA Corporation\\NVSMI\\nvml.dll", fallback, MAX_PATH);
+        if (n > 0u && n < MAX_PATH) {
+            h = LoadLibraryW(fallback);
+        }
+    }
+    if (!h) {
+        g_nvml_state = -1;
+        return 0;
+    }
+
+    fn_nvmlInit_t pInit = (fn_nvmlInit_t)(void *)GetProcAddress(h, "nvmlInit_v2");
+    if (!pInit) pInit = (fn_nvmlInit_t)(void *)GetProcAddress(h, "nvmlInit");
+    fn_nvmlDeviceGetCount_t pCount = (fn_nvmlDeviceGetCount_t)(void *)GetProcAddress(h, "nvmlDeviceGetCount_v2");
+    if (!pCount) pCount = (fn_nvmlDeviceGetCount_t)(void *)GetProcAddress(h, "nvmlDeviceGetCount");
+    fn_nvmlDeviceGetHandleByIndex_t pHandle =
+        (fn_nvmlDeviceGetHandleByIndex_t)(void *)GetProcAddress(h, "nvmlDeviceGetHandleByIndex_v2");
+    if (!pHandle) pHandle =
+        (fn_nvmlDeviceGetHandleByIndex_t)(void *)GetProcAddress(h, "nvmlDeviceGetHandleByIndex");
+
+    if (!pInit || !pCount || !pHandle || pInit() != 0) {
+        FreeLibrary(h);
+        g_nvml_state = -1;
+        return 0;
+    }
+
+    unsigned int count = 0;
+    if (pCount(&count) != 0 || count == 0u) {
+        g_nvml_state = -1;
+        return 0;
+    }
+
+    fn_nvmlDeviceGetMemoryInfo_t pMem =
+        (fn_nvmlDeviceGetMemoryInfo_t)(void *)GetProcAddress(h, "nvmlDeviceGetMemoryInfo");
+    void *best_dev = NULL;
+    uint64_t best_mem = 0;
+    unsigned int lim = (count > 16u) ? 16u : count;
+    for (unsigned int i = 0; i < lim; ++i) {
+        void *cand = NULL;
+        if (pHandle(i, &cand) != 0 || !cand) continue;
+        uint64_t total_mem = 0;
+        if (pMem) {
+            OdtNvmlMemory mi;
+            memset(&mi, 0, sizeof(mi));
+            if (pMem(cand, &mi) == 0) total_mem = mi.total;
+        }
+        if (!best_dev || total_mem > best_mem) {
+            best_dev = cand;
+            best_mem = total_mem;
+        }
+    }
+    if (!best_dev) {
+        g_nvml_state = -1;
+        return 0;
+    }
+
+    g_nvml_mod = h;
+    g_nvml_dev = best_dev;
+    g_nvml_get_util = (fn_nvmlDeviceGetUtilizationRates_t)(void *)GetProcAddress(h, "nvmlDeviceGetUtilizationRates");
+    g_nvml_get_clock = (fn_nvmlDeviceGetClockInfo_t)(void *)GetProcAddress(h, "nvmlDeviceGetClockInfo");
+    g_nvml_get_temp = (fn_nvmlDeviceGetTemperature_t)(void *)GetProcAddress(h, "nvmlDeviceGetTemperature");
+    g_nvml_get_power = (fn_nvmlDeviceGetPowerUsage_t)(void *)GetProcAddress(h, "nvmlDeviceGetPowerUsage");
+    g_nvml_get_throttle = (fn_nvmlDeviceGetThrottleReasons_t)(void *)GetProcAddress(h, "nvmlDeviceGetCurrentClocksEventReasons");
+    if (!g_nvml_get_throttle) {
+        g_nvml_get_throttle = (fn_nvmlDeviceGetThrottleReasons_t)(void *)GetProcAddress(h, "nvmlDeviceGetCurrentClocksThrottleReasons");
+    }
+    g_nvml_state = 1;
+    return 1;
+}
+
+ODT_EXPORT int32_t OdtHang_QueryGpuInfo(OdtGpuInfo *out_info) {
+    if (!out_info) return -1;
+    memset(out_info, 0, sizeof(*out_info));
+
+    AcquireSRWLockExclusive(&g_nvml_lock);
+    if (!init_nvml_locked()) {
+        ReleaseSRWLockExclusive(&g_nvml_lock);
+        return -2;
+    }
+
+    uint32_t flags = 0u;
+    if (g_nvml_get_util) {
+        OdtNvmlUtilization u;
+        memset(&u, 0, sizeof(u));
+        if (g_nvml_get_util(g_nvml_dev, &u) == 0) {
+            out_info->gpu_util_pct = (uint32_t)u.gpu;
+            out_info->mem_util_pct = (uint32_t)u.memory;
+            flags |= ODT_GPU_FLAG_UTIL;
+        }
+    }
+    if (g_nvml_get_clock) {
+        unsigned int gfx = 0, mem = 0;
+        if (g_nvml_get_clock(g_nvml_dev, 0u /* NVML_CLOCK_GRAPHICS */, &gfx) == 0) {
+            out_info->gpu_clock_mhz = (uint32_t)gfx;
+            flags |= ODT_GPU_FLAG_GFX_CLK;
+        }
+        if (g_nvml_get_clock(g_nvml_dev, 2u /* NVML_CLOCK_MEM */, &mem) == 0) {
+            out_info->mem_clock_mhz = (uint32_t)mem;
+            flags |= ODT_GPU_FLAG_MEM_CLK;
+        }
+    }
+    if (g_nvml_get_temp) {
+        unsigned int temp = 0;
+        if (g_nvml_get_temp(g_nvml_dev, 0u /* NVML_TEMPERATURE_GPU */, &temp) == 0) {
+            out_info->temp_c = (uint32_t)temp;
+            flags |= ODT_GPU_FLAG_TEMP;
+        }
+    }
+    if (g_nvml_get_power) {
+        unsigned int mw = 0;
+        if (g_nvml_get_power(g_nvml_dev, &mw) == 0) {
+            out_info->power_mw = (uint32_t)mw;
+            flags |= ODT_GPU_FLAG_POWER;
+        }
+    }
+    if (g_nvml_get_throttle) {
+        uint64_t reasons = 0;
+        if (g_nvml_get_throttle(g_nvml_dev, &reasons) == 0) {
+            out_info->throttle_reasons = reasons;
+            flags |= ODT_GPU_FLAG_THROTTLE;
+        }
+    }
+
+    out_info->flags = flags;
+    ReleaseSRWLockExclusive(&g_nvml_lock);
+    return (flags != 0u) ? 0 : -3;
 }

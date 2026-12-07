@@ -987,10 +987,26 @@ def _cmd_probe(args: argparse.Namespace, client: TelemetryClient) -> int:
             print(f"[alloc] Saved JSON -> {alloc_out}")
 
     methods = result.get("methods") or []
+    by_mod = result.get("by_mod") or []
     print(
         f"\nProbe `{result.get('name', '?')}` - {result.get('frames', 0)} frames "
         f"({result.get('elapsed_sec', 0)}s, stack_walks={result.get('stack_walks', 0)})"
     )
+    if by_mod:
+        print(f"\n{'Mod / Assembly':<36} {'Hit/Tot':>8} {'Calls/f':>8} {'Incl ms/f':>10} {'Self ms/f':>10} {'MaxF ms':>8}")
+        print("-" * 86)
+        for bm in by_mod[:20]:
+            mkey = str(bm.get("mod_guid") or bm.get("assembly") or bm.get("key") or "?")
+            if len(mkey) > 36:
+                mkey = mkey[:33] + "..."
+            hit_tot = f"{bm.get('methods_hit', 0)}/{bm.get('methods_instrumented', 0)}"
+            print(
+                f"{mkey:<36} {hit_tot:>8} {float(bm.get('calls_per_frame', 0)):>8.2f} "
+                f"{float(bm.get('inclusive_ms_per_frame', 0)):>10.4f} "
+                f"{float(bm.get('self_ms_per_frame', 0)):>10.4f} "
+                f"{float(bm.get('max_frame_ms', 0)):>8.2f}"
+            )
+        print("")
     print(f"{'Label':<36} {'Calls/f':>8} {'Incl ms/f':>10} {'Self ms/f':>10} {'Avg us':>9} {'MaxF ms':>8}  Top Caller")
     print("-" * 112)
     for m in methods:
@@ -1325,7 +1341,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.set_defaults(func=_cmd_bench)
 
     p_probe = sub.add_parser("probe", help="Run a time-boxed surgical Harmony probe preset or JSON spec")
-    p_probe.add_argument("preset", nargs="?", default=None, help="Probe preset name (bot_update, physics_casts, shadow_hooks), local JSON path, inline JSON, or '-' for stdin")
+    p_probe.add_argument("preset", nargs="?", default=None, help="Probe preset name (bot_update, physics_casts, shadow_hooks, mods), local JSON path, inline JSON, or '-' for stdin")
     p_probe.add_argument("--file", default=None, help="Path to ProbeSpec JSON file, or '-' to read JSON from stdin")
     p_probe.add_argument(
         "--delay",

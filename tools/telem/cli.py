@@ -1266,7 +1266,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_caps.set_defaults(func=_cmd_caps)
 
     p_snap = sub.add_parser("snap", help="Fetch /snapshot/<domain>")
-    p_snap.add_argument("domain", help="Snapshot domain (mods, configs, shadows, scene, bots, harmony, leaks, errors, ui, mipstreaming, hangs, session_raids)")
+    p_snap.add_argument("domain", help="Snapshot domain (mods, configs, shadows, scene, culling, memory, bots, harmony, leaks, errors, ui, mipstreaming, hangs, session_raids)")
     p_snap.add_argument("--out", help="Write snapshot JSON to file")
     p_snap.add_argument("--param", action="append", help="Query parameter k=v (repeatable)")
     p_snap.set_defaults(func=_cmd_snap)

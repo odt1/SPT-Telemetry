@@ -80,19 +80,21 @@ A subtle pitfall in Unity/Mono on Windows is that `System.Diagnostics.Stopwatch.
 
 ## 3. Pluggable Domain Registry (`ITelemetryDomain`) & Core Watchdogs
 
-`Client/Core/TelemetryRegistry.cs` decouples domain features from the HTTP transport. Nine built-in domains register snapshots, actions, mutators, and surgical probe presets at startup:
+`Client/Core/TelemetryRegistry.cs` decouples domain features from the HTTP transport. Eleven built-in domains register snapshots, actions, mutators, and surgical probe presets at startup:
 
 1. **`CoreDomain`** (`mods`, `configs`, `core/*`, `bepinex:*` mutator)
 2. **`RenderShadowsDomain`** (`shadows`, `scene`, `weather/*`, `unity:QualitySettings.*` and `eft:*` mutators, `shadow_hooks` probe)
 3. **`MipStreamingDomain`** (`mipstreaming` on-demand Texture Mipmap Streaming budget/VRAM/DXGI audit, 1P weapon mips, world Texture2D census, and `TextureQuadTree` state; zero per-frame or 2 Hz cost)
-4. **`RaidControlDomain`** (`raid/pose`, `raid/freeze_cam`, `raid/ads`, `menu/state`, `menu/leave_raid`)
-5. **`MenuAutomationDomain`** (`menu/start_raid`)
-6. **`BotsDomain`** (`bots`, `bots/pause_ai`, `bots/clear`, `bots/spawn`, `eft:Bots.PauseAI` mutator, `bot_update` and `physics_casts` probes, plus automatic FIKA `ObservedPlayerView` fallback)
-7. **`HarmonyAuditDomain`** (`harmony` collision, transpiler, `IAsyncStateMachine.MoveNext` async transpiler hazard, `gshared` generic hazard, small-method inline, and Chainloader dependency error audit)
-8. **`LeakWatchdogDomain`** (`leaks`, `errors`, `watchdogs/clear_errors`, passive Unity/BepInEx/EFT NLog error aggregation with `DMD<Decl::Method>` Harmony attribution, `GCModeChanged`, `PlayerLoop.SetPlayerLoop` monitor, post-raid per-assembly budgeted static + plugin-instance leak scanner)
-9. **`UiDiagDomain`** (`ui`, `ui/capture` temporary Harmony hooks for `RectTransform` redundant setters and `LayoutRebuilder.MarkLayoutForRebuild`)
+4. **`CullingDiagDomain`** (`culling` on-demand PerfectCulling, `ScreenDistanceSwitcher`, `LODGroup`/`GPUInstancer` LOD bias parity, and EngineFixes culling diagnostics; zero per-frame or 2 Hz cost)
+5. **`MemoryDiagDomain`** (`memory` on-demand managed/native/Win32 process memory, DXGI VRAM, Unity GC + EngineFixes `RaidGcController`, loaded `AssetBundle` census, and EngineFixes cave/toggle health; zero per-frame or 2 Hz cost)
+6. **`RaidControlDomain`** (`raid/pose`, `raid/freeze_cam`, `raid/ads`, `menu/state`, `menu/leave_raid`)
+7. **`MenuAutomationDomain`** (`menu/start_raid`)
+8. **`BotsDomain`** (`bots`, `bots/pause_ai`, `bots/clear`, `bots/spawn`, `eft:Bots.PauseAI` mutator, `bot_update` and `physics_casts` probes, plus automatic FIKA `ObservedPlayerView` fallback)
+9. **`HarmonyAuditDomain`** (`harmony` collision, transpiler, `IAsyncStateMachine.MoveNext` async transpiler hazard, `gshared` generic hazard, small-method inline, and Chainloader dependency error audit)
+10. **`LeakWatchdogDomain`** (`leaks`, `errors`, `watchdogs/clear_errors`, passive Unity/BepInEx/EFT NLog error aggregation with `DMD<Decl::Method>` Harmony attribution, `GCModeChanged`, `PlayerLoop.SetPlayerLoop` monitor, post-raid per-assembly budgeted static + plugin-instance leak scanner)
+11. **`UiDiagDomain`** (`ui`, `ui/capture` temporary Harmony hooks for `RectTransform` redundant setters and `LayoutRebuilder.MarkLayoutForRebuild`)
 
-Alongside those nine domains, two core runtime trackers register directly in `Plugin.Awake()`:
+Alongside those eleven domains, two core runtime trackers register directly in `Plugin.Awake()`:
 
 - **`SessionRaidLedger`** (`Client/Core/SessionRaidLedger.cs`, snapshot `session_raids`): 2 Hz cross-raid progression tracker recording per-raid load time, exfil unload time, Mono heap, Win32 private/working-set RAM, non-streaming VRAM, RenderTexture MB, Texture2D counts, and Harmony patch counts across up to 32 raids in a session.
 - **`HangWatchdog` + `OdtHangWatch.dll`** (`Client/Core/HangWatchdog.cs`, `Native/OdtHangWatch.c`, snapshot `hangs`, action `debug/hang`): Native MSYS2 UCRT64 Win32 watchdog thread (never attached to Mono) fed by a lock-free `OdtHang_Heartbeat()` in `Plugin.Update()`. Samples MainThread stacks on hitches (`>= 250 ms`) and polls MainThread plus discovered Render/Audio threads every 50 ms on freezes (`>= 2,000 ms`) via brief `< 50 us` `SuspendThread` -> `GetThreadContext` + bounded stack copy -> `ResumeThread`, resolves Mono JIT/code-cave IPs via `JitResolver.ResolveBatch` on recovery, writes `captures/<ts>_hang/hang.json`, and emits an unrecovered native raw dump after `15 s` without touching Mono. Also provides `OdtHang_QueryVramInfo` (`IDXGIAdapter3`) for VRAM usage/budget reporting.

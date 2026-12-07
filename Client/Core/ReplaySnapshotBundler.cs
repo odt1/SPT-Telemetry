@@ -799,15 +799,13 @@ internal static class ReplaySnapshotBundler
         }
     }
 
-    private static object BuildSystemInfo(ScrubContext scrubCtx)
+    internal static void QueryProcessMemoryBytes(out long workingSet, out long privateMem)
     {
-        long workingSet = 0;
-        long privateMem = 0;
-        int pid = 0;
+        workingSet = 0;
+        privateMem = 0;
         try
         {
             using var proc = Process.GetCurrentProcess();
-            pid = proc.Id;
             workingSet = proc.WorkingSet64;
             privateMem = proc.PrivateMemorySize64;
         }
@@ -830,6 +828,18 @@ internal static class ReplaySnapshotBundler
             }
             catch { }
         }
+    }
+
+    private static object BuildSystemInfo(ScrubContext scrubCtx)
+    {
+        QueryProcessMemoryBytes(out long workingSet, out long privateMem);
+        int pid = 0;
+        try
+        {
+            using var proc = Process.GetCurrentProcess();
+            pid = proc.Id;
+        }
+        catch { }
 
         const double mb = 1024.0 * 1024.0;
         double? sysAvailMb = null;

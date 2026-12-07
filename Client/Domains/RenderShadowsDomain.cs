@@ -1538,6 +1538,49 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         }
         catch { }
 
+        bool pcExists = false;
+        int? pcCellId = null;
+        bool? pcActiveCellNull = null;
+        int pcOverlapCells = 0;
+        int pcSnapAllowed = 0;
+        double? pcLodBias = null;
+        int screenSwitchersTotal = 0;
+        int screenSwitchersShowingProxy = 0;
+        try
+        {
+            pcExists = PerfectCullingCrossSceneSampler.Exists;
+            if (pcExists)
+            {
+                pcCellId = PerfectCullingCrossSceneSampler._cullingCellId;
+                pcActiveCellNull = PerfectCullingCrossSceneSampler._activeCell == null;
+                int rawOverlap = PerfectCullingCrossSceneSampler._numOverlapCells;
+                pcOverlapCells = rawOverlap > 0 ? rawOverlap : 0;
+                bool[] snapArr = PerfectCullingCrossSceneSampler.kTempOverlapSnapAllowed;
+                if (snapArr != null && pcOverlapCells > 0)
+                {
+                    int n = Math.Min(pcOverlapCells, snapArr.Length);
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (snapArr[i]) pcSnapAllowed++;
+                    }
+                }
+                pcLodBias = Math.Round(PerfectCullingCrossSceneSampler._lodBias, 4);
+            }
+
+            List<ScreenDistanceSwitcher> allSwitchers = ScreenDistanceSwitcher.AllSwitchers;
+            if (allSwitchers != null)
+            {
+                for (int i = 0; i < allSwitchers.Count; i++)
+                {
+                    ScreenDistanceSwitcher sw = allSwitchers[i];
+                    if (sw == null) continue;
+                    screenSwitchersTotal++;
+                    if (sw.IsVisible) screenSwitchersShowingProxy++;
+                }
+            }
+        }
+        catch { }
+
         return new
         {
             fast_mode = fastMode,
@@ -1554,7 +1597,15 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     enabled_count = dcoEnabled,
                     has_entered_count = dcoHasEntered,
                     locked_count = dcoLocked
-                }
+                },
+                perfect_culling_exists = pcExists,
+                perfect_culling_cell_id = pcCellId,
+                perfect_culling_active_cell_null = pcActiveCellNull,
+                perfect_culling_overlap_cells = pcOverlapCells,
+                perfect_culling_snap_allowed = pcSnapAllowed,
+                perfect_culling_lod_bias = pcLodBias,
+                screen_switchers_total = screenSwitchersTotal,
+                screen_switchers_showing_proxy = screenSwitchersShowingProxy
             },
             post_process_layers = ppLayers,
             post_process_volumes = ppVolumes,

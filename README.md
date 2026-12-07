@@ -183,6 +183,8 @@ Launch the game, open BepInEx **`F12` -> Telemetry -> Control Plane**, and enabl
 .\telem.ps1 snap leaks --param now=true
 .\telem.ps1 snap bots
 .\telem.ps1 snap shadows
+.\telem.ps1 snap culling
+.\telem.ps1 snap memory
 .\telem.ps1 snap mipstreaming
 .\telem.ps1 snap hangs
 .\telem.ps1 snap session_raids

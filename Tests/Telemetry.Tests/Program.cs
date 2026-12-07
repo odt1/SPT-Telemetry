@@ -39,6 +39,7 @@ internal static class Program
         Run("Group 2: NLog errors, DMD Harmony attribution, async transpilers, VRAM/RAM flags, ledger, and SUMMARY.md", () => TestGroup2BlindSpots(repoRoot));
         Run("Milestone M6: Native HangWatchdog DLL staging, config defaults, suppression, and debug/hang action", () => TestMilestoneM6Watchdog(repoRoot));
         Run("Code-review hardening invariants across Native, Core, Domains, and Packaging", () => TestCodeReviewHardening(repoRoot));
+        Run("Culling & memory on-demand snapshots, O(1) scene.culling summary, and MipStreaming LUT guard", () => TestCullingAndMemorySnapshots(repoRoot));
 
         Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -697,5 +698,71 @@ internal static class Program
         string telemPs1 = File.ReadAllText(Path.Combine(modRoot, "telem.ps1"), Encoding.UTF8);
         Assert(telemPs1.Contains("ExpectingInput"),
             "telem.ps1 must forward piped stdin ($input) when ExpectingInput is true.");
+    }
+
+    private static void TestCullingAndMemorySnapshots(string modRoot)
+    {
+        // 1. MipStreamingDomain LUT false-positive fix (desired >= 0 guard in both world & GPU-driven checks)
+        string mip = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"), Encoding.UTF8);
+        Assert(!mip.Contains("if (loaded > desired)"),
+            "MipStreamingDomain.cs must guard desired >= 0 so LUTs (desired_mip=-1) are not counted as degraded.");
+        Assert(Regex.Matches(mip, @"if\s*\(\s*desired\s*>=\s*0\s*&&\s*loaded\s*>\s*desired\s*\)").Count >= 2,
+            "MipStreamingDomain.cs must guard desired >= 0 && loaded > desired in both world census and GPU-driven accumulator.");
+
+        // 2. RenderShadowsDomain O(1) PerfectCulling & ScreenDistanceSwitcher summary in scene.culling
+        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs"), Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "perfect_culling_exists", "perfect_culling_cell_id", "perfect_culling_active_cell_null",
+            "perfect_culling_overlap_cells", "perfect_culling_snap_allowed", "perfect_culling_lod_bias",
+            "screen_switchers_total", "screen_switchers_showing_proxy"
+        })
+        {
+            Assert(render.Contains(expected), $"RenderShadowsDomain.cs scene.culling missing '{expected}'.");
+        }
+
+        // 3. CullingDiagDomain on-demand snapshot ("culling")
+        string cullingPath = Path.Combine(modRoot, "Client", "Domains", "CullingDiagDomain.cs");
+        Assert(File.Exists(cullingPath), "Missing Client/Domains/CullingDiagDomain.cs");
+        string culling = File.ReadAllText(cullingPath, Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "RegisterSnapshot(\"culling\"",
+            "PERFECT_CULLING_ACTIVE_CELL_NULL", "PERFECT_CULLING_ALL_SNAP_RAYS_BLOCKED",
+            "PERFECT_CULLING_LOD_BIAS_DESYNC", "SCREEN_SWITCHER_MISSING_PROXY",
+            "GPU_INSTANCER_LOD_BIAS_DESYNC", "ENGINEFIXES_MULTI_CAM_SUSPENDED",
+            "perfect_culling", "screen_distance_switchers", "lod_groups", "enginefixes",
+            "nearest_showing_proxy", "lod_7plus_count", "gpu_instancer_lod_bias_mismatch_count",
+            "distant_shadow_tracked_nonnull", "multi_cam_suspended", "FindObjectsByType<LODGroup>"
+        })
+        {
+            Assert(culling.Contains(expected), $"CullingDiagDomain.cs missing '{expected}'.");
+        }
+
+        // 4. MemoryDiagDomain on-demand snapshot ("memory")
+        string memPath = Path.Combine(modRoot, "Client", "Domains", "MemoryDiagDomain.cs");
+        Assert(File.Exists(memPath), "Missing Client/Domains/MemoryDiagDomain.cs");
+        string mem = File.ReadAllText(memPath, Encoding.UTF8);
+        foreach (string expected in new[]
+        {
+            "RegisterSnapshot(\"memory\"",
+            "GC_MODE_ENABLED_WITH_PAUSE_RAID_GC", "VRAM_SPILLOVER_HIGH",
+            "ASSET_BUNDLES_HIGH", "ENGINEFIXES_FAILED_TOGGLES:",
+            "managed_and_native", "raid_gc_controller", "asset_bundles", "enginefixes_health",
+            "GetAllocatedMemoryForGraphicsDriver", "QueryProcessMemoryBytes", "GetAllLoadedAssetBundles",
+            "GetActiveCaves", "failed_toggles", "unavailable_toggles"
+        })
+        {
+            Assert(mem.Contains(expected), $"MemoryDiagDomain.cs missing '{expected}'.");
+        }
+
+        // 5. Plugin registration & CLI help parity
+        string plugin = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
+        Assert(plugin.Contains("new CullingDiagDomain()") && plugin.Contains("new MemoryDiagDomain()"),
+            "Plugin.cs must register CullingDiagDomain and MemoryDiagDomain.");
+
+        string cliPy = File.ReadAllText(Path.Combine(modRoot, "tools", "telem", "cli.py"), Encoding.UTF8);
+        Assert(cliPy.Contains("culling, memory"),
+            "tools/telem/cli.py snap domain help text must include culling and memory.");
     }
 }

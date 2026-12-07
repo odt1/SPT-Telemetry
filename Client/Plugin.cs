@@ -93,6 +93,8 @@ public sealed class Plugin : BaseUnityPlugin
         _renderShadows = new RenderShadowsDomain();
         _registry.RegisterDomain(_renderShadows);
         _registry.RegisterDomain(new MipStreamingDomain());
+        _registry.RegisterDomain(new CullingDiagDomain());
+        _registry.RegisterDomain(new MemoryDiagDomain());
         _raidControl = new RaidControlDomain();
         _registry.RegisterDomain(_raidControl);
         _registry.RegisterDomain(new MenuAutomationDomain());

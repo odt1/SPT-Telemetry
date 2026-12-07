@@ -668,7 +668,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             int desired = tex.desiredMipmapLevel;
             LoadedEstBytes += Estimate2DMipChainBytes(w, h, fmt, mips, Math.Max(0, loaded));
 
-            if (loaded > desired) DegradedCount++;
+            if (desired >= 0 && loaded > desired) DegradedCount++;
 
             if (streamingActive && desired >= 2)
             {
@@ -1251,7 +1251,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 streamingFullEstBytes += Estimate2DMipChainBytes(w, h, fmt, mips, 0);
                 streamingLoadedEstBytes += Estimate2DMipChainBytes(w, h, fmt, mips, Math.Max(0, loaded));
 
-                if (loaded > desired)
+                if (desired >= 0 && loaded > desired)
                 {
                     degradedCount++;
                     long score = (long)w * h * (loaded - desired);

@@ -249,6 +249,10 @@ internal sealed class HangWatchdog
         if ((mask & 0x040UL) != 0UL) list.Add("hw_thermal_slowdown");
         if ((mask & 0x080UL) != 0UL) list.Add("hw_power_brake_slowdown");
         if ((mask & 0x100UL) != 0UL) list.Add("display_clock_setting");
+        if ((mask & 0x200UL) != 0UL) list.Add("board_limit");
+        if ((mask & 0x400UL) != 0UL) list.Add("reliability");
+        ulong unknown = mask & ~0x7FFUL;
+        if (unknown != 0UL) list.Add($"other_0x{unknown:X}");
         return list.ToArray();
     }
 
@@ -300,7 +304,9 @@ internal sealed class HangWatchdog
             if (rc == 0)
             {
                 _running = true;
-                OdtHang_Heartbeat(Time.frameCount, (ulong)QpcClock.Now(), _suppressDepth > 0 ? 1 : 0);
+                int startFrame = Time.frameCount;
+                int initSuppress = (_suppressDepth > 0 || startFrame < 2) ? 1 : 0;
+                OdtHang_Heartbeat(startFrame, (ulong)QpcClock.Now(), initSuppress);
             }
             else
             {
@@ -344,7 +350,8 @@ internal sealed class HangWatchdog
 
         int frame = Time.frameCount;
         long qpc = QpcClock.Now();
-        int suppress = Volatile.Read(ref _suppressDepth) > 0 ? 1 : 0;
+        // Suppress during BepInEx Chainloader bootstrap (frame < 2) so startup mod loading isn't logged as a gameplay freeze.
+        int suppress = (Volatile.Read(ref _suppressDepth) > 0 || frame < 2) ? 1 : 0;
 
         // Disarm sustained low-FPS bursts while unfocused, during startup, or when user intentionally capped FPS near threshold.
         int wantArmed = 0;
@@ -794,6 +801,7 @@ internal sealed class HangWatchdog
 
                     var seenPlugins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     var seenBuckets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    bool sawNonNoiseFrame = false;
                     string selfPluginGuid = null;
                     string selfBucketKey = null;
 
@@ -832,7 +840,7 @@ internal sealed class HangWatchdog
                                 pr.Methods.TryGetValue(sym, out long prevM);
                                 pr.Methods[sym] = prevM + cnt;
                             }
-                            if (selfPluginGuid == null && !isNoise)
+                            if (!sawNonNoiseFrame && !isNoise)
                             {
                                 selfPluginGuid = guid;
                             }
@@ -891,9 +899,10 @@ internal sealed class HangWatchdog
                             br.Methods[sym] = prevBm + cnt;
                         }
 
-                        if (selfBucketKey == null && !isNoise)
+                        if (!sawNonNoiseFrame && !isNoise)
                         {
                             selfBucketKey = bucketKey;
+                            sawNonNoiseFrame = true;
                         }
                     }
 

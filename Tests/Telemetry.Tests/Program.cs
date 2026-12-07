@@ -1088,12 +1088,13 @@ internal static class Program
         Assert(Regex.IsMatch(cfg, @"EnableLowFpsStackBurst\s*=\s*config\.Bind\([\s\S]*?""Enable Sustained Low-FPS Stack Burst""\s*,\s*true\s*,"),
             "EnableLowFpsStackBurst must default to true.");
 
-        // 3. HangWatchdog opt-in gating, NVML/burst exports, and per-mod CPU attribution
+        // 3. HangWatchdog opt-in gating, NVML/burst exports, bootstrap suppression, and per-mod CPU attribution
         string hangCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "HangWatchdog.cs"), Encoding.UTF8);
         foreach (string expected in new[]
         {
             "OdtHang_ConfigureLowFps", "OdtHang_SetLowFpsArmed", "OdtHang_TriggerBurst", "OdtHang_QueryGpuInfo",
-            "AutoSaveFreezeDumps", "ActionDebugBurst", "mod_cpu_summary", "mod_cpu_attribution"
+            "AutoSaveFreezeDumps", "ActionDebugBurst", "mod_cpu_summary", "mod_cpu_attribution",
+            "sawNonNoiseFrame", "board_limit", "reliability", "frame < 2"
         })
         {
             Assert(hangCs.Contains(expected), $"HangWatchdog.cs missing '{expected}'.");

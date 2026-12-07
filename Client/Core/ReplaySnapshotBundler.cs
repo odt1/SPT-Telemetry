@@ -137,7 +137,7 @@ internal static class ReplaySnapshotBundler
         ("configs", "configs_changed.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["changed_only"] = "true" }, false),
         ("harmony", "harmony.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), true),
         ("leaks", "leaks.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
-        ("mipstreaming", "mipstreaming.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
+        ("mipstreaming", "mipstreaming.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
         ("shadows", "shadows.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
         ("scene", "scene.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
         ("ui", "ui.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false)

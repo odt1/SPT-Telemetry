@@ -576,7 +576,10 @@ internal static class Program
         string mip = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"), Encoding.UTF8);
         foreach (string expected in new[]
         {
-            "estimated_total_gpu_mb", "dxgi_vram", "VRAM_OVERSUBSCRIBED", "LOW_STREAMING_HEADROOM", "HIGH_UPLOAD_CHURN"
+            "estimated_total_gpu_mb", "dxgi_vram", "VRAM_OVERSUBSCRIBED", "LOW_STREAMING_HEADROOM", "HIGH_UPLOAD_CHURN",
+            "gpu_driven_renderers", "GPU_DRIVEN_STREAMING_BLIND", "MAIN_CAMERA_UPSCALER_BIAS_MISSING",
+            "low_desired_512plus_count", "top_low_desired", "readable_non_streaming_2d_count",
+            "has_applied_camera_bias", "last_bias_upscaler_active", "skipped_in_fast_mode"
         })
         {
             Assert(mip.Contains(expected), $"MipStreamingDomain.cs missing '{expected}'.");

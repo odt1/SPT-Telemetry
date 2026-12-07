@@ -6,13 +6,16 @@ using BepInEx.Bootstrap;
 using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
+using EFT.Impostors;
 using EFT.Settings;
 using EFT.Settings.Graphics;
 using EFT.Visual;
+using GPUInstancer;
 using HarmonyLib;
 using OdtTelemetry.Core;
 using UnityEngine;
 using UnityEngine.Rendering;
+using WindowsManagerUtilities;
 
 namespace OdtTelemetry.Domains;
 
@@ -81,6 +84,10 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             && query.TryGetValue("include_all_1p", out string all1pStr)
             && string.Equals(all1pStr, "true", StringComparison.OrdinalIgnoreCase);
 
+        bool fastMode = query != null
+            && query.TryGetValue("fast", out string fastVal)
+            && (string.Equals(fastVal, "true", StringComparison.OrdinalIgnoreCase) || fastVal == "1");
+
         var anomalies = new List<string>();
 
         // 1. Unity QualitySettings & Texture streaming live state
@@ -141,18 +148,44 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         object engineFixesInfo = InspectEngineFixes(streamingActive, uploadBufMb, anomalies);
 
         // 4. Camera StreamingControllers & SSAA upscaler state
-        var cameras = InspectCameras(streamingActive, anomalies);
+        var cameras = InspectCameras(streamingActive, eftTexQuality, anomalies);
 
         // 5. First-person held weapon, attachments, hands, and watches texture audit
         object firstPersonInfo = InspectFirstPersonTextures(streamingActive, includeAll1p, anomalies);
 
-        // 6. World Texture2D census (streaming vs non-streaming, degraded streaming mips, largest non-streaming)
-        object worldCensus = InspectWorldTextures(topN, out double estimatedTotalGpuMb);
+        // 6. TextureQuadTree static deferred decal audit (collects quadtree Texture2D IDs for world ownership tags)
+        var quadTreeTexIds = new HashSet<int>();
+        object quadTreeInfo = InspectTextureQuadTrees(streamingActive, anomalies, quadTreeTexIds);
 
-        // 7. TextureQuadTree static deferred decal audit
-        object quadTreeInfo = InspectTextureQuadTrees(streamingActive, anomalies);
+        // 7. GPU-driven renderer cross-check (skipped only when fast=true, e.g. F10 instant replay bundling)
+        HashSet<int> standardRendererTexIds = null;
+        HashSet<int> gpuiTexIds = null;
+        HashSet<int> windowsTexIds = null;
+        HashSet<int> impostorsTexIds = null;
+        object gpuDrivenInfo = fastMode
+            ? (object)new { skipped_in_fast_mode = true }
+            : InspectGpuDrivenRenderers(
+                streamingActive,
+                topN,
+                quadTreeTexIds.Count,
+                anomalies,
+                out standardRendererTexIds,
+                out gpuiTexIds,
+                out windowsTexIds,
+                out impostorsTexIds);
 
-        // 8. Real WDDM VRAM usage vs budget via DXGI 1.4 (when OdtHangWatch.dll is loaded)
+        // 8. World Texture2D census (streaming vs non-streaming, degraded/low-desired mips, largest/readable non-streaming)
+        object worldCensus = InspectWorldTextures(
+            streamingActive,
+            topN,
+            standardRendererTexIds,
+            gpuiTexIds,
+            windowsTexIds,
+            impostorsTexIds,
+            quadTreeTexIds,
+            out double estimatedTotalGpuMb);
+
+        // 9. Real WDDM VRAM usage vs budget via DXGI 1.4 (when OdtHangWatch.dll is loaded)
         object dxgiVram = null;
         if (HangWatchdog.TryQueryVramInfo(out double localUsageMb, out double localBudgetMb, out double nonlocalUsageMb, out double nonlocalBudgetMb))
         {
@@ -258,6 +291,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             enginefixes = engineFixesInfo,
             cameras,
             first_person = firstPersonInfo,
+            gpu_driven_renderers = gpuDrivenInfo,
             world_census = worldCensus,
             quadtrees = quadTreeInfo
         };
@@ -286,6 +320,11 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             bool? hasMapBudgets = ReadStatic<bool?>(fixType, "_hasActiveMapBudgets");
             float? vanillaBudgetMb = ReadStatic<float?>(fixType, "_vanillaBudgetMb");
             int? targetUploadBufMb = ReadStatic<int?>(fixType, "_activeTargetUploadBufferMb");
+            bool? hasAppliedCameraBias = ReadStatic<bool?>(fixType, "_hasAppliedCameraBias");
+            bool? lastBiasUpscalerActive = ReadStatic<bool?>(fixType, "_lastBiasUpscalerActive");
+            float? lastBiasScaleRatio = ReadStatic<float?>(fixType, "_lastBiasScaleRatio");
+            int? lastBiasQuality = ReadStatic<int?>(fixType, "_lastBiasQuality");
+            bool? lastBiasSdMode = ReadStatic<bool?>(fixType, "_lastBiasSdMode");
 
             int pinnedTotal = ReadStaticCollectionCount(fixType, "PinnedTextures");
             int pinned1p = ReadStaticCollectionCount(fixType, "CurrentFirstPersonTexIds");
@@ -325,6 +364,11 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 has_active_map_budgets = hasMapBudgets,
                 vanilla_budget_mb = vanillaBudgetMb.HasValue ? Math.Round(vanillaBudgetMb.Value, 2) : (double?)null,
                 target_upload_buffer_mb = targetUploadBufMb,
+                has_applied_camera_bias = hasAppliedCameraBias,
+                last_bias_upscaler_active = lastBiasUpscalerActive,
+                last_bias_scale_ratio = lastBiasScaleRatio.HasValue ? Math.Round(lastBiasScaleRatio.Value, 4) : (double?)null,
+                last_bias_quality = lastBiasQuality,
+                last_bias_sd_mode = lastBiasSdMode,
                 pinned_textures_count = pinnedTotal,
                 pinned_1p_count = pinned1p,
                 tracked_preview_cameras = trackedPreviews
@@ -336,14 +380,19 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         }
     }
 
-    private static List<object> InspectCameras(bool streamingActive, List<string> anomalies)
+    private static List<object> InspectCameras(bool streamingActive, int? eftTexQuality, List<string> anomalies)
     {
         var list = new List<object>();
         Camera[] allCams = UnityEngine.Object.FindObjectsByType<Camera>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+        Camera mainCam = CameraManager.Exist && CameraManager.Instance != null ? CameraManager.Instance.Camera : null;
         SSAA mainSsaa = CameraManager.Exist && CameraManager.Instance != null ? CameraManager.Instance._sSAA : null;
         Camera opticCam = CameraManager.Exist && CameraManager.Instance?.OpticCameraManager != null
             ? CameraManager.Instance.OpticCameraManager.Camera
             : null;
+
+        int quality = eftTexQuality ?? 2;
+        bool sdMode = GraphicsSettingsController.ApplySDModeOnRuntime;
+        int expectedQualityBias = Math.Clamp(2 - quality + (sdMode ? 1 : 0), 0, 2);
 
         for (int i = 0; i < allCams.Length; i++)
         {
@@ -352,7 +401,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 
             StreamingController sc = cam.GetComponent<StreamingController>();
             SSAA ssaa = cam.GetComponent<SSAA>();
-            if (ssaa == null && CameraManager.Exist && CameraManager.Instance != null && ReferenceEquals(cam, CameraManager.Instance.Camera))
+            if (ssaa == null && mainCam != null && ReferenceEquals(cam, mainCam))
             {
                 ssaa = mainSsaa;
             }
@@ -375,6 +424,13 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             if (streamingActive && sc != null && ReferenceEquals(cam, opticCam) && sc.streamingMipmapBias < -0.5f)
             {
                 anomalies.Add($"OPTIC_CAMERA_OVERBIASED:{sc.streamingMipmapBias:F2}");
+            }
+
+            if (streamingActive && sc != null && mainCam != null && ReferenceEquals(cam, mainCam)
+                && upscaler && ssRatio > 0.05f && ssRatio < 0.999f
+                && sc.streamingMipmapBias >= expectedQualityBias - 0.05f)
+            {
+                anomalies.Add($"MAIN_CAMERA_UPSCALER_BIAS_MISSING:bias={sc.streamingMipmapBias:F2},expected_quality_bias={expectedQualityBias},ratio={ssRatio:F3}");
             }
 
             list.Add(new
@@ -533,6 +589,562 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         public long Score;
     }
 
+    private struct LowDesiredTexInfo
+    {
+        public string Name;
+        public int Width;
+        public int Height;
+        public int MipCount;
+        public int LoadedMip;
+        public int DesiredMip;
+        public int RequestedMip;
+        public int MinMip;
+        public bool LoadAllMips;
+        public bool? OnStandardRenderer;
+        public bool? OnGpuInstancer;
+        public bool? OnWindows;
+        public bool? OnImpostors;
+        public bool OnQuadTree;
+        public long Score;
+    }
+
+    private struct GpuDrivenLowResEntry
+    {
+        public string Name;
+        public int Width;
+        public int Height;
+        public int MipCount;
+        public int LoadedMip;
+        public int DesiredMip;
+        public int RequestedMip;
+        public int MinMip;
+        public bool LoadAllMips;
+        public bool AlsoOnStandardRenderer;
+        public string Owner;
+        public long Score;
+    }
+
+    private sealed class GpuDrivenSourceAccumulator
+    {
+        public readonly HashSet<int> SeenTexIds = new();
+        public readonly HashSet<int> VisitedMatIds = new();
+        public readonly List<GpuDrivenLowResEntry> LowRes = new(32);
+        public int Total2D;
+        public int Streaming2D;
+        public int ExclusiveStreaming2D;
+        public int BlindLowResCount;
+        public int ExclusiveBlindLowResCount;
+        public int DegradedCount;
+        public long LoadedEstBytes;
+        public long FullEstBytes;
+        public string Error;
+
+        public void RecordTexture(Texture2D tex, string owner, bool streamingActive, HashSet<int> standardTexIds)
+        {
+            if (tex == null) return;
+            int id = tex.GetInstanceID();
+            if (!SeenTexIds.Add(id)) return;
+
+            Total2D++;
+            int w = tex.width;
+            int h = tex.height;
+            int mips = tex.mipmapCount;
+            TextureFormat fmt = tex.format;
+            long fullBytes = Estimate2DMipChainBytes(w, h, fmt, mips, 0);
+            FullEstBytes += fullBytes;
+
+            bool isStream = tex.streamingMipmaps && mips > 1;
+            if (!isStream)
+            {
+                LoadedEstBytes += fullBytes;
+                return;
+            }
+
+            Streaming2D++;
+            bool alsoOnStd = standardTexIds != null && standardTexIds.Contains(id);
+            if (!alsoOnStd) ExclusiveStreaming2D++;
+
+            int loaded = tex.loadedMipmapLevel;
+            int desired = tex.desiredMipmapLevel;
+            LoadedEstBytes += Estimate2DMipChainBytes(w, h, fmt, mips, Math.Max(0, loaded));
+
+            if (loaded > desired) DegradedCount++;
+
+            if (streamingActive && desired >= 2)
+            {
+                BlindLowResCount++;
+                if (!alsoOnStd) ExclusiveBlindLowResCount++;
+            }
+
+            if (streamingActive && (desired >= 2 || loaded >= 2))
+            {
+                LowRes.Add(new GpuDrivenLowResEntry
+                {
+                    Name = tex.name,
+                    Width = w,
+                    Height = h,
+                    MipCount = mips,
+                    LoadedMip = loaded,
+                    DesiredMip = desired,
+                    RequestedMip = tex.requestedMipmapLevel,
+                    MinMip = tex.minimumMipmapLevel,
+                    LoadAllMips = ReadLoadAllMips(tex),
+                    AlsoOnStandardRenderer = alsoOnStd,
+                    Owner = owner ?? string.Empty,
+                    Score = (long)w * h * loaded
+                });
+            }
+        }
+
+        public void ScanMaterial(
+            Material mat,
+            string owner,
+            bool streamingActive,
+            HashSet<int> standardTexIds,
+            List<int> propIds,
+            HashSet<int> seenArrayIds = null,
+            List<Texture2DArray> arraysOut = null)
+        {
+            if (mat == null) return;
+            if (!VisitedMatIds.Add(mat.GetInstanceID())) return;
+            propIds.Clear();
+            mat.GetTexturePropertyNameIDs(propIds);
+            for (int p = 0; p < propIds.Count; p++)
+            {
+                Texture raw = mat.GetTexture(propIds[p]);
+                if (raw == null) continue;
+                if (raw.dimension == TextureDimension.Tex2D && raw is Texture2D tex2d)
+                {
+                    RecordTexture(tex2d, owner, streamingActive, standardTexIds);
+                }
+                else if (arraysOut != null && raw.dimension == TextureDimension.Tex2DArray && raw is Texture2DArray arr)
+                {
+                    if (seenArrayIds == null || seenArrayIds.Add(arr.GetInstanceID()))
+                    {
+                        arraysOut.Add(arr);
+                    }
+                }
+            }
+        }
+
+        public List<object> BuildTopLowRes(int topN)
+        {
+            LowRes.Sort((a, b) =>
+            {
+                int cmp = b.Score.CompareTo(a.Score);
+                if (cmp != 0) return cmp;
+                return b.DesiredMip.CompareTo(a.DesiredMip);
+            });
+            return LowRes.Take(topN).Select(x => (object)new
+            {
+                name = x.Name,
+                width = x.Width,
+                height = x.Height,
+                mip_count = x.MipCount,
+                loaded_mip = x.LoadedMip,
+                desired_mip = x.DesiredMip,
+                requested_mip = x.RequestedMip,
+                min_mip = x.MinMip,
+                load_all_mips = x.LoadAllMips,
+                also_on_standard_renderer = x.AlsoOnStandardRenderer,
+                owner = x.Owner
+            }).ToList();
+        }
+    }
+
+    private static void ScanMaterialTex2DIds(Material mat, List<int> propIds, HashSet<int> outTexIds)
+    {
+        if (mat == null) return;
+        propIds.Clear();
+        mat.GetTexturePropertyNameIDs(propIds);
+        for (int p = 0; p < propIds.Count; p++)
+        {
+            Texture raw = mat.GetTexture(propIds[p]);
+            if (raw != null && raw.dimension == TextureDimension.Tex2D && raw is Texture2D tex)
+            {
+                outTexIds.Add(tex.GetInstanceID());
+            }
+        }
+    }
+
+    private static object InspectGpuDrivenRenderers(
+        bool streamingActive,
+        int topN,
+        int quadTree2DCount,
+        List<string> anomalies,
+        out HashSet<int> standardRendererTexIds,
+        out HashSet<int> gpuiTexIds,
+        out HashSet<int> windowsTexIds,
+        out HashSet<int> impostorsTexIds)
+    {
+        standardRendererTexIds = new HashSet<int>(1024);
+        var mats = new List<Material>(8);
+        var propIds = new List<int>(16);
+        var visitedStdMatIds = new HashSet<int>(512);
+
+        // 1. Active standard Unity Renderers (visible to Unity's TextureStreamingManager)
+        try
+        {
+            Renderer[] renderers = UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer rend = renderers[i];
+                if (rend == null || !rend.enabled) continue;
+                mats.Clear();
+                rend.GetSharedMaterials(mats);
+                for (int m = 0; m < mats.Count; m++)
+                {
+                    Material mat = mats[m];
+                    if (mat == null) continue;
+                    if (!visitedStdMatIds.Add(mat.GetInstanceID())) continue;
+                    ScanMaterialTex2DIds(mat, propIds, standardRendererTexIds);
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        // Active Terrains (terrain layers + splatmaps + custom material template)
+        try
+        {
+            Terrain[] terrains = Terrain.activeTerrains;
+            if (terrains != null)
+            {
+                for (int i = 0; i < terrains.Length; i++)
+                {
+                    Terrain t = terrains[i];
+                    if (t == null || !t.isActiveAndEnabled) continue;
+                    if (t.materialTemplate != null && visitedStdMatIds.Add(t.materialTemplate.GetInstanceID()))
+                    {
+                        ScanMaterialTex2DIds(t.materialTemplate, propIds, standardRendererTexIds);
+                    }
+                    TerrainData td = t.terrainData;
+                    if (td == null) continue;
+                    TerrainLayer[] layers = td.terrainLayers;
+                    if (layers != null)
+                    {
+                        for (int l = 0; l < layers.Length; l++)
+                        {
+                            TerrainLayer layer = layers[l];
+                            if (layer == null) continue;
+                            if (layer.diffuseTexture != null) standardRendererTexIds.Add(layer.diffuseTexture.GetInstanceID());
+                            if (layer.normalMapTexture != null) standardRendererTexIds.Add(layer.normalMapTexture.GetInstanceID());
+                            if (layer.maskMapTexture != null) standardRendererTexIds.Add(layer.maskMapTexture.GetInstanceID());
+                        }
+                    }
+                    Texture2D[] splats = td.alphamapTextures;
+                    if (splats != null)
+                    {
+                        for (int s = 0; s < splats.Length; s++)
+                        {
+                            if (splats[s] != null) standardRendererTexIds.Add(splats[s].GetInstanceID());
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        // 2. GPUInstancer (Graphics.DrawMeshInstancedIndirect)
+        var gpuiAcc = new GpuDrivenSourceAccumulator();
+        int gpuiManagers = 0;
+        int gpuiPrototypes = 0;
+        long gpuiInstances = 0;
+        try
+        {
+            List<GPUInstancerManager> managers = GPUInstancerManager.activeManagerList;
+            if (managers != null)
+            {
+                for (int i = 0; i < managers.Count; i++)
+                {
+                    GPUInstancerManager mgr = managers[i];
+                    if (mgr == null || !mgr.isActiveAndEnabled) continue;
+                    gpuiManagers++;
+
+                    List<GPUInstancerRuntimeData> rdList = mgr.runtimeDataList;
+                    if (rdList == null) continue;
+                    for (int r = 0; r < rdList.Count; r++)
+                    {
+                        GPUInstancerRuntimeData rd = rdList[r];
+                        if (rd == null) continue;
+                        gpuiPrototypes++;
+                        if (rd.instanceCount > 0) gpuiInstances += rd.instanceCount;
+
+                        string owner = rd.prototype != null && !string.IsNullOrEmpty(rd.prototype.name)
+                            ? rd.prototype.name
+                            : mgr.name;
+
+                        List<GPUInstancerPrototypeLOD> lods = rd.instanceLODs;
+                        if (lods != null)
+                        {
+                            for (int l = 0; l < lods.Count; l++)
+                            {
+                                GPUInstancerPrototypeLOD lod = lods[l];
+                                if (lod == null || lod.renderers == null) continue;
+                                for (int gr = 0; gr < lod.renderers.Count; gr++)
+                                {
+                                    GPUInstancerRenderer grend = lod.renderers[gr];
+                                    if (grend == null || grend.materials == null) continue;
+                                    for (int m = 0; m < grend.materials.Count; m++)
+                                    {
+                                        gpuiAcc.ScanMaterial(grend.materials[m], owner, streamingActive, standardRendererTexIds, propIds);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (rd.shadowCasterMaterial != null)
+                        {
+                            gpuiAcc.ScanMaterial(rd.shadowCasterMaterial, owner, streamingActive, standardRendererTexIds, propIds);
+                        }
+
+                        if (rd.prototype is GPUInstancerDetailPrototype detailProto)
+                        {
+                            gpuiAcc.RecordTexture(detailProto.prototypeTexture, owner, streamingActive, standardRendererTexIds);
+                            gpuiAcc.RecordTexture(detailProto.bumpMap, owner, streamingActive, standardRendererTexIds);
+                            gpuiAcc.RecordTexture(detailProto.healthyDryNoiseTexture, owner, streamingActive, standardRendererTexIds);
+                            if (detailProto.textureDetailCustomMaterial != null)
+                            {
+                                gpuiAcc.ScanMaterial(detailProto.textureDetailCustomMaterial, owner, streamingActive, standardRendererTexIds, propIds);
+                            }
+                        }
+
+                        if (rd.prototype != null && rd.prototype.billboard != null)
+                        {
+                            GPUInstancerBillboard bb = rd.prototype.billboard;
+                            gpuiAcc.RecordTexture(bb.albedoAtlasTexture, owner, streamingActive, standardRendererTexIds);
+                            gpuiAcc.RecordTexture(bb.normalAtlasTexture, owner, streamingActive, standardRendererTexIds);
+                            if (bb.customBillboardMaterial != null)
+                            {
+                                gpuiAcc.ScanMaterial(bb.customBillboardMaterial, owner, streamingActive, standardRendererTexIds, propIds);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            gpuiAcc.Error = ex.Message;
+        }
+
+        // 3. WindowsManager (CommandBuffer.DrawProceduralIndirect)
+        var windowsAcc = new GpuDrivenSourceAccumulator();
+        int windowsActiveCount = 0;
+        int windowsInstanceCount = 0;
+        var windowsArrays = new List<Texture2DArray>(2);
+        var windowsArrayIds = new HashSet<int>();
+        try
+        {
+            if (WindowsManager.InstanceIsActive() && WindowsManager.Instance != null)
+            {
+                WindowsManager wm = WindowsManager.Instance;
+                windowsActiveCount = 1;
+                windowsInstanceCount = wm._instancesGeometry?._allTransforms?.Count ?? 0;
+
+                if (wm.WindowsMaterial != null)
+                {
+                    windowsAcc.ScanMaterial(
+                        wm.WindowsMaterial,
+                        "WindowsManager.WindowsMaterial",
+                        streamingActive,
+                        standardRendererTexIds,
+                        propIds,
+                        windowsArrayIds,
+                        windowsArrays);
+                }
+
+                if (wm._commandBuffers != null)
+                {
+                    foreach (CameraRenderData crd in wm._commandBuffers.Values)
+                    {
+                        if (crd != null && crd.WindowsMaterial != null)
+                        {
+                            windowsAcc.ScanMaterial(
+                                crd.WindowsMaterial,
+                                "WindowsManager.CameraRenderData",
+                                streamingActive,
+                                standardRendererTexIds,
+                                propIds,
+                                windowsArrayIds,
+                                windowsArrays);
+                        }
+                    }
+                }
+
+                if (wm._requiredTexturesList != null)
+                {
+                    for (int i = 0; i < wm._requiredTexturesList.Count; i++)
+                    {
+                        windowsAcc.RecordTexture(
+                            wm._requiredTexturesList[i],
+                            "WindowsManager._requiredTexturesList",
+                            streamingActive,
+                            standardRendererTexIds);
+                    }
+                }
+
+                if (wm._texture2DArray != null && windowsArrayIds.Add(wm._texture2DArray.GetInstanceID()))
+                {
+                    windowsArrays.Add(wm._texture2DArray);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            windowsAcc.Error = ex.Message;
+        }
+
+        long windowsArrayEstBytes = 0;
+        for (int i = 0; i < windowsArrays.Count; i++)
+        {
+            Texture2DArray a = windowsArrays[i];
+            if (a != null)
+                windowsArrayEstBytes += Estimate2DMipChainBytes(a.width, a.height, a.format, a.mipmapCount, 0) * Math.Max(1, a.depth);
+        }
+
+        // 4. EFT ImpostorsRenderer (CommandBuffer.DrawMeshInstancedIndirect)
+        var impostorsAcc = new GpuDrivenSourceAccumulator();
+        int impostorsActiveCount = 0;
+        int impostorsElementCount = 0;
+        int impostorsGroupCount = 0;
+        bool impostorsHasRuntimeMat = false;
+        var impostorArrays = new List<Texture2DArray>(4);
+        var impostorArrayIds = new HashSet<int>();
+        try
+        {
+            if (ImpostorsRenderer.Exist(out ImpostorsRenderer imp) && imp != null && imp.isActiveAndEnabled)
+            {
+                impostorsActiveCount = 1;
+                impostorsElementCount = imp.ImpostorsToRenderCount;
+                impostorsGroupCount = imp._groups?.Count ?? 0;
+
+                ImpostorsDrawInstance drawInst = imp._drawInstance;
+                Material runtimeMat = drawInst?._materialLoader?.Material;
+                if (runtimeMat != null)
+                {
+                    impostorsHasRuntimeMat = true;
+                    impostorsAcc.ScanMaterial(
+                        runtimeMat,
+                        "ImpostorsRenderer.DrawInstance",
+                        streamingActive,
+                        standardRendererTexIds,
+                        propIds,
+                        impostorArrayIds,
+                        impostorArrays);
+                }
+
+                ImpostorsMaterialLoader.State loaderState = drawInst?._materialLoader?._state;
+                if (loaderState != null)
+                {
+                    if (loaderState._array0 != null && impostorArrayIds.Add(loaderState._array0.GetInstanceID()))
+                        impostorArrays.Add(loaderState._array0);
+                    if (loaderState._array1 != null && impostorArrayIds.Add(loaderState._array1.GetInstanceID()))
+                        impostorArrays.Add(loaderState._array1);
+                }
+
+                Material arrayMat = imp._impostorsArray != null ? imp._impostorsArray.ArrayMaterial : null;
+                if (arrayMat != null)
+                {
+                    impostorsAcc.ScanMaterial(
+                        arrayMat,
+                        "AmplifyImpostorsArray.ArrayMaterial",
+                        streamingActive,
+                        standardRendererTexIds,
+                        propIds,
+                        impostorArrayIds,
+                        impostorArrays);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            impostorsAcc.Error = ex.Message;
+        }
+
+        long impostorArrayEstBytes = 0;
+        for (int i = 0; i < impostorArrays.Count; i++)
+        {
+            Texture2DArray a = impostorArrays[i];
+            if (a != null)
+                impostorArrayEstBytes += Estimate2DMipChainBytes(a.width, a.height, a.format, a.mipmapCount, 0) * Math.Max(1, a.depth);
+        }
+
+        if (streamingActive && (gpuiAcc.ExclusiveBlindLowResCount > 0
+            || impostorsAcc.ExclusiveBlindLowResCount > 0
+            || windowsAcc.ExclusiveBlindLowResCount > 0))
+        {
+            anomalies.Add(
+                $"GPU_DRIVEN_STREAMING_BLIND:gpui={gpuiAcc.ExclusiveBlindLowResCount},impostors={impostorsAcc.ExclusiveBlindLowResCount},windows={windowsAcc.ExclusiveBlindLowResCount}");
+        }
+
+        gpuiTexIds = gpuiAcc.SeenTexIds;
+        windowsTexIds = windowsAcc.SeenTexIds;
+        impostorsTexIds = impostorsAcc.SeenTexIds;
+
+        return new
+        {
+            skipped_in_fast_mode = false,
+            standard_renderer_2d_count = standardRendererTexIds.Count,
+            quadtree_2d_count = quadTree2DCount,
+            gpu_instancer = new
+            {
+                active_count = gpuiManagers,
+                prototype_count = gpuiPrototypes,
+                instance_count = gpuiInstances,
+                total_2d = gpuiAcc.Total2D,
+                streaming_2d = gpuiAcc.Streaming2D,
+                exclusive_streaming_2d = gpuiAcc.ExclusiveStreaming2D,
+                blind_low_res_count = gpuiAcc.BlindLowResCount,
+                exclusive_blind_low_res_count = gpuiAcc.ExclusiveBlindLowResCount,
+                degraded_count = gpuiAcc.DegradedCount,
+                loaded_est_mb = Math.Round(gpuiAcc.LoadedEstBytes / BytesPerMb, 2),
+                full_mip0_est_mb = Math.Round(gpuiAcc.FullEstBytes / BytesPerMb, 2),
+                top_low_res = gpuiAcc.BuildTopLowRes(topN),
+                error = gpuiAcc.Error
+            },
+            windows_manager = new
+            {
+                active_count = windowsActiveCount,
+                instance_count = windowsInstanceCount,
+                tex2d_array_count = windowsArrays.Count,
+                tex2d_array_est_mb = Math.Round(windowsArrayEstBytes / BytesPerMb, 2),
+                total_2d = windowsAcc.Total2D,
+                streaming_2d = windowsAcc.Streaming2D,
+                exclusive_streaming_2d = windowsAcc.ExclusiveStreaming2D,
+                blind_low_res_count = windowsAcc.BlindLowResCount,
+                exclusive_blind_low_res_count = windowsAcc.ExclusiveBlindLowResCount,
+                degraded_count = windowsAcc.DegradedCount,
+                loaded_est_mb = Math.Round(windowsAcc.LoadedEstBytes / BytesPerMb, 2),
+                full_mip0_est_mb = Math.Round(windowsAcc.FullEstBytes / BytesPerMb, 2),
+                top_low_res = windowsAcc.BuildTopLowRes(topN),
+                error = windowsAcc.Error
+            },
+            impostors = new
+            {
+                active_count = impostorsActiveCount,
+                impostor_count = impostorsElementCount,
+                group_count = impostorsGroupCount,
+                has_runtime_material = impostorsHasRuntimeMat,
+                tex2d_array_count = impostorArrays.Count,
+                tex2d_array_est_mb = Math.Round(impostorArrayEstBytes / BytesPerMb, 2),
+                total_2d = impostorsAcc.Total2D,
+                streaming_2d = impostorsAcc.Streaming2D,
+                exclusive_streaming_2d = impostorsAcc.ExclusiveStreaming2D,
+                blind_low_res_count = impostorsAcc.BlindLowResCount,
+                exclusive_blind_low_res_count = impostorsAcc.ExclusiveBlindLowResCount,
+                degraded_count = impostorsAcc.DegradedCount,
+                loaded_est_mb = Math.Round(impostorsAcc.LoadedEstBytes / BytesPerMb, 2),
+                full_mip0_est_mb = Math.Round(impostorsAcc.FullEstBytes / BytesPerMb, 2),
+                top_low_res = impostorsAcc.BuildTopLowRes(topN),
+                error = impostorsAcc.Error
+            }
+        };
+    }
+
     private struct LargeTexInfo
     {
         public string Name;
@@ -590,19 +1202,31 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         return total;
     }
 
-    private static object InspectWorldTextures(int topN, out double estimatedTotalGpuMb)
+    private static object InspectWorldTextures(
+        bool streamingActive,
+        int topN,
+        HashSet<int> standardRendererTexIds,
+        HashSet<int> gpuiTexIds,
+        HashSet<int> windowsTexIds,
+        HashSet<int> impostorsTexIds,
+        HashSet<int> quadTreeTexIds,
+        out double estimatedTotalGpuMb)
     {
         Texture2D[] allTex = Resources.FindObjectsOfTypeAll<Texture2D>();
         int total2d = 0;
         int streaming2d = 0;
         int nonStreaming2d = 0;
+        int readableNonStreaming2d = 0;
         int degradedCount = 0;
+        int lowDesired512PlusCount = 0;
         int pinnedLoadAllCount = 0;
         long streamingLoadedEstBytes = 0;
         long streamingFullEstBytes = 0;
         long nonStreamingEstBytes = 0;
+        long readableNonStreamingEstBytes = 0;
 
         var degraded = new List<DegradedTexInfo>(64);
+        var lowDesired = new List<LowDesiredTexInfo>(64);
         var largeNonStream = new List<LargeTexInfo>(64);
 
         for (int i = 0; i < allTex.Length; i++)
@@ -645,12 +1269,42 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                         Score = score
                     });
                 }
+
+                if (streamingActive && (w >= 512 || h >= 512) && desired >= 2 && loaded >= 2)
+                {
+                    lowDesired512PlusCount++;
+                    int id = tex.GetInstanceID();
+                    lowDesired.Add(new LowDesiredTexInfo
+                    {
+                        Name = tex.name,
+                        Width = w,
+                        Height = h,
+                        MipCount = mips,
+                        LoadedMip = loaded,
+                        DesiredMip = desired,
+                        RequestedMip = tex.requestedMipmapLevel,
+                        MinMip = tex.minimumMipmapLevel,
+                        LoadAllMips = loadAll,
+                        OnStandardRenderer = standardRendererTexIds != null ? standardRendererTexIds.Contains(id) : (bool?)null,
+                        OnGpuInstancer = gpuiTexIds != null ? gpuiTexIds.Contains(id) : (bool?)null,
+                        OnWindows = windowsTexIds != null ? windowsTexIds.Contains(id) : (bool?)null,
+                        OnImpostors = impostorsTexIds != null ? impostorsTexIds.Contains(id) : (bool?)null,
+                        OnQuadTree = quadTreeTexIds != null && quadTreeTexIds.Contains(id),
+                        Score = (long)w * h * loaded
+                    });
+                }
             }
             else
             {
                 nonStreaming2d++;
                 long estBytes = Estimate2DMipChainBytes(w, h, fmt, mips, 0);
                 nonStreamingEstBytes += estBytes;
+                bool isReadable = tex.isReadable;
+                if (isReadable)
+                {
+                    readableNonStreaming2d++;
+                    readableNonStreamingEstBytes += estBytes;
+                }
 
                 if (w >= 512 || h >= 512)
                 {
@@ -661,7 +1315,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                         Height = h,
                         Format = fmt.ToString(),
                         MipCount = mips,
-                        IsReadable = tex.isReadable,
+                        IsReadable = isReadable,
                         EstGpuBytes = estBytes
                     });
                 }
@@ -711,6 +1365,12 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         }
 
         degraded.Sort((a, b) => b.Score.CompareTo(a.Score));
+        lowDesired.Sort((a, b) =>
+        {
+            int cmp = b.Score.CompareTo(a.Score);
+            if (cmp != 0) return cmp;
+            return b.DesiredMip.CompareTo(a.DesiredMip);
+        });
         largeNonStream.Sort((a, b) => b.EstGpuBytes.CompareTo(a.EstGpuBytes));
 
         var topDegraded = degraded.Take(topN).Select(x => new
@@ -724,6 +1384,24 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             requested_mip = x.RequestedMip,
             min_mip = x.MinMip,
             load_all_mips = x.LoadAllMips
+        }).ToList();
+
+        var topLowDesired = lowDesired.Take(topN).Select(x => new
+        {
+            name = x.Name,
+            width = x.Width,
+            height = x.Height,
+            mip_count = x.MipCount,
+            loaded_mip = x.LoadedMip,
+            desired_mip = x.DesiredMip,
+            requested_mip = x.RequestedMip,
+            min_mip = x.MinMip,
+            load_all_mips = x.LoadAllMips,
+            on_standard_renderer = x.OnStandardRenderer,
+            on_gpu_instancer = x.OnGpuInstancer,
+            on_windows = x.OnWindows,
+            on_impostors = x.OnImpostors,
+            on_quadtree = x.OnQuadTree
         }).ToList();
 
         var topNonStreaming = largeNonStream.Take(topN).Select(x => new
@@ -746,6 +1424,8 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             total_2d = total2d,
             streaming_2d = streaming2d,
             non_streaming_2d = nonStreaming2d,
+            readable_non_streaming_2d_count = readableNonStreaming2d,
+            readable_non_streaming_2d_est_mb = Math.Round(readableNonStreamingEstBytes / BytesPerMb, 2),
             streaming_loaded_est_mb = Math.Round(streamingLoadedEstBytes / BytesPerMb, 2),
             streaming_full_mip0_est_mb = Math.Round(streamingFullEstBytes / BytesPerMb, 2),
             non_streaming_2d_est_mb = Math.Round(nonStreamingEstBytes / BytesPerMb, 2),
@@ -758,13 +1438,15 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             render_texture_created_count = createdRtCount,
             render_texture_est_mb = Math.Round(rtEstBytes / BytesPerMb, 2),
             degraded_streaming_count = degradedCount,
+            low_desired_512plus_count = lowDesired512PlusCount,
             pinned_load_all_mips_count = pinnedLoadAllCount,
             top_degraded = topDegraded,
+            top_low_desired = topLowDesired,
             top_non_streaming_512plus = topNonStreaming
         };
     }
 
-    private static object InspectTextureQuadTrees(bool streamingActive, List<string> anomalies)
+    private static object InspectTextureQuadTrees(bool streamingActive, List<string> anomalies, HashSet<int> outTexIds)
     {
         int treeCount = 0;
         int invalidBoundsCount = 0;
@@ -785,6 +1467,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                             invalidBoundsCount++;
                         if (tree._texture != null)
                         {
+                            outTexIds?.Add(tree._texture.GetInstanceID());
                             if (tree._texture.requestedMipmapLevel >= 0)
                                 explicitRequestCount++;
                             else

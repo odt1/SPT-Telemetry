@@ -65,7 +65,7 @@ New-Item -ItemType Directory -Force -Path $hostStage | Out-Null
 $telemExe = Join-Path $root 'Host\bin\Release\net10.0\win-x64\publish\telem.exe'
 Copy-Item -LiteralPath $telemExe -Destination $hostStage -Force
 
-foreach ($file in @('telem.ps1', 'README.md', 'AGENTS.md', 'LICENSE')) {
+foreach ($file in @('README.md', 'AGENTS.md', 'LICENSE')) {
     $src = Join-Path $root $file
     if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $hostStage -Force }
 }

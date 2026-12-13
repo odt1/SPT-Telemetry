@@ -21,7 +21,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-$telem = Join-Path $repoRoot 'telem.ps1'
+$telem = Join-Path $repoRoot 'telem.exe'
+if (-not (Test-Path -LiteralPath $telem -PathType Leaf)) {
+    throw "telem.exe not found at '$telem'. Publish Host\Telem.Cli.csproj first (or place telem.exe next to examples/)."
+}
 
 Write-Host '=== 1. Verifying environment & live control plane ==='
 $docJson = & $telem doctor --json

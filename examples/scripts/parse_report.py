@@ -33,11 +33,9 @@ def find_telem_exe() -> Path | None:
 
 def run_report_json(capture: str) -> dict:
     exe = find_telem_exe()
-    if exe is not None:
-        cmd = [str(exe), "report", capture, "--json"]
-    else:
-        ps1 = REPO_ROOT / "telem.ps1"
-        cmd = ["pwsh", "-NoProfile", "-File", str(ps1), "report", capture, "--json"]
+    if exe is None:
+        raise FileNotFoundError(f"telem.exe not found under {REPO_ROOT}. Publish Host\\Telem.Cli.csproj first.")
+    cmd = [str(exe), "report", capture, "--json"]
 
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)
     if proc.returncode != 0:

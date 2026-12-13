@@ -678,9 +678,11 @@ internal static class Program
         Assert(!targets.Contains("<RemoveDir Directories=\"$(SptDeployDir)\" Condition=\"'$(_SptWasDeployed)' == 'True'\" />"),
             "SptUndeploy must not unconditionally delete $(SptDeployDir) and wipe user captures/.");
 
-        string telemPs1 = File.ReadAllText(Path.Combine(modRoot, "telem.ps1"), Encoding.UTF8);
-        Assert(telemPs1.Contains("ExpectingInput"),
-            "telem.ps1 must forward piped stdin ($input) when ExpectingInput is true.");
+        Assert(!File.Exists(Path.Combine(modRoot, "telem.ps1")),
+            "Legacy telem.ps1 wrapper must stay deleted; invoke standalone telem.exe directly.");
+        string hostCsproj = File.ReadAllText(Path.Combine(modRoot, "Host", "Telem.Cli.csproj"), Encoding.UTF8);
+        Assert(hostCsproj.Contains("CopyTelemExeToRoot", StringComparison.Ordinal) && hostCsproj.Contains("AfterTargets=\"Publish\"", StringComparison.Ordinal),
+            "Host/Telem.Cli.csproj must automatically copy published NativeAOT telem.exe to root.");
     }
 
     private static void TestCullingAndMemorySnapshots(string modRoot)

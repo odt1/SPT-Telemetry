@@ -1,7 +1,7 @@
 ---
 name: spt-telemetry
 description: >-
-  Zero-context operational runbook for SPT-Telemetry v2.0 (`telem.exe` / `telem.ps1`): offline player `.zip` and hard-crash forensics, all 15 diagnostic domains, all 19 live control actions, batched C#/Unity inspection, per-stage D3D11 GPU and ComputeBuffer profiling, surgical Harmony probes, Mono allocation profiling, and bracketed A/B benchmarking against an SPT 4.1 client.
+  Zero-context operational runbook for SPT-Telemetry v2.0 (`telem.exe`): offline player `.zip` and hard-crash forensics, all 15 diagnostic domains, all 19 live control actions, batched C#/Unity inspection, per-stage D3D11 GPU and ComputeBuffer profiling, surgical Harmony probes, Mono allocation profiling, and bracketed A/B benchmarking against an SPT 4.1 client.
 ---
 
 # SPT-Telemetry v2.0 - Zero-Context Agent Skill & Domain Runbook
@@ -18,15 +18,14 @@ This runbook is completely self-contained: you do not need prior familiarity wit
   - `BepInEx/patchers/ODT-Telemetry.Preloader.dll`: Early-boot preloader that loads `OdtHangWatch.dll` before plugins initialize, opens the 64 KB file-backed memory-mapped `blackbox.bin` flight recorder, and records every plugin load for startup/Wine crash forensics.
   - `BepInEx/plugins/ODT-Telemetry/ODT-Telemetry.dll` + `ODT-Telemetry.Shared.dll`: Zero-alloc 70-column frame ring (`36,000` frames), 1-hour 10-second `session_heartbeat.csv` ring, 15 diagnostic snapshot domains, 19 live actions, 4 time-boxed profilers/runners, privacy-scrubbed `F10` `.zip` bundler (`SUMMARY.md` + offline interactive `REPORT.html`), and opt-in loopback HTTP server (`127.0.0.1:7777`).
   - `OdtHangWatch.dll` + `OdtAllocProf.dll`: Native Win32 freeze/hitch/low-FPS-burst sampler, `SetUnhandledExceptionFilter` crash dumper (never VEH/VCH so handled Mono NREs stay untouched), 4-frame non-stalling D3D11 GPU timestamp + `ID3D11DeviceContext` vtable profiler, and time-boxed Mono BDWGC allocation profiler (`MB/s` by type and stack).
-- **Host CLI (`telem.exe`, wrapped by `.\telem.ps1`)**: Self-contained NativeAOT `win-x64` executable. Every offline command transparently accepts a `.zip` archive (including raw-log-only zips), an extracted capture directory, a `CrashReport-*.zip`, a `crash_raw.json`, a bare capture name inside `TELEM_CAPTURES_DIR`, or `latest` / `latest~N`.
+- **Host CLI (`telem.exe`)**: Self-contained NativeAOT `win-x64` executable (placed at the repo/host root). Every offline command transparently accepts a `.zip` archive (including raw-log-only zips), an extracted capture directory, a `CrashReport-*.zip`, a `crash_raw.json`, a bare capture name inside `TELEM_CAPTURES_DIR`, or `latest` / `latest~N`.
 
 ## 2. Step Zero: Bootstrap & Built-In Help
 
 Always run `doctor --json` first to inspect environment state, live client reachability, F12 toggle flags, optional external tools, and elevation:
 
 ```powershell
-.\telem.ps1 doctor --json
-# Or directly: .\telem.exe doctor --json
+.\telem.exe doctor --json
 ```
 
 Check these fields before issuing follow-up commands:
@@ -43,7 +42,7 @@ Check these fields before issuing follow-up commands:
 
 ### Mandatory Operational Rules
 
-- **PowerShell 5.1 quote safety**: Windows PowerShell 5.1 strips unescaped `"` passed to native `.exe` tools. Whenever passing JSON bodies to `action`, `bench`, or `probe`, pipe via stdin (`@' {...} '@ | .\telem.ps1 action <domain>/<verb> --file -`) or use `--file body.json`.
+- **PowerShell 5.1 quote safety**: Windows PowerShell 5.1 strips unescaped `"` passed to native `.exe` tools. Whenever passing JSON bodies to `action`, `bench`, or `probe`, pipe via stdin (`@' {...} '@ | .\telem.exe action <domain>/<verb> --file -`) or use `--file body.json`.
 - **Never invoke `xperf` without `-quiet`**: `telem.exe` enforces `-quiet` and strictly offline `_NT_SYMBOL_PATH` (`srv*C:\symbols`) automatically.
 - **Never stop EFT or SPT.Server** that you did not start, and always compile `Client` with `-p:SptDeploy=false` while EFT is running.
 - **Never permanently overwrite user configs**: `core/set_config` defaults to `persist: false`, and `BenchRunner` restores all mutated state on finish or abort.
@@ -87,7 +86,7 @@ Check these fields before issuing follow-up commands:
 
 ## 4. Deep-Dive Reference: All 15 Diagnostic Domains
 
-Every domain below is accessible live via `.\telem.ps1 snap <domain>` and stored inside every `F10` / `capture` `.zip` under `snapshots/<domain>.json`.
+Every domain below is accessible live via `.\telem.exe snap <domain>` and stored inside every `F10` / `capture` `.zip` under `snapshots/<domain>.json`.
 
 1. **`mods`** (`CoreDomain` | params: none): Loaded BepInEx plugins (`guid`, `name`, `assembly_name`, `version`, `product_version`, `file_version`, `location`, `config_count`, `has_instance`, `enabled`), `patchers`, extra plugin DLLs, root graphics DLLs, **`native_hooks`** (root proxy DLLs + loaded overlays like ReShade/RTSS/Discord/SpecialK/OBS), and **`install_hygiene`** (OneDrive, Program Files, non-ASCII paths, duplicate DLLs, low free disk). Anomalies: `DUPLICATE_PLUGIN_DLL`, `INSTALL_HYGIENE_*`.
 2. **`configs`** (`CoreDomain` | params: `guid`, `section`, `changed_only=true`): Full BepInEx `ConfigEntry` dump across every loaded plugin (`guid`, `plugin_name`, `section`, `key`, `value`, `default_value`, `is_default`). Use to discover exact `bepinex:<guid>:<section>:<key>` mutators or audit non-default player tweaks.
@@ -107,7 +106,7 @@ Every domain below is accessible live via `.\telem.ps1 snap <domain>` and stored
 
 ## 5. All 19 Live Actions & Mutator Namespaces
 
-Pipe JSON bodies via stdin in Windows PowerShell 5.1 (`@' {...} '@ | .\telem.ps1 action <domain>/<verb> --file -`):
+Pipe JSON bodies via stdin in Windows PowerShell 5.1 (`@' {...} '@ | .\telem.exe action <domain>/<verb> --file -`):
 
 - **Core**: `core/set_config` (`guid`, `section`, `key`, `value`, `persist=false`), `core/inspect` (`op`: `find_objects` | `get_member` | `set_member`, or batched `queries[]` up to 64), `core/screenshot` (`path`, `super_size`), `core/modprofiler` (`headless`).
 - **Weather**: `weather/set` (`cloud_density`, `fog`, `rain`, `wind_magnitude`, `hour`), `weather/lock` (`locked`).
@@ -120,24 +119,24 @@ Pipe JSON bodies via stdin in Windows PowerShell 5.1 (`@' {...} '@ | .\telem.ps1
 ## 6. Symptom-Driven Diagnostic Playbooks
 
 ### A. Triaging Any Player `.zip` or Multi-Zip Report (200+ Mods)
-1. Run `.\telem.ps1 report path\to\replay.zip --html` (or `triage path\to\folder\ --html` for multiple zips).
+1. Run `.\telem.exe report path\to\replay.zip --html` (or `triage path\to\folder\ --html` for multiple zips).
 2. Read **Key Findings** (automatic `KnownIssuesEngine` + `SignalAnalyzer` waves/steps), **What Changed Since Last Clean Session** (newly added/updated mods or changed configs), **Subsystem Suspects**, and **Top Real Errors** (`COROUTINE_KILLED` first; distinguish `throwing_frame_patchers` from `ancestor_dmd_patchers`).
-3. Drill down without extracting: `.\telem.ps1 explain <zip> --top 5`, `.\telem.ps1 harmony <zip> --subsystems`, `.\telem.ps1 errors <zip> --exclude-noise --dedupe`, `.\telem.ps1 configs <zip> --changed-only`, `.\telem.ps1 logs <zip> --file all --grep "..."`, or `.\telem.ps1 diff good.zip bad.zip`.
+3. Drill down without extracting: `.\telem.exe explain <zip> --top 5`, `.\telem.exe harmony <zip> --subsystems`, `.\telem.exe errors <zip> --exclude-noise --dedupe`, `.\telem.exe configs <zip> --changed-only`, `.\telem.exe logs <zip> --file all --grep "..."`, or `.\telem.exe diff good.zip bad.zip`.
 
 ### B. Hard Crashes, Early-Boot Crashes, Wine/Proton & GPU TDRs
-1. Run `.\telem.ps1 crash path\to\CrashReport.zip --symbols srv*C:\symbols --html` (or pass `crash_raw.json` directly).
+1. Run `.\telem.exe crash path\to\CrashReport.zip --symbols srv*C:\symbols --html` (or pass `crash_raw.json` directly).
 2. Inspect symbolized stack frames, `Iced` x64 disassembly around `RIP`, `blackbox.bin` breadcrumbs (shows last loading plugin or raid phase before hard crash), `D3D11 DeviceRemovedReason`, `MonoGcDescriptorMatch` (`R14`), and Windows Event 4101 TDR matches within `+-10 min`.
-3. Cross-check `.\telem.ps1 logs <zip> --file Player-prev --grep "Crash|Violation|mono_"` or run `.\telem.ps1 harvest` if EFT crashed before bundling.
+3. Cross-check `.\telem.exe logs <zip> --file Player-prev --grep "Crash|Violation|mono_"` or run `.\telem.exe harvest` if EFT crashed before bundling.
 
 ### C. Shader, Post-FX & `ComputeBuffer` Optimization (`XeGTAO` / `NRD` / TAA / Optics)
-1. Run `.\telem.ps1 gpuprobe --duration 4 --camera "FPS Camera"` to get exact per-stage RenderThread CPU ms, GPU p50/p95 ms, `Dispatch`/`Draw` counts, upload/readback KB, UAV read-after-write hazards, and managed `ComputeBuffer` caller attribution.
-2. Check `.\telem.ps1 snap scene` for `temporal_state` (jitter, motion vectors, SSAA/DLSS/FSR/TAA) and `duplicate_render_textures`.
-3. Run deterministic A/B sweeps with `"camera_pan": {"enabled": true, "yaw_deg": 45.0, "ping_pong": true}` and `"capture_screenshots": true` via `.\telem.ps1 bench --file shader_ab.json`, always checking for `GPU_CLOCK_CONFOUND` warnings (>8% boost drift) and locking clear weather (`"cloud_density": -1.0`).
+1. Run `.\telem.exe gpuprobe --duration 4 --camera "FPS Camera"` to get exact per-stage RenderThread CPU ms, GPU p50/p95 ms, `Dispatch`/`Draw` counts, upload/readback KB, UAV read-after-write hazards, and managed `ComputeBuffer` caller attribution.
+2. Check `.\telem.exe snap scene` for `temporal_state` (jitter, motion vectors, SSAA/DLSS/FSR/TAA) and `duplicate_render_textures`.
+3. Run deterministic A/B sweeps with `"camera_pan": {"enabled": true, "yaw_deg": 45.0, "ping_pong": true}` and `"capture_screenshots": true` via `.\telem.exe bench --file shader_ab.json`, always checking for `GPU_CLOCK_CONFOUND` warnings (>8% boost drift) and locking clear weather (`"cloud_density": -1.0`).
 
 ### D. Multi-Raid Memory, VRAM, AssetBundle, Pool & MipStreaming Leaks
-1. Check `.\telem.ps1 snap memory,mipstreaming,session_raids --from <cap> --summary` and query long-horizon trends with `.\telem.ps1 sql <cap> "SELECT utc, fps_p50, ram_private_mb, mono_used_mb, vram_local_mb, vram_nonlocal_mb, asset_bundles, objects_factory_pools FROM session_heartbeat"`.
-2. After exiting a raid to `MainMenu`, wait ~10 s and run `.\telem.ps1 snap leaks --param now=true --param resources=true` (or automate multi-raid leak soak with `.\telem.ps1 smoke --map factory4_day --raids 2 --raid-sec 15 --check-leaks`).
+1. Check `.\telem.exe snap memory,mipstreaming,session_raids --from <cap> --summary` and query long-horizon trends with `.\telem.exe sql <cap> "SELECT utc, fps_p50, ram_private_mb, mono_used_mb, vram_local_mb, vram_nonlocal_mb, asset_bundles, objects_factory_pools FROM session_heartbeat"`.
+2. After exiting a raid to `MainMenu`, wait ~10 s and run `.\telem.exe snap leaks --param now=true --param resources=true` (or automate multi-raid leak soak with `.\telem.exe smoke --map factory4_day --raids 2 --raid-sec 15 --check-leaks`).
 
 ### E. Bot AI CPU, Ragdolls, Physics & UI Rebuild Stutters
-- **Bot AI vs rendering**: Run `.\telem.ps1 bench --preset bots_pause_ab.json`, then `.\telem.ps1 probe bot_update --duration 5` and `.\telem.ps1 probe physics_casts --duration 5`; check `snap bots` for `SAIN_VISION_COROUTINE_DEAD` and `ANOMALY_SPINNING_RAGDOLL_OR_FLOATING_WEAPON`.
-- **UI layout stutters**: Run `@' {"duration_sec":2.0} '@ | .\telem.ps1 action ui/capture --file -`, wait 2.5 s while interacting with the UI, then inspect `.\telem.ps1 snap ui` (`redundant_pct` and top `MarkLayoutForRebuild` callers).
+- **Bot AI vs rendering**: Run `.\telem.exe bench --preset bots_pause_ab.json`, then `.\telem.exe probe bot_update --duration 5` and `.\telem.exe probe physics_casts --duration 5`; check `snap bots` for `SAIN_VISION_COROUTINE_DEAD` and `ANOMALY_SPINNING_RAGDOLL_OR_FLOATING_WEAPON`.
+- **UI layout stutters**: Run `@' {"duration_sec":2.0} '@ | .\telem.exe action ui/capture --file -`, wait 2.5 s while interacting with the UI, then inspect `.\telem.exe snap ui` (`redundant_pct` and top `MarkLayoutForRebuild` callers).

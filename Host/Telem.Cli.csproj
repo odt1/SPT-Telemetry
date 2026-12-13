@@ -33,4 +33,16 @@
   <ItemGroup>
     <EmbeddedResource Include="..\tools\eft_cpu.wprp" LogicalName="OdtTelemetry.Host.Resources.eft_cpu.wprp" Condition="Exists('..\tools\eft_cpu.wprp')" />
   </ItemGroup>
+
+  <Target Name="CopyTelemExeToRoot" AfterTargets="Publish"
+          Condition="'$(PublishAot)' == 'true' and Exists('$(PublishDir)telem.exe')">
+    <Copy SourceFiles="$(PublishDir)telem.exe" DestinationFiles="$(MSBuildProjectDirectory)\..\telem.exe"
+          SkipUnchangedFiles="false" Retries="2" RetryDelayMilliseconds="500" />
+    <Message Importance="High" Text="Copied telem.exe -> $([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\telem.exe'))" />
+    <Copy SourceFiles="$(PublishDir)telem.exe" DestinationFiles="$(MSBuildProjectDirectory)\..\..\..\telem.exe"
+          Condition="Exists('$(MSBuildProjectDirectory)\..\..\..\justfile')"
+          SkipUnchangedFiles="false" Retries="2" RetryDelayMilliseconds="500" />
+    <Message Importance="High" Condition="Exists('$(MSBuildProjectDirectory)\..\..\..\justfile')"
+             Text="Copied telem.exe -> $([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\..\telem.exe'))" />
+  </Target>
 </Project>

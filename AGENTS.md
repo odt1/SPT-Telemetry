@@ -11,7 +11,7 @@ It consists of four binaries built around one shared C# analysis library (`Share
 1. **`BepInEx/patchers/ODT-Telemetry.Preloader.dll`** (Early-Boot Preloader): Loads before any BepInEx plugin initializes, loads `OdtHangWatch.dll`, opens the 64 KB file-backed memory-mapped `blackbox.bin` flight recorder, and records every plugin load (`Loading [Name Version]`) so even early-boot and Wine/Proton startup crashes produce actionable crash reports.
 2. **`BepInEx/plugins/ODT-Telemetry/ODT-Telemetry.dll` + `ODT-Telemetry.Shared.dll`**: The in-game plugin. Runs a zero-allocation 70-column frame flight recorder (`RingRecorder`, 36,000 frames / ~5 min), a 1-hour 10-second `SessionHeartbeatRing` (~30 KB), 11 pluggable diagnostic domains, 4 time-boxed active profilers/runners, a privacy-scrubbing `F10` bundler (which generates both `SUMMARY.md` and self-contained offline `REPORT.html`), and an opt-in loopback HTTP control plane (`127.0.0.1:7777`).
 3. **`BepInEx/plugins/ODT-Telemetry/OdtHangWatch.dll` & `OdtAllocProf.dll`** (Native C Win32 helpers): `OdtHangWatch.dll` runs the off-thread freeze/hitch/low-FPS-burst sampler, the `SetUnhandledExceptionFilter` crash handler (strictly never VEH or VCH, so Mono's normal handled `NullReferenceException`s stay untouched), the `blackbox.bin` mmap ring, and the 4-frame non-stalling D3D11 GPU timestamp + `ID3D11DeviceContext` vtable profiler. `OdtAllocProf.dll` provides time-boxed Mono BDWGC live allocation profiling (`MB/s` by type and stack) with 0% idle overhead when detached.
-4. **`telem.exe`** (Self-Contained NativeAOT `win-x64` CLI, wrapped by `telem.ps1`): Runs natively with **zero Python, zero .NET runtime, and zero DuckDB required**. Works in two modes:
+4. **`telem.exe`** (Self-Contained NativeAOT `win-x64` CLI): Runs natively with **zero Python, zero .NET runtime, and zero DuckDB required** (copied automatically to the repo/workspace root on every NativeAOT publish). Works in two modes:
    - **Offline forensics** (no game running, no admin needed): Reads player `.zip` archives, extracted capture directories, raw-log-only folders/zips, `CrashReport-*.zip`, `crash_raw.json`, bare capture names, or `latest[~N]` aliases directly without mandatory extraction. Dropping any `.zip`, folder, or `crash_raw.json` onto `telem.exe` in Windows Explorer generates and opens `REPORT.html` immediately.
    - **Live control plane** (game running with F12 toggles enabled): Connects to `http://127.0.0.1:7777` for live multi-domain snapshots, batched C#/Unity runtime inspection, control actions, GPU/shader probes, surgical Harmony probes, Mono allocation profiling, bracketed A/B benchmarks, multi-raid soak tests, and optional elevated WPR ETW + PresentMon captures.
 
@@ -21,8 +21,6 @@ Always run `doctor --json` before guessing whether the game is alive, which opti
 
 ```powershell
 .\telem.exe doctor --json
-# Or via the PowerShell launcher wrapper (auto-resolves newest telem.exe or falls back to dotnet run):
-.\telem.ps1 doctor --json
 ```
 
 Read these fields from `doctor --json`:
@@ -230,7 +228,7 @@ Every `telem report`, `telem triage`, and `F10` bundle automatically runs:
 dotnet build Preloader\Telemetry.Preloader.csproj -c Debug -p:SptDeploy=false
 dotnet build Client\Telemetry.Client.csproj -c Debug -p:SptDeploy=false
 
-# Publish self-contained NativeAOT telem.exe (requires MSVC linker via VS devshell)
+# Publish self-contained NativeAOT telem.exe (requires MSVC linker via VS devshell; auto-copies to root)
 devshell; dotnet publish Host\Telem.Cli.csproj -c Release -r win-x64
 
 # Rebuild native DLLs (OdtAllocProf.dll + OdtHangWatch.dll) via MSYS2 UCRT64 gcc

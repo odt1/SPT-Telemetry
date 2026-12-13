@@ -95,7 +95,7 @@ Even when enabled, the loopback server (`:7777`) and watch daemon (`:7778`) enfo
 1. Download `SPT-Telemetry-<version>.zip` from GitHub Releases and extract into your SPT root folder:
    - `BepInEx/patchers/ODT-Telemetry.Preloader.dll` installs the early-boot crash watchdog preloader.
    - `BepInEx/plugins/ODT-Telemetry/` installs `ODT-Telemetry.dll`, `ODT-Telemetry.Shared.dll`, `OdtAllocProf.dll`, `OdtHangWatch.dll`, and `presets/*.json`.
-   - `SPT-Telemetry-Host/` installs standalone `telem.exe`, `telem.ps1`, `AGENTS.md`, `skills/`, `docs/`, and `examples/`.
+   - `SPT-Telemetry-Host/` installs standalone `telem.exe`, `AGENTS.md`, `skills/`, `docs/`, and `examples/`.
 2. (Modders only) Verify your environment:
    ```powershell
    .\SPT-Telemetry-Host\telem.exe doctor
@@ -111,7 +111,7 @@ cd SPT-Telemetry
 dotnet build Preloader\Telemetry.Preloader.csproj -c Debug -p:SptPath="D:\Games\SPT"
 dotnet build Client\Telemetry.Client.csproj -c Debug -p:SptPath="D:\Games\SPT"
 
-# Publish self-contained NativeAOT telem.exe (from VS Developer PowerShell / devshell)
+# Publish self-contained NativeAOT telem.exe (from VS Developer PowerShell / devshell; auto-copies telem.exe to repo root)
 dotnet publish Host\Telem.Cli.csproj -c Release -r win-x64
 
 # Run offline C# + Shared + Host + NativeAOT golden-zip test suite (35 checks)
@@ -126,7 +126,7 @@ pwsh -NoProfile -File tools\package.ps1
 
 ## Modder Quickstart & Core Commands
 
-`telem.ps1` automatically resolves the local `telem.exe` binary (or falls back to `dotnet run` in a source checkout). Launch the game, enable **`Enable HTTP Control Plane`** (and **`Enable Remote Control`** for actions/benches/probes) live in BepInEx **`F12`**, then run:
+Launch the game, enable **`Enable HTTP Control Plane`** (and **`Enable Remote Control`** for actions/benches/probes) live in BepInEx **`F12`**, then run `.\telem.exe` directly:
 
 ```powershell
 # 1. Built-in zero-context CLI help & environment/connectivity check

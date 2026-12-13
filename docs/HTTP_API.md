@@ -1,6 +1,6 @@
 # HTTP Control Plane API (`127.0.0.1:7777`)
 
-`ODT-Telemetry.dll` includes an opt-in, loopback-only HTTP/JSON server on `http://127.0.0.1:7777` (configurable via BepInEx `Control Plane -> Listen Port`). The self-contained host CLI (`telem.exe` / `telem.ps1`) wraps every endpoint, and any script or agent can also talk to the API directly.
+`ODT-Telemetry.dll` includes an opt-in, loopback-only HTTP/JSON server on `http://127.0.0.1:7777` (configurable via BepInEx `Control Plane -> Listen Port`). The self-contained host CLI (`telem.exe`) wraps every endpoint, and any script or agent can also talk to the API directly.
 
 ## Opt-In Security Switches & CSRF Hardening
 

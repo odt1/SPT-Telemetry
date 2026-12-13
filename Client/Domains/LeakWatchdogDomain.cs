@@ -67,17 +67,19 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private static int _pluginNamespaceTableCount = -1;
 
     [ThreadStatic] private static bool _inLogHook;
+    [ThreadStatic] private static bool _inFirstChance;
     [ThreadStatic] private static bool _inGcHook;
     [ThreadStatic] private static bool _inLoopHook;
 
     private const int RecentEchoRingSize = 8;
     private static readonly long UnityNlogDedupeWindowTicks = QpcClock.Frequency / 4; // 250 ms
     private readonly object _errorLock = new();
+    private readonly object _firstChanceLock = new();
     private readonly object _nlogLock = new();
     private readonly Dictionary<ErrorKey, ErrorBucket> _errors = new();
     private readonly (string Signature, long Qpc)[] _recentUnityErrorSigs = new (string, long)[RecentEchoRingSize];
     private int _recentUnityErrorSigCursor;
-    private readonly (string Signature, long Qpc, ErrorKey Key, bool Dropped)[] _recentNlogDefaultSigs = new (string, long, ErrorKey, bool)[RecentEchoRingSize];
+    private readonly (string Signature, long Qpc, ErrorKey Key, bool Dropped, bool IsNoise)[] _recentNlogDefaultSigs = new (string, long, ErrorKey, bool, bool)[RecentEchoRingSize];
     private int _recentNlogDefaultSigCursor;
     private long _totalErrors;
     private long _realErrorsCount;
@@ -624,35 +626,63 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private void OnFirstChanceException(object sender, FirstChanceExceptionEventArgs e)
     {
         Interlocked.Increment(ref _firstChanceCount);
+        if (_inFirstChance || _inLogHook) return;
+        var ex = e?.Exception;
+        if (ex == null || ex is OutOfMemoryException || ex is StackOverflowException || ex is ThreadAbortException)
+            return;
         if (Volatile.Read(ref _firstChanceSampleArmed) == 0) return;
         if (Interlocked.CompareExchange(ref _firstChanceSampleArmed, 0, 1) != 1) return;
-        if (_inLogHook || e?.Exception == null) return;
 
-        _inLogHook = true;
+        _inFirstChance = true;
         try
         {
-            var ex = e.Exception;
             string msg = Truncate($"{ex.GetType().Name}: {ex.Message}", 200);
             string topFrame = ExtractTopFrameFromText(ex.StackTrace ?? string.Empty);
-            lock (_errorLock)
+            if (string.IsNullOrEmpty(topFrame))
             {
-                if (_firstChanceSamples.Count >= MaxFirstChanceSamples)
-                    _firstChanceSamples.RemoveAt(0);
-                _firstChanceSamples.Add(new
+                try
                 {
-                    frame = GetSafeFrameCount(),
-                    qpc = QpcClock.Now(),
-                    rate_per_sec = Math.Round(_lastFirstChanceRate, 1),
-                    type = ex.GetType().FullName ?? ex.GetType().Name,
-                    message = msg,
-                    top_frame = topFrame
-                });
+                    var st = new StackTrace(1, false);
+                    for (int i = 0; i < Math.Min(st.FrameCount, 8); i++)
+                    {
+                        var m = st.GetFrame(i)?.GetMethod();
+                        var dt = m?.DeclaringType;
+                        if (dt == null) continue;
+                        string asm = dt.Assembly.GetName().Name;
+                        if (asm == "ODT-Telemetry" || asm == "mscorlib" || asm == "System") continue;
+                        topFrame = $"{dt.FullName}.{m.Name}";
+                        break;
+                    }
+                }
+                catch { }
+            }
+
+            if (Monitor.TryEnter(_firstChanceLock, 0))
+            {
+                try
+                {
+                    if (_firstChanceSamples.Count >= MaxFirstChanceSamples)
+                        _firstChanceSamples.RemoveAt(0);
+                    _firstChanceSamples.Add(new
+                    {
+                        frame = GetSafeFrameCount(),
+                        qpc = QpcClock.Now(),
+                        rate_per_sec = Math.Round(_lastFirstChanceRate, 1),
+                        type = ex.GetType().FullName ?? ex.GetType().Name,
+                        message = msg,
+                        top_frame = topFrame
+                    });
+                }
+                finally
+                {
+                    Monitor.Exit(_firstChanceLock);
+                }
             }
         }
         catch { }
         finally
         {
-            _inLogHook = false;
+            _inFirstChance = false;
         }
     }
 
@@ -759,6 +789,11 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             {
                 bucket.Count--;
                 if (_totalErrors > 0) _totalErrors--;
+                if (!entry.IsNoise)
+                {
+                    long cur = Interlocked.Decrement(ref _realErrorsCount);
+                    if (cur < 0) Interlocked.CompareExchange(ref _realErrorsCount, 0L, cur);
+                }
                 if (bucket.Count <= 0)
                 {
                     _errors.Remove(entry.Key);
@@ -786,10 +821,10 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     }
 
     // Caller must hold _errorLock.
-    private void RecordRecentNlogDefaultSigLocked(string signature, long nowQpc, ErrorKey key, bool dropped)
+    private void RecordRecentNlogDefaultSigLocked(string signature, long nowQpc, ErrorKey key, bool dropped, bool isNoise)
     {
         if (string.IsNullOrEmpty(signature)) return;
-        _recentNlogDefaultSigs[_recentNlogDefaultSigCursor] = (signature, nowQpc, key, dropped);
+        _recentNlogDefaultSigs[_recentNlogDefaultSigCursor] = (signature, nowQpc, key, dropped, isNoise);
         _recentNlogDefaultSigCursor = (_recentNlogDefaultSigCursor + 1) % RecentEchoRingSize;
     }
 
@@ -857,10 +892,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             }
 
             bool dropped = false;
+            bool recordedIsNoise = preIsNoise;
             _totalErrors++;
             if (_errors.TryGetValue(key, out var bucket))
             {
                 bucket.Count++;
+                recordedIsNoise = bucket.IsNoise;
                 if (!bucket.IsNoise) Interlocked.Increment(ref _realErrorsCount);
                 bucket.LastFrame = frame;
                 bucket.LastQpc = qpc;
@@ -935,7 +972,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
             if (echoRole == EchoRole.NlogUnityMirror)
             {
-                RecordRecentNlogDefaultSigLocked(echoSig, qpc, key, dropped);
+                RecordRecentNlogDefaultSigLocked(echoSig, qpc, key, dropped, recordedIsNoise);
             }
         }
 
@@ -1309,15 +1346,19 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
                             if (hits > 0)
                             {
-                                leaks.Add(new
+                                string phase1Key = $"{pluginAsmName}|plugin_instance|{walk.FullName ?? walk.Name}|{field.Name}";
+                                if (!targetedLeakKeys.Contains(phase1Key))
                                 {
-                                    plugin_assembly = pluginAsmName,
-                                    scope = "plugin_instance",
-                                    type = walk.FullName ?? walk.Name,
-                                    field = field.Name,
-                                    hit_count = hits,
-                                    sample_target_types = sampleTypes.OrderBy(s => s, StringComparer.Ordinal).ToArray()
-                                });
+                                    leaks.Add(new
+                                    {
+                                        plugin_assembly = pluginAsmName,
+                                        scope = "plugin_instance",
+                                        type = walk.FullName ?? walk.Name,
+                                        field = field.Name,
+                                        hit_count = hits,
+                                        sample_target_types = sampleTypes.OrderBy(s => s, StringComparer.Ordinal).ToArray()
+                                    });
+                                }
                             }
                         }
                     }
@@ -1443,15 +1484,19 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
                         if (hits > 0)
                         {
-                            leaks.Add(new
+                            string phase2Key = $"{pluginAsmName}|static|{type.FullName ?? type.Name}|{field.Name}";
+                            if (!targetedLeakKeys.Contains(phase2Key))
                             {
-                                plugin_assembly = pluginAsmName,
-                                scope = "static",
-                                type = type.FullName ?? type.Name,
-                                field = field.Name,
-                                hit_count = hits,
-                                sample_target_types = sampleTypes.OrderBy(s => s, StringComparer.Ordinal).ToArray()
-                            });
+                                leaks.Add(new
+                                {
+                                    plugin_assembly = pluginAsmName,
+                                    scope = "static",
+                                    type = type.FullName ?? type.Name,
+                                    field = field.Name,
+                                    hit_count = hits,
+                                    sample_target_types = sampleTypes.OrderBy(s => s, StringComparer.Ordinal).ToArray()
+                                });
+                            }
                         }
                     }
                 }
@@ -2323,6 +2368,9 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             gcFlips = _gcFlips.ToArray();
             gcFlipStacks = _gcFlipStacks.ToArray();
             loopReplacements = _playerLoopReplacements.ToArray();
+        }
+        lock (_firstChanceLock)
+        {
             fcSamples = _firstChanceSamples.ToArray();
         }
 
@@ -2360,6 +2408,9 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             _gcFlipStacks.Clear();
             _gcFlipStackIndex.Clear();
             _playerLoopReplacements.Clear();
+        }
+        lock (_firstChanceLock)
+        {
             _firstChanceSamples.Clear();
         }
         return new { cleared = true };

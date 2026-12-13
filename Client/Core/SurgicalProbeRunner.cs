@@ -97,7 +97,6 @@ internal sealed class SurgicalProbeRunner
     private float _startAt;
     private float _endAt;
     private int _startFrame;
-    private int _ticks;
     private readonly List<string> _warnings = new();
     private object _lastResult;
     private string _saveDir;
@@ -220,7 +219,6 @@ internal sealed class SurgicalProbeRunner
             _startAt = Time.realtimeSinceStartup;
             _endAt = _startAt + effectiveDuration;
             _startFrame = Time.frameCount;
-            _ticks = 0;
             _activeSession = session;
         }
         catch
@@ -248,7 +246,6 @@ internal sealed class SurgicalProbeRunner
     internal void Tick()
     {
         if (_activeSession == null) return;
-        _ticks++;
         if (Time.realtimeSinceStartup >= _endAt)
         {
             StopAndSummarize();

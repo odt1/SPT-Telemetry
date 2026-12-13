@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using Iced.Intel;
 using OdtTelemetry.Host.Commands;
 using OdtTelemetry.Shared.Contracts;
@@ -23,6 +24,7 @@ internal static class CrashSymbolizer
     private const uint SYMOPT_UNDNAME = 0x00000002;
     private const uint SYMOPT_LOAD_LINES = 0x00000010;
     private const uint SYMOPT_FAVOR_COMPRESSED = 0x00800000;
+    private static readonly Regex Hex64Rx = new(@"^(?:0x)?[0-9a-fA-F]{1,16}$", RegexOptions.Compiled);
     private static bool _resolverInstalled;
     private static IntPtr _wdkDbgHelpHandle;
 
@@ -103,6 +105,12 @@ internal static class CrashSymbolizer
     public static void Enrich(CrashRawRecord crash, string symbolsPath = null, string sptRoot = null)
     {
         if (crash == null) return;
+        crash.Registers ??= new Dictionary<string, string>();
+        crash.Stack ??= new List<CrashFrameDto>();
+        crash.Modules ??= new List<CrashModuleDto>();
+        crash.BlackBoxBreadcrumbs ??= new List<string>();
+        crash.TdrEvents ??= new List<string>();
+
         string symPath = string.IsNullOrWhiteSpace(symbolsPath) ? HostPaths.ResolveSymbolsPath() : symbolsPath;
         string root = string.IsNullOrWhiteSpace(sptRoot) ? HostPaths.ResolveSptRoot() : sptRoot;
 
@@ -123,12 +131,28 @@ internal static class CrashSymbolizer
             || (f.Symbol ?? "").IndexOf("mono_traverse_objects", StringComparison.OrdinalIgnoreCase) >= 0
             || (f.Symbol ?? "").IndexOf("GC_mark_from", StringComparison.OrdinalIgnoreCase) >= 0);
 
-        if (isMonoGcCrash && crash.Registers.TryGetValue("r14", out string r14Hex) && !string.IsNullOrWhiteSpace(r14Hex))
-            TryLookupMonoGcDescriptor(crash, r14Hex, root);
+        if (isMonoGcCrash && crash.Registers.TryGetValue("r14", out string r14Hex) && IsValidHex64(r14Hex))
+            TryLookupMonoGcDescriptor(crash, r14Hex.Trim(), root);
 
-        // 4. Windows Display TDR Event 4101 check if graphics/device-removed or empty TDR list
+        // 4. Windows Display TDR Event 4101 check within +/- 10 minutes of crash timestamp
         if (OperatingSystem.IsWindows() && crash.TdrEvents.Count == 0)
-            crash.TdrEvents = QueryRecentTdrEvents();
+        {
+            DateTime? crashUtc = DateTime.TryParse(crash.CapturedUtc, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed)
+                ? parsed : null;
+            crash.TdrEvents = QueryRecentTdrEvents(crashUtc);
+        }
+    }
+
+    internal static bool IsValidHex64(string raw) =>
+        !string.IsNullOrWhiteSpace(raw) && Hex64Rx.IsMatch(raw.Trim());
+
+    internal static bool IsSafeModuleFileName(string moduleName)
+    {
+        if (string.IsNullOrWhiteSpace(moduleName)) return false;
+        if (moduleName.IndexOfAny(new[] { '\\', '/', ':' }) >= 0) return false;
+        if (moduleName.Contains("..", StringComparison.Ordinal)) return false;
+        return string.Equals(Path.GetFileName(moduleName), moduleName, StringComparison.Ordinal);
     }
 
     public static string DisassembleAroundRip(string hexBytes, ulong rip, int ripOffset)
@@ -242,9 +266,9 @@ internal static class CrashSymbolizer
         }
     }
 
-    private static string ResolveLocalPeImage(string moduleName, string sptRoot)
+    internal static string ResolveLocalPeImage(string moduleName, string sptRoot)
     {
-        if (string.IsNullOrWhiteSpace(moduleName)) return null;
+        if (!IsSafeModuleFileName(moduleName)) return null;
         string[] searchDirs =
         {
             sptRoot,
@@ -264,13 +288,14 @@ internal static class CrashSymbolizer
 
     private static void TryLookupMonoGcDescriptor(CrashRawRecord crash, string r14Hex, string sptRoot)
     {
+        if (!IsValidHex64(r14Hex)) return;
         string gcdescr = HostPaths.FindMonoGcExe();
         if (string.IsNullOrEmpty(gcdescr)) return;
         string managedDir = Path.Combine(sptRoot, "EscapeFromTarkov_Data", "Managed");
         if (!Directory.Exists(managedDir)) return;
         try
         {
-            string outText = WaitsAndExplainEngine.RunProcessUtf8Safe(gcdescr, $"\"{managedDir}\" {r14Hex}");
+            string outText = WaitsAndExplainEngine.RunProcessUtf8Safe(gcdescr, $"\"{managedDir}\" {r14Hex.Trim()}");
             string first = outText?.Split('\n').FirstOrDefault(l => !string.IsNullOrWhiteSpace(l))?.Trim() ?? string.Empty;
             if (!string.IsNullOrWhiteSpace(first) && !first.StartsWith("usage:", StringComparison.OrdinalIgnoreCase))
                 crash.MonoGcDescriptorMatch = first;
@@ -278,7 +303,7 @@ internal static class CrashSymbolizer
         catch { }
     }
 
-    private static List<string> QueryRecentTdrEvents()
+    private static List<string> QueryRecentTdrEvents(DateTime? crashUtc = null)
     {
         var list = new List<string>();
         try
@@ -289,12 +314,23 @@ internal static class CrashSymbolizer
                 "qe System /q:\"*[System[Provider[@Name='Display'] and EventID=4101]]\" /c:5 /rd:true /f:text");
             if (string.IsNullOrWhiteSpace(raw)) return list;
             string curDate = string.Empty;
+            DateTime? curUtc = null;
             foreach (string line in raw.Split('\n'))
             {
                 string t = line.Trim();
-                if (t.StartsWith("Date:", StringComparison.OrdinalIgnoreCase)) curDate = t.Substring(5).Trim();
+                if (t.StartsWith("Date:", StringComparison.OrdinalIgnoreCase))
+                {
+                    curDate = t.Substring(5).Trim();
+                    curUtc = DateTime.TryParse(curDate, CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeLocal | DateTimeStyles.AdjustToUniversal, out var parsed)
+                        ? parsed : null;
+                }
                 else if (t.IndexOf("stopped responding", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    if (crashUtc.HasValue && curUtc.HasValue && Math.Abs((curUtc.Value - crashUtc.Value).TotalMinutes) > 10.0)
+                        continue;
                     list.Add($"{curDate}: {t}");
+                }
             }
         }
         catch { }
@@ -303,6 +339,12 @@ internal static class CrashSymbolizer
 
     public static string RenderMarkdown(CrashRawRecord c)
     {
+        if (c == null) return "# ODT-Telemetry Native Crash Forensic Report\n\n*(No crash record available.)*\n";
+        var regs = c.Registers ?? new Dictionary<string, string>();
+        var stack = c.Stack ?? new List<CrashFrameDto>();
+        var crumbs = c.BlackBoxBreadcrumbs ?? new List<string>();
+        var tdrs = c.TdrEvents ?? new List<string>();
+
         var sb = new StringBuilder(2048);
         sb.Append("# ODT-Telemetry Native Crash Forensic Report\n\n");
         sb.Append($"- **Captured (UTC)**: {c.CapturedUtc} | **PID**: {c.Pid} | **TID**: {c.Tid} (`{c.ThreadRole}`)\n");
@@ -314,11 +356,11 @@ internal static class CrashSymbolizer
         if (!string.IsNullOrEmpty(c.MonoGcDescriptorMatch))
             sb.Append($"- **Mono GC Bitmap (`R14`) Match**: `{c.MonoGcDescriptorMatch}`\n");
 
-        if (c.Registers.Count > 0)
+        if (regs.Count > 0)
         {
             sb.Append("\n## Registers\n```text\n");
             int col = 0;
-            foreach (var kv in c.Registers)
+            foreach (var kv in regs)
             {
                 sb.Append($"{kv.Key.ToUpperInvariant(),-4}= {kv.Value,-18} ");
                 if (++col % 4 == 0) sb.Append('\n');
@@ -330,27 +372,27 @@ internal static class CrashSymbolizer
         if (!string.IsNullOrEmpty(c.Disassembly))
             sb.Append("\n## Disassembly Around RIP\n```asm\n").Append(c.Disassembly).Append("\n```\n");
 
-        if (c.Stack.Count > 0)
+        if (stack.Count > 0)
         {
             sb.Append("\n## Unwound Stack\n\n| # | Symbol / Module+RVA | IP | Region |\n|---:|---|---|---|\n");
-            foreach (var f in c.Stack)
+            foreach (var f in stack)
             {
                 string sym = !string.IsNullOrEmpty(f.Symbol) ? f.Symbol : $"{f.Module}+{f.RvaHex}";
                 sb.Append($"| {f.Index} | `{sym}` | `{f.IpHex}` | {(f.IsJitOrCave ? "JIT/Cave" : "PE")} |\n");
             }
         }
 
-        if (c.BlackBoxBreadcrumbs.Count > 0)
+        if (crumbs.Count > 0)
         {
             sb.Append("\n## Black Box Last Breadcrumbs\n```text\n");
-            foreach (string b in c.BlackBoxBreadcrumbs.TakeLast(25)) sb.AppendLine(b);
+            foreach (string b in crumbs.TakeLast(25)) sb.AppendLine(b);
             sb.Append("```\n");
         }
 
-        if (c.TdrEvents.Count > 0)
+        if (tdrs.Count > 0)
         {
             sb.Append("\n## Recent Windows Display TDR Events (`EventID 4101`)\n");
-            foreach (string t in c.TdrEvents) sb.Append("- ").Append(t).Append('\n');
+            foreach (string t in tdrs) sb.Append("- ").Append(t).Append('\n');
         }
         return sb.ToString();
     }

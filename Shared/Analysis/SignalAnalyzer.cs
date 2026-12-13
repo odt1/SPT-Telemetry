@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using OdtTelemetry.Shared.Contracts;
 
@@ -39,14 +40,16 @@ public static class SignalAnalyzer
         var rows = new List<FrameRow>(allRows.Count);
         for (int i = 0; i < allRows.Count; i++)
         {
-            if (allRows[i].IsSettle == 0 && allRows[i].DtMs > 0.0 && !double.IsNaN(allRows[i].DtMs))
+            double dt = allRows[i].DtMs;
+            if (allRows[i].IsSettle == 0 && dt > 0.0 && !double.IsNaN(dt) && !double.IsInfinity(dt))
                 rows.Add(allRows[i]);
         }
         if (rows.Count == 0)
         {
             for (int i = 0; i < allRows.Count; i++)
             {
-                if (allRows[i].DtMs > 0.0 && !double.IsNaN(allRows[i].DtMs))
+                double dt = allRows[i].DtMs;
+                if (dt > 0.0 && !double.IsNaN(dt) && !double.IsInfinity(dt))
                     rows.Add(allRows[i]);
             }
         }
@@ -327,18 +330,18 @@ public static class SignalAnalyzer
 
                 var corr = new List<string>();
                 double dPhys = bins[k].MedPhys - bins[k - 1].MedPhys;
-                if (bins[k].Phys.Count > 0 && Math.Abs(dPhys) >= 0.5)
-                    corr.Add($"physics_bodies {bins[k - 1].MedPhys:F0}->{bins[k].MedPhys:F0}");
+                if (bins[k].Phys.Count > 0 && bins[k - 1].Phys.Count > 0 && Math.Abs(dPhys) >= 0.5)
+                    corr.Add(FormattableString.Invariant($"physics_bodies {bins[k - 1].MedPhys:F0}->{bins[k].MedPhys:F0}"));
                 double dBots = bins[k].MedBots - bins[k - 1].MedBots;
                 if (Math.Abs(dBots) >= 1.0)
-                    corr.Add($"bots_alive {bins[k - 1].MedBots:F0}->{bins[k].MedBots:F0}");
+                    corr.Add(FormattableString.Invariant($"bots_alive {bins[k - 1].MedBots:F0}->{bins[k].MedBots:F0}"));
                 double dDraws = bins[k].MedDraws - bins[k - 1].MedDraws;
                 if (Math.Abs(dDraws) >= 200.0)
-                    corr.Add($"draw_calls {bins[k - 1].MedDraws:F0}->{bins[k].MedDraws:F0}");
+                    corr.Add(FormattableString.Invariant($"draw_calls {bins[k - 1].MedDraws:F0}->{bins[k].MedDraws:F0}"));
                 if (Math.Abs(bins[k].ScopedFrac - bins[k - 1].ScopedFrac) >= 0.4)
-                    corr.Add($"scoped {bins[k - 1].ScopedFrac:P0}->{bins[k].ScopedFrac:P0}");
+                    corr.Add(FormattableString.Invariant($"scoped {bins[k - 1].ScopedFrac:P0}->{bins[k].ScopedFrac:P0}"));
                 if (Math.Abs(bins[k].MedClouds - bins[k - 1].MedClouds) >= 0.15)
-                    corr.Add($"clouds {bins[k - 1].MedClouds:F2}->{bins[k].MedClouds:F2}");
+                    corr.Add(FormattableString.Invariant($"clouds {bins[k - 1].MedClouds:F2}->{bins[k].MedClouds:F2}"));
 
                 results.Add(new StepTransitionDto
                 {
@@ -408,7 +411,7 @@ public static class SignalAnalyzer
             var r = rows[i];
             if (r.IsSettle != 0 || r.DtMs < threshMs) continue;
             // Cluster spikes within 0.35s into a single event
-            if (r.TimeS - lastT < 0.35)
+            if (spikeVals.Count > 0 && r.TimeS - lastT < 0.35)
             {
                 if (r.DtMs > spikeVals[spikeVals.Count - 1])
                     spikeVals[spikeVals.Count - 1] = r.DtMs;
@@ -626,7 +629,7 @@ public static class SignalAnalyzer
         for (int i = 0; i < rows.Count; i++)
         {
             double v = getter(rows[i]);
-            if (v >= 0.0 && !double.IsNaN(v)) vals.Add(v);
+            if (v >= 0.0 && !double.IsNaN(v) && !double.IsInfinity(v)) vals.Add(v);
         }
         if (vals.Count < 200) return null;
 
@@ -646,7 +649,7 @@ public static class SignalAnalyzer
         for (int i = 0; i < rows.Count; i++)
         {
             double v = getter(rows[i]);
-            if (v < 0.0 || double.IsNaN(v)) continue;
+            if (v < 0.0 || double.IsNaN(v) || double.IsInfinity(v)) continue;
             int idx = (int)Math.Floor((rows[i].TimeS - t0) / dtBinSec);
             if (idx < 0 || idx >= nBins) continue;
             double clamped = Math.Min(clampP95, Math.Max(clampFloor, v));

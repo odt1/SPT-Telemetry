@@ -22,6 +22,8 @@ internal static class Program
 
     private static int Main(string[] args)
     {
+        CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
+        CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.InvariantCulture;
         Console.OutputEncoding = Encoding.UTF8;
         try
         {
@@ -31,46 +33,51 @@ internal static class Program
                 return 0;
             }
 
+            string cmd = args[0].Trim().ToLowerInvariant();
+            string[] rest = args.Skip(1).ToArray();
+
+            // Dispatch known subcommands BEFORE drag-and-drop path check so running `telem logs latest`
+            // from a directory containing a `Logs\` subfolder is never hijacked as a drag-and-drop path.
+            switch (cmd)
+            {
+                case "doctor": return CmdDoctor(rest);
+                case "list": return CmdList(rest);
+                case "report": return CmdReport(rest);
+                case "triage": return CmdTriage(rest);
+                case "diff":
+                case "compare": return CmdDiff(rest);
+                case "explain":
+                case "spikes": return CmdExplain(rest);
+                case "waits": return CmdWaits(rest);
+                case "butterfly": return CmdButterfly(rest);
+                case "logs": return CmdLogs(rest);
+                case "timeline": return CmdTimeline(rest);
+                case "errors": return CmdErrors(rest);
+                case "harmony": return CmdHarmony(rest);
+                case "configs": return CmdConfigs(rest);
+                case "snap": return CmdSnap(rest);
+                case "sql": return CmdSql(rest);
+                case "crash": return CmdCrash(rest);
+                case "status": return CmdLiveGet("/status", rest);
+                case "caps": return CmdLiveGet("/capabilities", rest);
+                case "action": return CmdAction(rest);
+                case "inspect": return CmdInspect(rest);
+                case "flush": return CmdFlush(rest);
+                case "probe": return CmdProbe(rest);
+                case "gpuprobe": return CmdGpuProbe(rest);
+                case "alloc": return CmdAlloc(rest);
+                case "bench": return CmdBench(rest);
+                case "capture": return CmdCapture(rest);
+                case "smoke": return CmdSmoke(rest);
+                case "watch": return CmdWatch(rest);
+                case "harvest": return CmdHarvest(rest);
+            }
+
             // Drag-and-drop UX: dropping a .zip, capture folder, or crash_raw.json directly onto telem.exe opens REPORT.html!
             if (File.Exists(args[0]) || Directory.Exists(args[0]))
                 return RunDragDropOpen(args[0]);
 
-            string cmd = args[0].Trim().ToLowerInvariant();
-            string[] rest = args.Skip(1).ToArray();
-
-            return cmd switch
-            {
-                "doctor" => CmdDoctor(rest),
-                "list" => CmdList(rest),
-                "report" => CmdReport(rest),
-                "triage" => CmdTriage(rest),
-                "diff" or "compare" => CmdDiff(rest),
-                "explain" or "spikes" => CmdExplain(rest),
-                "waits" => CmdWaits(rest),
-                "butterfly" => CmdButterfly(rest),
-                "logs" => CmdLogs(rest),
-                "timeline" => CmdTimeline(rest),
-                "errors" => CmdErrors(rest),
-                "harmony" => CmdHarmony(rest),
-                "configs" => CmdConfigs(rest),
-                "snap" => CmdSnap(rest),
-                "sql" => CmdSql(rest),
-                "crash" => CmdCrash(rest),
-                "status" => CmdLiveGet("/status", rest),
-                "caps" => CmdLiveGet("/capabilities", rest),
-                "action" => CmdAction(rest),
-                "inspect" => CmdInspect(rest),
-                "flush" => CmdFlush(rest),
-                "probe" => CmdProbe(rest),
-                "gpuprobe" => CmdGpuProbe(rest),
-                "alloc" => CmdAlloc(rest),
-                "bench" => CmdBench(rest),
-                "capture" => CmdCapture(rest),
-                "smoke" => CmdSmoke(rest),
-                "watch" => CmdWatch(rest),
-                "harvest" => CmdHarvest(rest),
-                _ => UnknownCommand(cmd)
-            };
+            return UnknownCommand(cmd);
         }
         catch (Exception ex)
         {
@@ -231,16 +238,13 @@ internal static class Program
 
         WriteOutput(text, outPath);
 
-        if (writeHtml || (!cap.IsZip && !string.IsNullOrEmpty(cap.DirectoryPath)))
+        if (writeHtml)
         {
             string htmlDest = !string.IsNullOrEmpty(cap.DirectoryPath)
                 ? Path.Combine(cap.DirectoryPath, "REPORT.html")
                 : Path.Combine(Path.GetDirectoryName(cap.SourcePath) ?? Path.GetTempPath(), $"{cap.CaptureId}_REPORT.html");
-            if (writeHtml)
-            {
-                File.WriteAllText(htmlDest, ReportHtmlRenderer.Render(sum), Utf8NoBom);
-                Console.Error.WriteLine($"Wrote {htmlDest}");
-            }
+            File.WriteAllText(htmlDest, ReportHtmlRenderer.Render(sum), Utf8NoBom);
+            Console.Error.WriteLine($"Wrote {htmlDest}");
         }
         return 0;
     }
@@ -508,13 +512,16 @@ internal static class Program
         string outPath = GetOpt(args, "--out", "-o");
 
         CrashRawRecord crash;
+        string resolvedSourcePath;
         if (File.Exists(target) && target.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
         {
-            crash = JsonSerializer.Deserialize(File.ReadAllText(target, Encoding.UTF8), TelemetryJsonContext.Default.CrashRawRecord);
+            resolvedSourcePath = Path.GetFullPath(target);
+            crash = JsonSerializer.Deserialize(File.ReadAllText(resolvedSourcePath, Encoding.UTF8), TelemetryJsonContext.Default.CrashRawRecord);
         }
         else
         {
             using var cap = CaptureHandle.Open(target);
+            resolvedSourcePath = cap.SourcePath;
             string raw = cap.ReadText("crash_raw.json") ?? throw new FileNotFoundException($"No crash_raw.json found inside '{target}'.");
             crash = JsonSerializer.Deserialize(raw, TelemetryJsonContext.Default.CrashRawRecord);
         }
@@ -528,7 +535,10 @@ internal static class Program
         if (html)
         {
             var sum = new BundleSummary { SourceKind = "crash", Crash = crash };
-            string htmlPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(target)) ?? Path.GetTempPath(), "CRASH_REPORT.html");
+            string htmlDir = Directory.Exists(resolvedSourcePath)
+                ? resolvedSourcePath
+                : (Path.GetDirectoryName(resolvedSourcePath) ?? Path.GetTempPath());
+            string htmlPath = Path.Combine(htmlDir, "CRASH_REPORT.html");
             File.WriteAllText(htmlPath, ReportHtmlRenderer.Render(sum), Utf8NoBom);
             Console.Error.WriteLine($"Wrote {htmlPath}");
         }
@@ -545,7 +555,7 @@ internal static class Program
 
     private static int CmdAction(string[] args)
     {
-        string first = GetPositional(args, 0) ?? throw new ArgumentException("Usage: telem action <domain>/<verb> [--json '{...}' | --file path|-]");
+        string first = GetPositional(args, 0, jsonTakesValue: true) ?? throw new ArgumentException("Usage: telem action <domain>/<verb> [--json '{...}' | --file path|-]");
         string route;
         if (first.Contains('/'))
         {
@@ -553,7 +563,7 @@ internal static class Program
         }
         else
         {
-            string verb = GetPositional(args, 1) ?? throw new ArgumentException("Missing action verb.");
+            string verb = GetPositional(args, 1, jsonTakesValue: true) ?? throw new ArgumentException("Missing action verb.");
             route = $"/action/{first}/{verb}";
         }
 
@@ -622,13 +632,17 @@ internal static class Program
             return 0;
         }
 
-        string preset = GetPositional(args, 0) ?? "mods";
-        double dur = GetDoubleOpt(args, "--duration", 5.0);
+        bool hasCustomSpec = GetOpt(args, "--file") != null || GetOpt(args, "--json") != null;
+        string preset = GetPositional(args, 0, jsonTakesValue: true) ?? "mods";
+        double dur = Math.Clamp(GetDoubleOpt(args, "--duration", 5.0), 0.5, 60.0);
         bool callers = !HasFlag(args, "--no-callers");
         bool noSave = HasFlag(args, "--no-save");
 
         using var client = new LiveHttpClient(timeoutSec: 30.0);
-        string body = $"{{\"preset\":{JsonStr(preset)},\"duration_sec\":{dur.ToString("F2", CultureInfo.InvariantCulture)},\"capture_callers\":{(callers ? "true" : "false")}}}";
+        string body = hasCustomSpec
+            ? ReadBodyArg(args)
+            : $"{{\"preset\":{JsonStr(preset)},\"duration_sec\":{dur.ToString("F2", CultureInfo.InvariantCulture)},\"capture_callers\":{(callers ? "true" : "false")}}}";
+        string label = hasCustomSpec ? "custom" : preset;
         client.PostJsonRaw("/probe/run", body);
         System.Threading.Thread.Sleep((int)((dur + 1.0) * 1000));
         string result = client.GetRaw("/probe/status");
@@ -637,7 +651,7 @@ internal static class Program
         {
             string probesDir = Path.Combine(HostPaths.ResolveCapturesDir(), "_probes");
             Directory.CreateDirectory(probesDir);
-            string saved = Path.Combine(probesDir, $"{DateTime.Now:yyyyMMdd-HHmmss}_{preset}.json");
+            string saved = Path.Combine(probesDir, $"{DateTime.Now:yyyyMMdd-HHmmss}_{label}.json");
             File.WriteAllText(saved, result, Utf8NoBom);
             Console.Error.WriteLine($"Saved probe result to {saved}");
         }
@@ -647,7 +661,7 @@ internal static class Program
 
     private static int CmdGpuProbe(string[] args)
     {
-        double dur = GetDoubleOpt(args, "--duration", 3.0);
+        double dur = Math.Clamp(GetDoubleOpt(args, "--duration", 3.0), 0.5, 15.0);
         bool trackBuffers = !HasFlag(args, "--no-buffers");
         bool hookD3d = !HasFlag(args, "--no-d3d-hook");
         string cam = GetOpt(args, "--camera");
@@ -658,7 +672,7 @@ internal static class Program
 
     private static int CmdCapture(string[] args)
     {
-        double dur = GetDoubleOpt(args, "--duration", 10.0);
+        double dur = Math.Clamp(GetDoubleOpt(args, "--duration", 10.0), 0.5, 3600.0);
         string tag = GetOpt(args, "--tag") ?? "capture";
         bool wpr = HasFlag(args, "--wpr");
         bool pm = HasFlag(args, "--presentmon");
@@ -672,8 +686,8 @@ internal static class Program
     private static int CmdSmoke(string[] args)
     {
         string map = GetOpt(args, "--map") ?? "factory4_day";
-        int raids = GetIntOpt(args, "--raids", 2);
-        double holdSec = GetDoubleOpt(args, "--raid-sec", 15.0);
+        int raids = Math.Clamp(GetIntOpt(args, "--raids", 2), 1, 100);
+        double holdSec = Math.Clamp(GetDoubleOpt(args, "--raid-sec", 15.0), 1.0, 3600.0);
         bool checkLeaks = HasFlag(args, "--check-leaks");
         string outPath = GetOpt(args, "--out", "-o");
         return LiveOrchestrator.RunSmoke(map, raids, holdSec, checkLeaks, outPath);
@@ -681,8 +695,8 @@ internal static class Program
 
     private static int CmdWatch(string[] args)
     {
-        int port = GetIntOpt(args, "--port", 7778);
-        double dur = GetDoubleOpt(args, "--duration", 10.0);
+        int port = Math.Clamp(GetIntOpt(args, "--port", 7778), 1, 65535);
+        double dur = Math.Clamp(GetDoubleOpt(args, "--duration", 10.0), 0.5, 3600.0);
         bool wpr = HasFlag(args, "--wpr");
         bool pm = HasFlag(args, "--presentmon");
         return LiveOrchestrator.RunWatch(port, dur, wpr, pm);
@@ -696,7 +710,7 @@ internal static class Program
 
     private static int CmdAlloc(string[] args)
     {
-        double dur = GetDoubleOpt(args, "--duration", 5.0);
+        double dur = Math.Clamp(GetDoubleOpt(args, "--duration", 5.0), 0.5, 60.0);
         string outPath = GetOpt(args, "--out", "-o");
         using var client = new LiveHttpClient(timeoutSec: 30.0);
         client.PostJsonRaw("/alloc/run", $"{{\"duration_sec\":{dur.ToString("F2", CultureInfo.InvariantCulture)}}}");
@@ -729,8 +743,10 @@ internal static class Program
 
         if (HasFlag(args, "--validate"))
         {
-            string presetArg = GetPositional(args, 0);
-            string presetPath = File.Exists(presetArg) ? presetArg : Path.Combine(presetsDir, presetArg ?? "enginefixes_ab.json");
+            string presetArg = GetOpt(args, "--preset") ?? GetPositional(args, 0, jsonTakesValue: true);
+            string presetPath = !string.IsNullOrEmpty(presetArg) && File.Exists(presetArg)
+                ? presetArg
+                : Path.Combine(presetsDir, string.IsNullOrEmpty(presetArg) ? "enginefixes_ab.json" : (presetArg.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ? presetArg : presetArg + ".json"));
             if (!File.Exists(presetPath)) throw new FileNotFoundException($"Preset not found: {presetPath}");
             using var client = new LiveHttpClient(timeoutSec: 15.0);
             string cfgRaw = client.GetRaw("/snapshot/configs");
@@ -748,31 +764,56 @@ internal static class Program
                 }
             }
             using var pDoc = JsonDocument.Parse(File.ReadAllText(presetPath, Encoding.UTF8));
+            int checkedCount = 0;
             int missing = 0;
             if (pDoc.RootElement.TryGetProperty("phases", out var phases) && phases.ValueKind == JsonValueKind.Array)
             {
                 foreach (var ph in phases.EnumerateArray())
                 {
-                    if (ph.TryGetProperty("mutations", out var muts) && muts.ValueKind == JsonValueKind.Object)
+                    if (!ph.TryGetProperty("mutations", out var muts)) continue;
+                    if (muts.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var m in muts.EnumerateArray())
+                        {
+                            if (m.ValueKind != JsonValueKind.Object) continue;
+                            string target = m.TryGetProperty("target", out var tp) ? tp.GetString() : null;
+                            if (!string.IsNullOrEmpty(target) && target.StartsWith("bepinex:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                checkedCount++;
+                                if (!existingKeys.Contains(target))
+                                {
+                                    Console.Error.WriteLine($"[INVALID KEY] {target} not found in live /snapshot/configs");
+                                    missing++;
+                                }
+                            }
+                        }
+                    }
+                    else if (muts.ValueKind == JsonValueKind.Object)
                     {
                         foreach (var m in muts.EnumerateObject())
                         {
-                            if (m.Name.StartsWith("bepinex:", StringComparison.OrdinalIgnoreCase) && !existingKeys.Contains(m.Name))
+                            if (m.Name.StartsWith("bepinex:", StringComparison.OrdinalIgnoreCase))
                             {
-                                Console.Error.WriteLine($"[INVALID KEY] {m.Name} not found in live /snapshot/configs");
-                                missing++;
+                                checkedCount++;
+                                if (!existingKeys.Contains(m.Name))
+                                {
+                                    Console.Error.WriteLine($"[INVALID KEY] {m.Name} not found in live /snapshot/configs");
+                                    missing++;
+                                }
                             }
                         }
                     }
                 }
             }
-            Console.WriteLine(missing == 0 ? $"[OK] All BepInEx mutator keys in '{Path.GetFileName(presetPath)}' exist live." : $"[FAIL] {missing} stale/missing key(s).");
+            Console.WriteLine(missing == 0
+                ? $"[OK] All {checkedCount} BepInEx mutator key(s) in '{Path.GetFileName(presetPath)}' exist live."
+                : $"[FAIL] {missing} of {checkedCount} BepInEx key(s) stale/missing.");
             return missing == 0 ? 0 : 1;
         }
 
-        string presetOpt = GetOpt(args, "--preset") ?? GetPositional(args, 0);
+        string presetOpt = GetOpt(args, "--preset") ?? GetPositional(args, 0, jsonTakesValue: true);
         string specBody;
-        if (!string.IsNullOrEmpty(presetOpt) && !HasFlag(args, "--file") && !HasFlag(args, "--json"))
+        if (!string.IsNullOrEmpty(presetOpt) && GetOpt(args, "--file") == null && GetOpt(args, "--json") == null)
         {
             specBody = $"{{\"preset\":{JsonStr(presetOpt)}}}";
         }
@@ -851,7 +892,7 @@ internal static class Program
     private static double? GetOptDoubleNullable(string[] args, string name) =>
         double.TryParse(GetOpt(args, name), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : null;
 
-    private static List<string> GetAllPositionals(string[] args)
+    private static List<string> GetAllPositionals(string[] args, bool jsonTakesValue = false)
     {
         var list = new List<string>();
         var optsWithVal = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -859,10 +900,11 @@ internal static class Program
             "--limit", "--out", "-o", "--window", "--filter", "--only", "--domains", "--guid", "--top",
             "--min-ms", "--frame", "--tid", "--min-gap-ms", "--symbol", "--module", "--file", "--grep",
             "--around-frame", "--around-time", "--last-sec", "--since-frame", "--target", "--owner",
-            "--from", "--section", "--param", "--symbols", "--json", "--seconds", "--tag", "--duration",
+            "--from", "--section", "--param", "--symbols", "--seconds", "--tag", "--duration",
             "--max-items", "--instance-id", "--scene", "--camera", "--probe", "--map", "--raids", "--raid-sec",
             "--port", "--preset"
         };
+        if (jsonTakesValue) optsWithVal.Add("--json");
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i].StartsWith("-", StringComparison.Ordinal))
@@ -875,9 +917,9 @@ internal static class Program
         return list;
     }
 
-    private static string GetPositional(string[] args, int index)
+    private static string GetPositional(string[] args, int index, bool jsonTakesValue = false)
     {
-        var all = GetAllPositionals(args);
+        var all = GetAllPositionals(args, jsonTakesValue);
         return index < all.Count ? all[index] : null;
     }
 

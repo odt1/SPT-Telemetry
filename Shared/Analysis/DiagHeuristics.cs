@@ -80,7 +80,7 @@ public static class DiagHeuristics
         @"([A-Za-z0-9_.`+]+(?:\+<[^>]+>d__\d+|\.<[^>]+>d__\d+)\.MoveNext)\s*\(",
         RegexOptions.Compiled);
 
-    private static readonly Regex BenighObjectPoolBoneRx = new(
+    private static readonly Regex BenignObjectPoolBoneRx = new(
         @"bone\s+mod_[^\r\n]+\s+not\s+found\s+in\s+GameObject",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
@@ -658,9 +658,7 @@ public static class DiagHeuristics
     public static bool IsBenignErrorNoise(string source, string message)
     {
         if (string.IsNullOrEmpty(message)) return false;
-        if (!string.IsNullOrEmpty(source) && source.IndexOf("objectPool", StringComparison.OrdinalIgnoreCase) >= 0)
-            return BenighObjectPoolBoneRx.IsMatch(message);
-        return BenighObjectPoolBoneRx.IsMatch(message);
+        return BenignObjectPoolBoneRx.IsMatch(message);
     }
 
     public static bool IsCoroutineKillStack(string stackTrace, out string coroutineMethod)

@@ -27,16 +27,13 @@ internal static class TriageEngine
             }
             else if (Directory.Exists(resolved))
             {
-                bool isSingleCapture = File.Exists(Path.Combine(resolved, "frames.csv"))
-                    || File.Exists(Path.Combine(resolved, "status.json"))
-                    || File.Exists(Path.Combine(resolved, "crash_raw.json"));
-                if (isSingleCapture)
+                if (IsCaptureOrRawLogDir(resolved))
                 {
                     paths.Add(resolved);
                 }
                 else
                 {
-                    // Folder containing multiple zips or extracted replay subfolders
+                    // Folder containing multiple zips or extracted replay/crash/raw-log subfolders
                     var zips = Directory.GetFiles(resolved, "*.zip", SearchOption.AllDirectories)
                         .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)
                         .ToList();
@@ -48,7 +45,7 @@ internal static class TriageEngine
                     {
                         foreach (string sub in Directory.GetDirectories(resolved).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
                         {
-                            if (File.Exists(Path.Combine(sub, "frames.csv")) || File.Exists(Path.Combine(sub, "status.json")))
+                            if (IsCaptureOrRawLogDir(sub))
                                 paths.Add(sub);
                         }
                     }
@@ -58,18 +55,38 @@ internal static class TriageEngine
         return paths.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
+    private static bool IsCaptureOrRawLogDir(string dir) =>
+        File.Exists(Path.Combine(dir, "frames.csv"))
+        || File.Exists(Path.Combine(dir, "status.json"))
+        || File.Exists(Path.Combine(dir, "crash_raw.json"))
+        || File.Exists(Path.Combine(dir, "logs", "LogOutput.log"))
+        || File.Exists(Path.Combine(dir, "LogOutput.log"))
+        || File.Exists(Path.Combine(dir, "Player.log"));
+
     public static (string Markdown, BundleSummary CombinedSummary) RunTriage(IReadOnlyList<string> targetPaths)
     {
         var summaries = new List<BundleSummary>();
         foreach (string p in targetPaths)
         {
-            using var cap = CaptureHandle.Open(p);
-            summaries.Add(cap.BuildSummary());
+            try
+            {
+                using var cap = CaptureHandle.Open(p);
+                var sum = cap.BuildSummary();
+                if (sum.Crash != null) CrashSymbolizer.Enrich(sum.Crash);
+                summaries.Add(sum);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[triage] Skipping unreadable target '{p}': {ex.Message}");
+            }
         }
 
+        if (summaries.Count == 0)
+            throw new InvalidOperationException("No readable capture targets found for triage.");
+
         summaries.Sort((a, b) => string.Compare(
-            a.System.CapturedUtc ?? a.System.CaptureId,
-            b.System.CapturedUtc ?? b.System.CaptureId,
+            !string.IsNullOrEmpty(a.System.CapturedUtc) ? a.System.CapturedUtc : a.System.CaptureId,
+            !string.IsNullOrEmpty(b.System.CapturedUtc) ? b.System.CapturedUtc : b.System.CaptureId,
             StringComparison.OrdinalIgnoreCase));
 
         if (summaries.Count == 1)

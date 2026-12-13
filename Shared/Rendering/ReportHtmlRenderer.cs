@@ -25,8 +25,13 @@ public static class ReportHtmlRenderer
     public static string RenderFromJson(string summaryJson)
     {
         string template = ReadEmbeddedTemplate();
-        // Prevent any embedded "</script>" sequence in log/error strings from breaking the HTML script tag.
-        string safeJson = (summaryJson ?? "{}").Replace("</", "<\\/");
+        // Escape HTML5 script-breaking & JS line-separator characters inside embedded <script> JSON.
+        string safeJson = (summaryJson ?? "{}")
+            .Replace("<", "\\u003c")
+            .Replace(">", "\\u003e")
+            .Replace("&", "\\u0026")
+            .Replace("\u2028", "\\u2028")
+            .Replace("\u2029", "\\u2029");
         return template.Replace(Placeholder, safeJson);
     }
 

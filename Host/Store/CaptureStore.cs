@@ -36,20 +36,19 @@ internal sealed class CaptureHandle : IDisposable
 {
     private readonly ZipArchive _zip;
     private readonly Dictionary<string, ZipArchiveEntry> _zipMap;
-    private readonly string _rootPrefix;
+    private string _materializedTempDir;
 
     public string SourcePath { get; }
     public string CaptureId { get; }
     public bool IsZip => _zip != null;
     public string DirectoryPath => IsZip ? null : SourcePath;
 
-    private CaptureHandle(string sourcePath, string captureId, ZipArchive zip, Dictionary<string, ZipArchiveEntry> zipMap, string rootPrefix)
+    private CaptureHandle(string sourcePath, string captureId, ZipArchive zip, Dictionary<string, ZipArchiveEntry> zipMap)
     {
         SourcePath = sourcePath;
         CaptureId = captureId;
         _zip = zip;
         _zipMap = zipMap;
-        _rootPrefix = rootPrefix ?? string.Empty;
     }
 
     public static CaptureHandle Open(string targetArg, string capturesDir = null)
@@ -69,7 +68,7 @@ internal sealed class CaptureHandle : IDisposable
                 if (!map.ContainsKey(norm)) map[norm] = entry;
             }
             string id = Path.GetFileNameWithoutExtension(resolved);
-            return new CaptureHandle(resolved, id, zip, map, prefix);
+            return new CaptureHandle(resolved, id, zip, map);
         }
 
         if (Directory.Exists(resolved))
@@ -83,7 +82,7 @@ internal sealed class CaptureHandle : IDisposable
                     root = subdirs[0];
             }
             string id = Path.GetFileName(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            return new CaptureHandle(root, id, null, null, string.Empty);
+            return new CaptureHandle(root, id, null, null);
         }
 
         throw new FileNotFoundException($"Capture not found: '{targetArg}' (resolved '{resolved}')");
@@ -92,6 +91,7 @@ internal sealed class CaptureHandle : IDisposable
     public bool FileExists(string relPath)
     {
         string norm = NormalizePath(relPath);
+        if (!IsSafeRelPath(norm)) return false;
         if (IsZip) return _zipMap.ContainsKey(norm);
         return File.Exists(Path.Combine(SourcePath, norm.Replace('/', Path.DirectorySeparatorChar)));
     }
@@ -126,6 +126,7 @@ internal sealed class CaptureHandle : IDisposable
     public string ReadText(string relPath, long maxBytes = 32L * 1024L * 1024L)
     {
         string norm = NormalizePath(relPath);
+        if (!IsSafeRelPath(norm)) return null;
         if (IsZip)
         {
             if (!_zipMap.TryGetValue(norm, out var entry)) return null;
@@ -264,7 +265,10 @@ internal sealed class CaptureHandle : IDisposable
         using var sr = new StringReader(raw);
         string header = sr.ReadLine();
         if (string.IsNullOrWhiteSpace(header)) return list;
-        var cols = header.Split(',').Select((n, i) => (n: n.Trim(), i)).ToDictionary(x => x.n, x => x.i, StringComparer.OrdinalIgnoreCase);
+        string[] hdrParts = header.Split(',');
+        var cols = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < hdrParts.Length; i++)
+            cols[hdrParts[i].Trim()] = i;
         int C(string k) => cols.TryGetValue(k, out int i) ? i : -1;
         string line;
         while ((line = sr.ReadLine()) != null)
@@ -360,27 +364,35 @@ internal sealed class CaptureHandle : IDisposable
     public string MaterializeFileToDisk(string relPath)
     {
         string norm = NormalizePath(relPath);
+        if (!IsSafeRelPath(norm)) return null;
         if (!IsZip)
         {
             string full = Path.Combine(SourcePath, norm.Replace('/', Path.DirectorySeparatorChar));
             return File.Exists(full) ? full : null;
         }
         if (!_zipMap.TryGetValue(norm, out var entry)) return null;
-        string tmpDir = Path.Combine(Path.GetTempPath(), "odt_telem_mat", CaptureId);
-        Directory.CreateDirectory(tmpDir);
-        string dest = Path.Combine(tmpDir, Path.GetFileName(norm));
+        if (string.IsNullOrEmpty(_materializedTempDir))
+        {
+            string safeId = SanitizePathToken(CaptureId);
+            if (safeId.Length > 48) safeId = safeId.Substring(0, 48);
+            _materializedTempDir = Path.Combine(Path.GetTempPath(), "odt_telem_mat", $"{safeId}_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(_materializedTempDir);
+        }
+        string fileName = SanitizePathToken(Path.GetFileName(norm));
+        if (string.IsNullOrEmpty(fileName)) return null;
+        string dest = Path.Combine(_materializedTempDir, fileName);
         using var src = entry.Open();
         using var dst = File.Create(dest);
         src.CopyTo(dst);
         return dest;
     }
 
-    public BundleSummary BuildSummary(double? windowStartS = null, double? windowEndS = null)
+    public BundleSummary BuildSummary(double? windowStartS = null, double? windowEndS = null, List<FrameRow> preloadedFrames = null)
     {
         var summary = new BundleSummary { SchemaVersion = TelemetrySchema.CurrentVersion };
         summary.System.CaptureId = CaptureId;
 
-        var frames = ReadFrames(windowStartS, windowEndS);
+        var frames = preloadedFrames ?? ReadFrames(windowStartS, windowEndS);
         bool hasFrames = frames.Count > 0;
         summary.SourceKind = FileExists("crash_raw.json") ? "crash"
             : (hasFrames ? (FileExists("trace.etl") || FileExists("capture.duckdb") ? "capture" : "replay") : "raw_logs");
@@ -430,6 +442,12 @@ internal sealed class CaptureHandle : IDisposable
             if (raidsDoc != null) PopulateSessionRaids(summary, raidsDoc.RootElement);
         using (var botsDoc = ReadSnapshot("bots"))
             if (botsDoc != null) PopulateBots(summary, botsDoc.RootElement);
+        using (var cullDoc = ReadSnapshot("culling"))
+            if (cullDoc != null) IngestAnomalies(summary, cullDoc.RootElement, "culling", "visuals");
+        using (var leaksDoc = ReadSnapshot("leaks"))
+            if (leaksDoc != null) PopulateLeaks(summary, leaksDoc.RootElement);
+        using (var gpuDoc = ReadSnapshot("gpuprobe"))
+            if (gpuDoc != null) PopulateGpuProbe(summary, gpuDoc.RootElement);
 
         // 4. Raw-log fallback if no snapshots existed (user sent plain LogOutput.log / Player.log zip)
         if (summary.Mods.Count == 0)
@@ -467,6 +485,7 @@ internal sealed class CaptureHandle : IDisposable
         var sys = Obj(root, "system");
         var mem = sys.HasValue ? Obj(sys.Value, "memory") : null;
         var aff = sys.HasValue ? Obj(sys.Value, "cpu_affinity") : null;
+        var disp = sys.HasValue ? Obj(sys.Value, "display") : null;
         var gfx = sys.HasValue ? Obj(sys.Value, "eft_graphics") : null;
         var game = sys.HasValue ? Obj(sys.Value, "eft_game") : null;
 
@@ -503,14 +522,20 @@ internal sealed class CaptureHandle : IDisposable
         if (gfx.HasValue)
         {
             int? w = Int(gfx.Value, "width"), h = Int(gfx.Value, "height");
-            if (w.HasValue && h.HasValue) s.System.DisplayResolution = $"{w}x{h}";
-            s.System.FpsLimit = Int(gfx.Value, "game_framerate_limit") ?? Int(gfx.Value, "fps_limit");
+            if (w.HasValue && h.HasValue && w.Value > 0 && h.Value > 0) s.System.DisplayResolution = $"{w}x{h}";
+            if (Bool(gfx.Value, "disable_game_fps_limit") != true)
+                s.System.FpsLimit = Int(gfx.Value, "game_framerate_limit") ?? Int(gfx.Value, "game_fps_limit") ?? Int(gfx.Value, "fps_limit");
+        }
+        if (string.IsNullOrEmpty(s.System.DisplayResolution) && disp.HasValue)
+        {
+            int? w = Int(disp.Value, "width"), h = Int(disp.Value, "height");
+            if (w.HasValue && h.HasValue && w.Value > 0 && h.Value > 0) s.System.DisplayResolution = $"{w}x{h}";
         }
 
         if (game.HasValue)
         {
             s.System.AutoEmptyWorkingSet = Bool(game.Value, "auto_empty_working_set");
-            s.System.OnlyPhysicalCoresSetting ??= Bool(game.Value, "only_physical_cores");
+            s.System.OnlyPhysicalCoresSetting ??= Bool(game.Value, "only_physical_cores") ?? Bool(game.Value, "set_affinity_to_logical_cores");
         }
 
         if (mem.HasValue)
@@ -523,6 +548,8 @@ internal sealed class CaptureHandle : IDisposable
             s.Memory.DxgiLocalMb ??= Dbl(mem.Value, "dxgi_vram_usage_mb");
             s.Memory.DxgiBudgetMb ??= Dbl(mem.Value, "dxgi_vram_budget_mb");
             s.Memory.DxgiNonlocalMb ??= Dbl(mem.Value, "dxgi_vram_nonlocal_usage_mb");
+            if (string.IsNullOrEmpty(s.Memory.GcMode))
+                s.Memory.GcMode = Str(mem.Value, "gc_mode") ?? string.Empty;
         }
 
         var srv = Obj(root, "server_mods");
@@ -665,7 +692,7 @@ internal sealed class CaptureHandle : IDisposable
         }
 
         var ef = Obj(root, "enginefixes_health") ?? Obj(root, "enginefixes");
-        if (ef.HasValue)
+        if (ef.HasValue && Bool(ef.Value, "loaded") != false)
         {
             bool disAll = Bool(ef.Value, "disabled_all") ?? false;
             string ver = Str(ef.Value, "version") ?? "?";
@@ -726,6 +753,27 @@ internal sealed class CaptureHandle : IDisposable
     private static void PopulateBots(BundleSummary s, JsonElement root)
     {
         IngestAnomalies(s, root, "bots", "bots");
+    }
+
+    private static void PopulateLeaks(BundleSummary s, JsonElement root)
+    {
+        IngestAnomalies(s, root, "leaks", "memory");
+        var lastScan = Obj(root, "last_scan");
+        if (lastScan.HasValue)
+            IngestAnomalies(s, lastScan.Value, "leaks", "memory");
+    }
+
+    private static void PopulateGpuProbe(BundleSummary s, JsonElement root)
+    {
+        try
+        {
+            JsonElement target = Obj(root, "last_result") ?? root;
+            if (target.ValueKind != JsonValueKind.Object) return;
+            var dto = JsonSerializer.Deserialize(target.GetRawText(), TelemetryJsonContext.Default.GpuProbeResultDto);
+            if (dto != null && (dto.FramesSampled > 0 || dto.Passes.Count > 0 || dto.ManagedBufferCallers.Count > 0))
+                s.GpuProbe = dto;
+        }
+        catch { }
     }
 
     private static void PopulateErrors(BundleSummary s, JsonElement root)
@@ -1085,9 +1133,9 @@ internal sealed class CaptureHandle : IDisposable
                 Map = Str(r, "map") ?? string.Empty,
                 DurationSec = Dbl(r, "duration_sec"),
                 LoadSec = Dbl(r, "load_sec"),
-                UnloadSec = Dbl(r, "unload_sec"),
+                UnloadSec = Dbl(r, "exfil_unload_sec") ?? Dbl(r, "unload_sec"),
                 EndPrivateMb = Dbl(r, "end_private_mb") ?? Dbl(r, "end_process_private_mb"),
-                EndMonoMb = Dbl(r, "end_mono_mb") ?? Dbl(r, "end_mono_used_mb"),
+                EndMonoMb = Dbl(r, "end_mono_heap_mb") ?? Dbl(r, "end_mono_mb") ?? Dbl(r, "end_mono_used_mb"),
                 EndNonstreamTexMb = Dbl(r, "end_non_streaming_mb") ?? Dbl(r, "end_nonstream_tex_mb"),
                 EndBundles = Int(r, "end_bundle_count") ?? Int(r, "end_bundles"),
                 EndPools = Int(r, "end_pools_count"),
@@ -1220,11 +1268,13 @@ internal sealed class CaptureHandle : IDisposable
                 if (a.ValueKind != JsonValueKind.String) continue;
                 string code = a.GetString() ?? string.Empty;
                 if (string.IsNullOrWhiteSpace(code)) continue;
+                int colon = code.IndexOf(':');
+                string id = colon > 0 ? code.Substring(0, colon).Trim() : code;
                 string sev = code.Contains("ZOMBIE") || code.Contains("COROUTINE") || code.Contains("UNION_CRASH") || code.Contains("DEAD")
                     ? FindingSeverity.High : FindingSeverity.Medium;
                 s.Findings.Add(new Finding
                 {
-                    Id = code,
+                    Id = id,
                     Severity = sev,
                     Category = category,
                     Domain = domain,
@@ -1278,6 +1328,30 @@ internal sealed class CaptureHandle : IDisposable
 
     private static string NormalizePath(string p) => (p ?? string.Empty).Replace('\\', '/').TrimStart('/');
 
+    private static bool IsSafeRelPath(string norm)
+    {
+        if (string.IsNullOrWhiteSpace(norm)) return false;
+        if (norm.IndexOf(':') >= 0) return false;
+        foreach (string seg in norm.Split('/'))
+        {
+            if (seg == "..") return false;
+        }
+        return true;
+    }
+
+    private static string SanitizePathToken(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "cap";
+        var sb = new StringBuilder(raw.Length);
+        foreach (char ch in raw)
+        {
+            if (char.IsLetterOrDigit(ch) || ch == '_' || ch == '-' || ch == '.') sb.Append(ch);
+            else sb.Append('_');
+        }
+        string clean = sb.ToString().Trim('.');
+        return string.IsNullOrEmpty(clean) || clean == ".." ? "cap" : clean;
+    }
+
     private static string ReadBoundedUtf8(Stream s, long maxBytes)
     {
         using var ms = new MemoryStream();
@@ -1290,7 +1364,9 @@ internal sealed class CaptureHandle : IDisposable
             if (allow > 0) { ms.Write(buf, 0, (int)allow); total += allow; }
             if (total >= maxBytes) break;
         }
-        return Encoding.UTF8.GetString(ms.ToArray());
+        byte[] bytes = ms.ToArray();
+        int offset = (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) ? 3 : 0;
+        return Encoding.UTF8.GetString(bytes, offset, bytes.Length - offset);
     }
 
     private static JsonElement? Obj(JsonElement e, string key) =>
@@ -1314,9 +1390,22 @@ internal sealed class CaptureHandle : IDisposable
     private static int GetI(string[] p, int i, int def) => i >= 0 && i < p.Length && int.TryParse(p[i].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : def;
     private static long GetL(string[] p, int i, long def) => i >= 0 && i < p.Length && long.TryParse(p[i].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long v) ? v : def;
     private static ulong GetUL(string[] p, int i, ulong def) => i >= 0 && i < p.Length && ulong.TryParse(p[i].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong v) ? v : def;
-    private static double GetD(string[] p, int i, double def) => i >= 0 && i < p.Length && double.TryParse(p[i].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : def;
+    private static double GetD(string[] p, int i, double def) => i >= 0 && i < p.Length && double.TryParse(p[i].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && double.IsFinite(v) ? v : def;
 
-    public void Dispose() => _zip?.Dispose();
+    public void Dispose()
+    {
+        _zip?.Dispose();
+        if (!string.IsNullOrEmpty(_materializedTempDir))
+        {
+            try
+            {
+                if (Directory.Exists(_materializedTempDir))
+                    Directory.Delete(_materializedTempDir, recursive: true);
+            }
+            catch { }
+            _materializedTempDir = null;
+        }
+    }
 }
 
 internal static class CaptureStore

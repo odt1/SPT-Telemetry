@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using OdtTelemetry.Shared.Contracts;
@@ -99,50 +100,51 @@ public static class SummaryMarkdownRenderer
         }
 
         // 5. Frame & Memory Card
+        var ic = CultureInfo.InvariantCulture;
         sb.Append('\n').Append("## Performance & Memory Snapshot\n\n");
         if (fr.Count > 0)
         {
-            sb.Append("- **Frametime (").Append(fr.Count).Append(" frames / ").Append(fr.DurationSec.ToString("F1")).Append("s)**: p50=")
-                .Append(fr.P50DtMs.ToString("F2")).Append(" ms (").Append(fr.FpsP50.ToString("F1")).Append(" FPS), p95=")
-                .Append(fr.P95DtMs.ToString("F2")).Append(" ms, max=").Append(fr.MaxDtMs.ToString("F2")).Append(" ms, GC frames=")
+            sb.Append("- **Frametime (").Append(fr.Count).Append(" frames / ").Append(fr.DurationSec.ToString("F1", ic)).Append("s)**: p50=")
+                .Append(fr.P50DtMs.ToString("F2", ic)).Append(" ms (").Append(fr.FpsP50.ToString("F1", ic)).Append(" FPS), p95=")
+                .Append(fr.P95DtMs.ToString("F2", ic)).Append(" ms, max=").Append(fr.MaxDtMs.ToString("F2", ic)).Append(" ms, GC frames=")
                 .Append(fr.GcGen0Frames).Append('\n');
 
             if (fr.WarmupP50Ms.HasValue && fr.SteadyP50Ms.HasValue)
             {
-                sb.Append("- **Warmup (first 15s) vs Steady-State**: warmup p50=").Append(fr.WarmupP50Ms.Value.ToString("F2"))
-                    .Append(" ms (p95=").Append((fr.WarmupP95Ms ?? 0).ToString("F2")).Append(") vs steady p50=")
-                    .Append(fr.SteadyP50Ms.Value.ToString("F2")).Append(" ms (p95=").Append((fr.SteadyP95Ms ?? 0).ToString("F2")).Append(")\n");
+                sb.Append("- **Warmup (first 15s) vs Steady-State**: warmup p50=").Append(fr.WarmupP50Ms.Value.ToString("F2", ic))
+                    .Append(" ms (p95=").Append((fr.WarmupP95Ms ?? 0).ToString("F2", ic)).Append(") vs steady p50=")
+                    .Append(fr.SteadyP50Ms.Value.ToString("F2", ic)).Append(" ms (p95=").Append((fr.SteadyP95Ms ?? 0).ToString("F2", ic)).Append(")\n");
             }
 
             if (fr.StageUpdateMeanMs.HasValue)
             {
-                sb.Append("- **PlayerLoop Stages (mean ms)**: Early=").Append((fr.StageEarlyMeanMs ?? 0).ToString("F2"))
-                    .Append(", Fixed=").Append((fr.StageFixedMeanMs ?? 0).ToString("F2"))
-                    .Append(", Update=").Append((fr.StageUpdateMeanMs ?? 0).ToString("F2"))
-                    .Append(", PreLate=").Append((fr.StagePrelateMeanMs ?? 0).ToString("F2"))
-                    .Append(", PostLate=").Append((fr.StagePostlateMeanMs ?? 0).ToString("F2"))
-                    .Append(", PresentWait=").Append((fr.StagePresentWaitMeanMs ?? 0).ToString("F2"))
+                sb.Append("- **PlayerLoop Stages (mean ms)**: Early=").Append((fr.StageEarlyMeanMs ?? 0).ToString("F2", ic))
+                    .Append(", Fixed=").Append((fr.StageFixedMeanMs ?? 0).ToString("F2", ic))
+                    .Append(", Update=").Append((fr.StageUpdateMeanMs ?? 0).ToString("F2", ic))
+                    .Append(", PreLate=").Append((fr.StagePrelateMeanMs ?? 0).ToString("F2", ic))
+                    .Append(", PostLate=").Append((fr.StagePostlateMeanMs ?? 0).ToString("F2", ic))
+                    .Append(", PresentWait=").Append((fr.StagePresentWaitMeanMs ?? 0).ToString("F2", ic))
                     .Append(" *(Note: PresentWait and OtherCams overlap dt_ms under Reflex/multi-cam)*\n");
             }
 
             if (fr.PresentWaitHighSharePct.HasValue || fr.SawtoothMedianDeltaMs.HasValue || fr.FpsCapSaturationPct.HasValue)
             {
                 sb.Append("- **Pacing**:");
-                if (fr.FpsCapSaturationPct.HasValue) sb.Append(" CapSat=").Append(fr.FpsCapSaturationPct.Value.ToString("F1")).Append("%");
+                if (fr.FpsCapSaturationPct.HasValue) sb.Append(" CapSat=").Append(fr.FpsCapSaturationPct.Value.ToString("F1", ic)).Append("%");
                 if (fr.PresentWaitHighSharePct.HasValue)
-                    sb.Append(" PresentWait>=2ms=").Append(fr.PresentWaitHighSharePct.Value.ToString("F1")).Append("% (low=")
-                        .Append((fr.PresentWaitLowMedianMs ?? 0).ToString("F2")).Append("ms, high=").Append((fr.PresentWaitHighMedianMs ?? 0).ToString("F2")).Append("ms)");
+                    sb.Append(" PresentWait>=2ms=").Append(fr.PresentWaitHighSharePct.Value.ToString("F1", ic)).Append("% (low=")
+                        .Append((fr.PresentWaitLowMedianMs ?? 0).ToString("F2", ic)).Append("ms, high=").Append((fr.PresentWaitHighMedianMs ?? 0).ToString("F2", ic)).Append("ms)");
                 if (fr.SawtoothMedianDeltaMs.HasValue)
-                    sb.Append(" SawtoothMedDelta=").Append(fr.SawtoothMedianDeltaMs.Value.ToString("F2")).Append("ms (lag1 r=").Append((fr.SawtoothLag1Autocorr ?? 0).ToString("F2")).Append(')');
+                    sb.Append(" SawtoothMedDelta=").Append(fr.SawtoothMedianDeltaMs.Value.ToString("F2", ic)).Append("ms (lag1 r=").Append((fr.SawtoothLag1Autocorr ?? 0).ToString("F2", ic)).Append(')');
                 sb.Append('\n');
             }
 
             if (fr.ScopedSplit != null)
             {
-                sb.Append("- **Scoped vs Unscoped**: unscoped p50=").Append(fr.ScopedSplit.UnscopedP50Ms.ToString("F2"))
+                sb.Append("- **Scoped vs Unscoped**: unscoped p50=").Append(fr.ScopedSplit.UnscopedP50Ms.ToString("F2", ic))
                     .Append(" ms (n=").Append(fr.ScopedSplit.UnscopedCount).Append(") vs scoped p50=")
-                    .Append(fr.ScopedSplit.ScopedP50Ms.ToString("F2")).Append(" ms (n=").Append(fr.ScopedSplit.ScopedCount)
-                    .Append(", delta=").Append(fr.ScopedSplit.DeltaP50Ms.ToString("+0.00;-0.00")).Append(" ms)\n");
+                    .Append(fr.ScopedSplit.ScopedP50Ms.ToString("F2", ic)).Append(" ms (n=").Append(fr.ScopedSplit.ScopedCount)
+                    .Append(", delta=").Append(fr.ScopedSplit.DeltaP50Ms.ToString("+0.00;-0.00", ic)).Append(" ms)\n");
             }
         }
         else
@@ -202,7 +204,7 @@ public static class SummaryMarkdownRenderer
             sb.Append('\n').Append("## Recent Event Timeline\n\n");
             foreach (var ev in s.Timeline.TakeLast(15))
             {
-                string tLabel = ev.TimeS.HasValue ? $"t={ev.TimeS.Value:F2}s" : OrQ(ev.Utc);
+                string tLabel = ev.TimeS.HasValue ? FormattableString.Invariant($"t={ev.TimeS.Value:F2}s") : OrQ(ev.Utc);
                 sb.Append("- `").Append(tLabel).Append("` (`F").Append(ev.Frame).Append("`) **[")
                     .Append(ev.Kind).Append("]** ").Append(Truncate(ev.Summary, 140)).Append('\n');
             }
@@ -215,8 +217,8 @@ public static class SummaryMarkdownRenderer
             foreach (var m in s.ModCpuSummary.Take(6))
             {
                 sb.Append("- **").Append(OrQ(m.Name)).Append("** (`").Append(OrQ(m.Guid)).Append("`): Main incl=")
-                    .Append(m.MainInclusivePct.ToString("F1")).Append("%, self=").Append(m.MainSelfPct.ToString("F1"))
-                    .Append("%, Worker=").Append(m.WorkerInclusivePct.ToString("F1")).Append("%\n");
+                    .Append(m.MainInclusivePct.ToString("F1", ic)).Append("%, self=").Append(m.MainSelfPct.ToString("F1", ic))
+                    .Append("%, Worker=").Append(m.WorkerInclusivePct.ToString("F1", ic)).Append("%\n");
             }
         }
 
@@ -253,7 +255,7 @@ public static class SummaryMarkdownRenderer
             foreach (var r in s.SessionRaids.TakeLast(8))
             {
                 string poolsStr = r.EndPools.HasValue ? $"{r.EndPools.Value} ({r.EndDontDestroyPools ?? 0})" : "-";
-                string vramStr = r.EndDxgiLocalMb.HasValue ? $"{r.EndDxgiLocalMb.Value:F0}/{r.EndDxgiNonlocalMb ?? 0:F0}" : "-";
+                string vramStr = r.EndDxgiLocalMb.HasValue ? FormattableString.Invariant($"{r.EndDxgiLocalMb.Value:F0}/{r.EndDxgiNonlocalMb ?? 0:F0}") : "-";
                 sb.Append("| ").Append(r.RaidIndex).Append(" | `").Append(OrQ(r.Map)).Append("` | ")
                     .Append(FmtOpt(r.LoadSec)).Append(" | ").Append(FmtOpt(r.EndPrivateMb)).Append(" | ")
                     .Append(r.EndBundles.HasValue ? r.EndBundles.Value.ToString() : "-").Append(" | ")
@@ -273,7 +275,7 @@ public static class SummaryMarkdownRenderer
     }
 
     private static string OrQ(string s) => string.IsNullOrWhiteSpace(s) ? "?" : s;
-    private static string FmtOpt(double? v) => v.HasValue ? v.Value.ToString("F1") : "-";
+    private static string FmtOpt(double? v) => v.HasValue ? v.Value.ToString("F1", CultureInfo.InvariantCulture) : "-";
     private static string Truncate(string s, int max)
     {
         if (string.IsNullOrEmpty(s)) return string.Empty;

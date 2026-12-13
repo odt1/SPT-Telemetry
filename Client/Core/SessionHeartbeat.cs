@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
-using System.Runtime.InteropServices;
 using System.Text;
 using Comfort.Common;
 using EFT;
@@ -22,58 +20,57 @@ internal sealed class SessionHeartbeatRing
     private const int Capacity = 360;
     private const double BytesPerMb = 1048576.0;
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ProcessMemoryCountersEx
-    {
-        public uint cb;
-        public uint PageFaultCount;
-        public UIntPtr PeakWorkingSetSize;
-        public UIntPtr WorkingSetSize;
-        public UIntPtr QuotaPeakPagedPoolUsage;
-        public UIntPtr QuotaPagedPoolUsage;
-        public UIntPtr QuotaPeakNonPagedPoolUsage;
-        public UIntPtr QuotaNonPagedPoolUsage;
-        public UIntPtr PagefileUsage;
-        public UIntPtr PeakPagefileUsage;
-        public UIntPtr PrivateUsage;
-    }
-
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    private static extern IntPtr GetCurrentProcess();
-
-    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool K32GetProcessMemoryInfo(IntPtr process, out ProcessMemoryCountersEx ppsmemCounters, uint cb);
-
     private readonly object _sync = new();
     private readonly SessionHeartbeatRow[] _ring = new SessionHeartbeatRow[Capacity];
     private int _writeIdx;
     private int _count;
     private int _ticksSinceLast = 19; // sample immediately on first 2 Hz tick
+    private int _bundleSampleCountdown;
+    private int _lastBundleCount;
 
-    internal void Tick2Hz(ref WorldScalars scalars, double fpsP50, double fpsP95, long realErrorsTotal)
+    internal void Tick2Hz(ref WorldScalars scalars, RingRecorder recorder, long realErrorsTotal)
     {
         if (++_ticksSinceLast < 20) return; // every 10 seconds
         _ticksSinceLast = 0;
 
+        double fpsP50 = 0.0;
+        double fpsP95 = 0.0;
+        if (recorder != null && recorder.TryGetRollingPercentilesMs(out double p50Ms, out double p95Ms))
+        {
+            if (p50Ms > 0.01) fpsP50 = 1000.0 / p50Ms;
+            if (p95Ms > 0.01) fpsP95 = 1000.0 / p95Ms;
+        }
+
         double privMb = 0.0;
         try
         {
-            var pmc = new ProcessMemoryCountersEx { cb = (uint)Marshal.SizeOf<ProcessMemoryCountersEx>() };
-            if (K32GetProcessMemoryInfo(GetCurrentProcess(), out pmc, pmc.cb))
-                privMb = pmc.PrivateUsage.ToUInt64() / BytesPerMb;
+            ReplaySnapshotBundler.QueryProcessMemoryBytes(out _, out long privBytes);
+            if (privBytes > 0) privMb = privBytes / BytesPerMb;
         }
         catch { }
 
         double monoMb = 0.0;
         try { monoMb = Profiler.GetMonoUsedSizeLong() / BytesPerMb; } catch { }
 
-        int bundles = 0;
-        try
+        // AssetBundle.GetAllLoadedAssetBundles() allocates a managed array across all loaded bundles;
+        // sample at 10 s in menu/hideout and throttle to 60 s during active raid gameplay.
+        int bundles = _lastBundleCount;
+        if (!scalars.InRaid || _bundleSampleCountdown <= 0)
         {
-            foreach (var _ in AssetBundle.GetAllLoadedAssetBundles()) bundles++;
+            _bundleSampleCountdown = 6;
+            try
+            {
+                int bcnt = 0;
+                foreach (var _ in AssetBundle.GetAllLoadedAssetBundles()) bcnt++;
+                bundles = bcnt;
+                _lastBundleCount = bcnt;
+            }
+            catch { }
         }
-        catch { }
+        else
+        {
+            _bundleSampleCountdown--;
+        }
 
         int pools = 0;
         try

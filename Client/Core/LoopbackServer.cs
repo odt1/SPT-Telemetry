@@ -56,6 +56,9 @@ internal sealed class LoopbackServer
     private readonly Func<object> _statusProvider;
     private readonly Func<bool> _isRemoteControlEnabled;
     private readonly HangWatchdog _hangWatchdog;
+    private readonly Func<List<OdtTelemetry.Shared.Contracts.SessionHeartbeatRow>> _heartbeatProvider;
+    private readonly Func<OdtTelemetry.Shared.Contracts.SessionDeltaSummary> _sessionDeltaProvider;
+    private readonly Func<string> _previousSessionNoteProvider;
 
     private HttpListener _listener;
     private CancellationTokenSource _cts;
@@ -92,7 +95,10 @@ internal sealed class LoopbackServer
         Func<object> statusProvider,
         Func<bool> isRemoteControlEnabled = null,
         HangWatchdog hangWatchdog = null,
-        GpuProbeRunner gpuProbe = null)
+        GpuProbeRunner gpuProbe = null,
+        Func<List<OdtTelemetry.Shared.Contracts.SessionHeartbeatRow>> heartbeatProvider = null,
+        Func<OdtTelemetry.Shared.Contracts.SessionDeltaSummary> sessionDeltaProvider = null,
+        Func<string> previousSessionNoteProvider = null)
     {
         _port = port;
         _mainThread = mainThread;
@@ -106,6 +112,9 @@ internal sealed class LoopbackServer
         _statusProvider = statusProvider;
         _isRemoteControlEnabled = isRemoteControlEnabled;
         _hangWatchdog = hangWatchdog;
+        _heartbeatProvider = heartbeatProvider;
+        _sessionDeltaProvider = sessionDeltaProvider;
+        _previousSessionNoteProvider = previousSessionNoteProvider;
     }
 
     internal void Start() => Start(Port);
@@ -393,7 +402,10 @@ internal sealed class LoopbackServer
                                     includeDiag,
                                     includeLogs,
                                     archiveZip,
-                                    scrubZip);
+                                    scrubZip,
+                                    _heartbeatProvider?.Invoke(),
+                                    _sessionDeltaProvider?.Invoke(),
+                                    _previousSessionNoteProvider?.Invoke());
                                 return (Handle: h, Snapshot: snap, Diag: diag);
                             }
                             finally
@@ -421,20 +433,42 @@ internal sealed class LoopbackServer
                             {
                                 string presetsRoot = Path.GetFullPath(Path.Combine(Plugin.PluginDir, "presets"));
                                 string presetPath = ResolveConfinedPresetPath(preset, presetsRoot);
-                                payload = await _mainThread.RunAsync(() =>
+                                var benchRes = await _mainThread.RunAsync(() =>
                                 {
                                     EnsureRemoteControlEnabled(method, path);
-                                    return _bench.StartFromPresetFile(presetPath, _capturesRoot, tagOverride);
+                                    if (_gpuProbe != null && _gpuProbe.IsRunning)
+                                        return (Conflict: true, Data: (object)null);
+                                    return (Conflict: false, Data: _bench.StartFromPresetFile(presetPath, _capturesRoot, tagOverride));
                                 }).ConfigureAwait(false);
+                                if (benchRes.Conflict)
+                                {
+                                    statusCode = 409;
+                                    payload = new { error = "GPU probe is active; wait for it to finish or stop it before starting a benchmark." };
+                                }
+                                else
+                                {
+                                    payload = benchRes.Data;
+                                }
                             }
                             else
                             {
                                 var spec = body.ToObject<ExperimentSpec>();
-                                payload = await _mainThread.RunAsync(() =>
+                                var benchRes = await _mainThread.RunAsync(() =>
                                 {
                                     EnsureRemoteControlEnabled(method, path);
-                                    return _bench.Start(spec, _capturesRoot, tagOverride);
+                                    if (_gpuProbe != null && _gpuProbe.IsRunning)
+                                        return (Conflict: true, Data: (object)null);
+                                    return (Conflict: false, Data: _bench.Start(spec, _capturesRoot, tagOverride));
                                 }).ConfigureAwait(false);
+                                if (benchRes.Conflict)
+                                {
+                                    statusCode = 409;
+                                    payload = new { error = "GPU probe is active; wait for it to finish or stop it before starting a benchmark." };
+                                }
+                                else
+                                {
+                                    payload = benchRes.Data;
+                                }
                             }
                         }
                     }
@@ -538,11 +572,26 @@ internal sealed class LoopbackServer
                             bool trackBuffers = body?.Value<bool?>("track_compute_buffers") ?? true;
                             bool hookD3d = body?.Value<bool?>("hook_d3d_context") ?? true;
                             string camFilter = body?.Value<string>("camera");
-                            payload = await _mainThread.RunAsync(() =>
+                            var gpuRes = await _mainThread.RunAsync(() =>
                             {
                                 EnsureRemoteControlEnabled(method, path);
-                                return _gpuProbe.Start(dur, trackBuffers, hookD3d, camFilter);
+                                if (_bench.IsRunning)
+                                    return (Conflict: true, Msg: "Benchmark is active; wait for it to finish or abort before starting a GPU probe.", Data: (object)null);
+                                if (_probes != null && _probes.IsRunning)
+                                    return (Conflict: true, Msg: "Surgical Harmony probe is active; wait for it to finish before starting a GPU probe.", Data: (object)null);
+                                if (_gpuProbe.IsRunning)
+                                    return (Conflict: true, Msg: "A GPU probe is already running.", Data: (object)null);
+                                return (Conflict: false, Msg: (string)null, Data: _gpuProbe.Start(dur, trackBuffers, hookD3d, camFilter));
                             }).ConfigureAwait(false);
+                            if (gpuRes.Conflict)
+                            {
+                                statusCode = 409;
+                                payload = new { error = gpuRes.Msg };
+                            }
+                            else
+                            {
+                                payload = gpuRes.Data;
+                            }
                         }
                     }
                     else if (method == "POST" && path == "/gpuprobe/stop")

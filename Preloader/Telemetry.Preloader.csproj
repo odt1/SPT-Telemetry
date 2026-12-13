@@ -8,10 +8,44 @@
     <Nullable>disable</Nullable>
     <Deterministic>true</Deterministic>
     <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <DebugType Condition="'$(Configuration)' != 'Release'">portable</DebugType>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
 
   <ItemGroup>
     <Reference Include="$(SptRoot)BepInEx\core\BepInEx.dll" Private="false" />
     <Reference Include="$(SptRoot)BepInEx\core\Mono.Cecil.dll" Private="false" />
   </ItemGroup>
+
+  <Target Name="SptValidatePreloader" BeforeTargets="BeforeBuild;CoreCompile">
+    <Error Condition="!Exists('$(SptRoot)BepInEx\core\BepInEx.dll') or !Exists('$(SptRoot)BepInEx\core\Mono.Cecil.dll')"
+           Text="BepInEx core assemblies not found under '$(SptRoot)BepInEx\core\'. Pass -p:SptPath=&quot;D:\Games\SPT&quot;, set SPT_PATH, or create $(SptRepoRoot)Spt.User.props." />
+  </Target>
+
+  <Target Name="SptDeploy" AfterTargets="Build"
+          Condition="'$(SptDeploy)' == 'true' and '$(Configuration)' == 'Debug' and '$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_SptPatchersDir>$(SptRoot)BepInEx\patchers\</_SptPatchersDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(_SptPatchersDir)" />
+    <ItemGroup>
+      <_SptPreloaderPayload Include="$(TargetPath)" />
+      <_SptPreloaderPayload Include="$(OutDir)$(AssemblyName).pdb" Condition="Exists('$(OutDir)$(AssemblyName).pdb')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_SptPreloaderPayload)" DestinationFolder="$(_SptPatchersDir)"
+          SkipUnchangedFiles="true" Retries="2" RetryDelayMilliseconds="500" />
+    <Message Importance="High" Text="$(MSBuildProjectName) -> deployed to $(_SptPatchersDir)" />
+  </Target>
+
+  <Target Name="SptUndeploy">
+    <PropertyGroup>
+      <_SptPatchersDir>$(SptRoot)BepInEx\patchers\</_SptPatchersDir>
+    </PropertyGroup>
+    <Delete Files="$(_SptPatchersDir)$(AssemblyName).dll;$(_SptPatchersDir)$(AssemblyName).pdb" />
+    <Message Importance="High" Text="Removed $(AssemblyName).dll from $(_SptPatchersDir)" />
+  </Target>
 </Project>

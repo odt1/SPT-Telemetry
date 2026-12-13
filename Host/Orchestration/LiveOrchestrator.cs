@@ -66,16 +66,24 @@ internal static class LiveOrchestrator
         using (var doc = JsonDocument.Parse(startResp))
         {
             var r = LiveHttpClient.UnwrapData(doc.RootElement);
-            if (r.TryGetProperty("directory", out var d)) capDir = d.GetString();
-            if (r.TryGetProperty("id", out var id)) capId = id.GetString();
+            capDir = TryGetStringCi(r, "directory", "Directory");
+            capId = TryGetStringCi(r, "id", "Id");
         }
         Console.Error.WriteLine($"[capture] Started {capId ?? "(capture)"} for {durationSec:F1}s -> {capDir}");
+
+        using var cancelEv = new ManualResetEventSlim(false);
+        ConsoleCancelEventHandler cancelHandler = (_, e) =>
+        {
+            e.Cancel = true;
+            cancelEv.Set();
+        };
+        Console.CancelKeyPress += cancelHandler;
 
         try
         {
             if (useWpr && !string.IsNullOrEmpty(wprExe))
             {
-                wprProfilePath = ExtractEmbeddedWprp();
+                wprProfilePath = HostPaths.ExtractEmbeddedWprp();
                 if (!string.IsNullOrEmpty(wprProfilePath))
                 {
                     int rc = RunProcess(wprExe, $"-start \"{wprProfilePath}!EftCpuProfile\" -filemode", 15000);
@@ -101,10 +109,11 @@ internal static class LiveOrchestrator
                 client.PostJsonRaw("/gpuprobe/run", $"{{\"duration_sec\":{gDur.ToString("F2", CultureInfo.InvariantCulture)},\"track_compute_buffers\":true,\"hook_d3d_context\":true}}");
             }
 
-            Thread.Sleep((int)Math.Max(200, durationSec * 1000));
+            cancelEv.Wait((int)Math.Max(200, durationSec * 1000));
         }
         finally
         {
+            Console.CancelKeyPress -= cancelHandler;
             try { client.PostJsonRaw("/capture/stop", "{}"); } catch { }
 
             if (pmProc != null)
@@ -113,12 +122,20 @@ internal static class LiveOrchestrator
                 try { pmProc.Dispose(); } catch { }
             }
 
-            if (wprStarted && !string.IsNullOrEmpty(capDir))
+            if (wprStarted)
             {
-                string etlPath = Path.Combine(capDir, "trace.etl");
-                int rc = RunProcess(wprExe, $"-stop \"{etlPath}\"", 60000);
-                if (rc == 0) Console.Error.WriteLine($"[capture] Saved ETW trace -> {etlPath}");
-                else Console.Error.WriteLine($"[WARN] wpr -stop returned {rc}");
+                if (!string.IsNullOrEmpty(capDir))
+                {
+                    string etlPath = Path.Combine(capDir, "trace.etl");
+                    int rc = RunProcess(wprExe, $"-stop \"{etlPath}\"", 60000);
+                    if (rc == 0) Console.Error.WriteLine($"[capture] Saved ETW trace -> {etlPath}");
+                    else Console.Error.WriteLine($"[WARN] wpr -stop returned {rc}");
+                }
+                else
+                {
+                    int rc = RunProcess(wprExe, "-cancel", 15000);
+                    Console.Error.WriteLine($"[WARN] Capture directory unknown; cancelled WPR session (rc={rc}).");
+                }
             }
         }
 
@@ -132,9 +149,15 @@ internal static class LiveOrchestrator
                 SaveLiveEndpoint(client, $"/snapshot/{dom}?fast=true", Path.Combine(snapsDir, $"{dom}.json"));
 
             if (runGpuProbe)
+            {
+                WaitUntilNotRunning(client, "/gpuprobe/status", 6.0);
                 SaveLiveEndpoint(client, "/gpuprobe/status", Path.Combine(snapsDir, "gpuprobe.json"));
+            }
             if (!string.IsNullOrWhiteSpace(probePreset))
+            {
+                WaitUntilNotRunning(client, "/probe/status", 6.0);
                 SaveLiveEndpoint(client, "/probe/status", Path.Combine(snapsDir, $"probe_{probePreset}.json"));
+            }
 
             using var handle = CaptureHandle.Open(capDir);
             var sum = handle.BuildSummary();
@@ -298,9 +321,9 @@ internal static class LiveOrchestrator
                 {
                     foreach (var p in arr.EnumerateArray())
                     {
-                        int idx = p.TryGetProperty("index", out var ip) ? ip.GetInt32() : -1;
-                        string nm = p.TryGetProperty("name", out var np) ? np.GetString() : $"phase_{idx}";
-                        if (idx >= 0) phaseNames[idx] = nm ?? $"phase_{idx}";
+                        int idx = TryGetIntCi(p, "index", "Index") ?? -1;
+                        string nm = TryGetStringCi(p, "name", "Name") ?? $"phase_{idx}";
+                        if (idx >= 0) phaseNames[idx] = nm;
                     }
                 }
             }
@@ -319,14 +342,9 @@ internal static class LiveOrchestrator
             list.Add(r);
         }
 
-        var sb = new StringBuilder();
-        sb.AppendLine($"# Benchmark Phase Summary: `{cap.CaptureId}`");
-        sb.AppendLine();
-        sb.AppendLine("| Phase | Name | Frames | p50 dt ms | FPS p50 | p95 dt ms | Main ms | Render ms | Draws | GPU Util% | GPU Clock MHz |");
-        sb.AppendLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
-
         double minPhaseClock = double.MaxValue;
         double maxPhaseClock = 0.0;
+        var phaseRows = new List<(int Idx, string Name, FrameSummaryDto Sum)>();
         foreach (var kv in byPhase)
         {
             var sum = SignalAnalyzer.SummarizeFrames(kv.Value);
@@ -336,10 +354,36 @@ internal static class LiveOrchestrator
                 if (sum.GpuClockMedianMhz.Value < minPhaseClock) minPhaseClock = sum.GpuClockMedianMhz.Value;
                 if (sum.GpuClockMedianMhz.Value > maxPhaseClock) maxPhaseClock = sum.GpuClockMedianMhz.Value;
             }
-            sb.AppendLine($"| {kv.Key} | `{nm}` | {sum.Count} | **{sum.P50DtMs:F3}** | {sum.FpsP50:F1} | {sum.P95DtMs:F3} | {sum.MainThreadP50Ms ?? 0:F2} | {sum.RenderThreadP50Ms ?? 0:F2} | {sum.DrawCallsMean ?? 0:F0} | {sum.GpuUtilMeanPct ?? 0:F0}% | {sum.GpuClockMedianMhz ?? 0:F0} |");
+            phaseRows.Add((kv.Key, nm, sum));
         }
 
-        if (maxPhaseClock > 0 && minPhaseClock < double.MaxValue && (maxPhaseClock - minPhaseClock) / maxPhaseClock > 0.08)
+        bool clockConfound = maxPhaseClock > 0 && minPhaseClock < double.MaxValue && (maxPhaseClock - minPhaseClock) / maxPhaseClock > 0.08;
+
+        if (asJson)
+        {
+            var js = new StringBuilder();
+            js.Append("{\n  \"capture_id\": ").Append(JsonStr(cap.CaptureId))
+              .Append(",\n  \"gpu_clock_confound\": ").Append(clockConfound ? "true" : "false")
+              .Append(",\n  \"phases\": [\n");
+            for (int i = 0; i < phaseRows.Count; i++)
+            {
+                var (idx, nm, sum) = phaseRows[i];
+                js.Append($"    {{\"index\":{idx},\"name\":{JsonStr(nm)},\"frames\":{sum.Count},\"p50_dt_ms\":{sum.P50DtMs.ToString("F3", CultureInfo.InvariantCulture)},\"fps_p50\":{sum.FpsP50.ToString("F1", CultureInfo.InvariantCulture)},\"p95_dt_ms\":{sum.P95DtMs.ToString("F3", CultureInfo.InvariantCulture)},\"main_ms\":{(sum.MainThreadP50Ms ?? 0).ToString("F2", CultureInfo.InvariantCulture)},\"render_ms\":{(sum.RenderThreadP50Ms ?? 0).ToString("F2", CultureInfo.InvariantCulture)},\"draws\":{(sum.DrawCallsMean ?? 0).ToString("F0", CultureInfo.InvariantCulture)},\"gpu_util_pct\":{(sum.GpuUtilMeanPct ?? 0).ToString("F0", CultureInfo.InvariantCulture)},\"gpu_clock_mhz\":{(sum.GpuClockMedianMhz ?? 0).ToString("F0", CultureInfo.InvariantCulture)}}}");
+                js.Append(i + 1 < phaseRows.Count ? ",\n" : "\n");
+            }
+            js.Append("  ]\n}\n");
+            return js.ToString();
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"# Benchmark Phase Summary: `{cap.CaptureId}`");
+        sb.AppendLine();
+        sb.AppendLine("| Phase | Name | Frames | p50 dt ms | FPS p50 | p95 dt ms | Main ms | Render ms | Draws | GPU Util% | GPU Clock MHz |");
+        sb.AppendLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        foreach (var (idx, nm, sum) in phaseRows)
+            sb.AppendLine($"| {idx} | `{nm}` | {sum.Count} | **{sum.P50DtMs:F3}** | {sum.FpsP50:F1} | {sum.P95DtMs:F3} | {sum.MainThreadP50Ms ?? 0:F2} | {sum.RenderThreadP50Ms ?? 0:F2} | {sum.DrawCallsMean ?? 0:F0} | {sum.GpuUtilMeanPct ?? 0:F0}% | {sum.GpuClockMedianMhz ?? 0:F0} |");
+
+        if (clockConfound)
         {
             sb.AppendLine();
             sb.AppendLine($"> **[WARN] GPU_CLOCK_CONFOUND**: Median GPU clock varied across phases ({minPhaseClock:F0} MHz to {maxPhaseClock:F0} MHz, >8%). Phase-to-phase GPU deltas may be confounded by dynamic boost/throttling.");
@@ -362,7 +406,7 @@ internal static class LiveOrchestrator
         {
             Console.Error.WriteLine($"[smoke] Raid {r}/{raids}: starting {map}...");
             var swLoad = Stopwatch.StartNew();
-            client.PostJsonRaw("/action/menu/start_raid", $"{{\"map\":{JsonStr(map)}}}");
+            client.PostJsonRaw("/action/menu/start_raid", $"{{\"location\":{JsonStr(map)}}}");
 
             // Wait up to 180s for in_raid == true
             bool entered = WaitForInRaid(client, wantInRaid: true, timeoutSec: 180.0);
@@ -401,7 +445,7 @@ internal static class LiveOrchestrator
                 using (var ldoc = JsonDocument.Parse(leakRaw))
                 {
                     var lr = LiveHttpClient.UnwrapData(ldoc.RootElement);
-                    if (lr.TryGetProperty("last_scan", out var ls) && ls.TryGetProperty("surviving_total", out var st))
+                    if (lr.TryGetProperty("last_scan", out var ls) && ls.ValueKind == JsonValueKind.Object && ls.TryGetProperty("surviving_total", out var st))
                         survivors = st.GetInt32();
                 }
                 leakNote = $", leak_survivors={survivors}";
@@ -417,6 +461,38 @@ internal static class LiveOrchestrator
         return allPass ? 0 : 1;
     }
 
+    internal static (int StatusCode, string Error) ValidateWatchRequest(
+        bool isLoopback,
+        string method,
+        string rawPath,
+        string hostHeader,
+        string origin,
+        string referer,
+        string secFetchSite,
+        string contentType,
+        long contentLength)
+    {
+        if (!isLoopback) return (403, "Forbidden: loopback only");
+        if (!string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)) return (405, "Method Not Allowed");
+        string path = (rawPath ?? string.Empty).Split('?')[0];
+        if (!string.Equals(path, "/trigger", StringComparison.Ordinal)) return (404, "Not Found");
+        if (!string.IsNullOrEmpty(hostHeader))
+        {
+            string h = hostHeader.Split(':')[0].Trim();
+            if (!h.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) && !h.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+                return (403, "Forbidden Host header");
+        }
+        if (!string.IsNullOrEmpty(origin) || !string.IsNullOrEmpty(referer))
+            return (403, "Forbidden: browser cross-origin request blocked");
+        if (!string.IsNullOrEmpty(secFetchSite) && !secFetchSite.Equals("none", StringComparison.OrdinalIgnoreCase))
+            return (403, "Forbidden: browser Sec-Fetch-Site blocked");
+        if (contentLength > 16384)
+            return (413, "Request body too large");
+        if (contentLength > 0 && (string.IsNullOrEmpty(contentType) || contentType.IndexOf("application/json", StringComparison.OrdinalIgnoreCase) < 0))
+            return (415, "Unsupported Media Type: expected application/json");
+        return (200, null);
+    }
+
     internal static int RunWatch(int listenPort, double durationSec, bool useWpr, bool usePresentMon)
     {
         using var listener = new HttpListener();
@@ -427,11 +503,43 @@ internal static class LiveOrchestrator
         while (true)
         {
             var ctx = listener.GetContext();
+            var req = ctx.Request;
+            bool isLoop = req.RemoteEndPoint?.Address != null && IPAddress.IsLoopback(req.RemoteEndPoint.Address);
+            var (code, err) = ValidateWatchRequest(
+                isLoop,
+                req.HttpMethod,
+                req.RawUrl,
+                req.Headers["Host"],
+                req.Headers["Origin"],
+                req.Headers["Referer"],
+                req.Headers["Sec-Fetch-Site"],
+                req.ContentType,
+                req.ContentLength64);
+
+            if (code != 200)
+            {
+                byte[] errBytes = Encoding.UTF8.GetBytes($"{{\"error\":{JsonStr(err)}}}");
+                ctx.Response.StatusCode = code;
+                ctx.Response.ContentType = "application/json";
+                ctx.Response.ContentLength64 = errBytes.Length;
+                ctx.Response.OutputStream.Write(errBytes, 0, errBytes.Length);
+                ctx.Response.Close();
+                continue;
+            }
+
             string tag = "hotkey";
             try
             {
-                using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
-                string body = sr.ReadToEnd();
+                using var ms = new MemoryStream();
+                byte[] buf = new byte[4096];
+                int total = 0, read;
+                while ((read = req.InputStream.Read(buf, 0, Math.Min(buf.Length, 16384 - total))) > 0)
+                {
+                    ms.Write(buf, 0, read);
+                    total += read;
+                    if (total >= 16384) break;
+                }
+                string body = Encoding.UTF8.GetString(ms.ToArray());
                 if (!string.IsNullOrWhiteSpace(body))
                 {
                     using var doc = JsonDocument.Parse(body);
@@ -516,11 +624,21 @@ internal static class LiveOrchestrator
             if (latestSrv != null) { TryCopy(latestSrv.FullName, Path.Combine(logsDir, "server", latestSrv.Name)); break; }
         }
 
-        // Also harvest latest crash_raw.json if present
+        // Also harvest latest crash_raw.json if present (top-level or crash_*\crash_raw.json subdirs)
         if (Directory.Exists(capsDir))
         {
-            var crashRaw = Directory.GetFiles(capsDir, "crash_raw*.json", SearchOption.TopDirectoryOnly)
-                .OrderByDescending(f => File.GetLastWriteTimeUtc(f)).FirstOrDefault();
+            var crashCandidates = new List<string>();
+            foreach (string f in Directory.GetFiles(capsDir, "crash_raw*.json", SearchOption.TopDirectoryOnly))
+                if (!f.EndsWith(".packaged", StringComparison.OrdinalIgnoreCase)) crashCandidates.Add(f);
+            string fullDest = Path.GetFullPath(destDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            foreach (string sub in Directory.GetDirectories(capsDir, "crash_*", SearchOption.TopDirectoryOnly))
+            {
+                if (Path.GetFullPath(sub).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                    .Equals(fullDest, StringComparison.OrdinalIgnoreCase)) continue;
+                string cand = Path.Combine(sub, "crash_raw.json");
+                if (File.Exists(cand)) crashCandidates.Add(cand);
+            }
+            string crashRaw = crashCandidates.OrderByDescending(f => File.GetLastWriteTimeUtc(f)).FirstOrDefault();
             if (crashRaw != null) TryCopy(crashRaw, Path.Combine(destDir, "crash_raw.json"));
         }
 
@@ -586,20 +704,40 @@ internal static class LiveOrchestrator
         catch { }
     }
 
-    private static string ExtractEmbeddedWprp()
+    private static void WaitUntilNotRunning(LiveHttpClient client, string statusRoute, double maxWaitSec)
     {
-        try
+        var deadline = DateTime.UtcNow.AddSeconds(maxWaitSec);
+        while (DateTime.UtcNow < deadline)
         {
-            var asm = typeof(LiveOrchestrator).Assembly;
-            string resName = asm.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith("eft_cpu.wprp", StringComparison.OrdinalIgnoreCase));
-            if (resName == null) return null;
-            string tmp = Path.Combine(Path.GetTempPath(), "odt_telemetry_eft_cpu.wprp");
-            using var src = asm.GetManifestResourceStream(resName);
-            using var dst = File.Create(tmp);
-            src?.CopyTo(dst);
-            return tmp;
+            try
+            {
+                string raw = client.GetRaw(statusRoute);
+                using var doc = JsonDocument.Parse(raw);
+                var r = LiveHttpClient.UnwrapData(doc.RootElement);
+                if (!r.TryGetProperty("running", out var runEl) || !runEl.GetBoolean())
+                    return;
+            }
+            catch { return; }
+            Thread.Sleep(250);
         }
-        catch { return null; }
+    }
+
+    private static string TryGetStringCi(JsonElement obj, params string[] names)
+    {
+        if (obj.ValueKind != JsonValueKind.Object) return null;
+        foreach (string n in names)
+            if (obj.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String)
+                return v.GetString();
+        return null;
+    }
+
+    private static int? TryGetIntCi(JsonElement obj, params string[] names)
+    {
+        if (obj.ValueKind != JsonValueKind.Object) return null;
+        foreach (string n in names)
+            if (obj.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int val))
+                return val;
+        return null;
     }
 
     private static int RunProcess(string exe, string args, int timeoutMs)
@@ -616,8 +754,16 @@ internal static class LiveOrchestrator
                 CreateNoWindow = true
             });
             if (p == null) return -1;
-            p.WaitForExit(timeoutMs);
-            return p.HasExited ? p.ExitCode : -2;
+            p.OutputDataReceived += (_, _) => { };
+            p.ErrorDataReceived += (_, _) => { };
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            if (!p.WaitForExit(timeoutMs))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { }
+                return -2;
+            }
+            return p.ExitCode;
         }
         catch { return -3; }
     }
@@ -626,7 +772,7 @@ internal static class LiveOrchestrator
     {
         try
         {
-            return Process.Start(new ProcessStartInfo
+            var p = Process.Start(new ProcessStartInfo
             {
                 FileName = exe,
                 Arguments = args,
@@ -635,6 +781,14 @@ internal static class LiveOrchestrator
                 RedirectStandardError = true,
                 CreateNoWindow = true
             });
+            if (p != null)
+            {
+                p.OutputDataReceived += (_, _) => { };
+                p.ErrorDataReceived += (_, _) => { };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+            }
+            return p;
         }
         catch { return null; }
     }

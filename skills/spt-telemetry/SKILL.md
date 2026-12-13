@@ -36,7 +36,7 @@ Every offline command accepts an unzipped capture folder, a player `.zip` archiv
 - `logs <cap> [--file LogOutput|Player|Player-prev|eft:*|spt|all] [--grep re] [--around-frame N] [--around-time S] [--unloads] [--traces]` - Search logs inside any `.zip` or folder, including nested `logs/eft/log_*/*` and sibling server `spt*.log`.
 - `timeline <cap> [--window f1:f2|--last-sec N]` - Merged chronological event + state-transition timeline.
 - `errors <cap> [--filter re] [--exclude-noise] [--dedupe] [--since-frame F]` - Deduplicated errors table prioritizing `COROUTINE_KILLED` failures and separating throwing-frame patchers from ancestor `DMD` frames.
-- `harmony <cap> [--target re] [--owner re] [--collisions-only] [--subsystems]` - Search Harmony patches, same-method collisions, same-type overlaps, or 12-domain Subsystem Suspects.
+- `harmony <cap> [--target re] [--owner re] [--collisions-only] [--subsystems]` - Search Harmony patches, same-method collisions, same-type overlaps, or 18-subsystem Suspects.
 - `configs <cap> [--guid sub] [--grep re] [--changed-only]` - Query full `configs.json` (or legacy `configs_changed.json`) from any capture/zip.
 - `snap <d1,d2,...> --from <cap> [--summary] [--guid g] [--changed-only]` - Read one or more offline domain snapshots cleanly.
 - `crash <crash_raw.json|zip|dir> [--symbols srv*C:\symbols] [--html] [--json]` - Symbolize native crash frames via WDK `dbghelp.dll`, disassemble faulting x64 instruction bytes via `Iced`, and check Windows Event Log Event 4101 for GPU TDR resets.

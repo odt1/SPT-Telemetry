@@ -10,6 +10,11 @@
     <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
   <ItemGroup>
     <EmbeddedResource Include="Resources\known_issues.json" LogicalName="OdtTelemetry.Shared.Resources.known_issues.json" />
     <EmbeddedResource Include="Resources\report_template.html" LogicalName="OdtTelemetry.Shared.Resources.report_template.html" />

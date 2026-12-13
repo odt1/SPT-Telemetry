@@ -213,8 +213,9 @@ internal sealed class RingRecorder
     private float _lastAutoHitchAt = -100f;
     private volatile bool _suppressNextHitchFrame;
 
-    // Rolling quick stats (last 120 frames)
+    // Rolling quick stats (last 120 frames, reusable zero-alloc scratch buffer)
     private readonly float[] _recentDt = new float[120];
+    private readonly float[] _recentScratch = new float[120];
     private int _recentHead;
     private int _recentCount;
 
@@ -790,6 +791,23 @@ internal sealed class RingRecorder
         }
     }
 
+    internal bool TryGetRollingPercentilesMs(out double p50Ms, out double p95Ms)
+    {
+        int n = _recentCount;
+        if (n <= 0)
+        {
+            p50Ms = 0.0;
+            p95Ms = 0.0;
+            return false;
+        }
+        if (n > _recentScratch.Length) n = _recentScratch.Length;
+        Array.Copy(_recentDt, 0, _recentScratch, 0, n);
+        Array.Sort(_recentScratch, 0, n);
+        p50Ms = _recentScratch[n / 2];
+        p95Ms = _recentScratch[Math.Min(n - 1, (int)(n * 0.95))];
+        return true;
+    }
+
     internal object GetRollingStats()
     {
         int n = _recentCount;
@@ -797,16 +815,15 @@ internal sealed class RingRecorder
         {
             return new { samples = 0, fps = 0.0, p50_ms = 0.0, p95_ms = 0.0, mean_ms = 0.0 };
         }
-
-        var arr = new float[n];
-        for (int i = 0; i < n; i++) arr[i] = _recentDt[i];
-        Array.Sort(arr);
+        if (n > _recentScratch.Length) n = _recentScratch.Length;
+        Array.Copy(_recentDt, 0, _recentScratch, 0, n);
+        Array.Sort(_recentScratch, 0, n);
 
         double sum = 0;
-        for (int i = 0; i < n; i++) sum += arr[i];
+        for (int i = 0; i < n; i++) sum += _recentScratch[i];
         double mean = sum / n;
-        double p50 = arr[n / 2];
-        double p95 = arr[Math.Min(n - 1, (int)(n * 0.95))];
+        double p50 = _recentScratch[n / 2];
+        double p95 = _recentScratch[Math.Min(n - 1, (int)(n * 0.95))];
         return new
         {
             samples = n,

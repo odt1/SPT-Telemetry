@@ -77,7 +77,12 @@ Copy-Item -LiteralPath (Join-Path $root 'tools\eft_cpu.wprp') -Destination $tool
 foreach ($dirName in @('docs', 'skills', 'examples')) {
     $srcDir = Join-Path $root $dirName
     if (Test-Path -LiteralPath $srcDir) {
-        Copy-Item -LiteralPath $srcDir -Destination (Join-Path $hostStage $dirName) -Recurse -Force
+        $dstDir = Join-Path $hostStage $dirName
+        Copy-Item -LiteralPath $srcDir -Destination $dstDir -Recurse -Force
+        Get-ChildItem -LiteralPath $dstDir -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force
+        Get-ChildItem -LiteralPath $dstDir -Recurse -File -Include '*.pyc', '*.pyo' -ErrorAction SilentlyContinue |
+            Remove-Item -Force
     }
 }
 
@@ -99,6 +104,10 @@ $presetsStage = Join-Path $pluginStage 'presets'
 $stagedPresets = @(Get-ChildItem -LiteralPath $presetsStage -Filter '*.json' -File -ErrorAction SilentlyContinue)
 if ($stagedPresets.Count -eq 0) {
     throw "Packaging aborted - no preset JSON files staged under $presetsStage."
+}
+$forbidden = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Include '*.pdb', '*.pyc', '*.pyo' -ErrorAction SilentlyContinue)
+if ($forbidden.Count -gt 0) {
+    throw ("Packaging aborted - unexpected debug/cache file(s) staged:`n  " + (($forbidden | ForEach-Object { $_.FullName }) -join "`n  "))
 }
 
 $dist = Join-Path $root 'dist'

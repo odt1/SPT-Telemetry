@@ -13,6 +13,15 @@
     <OptimizationPreference>Speed</OptimizationPreference>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Telemetry.Tests" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\Shared\Telemetry.Shared.csproj" />
   </ItemGroup>

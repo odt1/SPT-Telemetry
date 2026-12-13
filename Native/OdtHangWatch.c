@@ -27,6 +27,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <math.h>
 
 #ifdef ODT_HANG_TEST
 #define ODT_EXPORT
@@ -295,7 +296,9 @@ static void stamp_event_gameplay_context(HangEvent *ev) {
     int is_l = InterlockedCompareExchange(&g_ctx_is_loading, 0, 0) != 0 ? 1 : 0;
     ev->in_raid = (uint8_t)in_r;
     ev->is_loading = (uint8_t)is_l;
+    AcquireSRWLockShared(&g_cfg_lock);
     copy_cstr(ev->screen_type, sizeof(ev->screen_type), g_ctx_screen);
+    ReleaseSRWLockShared(&g_cfg_lock);
     const char *ctx = is_l ? (in_r ? "raid_loading" : "menu_transition")
                     : (in_r ? "raid" : "menu");
     copy_cstr(ev->context, sizeof(ev->context), ctx);
@@ -910,12 +913,15 @@ static int unwind_frame_seh(
     return 1;
 }
 
-static void unwind_offline(
+static int find_crash_mod_lockless(uint64_t ip, const char **out_name, uint64_t *out_rva);
+
+static void unwind_offline_ex(
     const CONTEXT *ctx,
     const uint8_t *stack_buf,
     uint64_t stack_rsp,
     size_t stack_len,
-    UnwoundStack *out)
+    UnwoundStack *out,
+    int crash_lockless)
 {
     memset(out, 0, sizeof(*out));
 
@@ -945,7 +951,14 @@ static void unwind_offline(
         if (!is_canonical_user_addr(rip)) break;
 
         uint64_t lookup_ip = (depth == 0u) ? rip : (rip - 1ULL);
-        int16_t mod_idx = resolve_module_for_ip(lookup_ip, rip);
+        int16_t mod_idx = -1;
+        if (crash_lockless) {
+            const char *mname = NULL;
+            uint64_t mrva = 0;
+            mod_idx = find_crash_mod_lockless(lookup_ip, &mname, &mrva) ? (int16_t)0 : (int16_t)-1;
+        } else {
+            mod_idx = resolve_module_for_ip(lookup_ip, rip);
+        }
 
         DWORD64 image_base = 0;
         PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)lookup_ip, &image_base, NULL);
@@ -1019,6 +1032,16 @@ static void unwind_offline(
         if (regs[ODT_REG_RSP] <= prev_rsp && next_rip == rip) break;
         rip = next_rip;
     }
+}
+
+static void unwind_offline(
+    const CONTEXT *ctx,
+    const uint8_t *stack_buf,
+    uint64_t stack_rsp,
+    size_t stack_len,
+    UnwoundStack *out)
+{
+    unwind_offline_ex(ctx, stack_buf, stack_rsp, stack_len, out, 0);
 }
 
 // --- Stack aggregation into ThreadSamples (zero malloc) ---
@@ -1390,14 +1413,15 @@ static void jw_printf(JsonWriter *w, const char *fmt, ...) {
     w->append(w, tmp, take);
 }
 
-static void jw_json_str(JsonWriter *w, const char *s) {
+static void jw_json_str_n(JsonWriter *w, const char *s, size_t max_len) {
     if (!s) {
         jw_puts(w, "null");
         return;
     }
     jw_puts(w, "\"");
-    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-        unsigned char c = *p;
+    const unsigned char *p = (const unsigned char *)s;
+    for (size_t i = 0; i < max_len && p[i]; ++i) {
+        unsigned char c = p[i];
         if (c == '\"')      jw_puts(w, "\\\"");
         else if (c == '\\') jw_puts(w, "\\\\");
         else if (c == '\b') jw_puts(w, "\\b");
@@ -1412,6 +1436,14 @@ static void jw_json_str(JsonWriter *w, const char *s) {
         }
     }
     jw_puts(w, "\"");
+}
+
+static void jw_json_str(JsonWriter *w, const char *s) {
+    if (!s) {
+        jw_puts(w, "null");
+        return;
+    }
+    jw_json_str_n(w, s, strlen(s));
 }
 
 static void write_event_json(JsonWriter *w, const HangEvent *ev) {
@@ -1639,10 +1671,9 @@ static int write_unrecovered_dump(HangEvent *ev) {
 }
 
 // --- Completed event ring buffer ---
-static void push_completed_event(const HangEvent *ev) {
-    HangEvent tagged = *ev;
-    if (tagged.context[0] == '\0') stamp_event_gameplay_context(&tagged);
-    ev = &tagged;
+static void push_completed_event(HangEvent *ev) {
+    if (!ev) return;
+    if (ev->context[0] == '\0') stamp_event_gameplay_context(ev);
     AcquireSRWLockExclusive(&g_ring_lock);
     LONG cur = InterlockedCompareExchange(&g_ring_count, 0, 0);
     if (cur >= (LONG)EVENT_RING_CAP) {
@@ -1664,6 +1695,8 @@ static void push_completed_event(const HangEvent *ev) {
     }
     ReleaseSRWLockExclusive(&g_ring_lock);
 }
+
+static void refresh_nvml_cache_if_due(int64_t now_qpc);
 
 // --- Watchdog thread main loop ---
 typedef enum WatchState {
@@ -1720,6 +1753,11 @@ static DWORD WINAPI watchdog_thread_proc(LPVOID arg) {
         int64_t hb_qpc      = InterlockedCompareExchange64(&g_hb_qpc, 0, 0);
         int32_t hb_frame    = (int32_t)InterlockedCompareExchange(&g_hb_frame, 0, 0);
         int64_t now_qpc     = qpc_now();
+
+        // Keep NVML telemetry cached off Unity's MainThread (~1 Hz when idle & requested).
+        if (state == WATCH_IDLE) {
+            refresh_nvml_cache_if_due(now_qpc);
+        }
 
         // Suppression pauses stall timing and discards any in-progress accumulation.
         if (hb_suppress != 0) {
@@ -1977,6 +2015,7 @@ static DWORD WINAPI watchdog_thread_proc(LPVOID arg) {
                 ev->frame = episode_frame;
                 ev->recovered = 0u;
                 ev->duration_ms = age_ms;
+                stamp_event_gameplay_context(ev);
                 // Mark attempted before/regardless of result so I/O failures never storm at 20 Hz.
                 unrecovered_dumped = 1;
                 (void)write_unrecovered_dump(ev);
@@ -2683,6 +2722,11 @@ typedef int (*fn_nvmlDeviceGetPowerUsage_t)(void *device, unsigned int *power_mw
 typedef int (*fn_nvmlDeviceGetThrottleReasons_t)(void *device, uint64_t *reasons);
 
 static SRWLOCK                            g_nvml_lock = SRWLOCK_INIT;
+static SRWLOCK                            g_nvml_cache_lock = SRWLOCK_INIT;
+static volatile LONG                      g_nvml_requested = 0;
+static volatile LONGLONG                  g_nvml_cache_qpc = 0;
+static OdtGpuInfo                         g_nvml_cache;
+static int32_t                            g_nvml_cache_rc = -3;
 static int                                g_nvml_state = 0; // 0=uninit, 1=ready, -1=unavailable
 static HMODULE                            g_nvml_mod = NULL;
 static void                              *g_nvml_dev = NULL;
@@ -2781,62 +2825,100 @@ static int init_nvml_locked(void) {
     return 1;
 }
 
+static int32_t poll_nvml_hardware_and_cache(int64_t now_qpc, OdtGpuInfo *out_snap) {
+    OdtGpuInfo info;
+    memset(&info, 0, sizeof(info));
+
+    AcquireSRWLockExclusive(&g_nvml_lock);
+    int ready = init_nvml_locked();
+    int32_t rc = -2;
+    if (ready) {
+        uint32_t flags = 0u;
+        if (g_nvml_get_util) {
+            OdtNvmlUtilization u;
+            memset(&u, 0, sizeof(u));
+            if (g_nvml_get_util(g_nvml_dev, &u) == 0) {
+                info.gpu_util_pct = (uint32_t)u.gpu;
+                info.mem_util_pct = (uint32_t)u.memory;
+                flags |= ODT_GPU_FLAG_UTIL;
+            }
+        }
+        if (g_nvml_get_clock) {
+            unsigned int gfx = 0, mem = 0;
+            if (g_nvml_get_clock(g_nvml_dev, 0u /* NVML_CLOCK_GRAPHICS */, &gfx) == 0) {
+                info.gpu_clock_mhz = (uint32_t)gfx;
+                flags |= ODT_GPU_FLAG_GFX_CLK;
+            }
+            if (g_nvml_get_clock(g_nvml_dev, 2u /* NVML_CLOCK_MEM */, &mem) == 0) {
+                info.mem_clock_mhz = (uint32_t)mem;
+                flags |= ODT_GPU_FLAG_MEM_CLK;
+            }
+        }
+        if (g_nvml_get_temp) {
+            unsigned int temp = 0;
+            if (g_nvml_get_temp(g_nvml_dev, 0u /* NVML_TEMPERATURE_GPU */, &temp) == 0) {
+                info.temp_c = (uint32_t)temp;
+                flags |= ODT_GPU_FLAG_TEMP;
+            }
+        }
+        if (g_nvml_get_power) {
+            unsigned int mw = 0;
+            if (g_nvml_get_power(g_nvml_dev, &mw) == 0) {
+                info.power_mw = (uint32_t)mw;
+                flags |= ODT_GPU_FLAG_POWER;
+            }
+        }
+        if (g_nvml_get_throttle) {
+            uint64_t reasons = 0;
+            if (g_nvml_get_throttle(g_nvml_dev, &reasons) == 0) {
+                info.throttle_reasons = reasons;
+                flags |= ODT_GPU_FLAG_THROTTLE;
+            }
+        }
+        info.flags = flags;
+        rc = (flags != 0u) ? 0 : -3;
+    }
+    ReleaseSRWLockExclusive(&g_nvml_lock);
+
+    AcquireSRWLockExclusive(&g_nvml_cache_lock);
+    g_nvml_cache = info;
+    g_nvml_cache_rc = rc;
+    ReleaseSRWLockExclusive(&g_nvml_cache_lock);
+    InterlockedExchange64(&g_nvml_cache_qpc, (LONGLONG)now_qpc);
+
+    if (out_snap) *out_snap = info;
+    return rc;
+}
+
+static void refresh_nvml_cache_if_due(int64_t now_qpc) {
+    if (InterlockedCompareExchange(&g_nvml_requested, 0, 0) == 0) return;
+    int64_t last_qpc = (int64_t)InterlockedCompareExchange64(&g_nvml_cache_qpc, 0, 0);
+    if (last_qpc != 0 && g_qpc_freq > 0) {
+        int64_t dt_ms = ((now_qpc - last_qpc) * 1000LL) / g_qpc_freq;
+        if (dt_ms < 1000LL) return;
+    }
+    (void)poll_nvml_hardware_and_cache(now_qpc, NULL);
+}
+
 ODT_EXPORT int32_t OdtHang_QueryGpuInfo(OdtGpuInfo *out_info) {
     if (!out_info) return -1;
     memset(out_info, 0, sizeof(*out_info));
+    InterlockedExchange(&g_nvml_requested, 1);
 
-    AcquireSRWLockExclusive(&g_nvml_lock);
-    if (!init_nvml_locked()) {
-        ReleaseSRWLockExclusive(&g_nvml_lock);
-        return -2;
-    }
-
-    uint32_t flags = 0u;
-    if (g_nvml_get_util) {
-        OdtNvmlUtilization u;
-        memset(&u, 0, sizeof(u));
-        if (g_nvml_get_util(g_nvml_dev, &u) == 0) {
-            out_info->gpu_util_pct = (uint32_t)u.gpu;
-            out_info->mem_util_pct = (uint32_t)u.memory;
-            flags |= ODT_GPU_FLAG_UTIL;
+    // When the background watchdog thread is running, return its ~1 Hz cached snapshot
+    // immediately so synchronous NVML ioctls never stall Unity's MainThread.
+    if (InterlockedCompareExchange(&g_running, 0, 0) != 0) {
+        if (InterlockedCompareExchange64(&g_nvml_cache_qpc, 0, 0) == 0) {
+            return -3;
         }
-    }
-    if (g_nvml_get_clock) {
-        unsigned int gfx = 0, mem = 0;
-        if (g_nvml_get_clock(g_nvml_dev, 0u /* NVML_CLOCK_GRAPHICS */, &gfx) == 0) {
-            out_info->gpu_clock_mhz = (uint32_t)gfx;
-            flags |= ODT_GPU_FLAG_GFX_CLK;
-        }
-        if (g_nvml_get_clock(g_nvml_dev, 2u /* NVML_CLOCK_MEM */, &mem) == 0) {
-            out_info->mem_clock_mhz = (uint32_t)mem;
-            flags |= ODT_GPU_FLAG_MEM_CLK;
-        }
-    }
-    if (g_nvml_get_temp) {
-        unsigned int temp = 0;
-        if (g_nvml_get_temp(g_nvml_dev, 0u /* NVML_TEMPERATURE_GPU */, &temp) == 0) {
-            out_info->temp_c = (uint32_t)temp;
-            flags |= ODT_GPU_FLAG_TEMP;
-        }
-    }
-    if (g_nvml_get_power) {
-        unsigned int mw = 0;
-        if (g_nvml_get_power(g_nvml_dev, &mw) == 0) {
-            out_info->power_mw = (uint32_t)mw;
-            flags |= ODT_GPU_FLAG_POWER;
-        }
-    }
-    if (g_nvml_get_throttle) {
-        uint64_t reasons = 0;
-        if (g_nvml_get_throttle(g_nvml_dev, &reasons) == 0) {
-            out_info->throttle_reasons = reasons;
-            flags |= ODT_GPU_FLAG_THROTTLE;
-        }
+        AcquireSRWLockShared(&g_nvml_cache_lock);
+        *out_info = g_nvml_cache;
+        int32_t rc = g_nvml_cache_rc;
+        ReleaseSRWLockShared(&g_nvml_cache_lock);
+        return rc;
     }
 
-    out_info->flags = flags;
-    ReleaseSRWLockExclusive(&g_nvml_lock);
-    return (flags != 0u) ? 0 : -3;
+    return poll_nvml_hardware_and_cache(qpc_now(), out_info);
 }
 
 #include "hangwatch_crash.c"

@@ -23,18 +23,18 @@ public static class CrashPreloader
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibraryW(string lpLibFileName);
 
-    [DllImport("OdtHangWatch.dll", CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("OdtHangWatch.dll", CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern int OdtCrash_Init(string capturesDir, string blackboxPath, uint flags);
 
-    [DllImport("OdtHangWatch.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("OdtHangWatch.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern void OdtCrash_SetBreadcrumb(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string phase,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string detail);
 
-    [DllImport("OdtHangWatch.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("OdtHangWatch.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern void OdtCrash_RefreshModules();
 
-    private static bool _nativeReady;
+    private static volatile bool _nativeReady;
     private static StartupBreadcrumbListener _listener;
 
     public static void Patch(AssemblyDefinition assembly)
@@ -55,7 +55,17 @@ public static class CrashPreloader
             }
 
             if (LoadLibraryW(dllPath) == IntPtr.Zero)
+            {
+                int err = Marshal.GetLastWin32Error();
+                try
+                {
+                    var log = Logger.CreateLogSource("ODT-Telemetry.Preloader");
+                    log.LogWarning($"Failed to load OdtHangWatch.dll (Win32={err}): {dllPath}");
+                    Logger.Sources.Remove(log);
+                }
+                catch { }
                 return;
+            }
 
             string capturesDir = Path.Combine(pluginDir, "captures");
             Directory.CreateDirectory(capturesDir);
@@ -93,7 +103,7 @@ public static class CrashPreloader
             @"Loading\s+\[([^\]]+)\]",
             RegexOptions.Compiled);
 
-        private bool _chainloaderDone;
+        private volatile bool _chainloaderDone;
 
         public void LogEvent(object sender, LogEventArgs eventArgs)
         {
@@ -112,9 +122,11 @@ public static class CrashPreloader
                 }
                 else if (msg.IndexOf("Chainloader startup complete", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
+                    _chainloaderDone = true;
                     OdtCrash_SetBreadcrumb("chainloader_complete", "All plugins loaded");
                     OdtCrash_RefreshModules();
-                    _chainloaderDone = true;
+                    try { Logger.Listeners.Remove(this); } catch { }
+                    _listener = null;
                 }
             }
             catch { }

@@ -20,8 +20,6 @@ internal sealed class OffCpuWaitGap
     public string WaitReason { get; set; } = string.Empty;
     public string BlockingProcess { get; set; } = string.Empty;
     public int BlockingTid { get; set; }
-    public List<string> WaitStack { get; set; } = new();
-    public List<string> WakerStack { get; set; } = new();
 }
 
 /// <summary>
@@ -30,9 +28,7 @@ internal sealed class OffCpuWaitGap
 /// </summary>
 internal static class WaitsAndExplainEngine
 {
-    private static readonly Regex CSwitchLineRx = new(
-        @"^\s*CSwitch,\s*(\d+),\s*([^,]+),\s*(\d+),\s*[^,]*,\s*[^,]*,\s*[^,]*,\s*([^,]+),\s*(\d+),\s*[^,]*,\s*[^,]*,\s*([^,\r\n]*)",
-        RegexOptions.Compiled);
+    private static readonly TimeSpan UserRegexTimeout = TimeSpan.FromSeconds(2);
 
     public static (long OffsetUs, long QpcFreq, int MainTid, int RenderTid) ReadEtwAlignment(CaptureHandle cap)
     {
@@ -54,20 +50,36 @@ internal static class WaitsAndExplainEngine
         long? rangeEndUs,
         double minGapMs = 5.0,
         int topN = 15)
+        => ExtractOffCpuWaits(etlPath, targetTid, rangeStartUs, rangeEndUs, minGapMs, topN, out _);
+
+    public static List<OffCpuWaitGap> ExtractOffCpuWaits(
+        string etlPath,
+        int targetTid,
+        long? rangeStartUs,
+        long? rangeEndUs,
+        double minGapMs,
+        int topN,
+        out string diagnosticError)
     {
+        diagnosticError = null;
         var gaps = new List<OffCpuWaitGap>();
         string xperf = HostPaths.FindXperfExe();
         if (string.IsNullOrEmpty(xperf) || !File.Exists(etlPath)) return gaps;
 
         var args = new StringBuilder();
-        args.Append("-quiet -i \"").Append(etlPath).Append("\" -symbols -a dumper -events CSwitch+ReadyThread+Stack");
+        args.Append("-quiet -i \"").Append(etlPath).Append("\" -symbols -a dumper");
         if (rangeStartUs.HasValue && rangeEndUs.HasValue && rangeEndUs.Value > rangeStartUs.Value)
             args.Append(" -range ").Append(rangeStartUs.Value).Append(' ').Append(rangeEndUs.Value);
 
-        string output = RunProcessUtf8Safe(xperf, args.ToString(), extraEnv: new Dictionary<string, string>
+        var (exitCode, output, stderr) = RunProcessDetailedUtf8Safe(xperf, args.ToString(), extraEnv: new Dictionary<string, string>
         {
             ["_NT_SYMBOL_PATH"] = HostPaths.ResolveSymbolsPath()
         });
+        if (exitCode != 0 && string.IsNullOrWhiteSpace(output))
+        {
+            diagnosticError = $"xperf exited with code {exitCode}: {(stderr ?? string.Empty).Trim()}";
+            return gaps;
+        }
         if (string.IsNullOrEmpty(output)) return gaps;
 
         long? switchedOutUs = null;
@@ -80,14 +92,17 @@ internal static class WaitsAndExplainEngine
         while ((line = sr.ReadLine()) != null)
         {
             if (!line.TrimStart().StartsWith("CSwitch,", StringComparison.Ordinal)) continue;
+            // xperf -a dumper CSwitch schema:
+            // 0:CSwitch, 1:TimeStamp, 2:NewProcess, 3:NewTid, 4:NPri, 5:NQuan, 6:TM, 7:WaitTm,
+            // 8:OldProcess, 9:OldTid, 10:OPri, 11:OQuan, 12:OldWaitIdeal, 13:WaitReason
             string[] cols = line.Split(',');
-            if (cols.Length < 10) continue;
+            if (cols.Length < 14) continue;
             if (!long.TryParse(cols[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long tsUs)) continue;
             string newProc = cols[2].Trim();
             int.TryParse(cols[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int newTid);
-            string oldProc = cols.Length > 7 ? cols[7].Trim() : string.Empty;
-            int.TryParse(cols.Length > 8 ? cols[8].Trim() : "0", NumberStyles.Integer, CultureInfo.InvariantCulture, out int oldTid);
-            string waitReason = cols.Length > 12 ? cols[12].Trim() : (cols.Length > 10 ? cols[10].Trim() : string.Empty);
+            string oldProc = cols[8].Trim();
+            int.TryParse(cols[9].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int oldTid);
+            string waitReason = cols[13].Trim();
 
             if (targetTid <= 0 && oldProc.StartsWith("EscapeFromTarkov", StringComparison.OrdinalIgnoreCase))
                 targetTid = oldTid;
@@ -148,9 +163,11 @@ internal static class WaitsAndExplainEngine
             }
         }
 
-        var gaps = ExtractOffCpuWaits(etlPath, tid, startUs, endUs, minGapMs, topN);
+        var gaps = ExtractOffCpuWaits(etlPath, tid, startUs, endUs, minGapMs, topN, out string xperfErr);
         var sb = new StringBuilder(1024);
         sb.Append("# Off-CPU Wait Forensics (`CSwitch`): `").Append(cap.CaptureId).Append("` (TID=").Append(tid).Append(")\n\n");
+        if (!string.IsNullOrEmpty(xperfErr))
+            sb.Append("> **[WARN]** ").Append(xperfErr).Append("\n\n");
         if (gaps.Count == 0)
         {
             sb.Append($"No off-CPU gaps >= {minGapMs:F1} ms found (or xperf.exe not installed).\n");
@@ -171,7 +188,7 @@ internal static class WaitsAndExplainEngine
         var sb = new StringBuilder(2048);
         sb.Append("# ETW Butterfly: `").Append(cap.CaptureId).Append("`\n\n");
         var r = doc.RootElement;
-        var symRx = !string.IsNullOrEmpty(symbolRegex) ? new Regex(symbolRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled) : null;
+        var symRx = !string.IsNullOrEmpty(symbolRegex) ? new Regex(symbolRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled, UserRegexTimeout) : null;
 
         // Safely support BOTH list and dict schemas for modules_excl / modules_incl!
         if (!string.IsNullOrEmpty(moduleFilter) || (symRx == null && !callers && !callees))
@@ -198,8 +215,8 @@ internal static class WaitsAndExplainEngine
             {
                 if (item.ValueKind != JsonValueKind.Object) continue;
                 string m = item.TryGetProperty("module", out var mp) ? mp.GetString() : (item.TryGetProperty("name", out var np) ? np.GetString() : "?");
-                double s = item.TryGetProperty("samples", out var sp) && sp.TryGetDouble(out double sd) ? sd : 0;
-                double pct = item.TryGetProperty("pct", out var pp) && pp.TryGetDouble(out double pd) ? pd : 0;
+                double s = TryReadNum(item, "samples", "excl_hits", "incl_hits", "hits");
+                double pct = TryReadNum(item, "pct", "excl_pct", "incl_pct");
                 rows.Add((m ?? "?", s, pct));
             }
         }
@@ -222,16 +239,47 @@ internal static class WaitsAndExplainEngine
         sb.Append('\n');
     }
 
+    private static double TryReadNum(JsonElement obj, params string[] keys)
+    {
+        foreach (string k in keys)
+            if (obj.TryGetProperty(k, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out double v))
+                return v;
+        return 0;
+    }
+
+    private static string FormatButterflyNeighbor(JsonElement el)
+    {
+        if (el.ValueKind == JsonValueKind.String) return el.GetString() ?? string.Empty;
+        if (el.ValueKind == JsonValueKind.Object)
+        {
+            string nm = el.TryGetProperty("name", out var np) ? np.GetString()
+                : (el.TryGetProperty("symbol", out var sp) ? sp.GetString() : null);
+            double hits = TryReadNum(el, "hits", "samples", "count", "uni_hits");
+            double pct = TryReadNum(el, "pct");
+            if (!string.IsNullOrEmpty(nm))
+                return pct > 0 ? $"{nm} ({hits:F0}, {pct:F1}%)" : (hits > 0 ? $"{nm} ({hits:F0})" : nm);
+        }
+        return el.ToString();
+    }
+
     private static void RenderSymbolList(StringBuilder sb, JsonElement arr, string title, Regex symRx, string modFilter, bool showCallers, bool showCallees, int topN)
     {
         var hits = new List<JsonElement>();
         foreach (var item in arr.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) continue;
+            string rawName = item.TryGetProperty("name", out var np) ? np.GetString() : null;
             string sym = item.TryGetProperty("symbol", out var sp) ? sp.GetString() : string.Empty;
             string mod = item.TryGetProperty("module", out var mp) ? mp.GetString() : string.Empty;
-            if (symRx != null && !symRx.IsMatch(sym ?? "")) continue;
-            if (!string.IsNullOrEmpty(modFilter) && (mod ?? "").IndexOf(modFilter, StringComparison.OrdinalIgnoreCase) < 0 && (sym ?? "").IndexOf(modFilter, StringComparison.OrdinalIgnoreCase) < 0)
+            if (string.IsNullOrEmpty(sym) && !string.IsNullOrEmpty(rawName))
+            {
+                int bang = rawName.IndexOf('!');
+                if (bang > 0) { mod = rawName.Substring(0, bang); sym = rawName.Substring(bang + 1); }
+                else sym = rawName;
+            }
+            string full = !string.IsNullOrEmpty(mod) ? $"{mod}!{sym}" : sym;
+            if (symRx != null && !symRx.IsMatch(full ?? "")) continue;
+            if (!string.IsNullOrEmpty(modFilter) && (full ?? "").IndexOf(modFilter, StringComparison.OrdinalIgnoreCase) < 0)
                 continue;
             hits.Add(item);
             if (hits.Count >= topN) break;
@@ -241,20 +289,27 @@ internal static class WaitsAndExplainEngine
         sb.Append("## ").Append(title).Append("\n\n");
         foreach (var h in hits)
         {
-            string sym = h.TryGetProperty("symbol", out var sp) ? sp.GetString() : "?";
-            string mod = h.TryGetProperty("module", out var mp) ? mp.GetString() : "?";
-            string incl = h.TryGetProperty("inclusive", out var inc) ? inc.ToString() : (h.TryGetProperty("samples", out var s2) ? s2.ToString() : "?");
-            string pct = h.TryGetProperty("pct", out var p) ? p.ToString() : "";
-            sb.Append("- `").Append(mod).Append('!').Append(sym).Append("` (samples=").Append(incl);
-            if (!string.IsNullOrEmpty(pct)) sb.Append(", ").Append(pct).Append('%');
+            string rawName = h.TryGetProperty("name", out var np) ? np.GetString() : null;
+            string sym = h.TryGetProperty("symbol", out var sp) ? sp.GetString() : null;
+            string mod = h.TryGetProperty("module", out var mp) ? mp.GetString() : null;
+            string display = !string.IsNullOrEmpty(mod) && !string.IsNullOrEmpty(sym)
+                ? $"{mod}!{sym}"
+                : (!string.IsNullOrEmpty(rawName) ? rawName : (sym ?? "?"));
+            double samples = TryReadNum(h, "inclusive", "samples", "incl_hits", "uni_hits", "excl_hits");
+            if (h.TryGetProperty("uni_hits", out var uh) && h.TryGetProperty("multi_hits", out var mh)
+                && uh.TryGetDouble(out double u) && mh.TryGetDouble(out double m2))
+                samples = u + m2;
+            double pct = TryReadNum(h, "pct", "incl_pct", "excl_pct");
+            sb.Append("- `").Append(display).Append("` (samples=").Append(samples.ToString("F0"));
+            if (pct > 0) sb.Append(", ").Append(pct.ToString("F1")).Append('%');
             sb.Append(")\n");
 
             if (showCallers && h.TryGetProperty("callers", out var cl) && cl.ValueKind == JsonValueKind.Array)
                 foreach (var c in cl.EnumerateArray().Take(6))
-                    sb.Append("  - caller: `").Append(c.ToString()).Append("`\n");
+                    sb.Append("  - caller: `").Append(FormatButterflyNeighbor(c)).Append("`\n");
             if (showCallees && h.TryGetProperty("callees", out var ce) && ce.ValueKind == JsonValueKind.Array)
                 foreach (var c in ce.EnumerateArray().Take(6))
-                    sb.Append("  - callee: `").Append(c.ToString()).Append("`\n");
+                    sb.Append("  - callee: `").Append(FormatButterflyNeighbor(c)).Append("`\n");
         }
         sb.Append('\n');
     }
@@ -401,6 +456,31 @@ internal static class WaitsAndExplainEngine
         return sb.ToString();
     }
 
+    internal static List<string> SplitCsvLine(string line)
+    {
+        var fields = new List<string>(16);
+        var cur = new StringBuilder(line.Length);
+        bool inQuotes = false;
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (inQuotes)
+            {
+                if (c == '"')
+                {
+                    if (i + 1 < line.Length && line[i + 1] == '"') { cur.Append('"'); i++; }
+                    else inQuotes = false;
+                }
+                else cur.Append(c);
+            }
+            else if (c == '"') inQuotes = true;
+            else if (c == ',') { fields.Add(cur.ToString()); cur.Clear(); }
+            else cur.Append(c);
+        }
+        fields.Add(cur.ToString());
+        return fields;
+    }
+
     private static List<(long Qpc, string Module, string Symbol)> ReadEtwSamplesLightweight(CaptureHandle cap)
     {
         var list = new List<(long, string, string)>();
@@ -409,22 +489,27 @@ internal static class WaitsAndExplainEngine
         using var sr = new StringReader(raw);
         string header = sr.ReadLine();
         if (string.IsNullOrWhiteSpace(header)) return list;
-        var cols = header.Split(',').Select((n, i) => (n: n.Trim(), i)).ToDictionary(x => x.n, x => x.i, StringComparer.OrdinalIgnoreCase);
+        var hdrCols = SplitCsvLine(header);
+        var cols = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < hdrCols.Count; i++)
+            cols[hdrCols[i].Trim()] = i;
         if (!cols.TryGetValue("qpc_ticks", out int cQpc)) return list;
         int cMod = cols.GetValueOrDefault("module", -1);
         int cSym = cols.GetValueOrDefault("symbol", -1);
         int cNoise = cols.GetValueOrDefault("is_noise", -1);
+        int cRole = cols.GetValueOrDefault("thread_role", -1);
 
         string line;
         while ((line = sr.ReadLine()) != null)
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
-            string[] p = line.Split(',');
-            if (cNoise >= 0 && cNoise < p.Length && p[cNoise].Trim() == "1") continue;
-            if (cQpc < p.Length && long.TryParse(p[cQpc].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long qpc))
+            var p = SplitCsvLine(line);
+            if (cNoise >= 0 && cNoise < p.Count && p[cNoise].Trim() == "1") continue;
+            if (cRole >= 0 && cRole < p.Count && !p[cRole].Trim().Equals("Main", StringComparison.OrdinalIgnoreCase)) continue;
+            if (cQpc < p.Count && long.TryParse(p[cQpc].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long qpc))
             {
-                string m = cMod >= 0 && cMod < p.Length ? p[cMod].Trim() : "?";
-                string s = cSym >= 0 && cSym < p.Length ? p[cSym].Trim() : "?";
+                string m = cMod >= 0 && cMod < p.Count ? p[cMod].Trim() : "?";
+                string s = cSym >= 0 && cSym < p.Count ? p[cSym].Trim() : "?";
                 list.Add((qpc, m, s));
             }
         }
@@ -432,8 +517,8 @@ internal static class WaitsAndExplainEngine
     }
 
     /// <summary>
-    /// Runs DuckDB SQL against capture.duckdb OR automatically registers in-memory `frames` and `events`
-    /// views over raw F10 frames.csv / events.jsonl when capture.duckdb does not exist.
+    /// Runs DuckDB SQL against capture.duckdb OR automatically registers in-memory `frames`, `events`,
+    /// and `session_heartbeat` views over raw F10 files when capture.duckdb does not exist.
     /// </summary>
     public static string RunSql(CaptureHandle cap, string sql, bool showSchema, bool asJson)
     {
@@ -453,6 +538,9 @@ internal static class WaitsAndExplainEngine
             string evPath = cap.MaterializeFileToDisk("events.jsonl");
             if (!string.IsNullOrEmpty(evPath) && new FileInfo(evPath).Length > 0)
                 script.Append("CREATE VIEW events AS SELECT * FROM read_json_auto('").Append(evPath.Replace("'", "''")).Append("');\n");
+            string hbPath = cap.MaterializeFileToDisk("session_heartbeat.csv");
+            if (!string.IsNullOrEmpty(hbPath) && new FileInfo(hbPath).Length > 0)
+                script.Append("CREATE VIEW session_heartbeat AS SELECT * FROM read_csv_auto('").Append(hbPath.Replace("'", "''")).Append("');\n");
         }
 
         if (showSchema)
@@ -471,6 +559,14 @@ internal static class WaitsAndExplainEngine
 
     public static string RunProcessUtf8Safe(string exe, string args, string stdin = null, Dictionary<string, string> extraEnv = null)
     {
+        var (_, stdout, stderr) = RunProcessDetailedUtf8Safe(exe, args, stdin, extraEnv);
+        if (string.IsNullOrWhiteSpace(stdout) && !string.IsNullOrWhiteSpace(stderr))
+            return stderr;
+        return stdout;
+    }
+
+    public static (int ExitCode, string Stdout, string Stderr) RunProcessDetailedUtf8Safe(string exe, string args, string stdin = null, Dictionary<string, string> extraEnv = null)
+    {
         var psi = new ProcessStartInfo
         {
             FileName = exe,
@@ -485,7 +581,7 @@ internal static class WaitsAndExplainEngine
             foreach (var kv in extraEnv) psi.Environment[kv.Key] = kv.Value;
 
         using var proc = Process.Start(psi);
-        if (proc == null) return string.Empty;
+        if (proc == null) return (-1, string.Empty, string.Empty);
         if (stdin != null)
         {
             proc.StandardInput.Write(stdin);
@@ -496,16 +592,19 @@ internal static class WaitsAndExplainEngine
         using var msErr = new MemoryStream();
         var tOut = proc.StandardOutput.BaseStream.CopyToAsync(msOut);
         var tErr = proc.StandardError.BaseStream.CopyToAsync(msErr);
-        proc.WaitForExit(120_000);
-        tOut.Wait(5000);
-        tErr.Wait(5000);
+        bool exited = proc.WaitForExit(120_000);
+        if (!exited)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            try { proc.WaitForExit(5000); } catch { }
+        }
+        try { tOut.Wait(5000); } catch { }
+        try { tErr.Wait(5000); } catch { }
 
         // Always decode raw bytes with UTF-8 replacement fallback (prevents CP1252 0xAE crash on xperf!)
         var utf8Replace = new UTF8Encoding(false, throwOnInvalidBytes: false);
         string stdout = utf8Replace.GetString(msOut.ToArray());
         string stderr = utf8Replace.GetString(msErr.ToArray());
-        if (string.IsNullOrWhiteSpace(stdout) && !string.IsNullOrWhiteSpace(stderr))
-            return stderr;
-        return stdout;
+        return (exited ? proc.ExitCode : -2, stdout, stderr);
     }
 }

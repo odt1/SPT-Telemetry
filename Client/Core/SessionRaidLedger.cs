@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
-using System.Runtime.InteropServices;
 using HarmonyLib;
 using UnityEngine;
 using UnityEngine.Profiling;
@@ -92,32 +90,6 @@ internal sealed class SessionRaidLedger
 {
     private const int MaxStoredRaids = 32;
     private const double BytesPerMb = 1048576.0;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ProcessMemoryCountersEx
-    {
-        public uint cb;
-        public uint PageFaultCount;
-        public UIntPtr PeakWorkingSetSize;
-        public UIntPtr WorkingSetSize;
-        public UIntPtr QuotaPeakPagedPoolUsage;
-        public UIntPtr QuotaPagedPoolUsage;
-        public UIntPtr QuotaPeakNonPagedPoolUsage;
-        public UIntPtr QuotaNonPagedPoolUsage;
-        public UIntPtr PagefileUsage;
-        public UIntPtr PeakPagefileUsage;
-        public UIntPtr PrivateUsage;
-    }
-
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    private static extern IntPtr GetCurrentProcess();
-
-    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool K32GetProcessMemoryInfo(
-        IntPtr process,
-        out ProcessMemoryCountersEx ppsmemCounters,
-        uint cb);
 
     private readonly object _sync = new();
     private readonly string _sessionStartUtc = DateTime.UtcNow.ToString("O");
@@ -408,12 +380,9 @@ internal sealed class SessionRaidLedger
 
         try
         {
-            var pmc = new ProcessMemoryCountersEx { cb = (uint)Marshal.SizeOf<ProcessMemoryCountersEx>() };
-            if (K32GetProcessMemoryInfo(GetCurrentProcess(), out pmc, pmc.cb))
-            {
-                snap.WorkingSetMb = pmc.WorkingSetSize.ToUInt64() / BytesPerMb;
-                snap.PrivateMb = pmc.PrivateUsage.ToUInt64() / BytesPerMb;
-            }
+            ReplaySnapshotBundler.QueryProcessMemoryBytes(out long wsBytes, out long privBytes);
+            if (wsBytes > 0) snap.WorkingSetMb = wsBytes / BytesPerMb;
+            if (privBytes > 0) snap.PrivateMb = privBytes / BytesPerMb;
         }
         catch { }
 

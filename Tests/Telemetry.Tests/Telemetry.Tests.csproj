@@ -10,11 +10,11 @@
   <ItemGroup>
     <Compile Include="..\..\Client\Core\PrivacyScrubber.cs" Link="PrivacyScrubber.cs" />
     <Compile Include="..\..\Client\Core\MainThreadQueue.cs" Link="MainThreadQueue.cs" />
-    <Compile Include="..\..\Client\Core\DiagHeuristics.cs" Link="DiagHeuristics.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\Shared\Telemetry.Shared.csproj" />
+    <ProjectReference Include="..\..\Host\Telem.Cli.csproj" />
   </ItemGroup>
 
   <ItemGroup>

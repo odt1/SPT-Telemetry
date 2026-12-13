@@ -16,6 +16,8 @@ namespace OdtTelemetry.Host.Forensics;
 /// </summary>
 internal static class LogAndTimelineQuery
 {
+    private static readonly TimeSpan UserRegexTimeout = TimeSpan.FromSeconds(2);
+
     private static readonly Regex PlayerUnloadRx = new(
         @"(Unloading \d+ Unused Serialized files.*|Total:\s*[0-9.]+\s*ms.*|Loaded Objects now:\s*\d+)",
         RegexOptions.Compiled);
@@ -79,7 +81,7 @@ internal static class LogAndTimelineQuery
             return $"No log files matched selector '{fileSelector}' in '{cap.CaptureId}'.\n";
 
         Regex grepRx = !string.IsNullOrEmpty(grepPattern)
-            ? new Regex(grepPattern, RegexOptions.IgnoreCase | RegexOptions.Compiled)
+            ? new Regex(grepPattern, RegexOptions.IgnoreCase | RegexOptions.Compiled, UserRegexTimeout)
             : null;
         if (unloadsOnly) grepRx = PlayerUnloadRx;
         if (tracesOnly) grepRx = TracesMilestoneRx;
@@ -103,9 +105,9 @@ internal static class LogAndTimelineQuery
                     targetFrame = matched.Frame;
                 }
 
-                // Anchor wall clock using status.json captured_at_utc against last frame
-                var sum = cap.BuildSummary();
-                if (DateTime.TryParse(sum.System.CapturedUtc, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var capDt))
+                // Anchor wall clock directly from status.json captured_at_utc against last frame
+                string capUtc = ReadCapturedUtcFast(cap);
+                if (!string.IsNullOrEmpty(capUtc) && DateTime.TryParse(capUtc, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var capDt))
                 {
                     double deltaFromEnd = frames[frames.Count - 1].TimeS - matched.TimeS;
                     DateTime estLocal = capDt.ToLocalTime().AddSeconds(-deltaFromEnd);
@@ -142,7 +144,11 @@ internal static class LogAndTimelineQuery
                     {
                         var tm = WallTimeRx.Match(line);
                         if (tm.Success && TimeSpan.TryParse(tm.Groups[1].Value, CultureInfo.InvariantCulture, out var tod))
-                            timeHit = Math.Abs((tod - targetTod.Value).TotalSeconds) <= windowSec;
+                        {
+                            double diff = Math.Abs((tod - targetTod.Value).TotalSeconds);
+                            if (diff > 43200.0) diff = 86400.0 - diff;
+                            timeHit = diff <= windowSec;
+                        }
                     }
                     if (!frameHit && !timeHit) continue;
                 }
@@ -199,7 +205,7 @@ internal static class LogAndTimelineQuery
         if (sinceFrame.HasValue) seq = seq.Where(e => e.LastFrame >= sinceFrame.Value || e.LastFrame == 0);
         if (!string.IsNullOrEmpty(filterRegex))
         {
-            var rx = new Regex(filterRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            var rx = new Regex(filterRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled, UserRegexTimeout);
             seq = seq.Where(e => rx.IsMatch(e.Message ?? "") || rx.IsMatch(e.AttributedAssembly ?? "") || rx.IsMatch(e.SampleStack ?? ""));
         }
 
@@ -210,10 +216,22 @@ internal static class LogAndTimelineQuery
                 .GroupBy(e => $"{e.AttributedAssembly}|{NormalizeFirstLine(e.Message)}", StringComparer.OrdinalIgnoreCase)
                 .Select(g =>
                 {
-                    var first = g.OrderByDescending(x => x.SampleStack?.Length ?? 0).First();
-                    first.Count = g.Sum(x => x.Count);
-                    first.KillsCoroutine = g.Any(x => x.KillsCoroutine);
-                    return first;
+                    var best = g.OrderByDescending(x => x.SampleStack?.Length ?? 0).First();
+                    var coroWinner = g.FirstOrDefault(x => x.KillsCoroutine);
+                    return new ErrorSummaryItemDto
+                    {
+                        Count = g.Sum(x => x.Count),
+                        Source = best.Source,
+                        AttributedAssembly = best.AttributedAssembly,
+                        TopFrame = best.TopFrame,
+                        KillsCoroutine = coroWinner != null,
+                        CoroutineMethod = coroWinner?.CoroutineMethod ?? string.Empty,
+                        IsNoise = g.All(x => x.IsNoise),
+                        FirstFrame = g.Where(x => x.FirstFrame > 0).Select(x => x.FirstFrame).DefaultIfEmpty(0).Min(),
+                        LastFrame = g.Max(x => x.LastFrame),
+                        Message = best.Message,
+                        SampleStack = best.SampleStack
+                    };
                 })
                 .OrderByDescending(e => e.KillsCoroutine)
                 .ThenByDescending(e => e.Count)
@@ -253,8 +271,8 @@ internal static class LogAndTimelineQuery
         using var doc = cap.ReadSnapshot("harmony");
         if (doc == null) return "No harmony.json snapshot found.\n";
 
-        var tRx = !string.IsNullOrEmpty(targetRegex) ? new Regex(targetRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled) : null;
-        var oRx = !string.IsNullOrEmpty(ownerRegex) ? new Regex(ownerRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled) : null;
+        var tRx = !string.IsNullOrEmpty(targetRegex) ? new Regex(targetRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled, UserRegexTimeout) : null;
+        var oRx = !string.IsNullOrEmpty(ownerRegex) ? new Regex(ownerRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled, UserRegexTimeout) : null;
 
         var rows = new List<(string Target, string[] Owners, string Kind)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -302,7 +320,7 @@ internal static class LogAndTimelineQuery
             seq = seq.Where(c => (c.Guid ?? "").IndexOf(guidFilter, StringComparison.OrdinalIgnoreCase) >= 0 || (c.PluginName ?? "").IndexOf(guidFilter, StringComparison.OrdinalIgnoreCase) >= 0);
         if (!string.IsNullOrEmpty(grepRegex))
         {
-            var rx = new Regex(grepRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            var rx = new Regex(grepRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled, UserRegexTimeout);
             seq = seq.Where(c => rx.IsMatch(c.Key ?? "") || rx.IsMatch(c.Section ?? "") || rx.IsMatch(c.Value ?? ""));
         }
 
@@ -329,12 +347,12 @@ internal static class LogAndTimelineQuery
             switch (d)
             {
                 case "memory":
-                    sb.Append($"- Private={sum.Memory.ProcessPrivateMb:F1} MB, Mono={sum.Memory.MonoUsedMb:F1} MB, GC=`{sum.Memory.GcMode}`, DXGI Local={sum.Memory.DxgiLocalMb:F1}/{sum.Memory.DxgiBudgetMb:F1} MB, NonLocal={sum.Memory.DxgiNonlocalMb:F1} MB, Bundles={sum.Memory.AssetBundlesLoaded}, Pools={sum.Memory.ObjectsFactoryPoolsTotal} (stale={sum.Memory.ObjectsFactoryStaleCrossRaid}, zombie={sum.Memory.ObjectsFactoryZombies})\n");
+                    sb.Append($"- Private={FmtOpt(sum.Memory.ProcessPrivateMb, " MB")}, Mono={FmtOpt(sum.Memory.MonoUsedMb, " MB")}, GC=`{(string.IsNullOrEmpty(sum.Memory.GcMode) ? "-" : sum.Memory.GcMode)}`, DXGI Local={FmtOpt(sum.Memory.DxgiLocalMb)}/{FmtOpt(sum.Memory.DxgiBudgetMb, " MB")}, NonLocal={FmtOpt(sum.Memory.DxgiNonlocalMb, " MB")}, Bundles={FmtOptI(sum.Memory.AssetBundlesLoaded)}, Pools={FmtOptI(sum.Memory.ObjectsFactoryPoolsTotal)} (stale={FmtOptI(sum.Memory.ObjectsFactoryStaleCrossRaid)}, zombie={FmtOptI(sum.Memory.ObjectsFactoryZombies)})\n");
                     if (!string.IsNullOrEmpty(sum.System.EngineFixesBanner))
                         sb.Append($"- EngineFixes: {sum.System.EngineFixesBanner}\n");
                     break;
                 case "mipstreaming":
-                    sb.Append($"- Budget={sum.Memory.MipBudgetMb:F1} MB, Desired={sum.Memory.MipDesiredMb:F1} MB, Current={sum.Memory.MipCurrentMb:F1} MB, Dormant={sum.Memory.MipDormantNonstreamMb:F1} MB, Rate10s={sum.Memory.MipUploadRate10s:F1}/s, TotalUploads={sum.Memory.MipUploadsTotal}\n");
+                    sb.Append($"- Budget={FmtOpt(sum.Memory.MipBudgetMb, " MB")}, Desired={FmtOpt(sum.Memory.MipDesiredMb, " MB")}, Current={FmtOpt(sum.Memory.MipCurrentMb, " MB")}, Dormant={FmtOpt(sum.Memory.MipDormantNonstreamMb, " MB")}, Rate10s={FmtOpt(sum.Memory.MipUploadRate10s, "/s")}, TotalUploads={(sum.Memory.MipUploadsTotal.HasValue ? sum.Memory.MipUploadsTotal.Value.ToString(CultureInfo.InvariantCulture) : "-")}\n");
                     break;
                 case "shadows":
                     SummarizeShadowsJson(sb, cap);
@@ -401,7 +419,8 @@ internal static class LogAndTimelineQuery
         if ((r.TryGetProperty("shadow_caster_census", out casters) || r.TryGetProperty("casters", out casters))
             && casters.ValueKind == JsonValueKind.Object)
         {
-            bool skippedFast = casters.TryGetProperty("skipped_fast", out var sf) && sf.ValueKind == JsonValueKind.True;
+            bool skippedFast = (casters.TryGetProperty("skipped_fast", out var sf) && sf.ValueKind == JsonValueKind.True)
+                || (casters.TryGetProperty("skipped_in_fast_replay", out var sf2) && sf2.ValueKind == JsonValueKind.True);
             if (skippedFast)
             {
                 sb.Append("- Shadow caster census: *(skipped in fast mode)*\n");
@@ -414,7 +433,7 @@ internal static class LogAndTimelineQuery
                 if (!string.IsNullOrEmpty(tot))
                 {
                     sb.Append($"- Active shadow casters: `{tot}`");
-                    if (casters.TryGetProperty("distance_buckets", out var db) && db.ValueKind == JsonValueKind.Object)
+                    if ((casters.TryGetProperty("distance_buckets", out var db) || casters.TryGetProperty("by_distance", out db)) && db.ValueKind == JsonValueKind.Object)
                     {
                         var parts = db.EnumerateObject().Select(p => $"{p.Name}={p.Value}").Take(6);
                         sb.Append(" | Distance buckets: ").Append(string.Join(", ", parts));
@@ -460,4 +479,27 @@ internal static class LogAndTimelineQuery
         string first = nl >= 0 ? s.Substring(0, nl) : s;
         return first.Replace("System.NullReferenceException:", "NullReferenceException:").Trim();
     }
+
+    private static string ReadCapturedUtcFast(CaptureHandle cap)
+    {
+        using var doc = cap.ReadJson("status.json");
+        if (doc == null || doc.RootElement.ValueKind != JsonValueKind.Object) return string.Empty;
+        var root = doc.RootElement;
+        if (root.TryGetProperty("captured_at_utc", out var v) && v.ValueKind == JsonValueKind.String)
+            return v.GetString() ?? string.Empty;
+        if (root.TryGetProperty("status", out var st) && st.ValueKind == JsonValueKind.Object)
+        {
+            if (st.TryGetProperty("captured_at_utc", out var v2) && v2.ValueKind == JsonValueKind.String)
+                return v2.GetString() ?? string.Empty;
+            if (st.TryGetProperty("utc", out var v3) && v3.ValueKind == JsonValueKind.String)
+                return v3.GetString() ?? string.Empty;
+        }
+        return string.Empty;
+    }
+
+    private static string FmtOpt(double? v, string suffix = "") =>
+        v.HasValue ? v.Value.ToString("F1", CultureInfo.InvariantCulture) + suffix : "-";
+
+    private static string FmtOptI(int? v) =>
+        v.HasValue ? v.Value.ToString(CultureInfo.InvariantCulture) : "-";
 }

@@ -27,8 +27,8 @@ internal static class DiffEngine
 
         var framesA = capA.ReadFrames();
         var framesB = capB.ReadFrames();
-        var sumA = capA.BuildSummary();
-        var sumB = capB.BuildSummary();
+        var sumA = capA.BuildSummary(preloadedFrames: framesA);
+        var sumB = capB.BuildSummary(preloadedFrames: framesB);
 
         var sb = new StringBuilder(4096);
         sb.Append("# ODT-Telemetry Diff: `").Append(capA.CaptureId).Append("` -> `").Append(capB.CaptureId).Append("`\n\n");
@@ -228,8 +228,15 @@ internal static class DiffEngine
     private static void DiffConfigs(StringBuilder sb, List<ConfigEntryDto> a, List<ConfigEntryDto> b, string guidFilter, int limit)
     {
         string KeyOf(ConfigEntryDto c) => $"{c.Guid}|{c.Section}|{c.Key}";
-        var mapA = a.ToDictionary(KeyOf, c => c, StringComparer.OrdinalIgnoreCase);
-        var mapB = b.ToDictionary(KeyOf, c => c, StringComparer.OrdinalIgnoreCase);
+        var mapA = new Dictionary<string, ConfigEntryDto>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in a) mapA[KeyOf(c)] = c;
+        var mapB = new Dictionary<string, ConfigEntryDto>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in b) mapB[KeyOf(c)] = c;
+
+        // Avoid false diffs when comparing a v1 changed-only snapshot against a v2 full snapshot
+        bool aChangedOnly = a.Count > 0 && !a.Any(c => c.IsDefault);
+        bool bChangedOnly = b.Count > 0 && !b.Any(c => c.IsDefault);
+
         var allKeys = mapA.Keys.Union(mapB.Keys, StringComparer.OrdinalIgnoreCase).OrderBy(k => k, StringComparer.OrdinalIgnoreCase);
 
         var diffs = new List<(string Guid, string Sec, string Key, string ValA, string ValB)>();
@@ -237,6 +244,9 @@ internal static class DiffEngine
         {
             mapA.TryGetValue(k, out var ca);
             mapB.TryGetValue(k, out var cb);
+            if (ca == null && cb != null && cb.IsDefault && aChangedOnly) continue;
+            if (cb == null && ca != null && ca.IsDefault && bChangedOnly) continue;
+
             string guid = cb?.Guid ?? ca?.Guid ?? string.Empty;
             if (!string.IsNullOrEmpty(guidFilter) && guid.IndexOf(guidFilter, StringComparison.OrdinalIgnoreCase) < 0)
                 continue;
@@ -254,7 +264,8 @@ internal static class DiffEngine
         }
         sb.Append("| GUID | Section | Key | A | B |\n|---|---|---|---|---|\n");
         foreach (var d in diffs.Take(limit))
-            sb.Append("| `").Append(d.Guid).Append("` | ").Append(d.Sec).Append(" | `").Append(d.Key).Append("` | `").Append(d.ValA).Append("` | `").Append(d.ValB).Append("` |\n");
+            sb.Append("| `").Append(EscMd(d.Guid)).Append("` | ").Append(EscMd(d.Sec)).Append(" | `").Append(EscMd(d.Key))
+                .Append("` | `").Append(EscMd(d.ValA)).Append("` | `").Append(EscMd(d.ValB)).Append("` |\n");
         sb.Append('\n');
     }
 
@@ -281,7 +292,7 @@ internal static class DiffEngine
         }
         sb.Append("| A | B | Delta | Error |\n|---:|---:|---:|---|\n");
         foreach (var r in rows)
-            sb.Append("| ").Append(r.A).Append(" | ").Append(r.B).Append(" | ").Append(r.D.ToString("+0;-0")).Append(" | ").Append(r.Key.Replace("\r", " ").Replace("\n", " ")).Append(" |\n");
+            sb.Append("| ").Append(r.A).Append(" | ").Append(r.B).Append(" | ").Append(r.D.ToString("+0;-0")).Append(" | ").Append(EscMd(r.Key)).Append(" |\n");
         sb.Append('\n');
     }
 
@@ -314,4 +325,7 @@ internal static class DiffEngine
         string sd = (a.HasValue && b.HasValue) ? ((b.Value - a.Value >= 0 ? "+" : "") + (b.Value - a.Value).ToString(fmt)) : "-";
         sb.Append("| ").Append(label).Append(" | ").Append(sa).Append(" | ").Append(sbv).Append(" | ").Append(sd).Append(" |\n");
     }
+
+    private static string EscMd(string s) =>
+        (s ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Replace("|", "\\|");
 }

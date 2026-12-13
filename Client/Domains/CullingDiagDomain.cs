@@ -11,6 +11,7 @@ using GPUInstancer;
 using Koenigz.PerfectCulling;
 using Koenigz.PerfectCulling.EFT;
 using OdtTelemetry.Core;
+using OdtTelemetry.Shared.Analysis;
 using UnityEngine;
 
 namespace OdtTelemetry.Domains;

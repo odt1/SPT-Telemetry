@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Text.RegularExpressions;
 using OdtTelemetry.Shared.Contracts;
 
@@ -132,19 +132,30 @@ public static class KnownIssuesEngine
             }
         }
 
-        // 6. Universal F10 hotkey collision check across all configs
-        var f10Hits = (summary.Configs ?? new List<ConfigEntryDto>())
-            .Where(c => !string.IsNullOrEmpty(c.Value)
-                && (c.Guid ?? string.Empty).IndexOf("odt.telemetry", StringComparison.OrdinalIgnoreCase) < 0
-                && Regex.IsMatch(c.Value, @"\bF10\b", RegexOptions.IgnoreCase)
-                && ((c.Key ?? string.Empty).IndexOf("key", StringComparison.OrdinalIgnoreCase) >= 0
-                    || (c.Key ?? string.Empty).IndexOf("bind", StringComparison.OrdinalIgnoreCase) >= 0
-                    || (c.Key ?? string.Empty).IndexOf("shortcut", StringComparison.OrdinalIgnoreCase) >= 0
-                    || string.Equals(c.Value.Trim(), "F10", StringComparison.OrdinalIgnoreCase)))
-            .Select(c => $"{c.PluginName} ({c.Section}:{c.Key}={c.Value})")
-            .Distinct()
-            .Take(5)
-            .ToList();
+        // 6. Universal F10 hotkey collision check across all configs (only when Telemetry itself uses F10)
+        var allCfgs = summary.Configs ?? new List<ConfigEntryDto>();
+        var telemReplayKey = allCfgs.FirstOrDefault(c =>
+            (c.Guid ?? string.Empty).IndexOf("odt.telemetry", StringComparison.OrdinalIgnoreCase) >= 0
+            && ((c.Key ?? string.Empty).IndexOf("replay", StringComparison.OrdinalIgnoreCase) >= 0
+                || (c.Key ?? string.Empty).IndexOf("flush", StringComparison.OrdinalIgnoreCase) >= 0));
+        bool telemUsesF10 = telemReplayKey == null
+            || string.IsNullOrWhiteSpace(telemReplayKey.Value)
+            || Regex.IsMatch(telemReplayKey.Value, @"\bF10\b", RegexOptions.IgnoreCase);
+
+        var f10Hits = telemUsesF10
+            ? allCfgs
+                .Where(c => !string.IsNullOrEmpty(c.Value)
+                    && (c.Guid ?? string.Empty).IndexOf("odt.telemetry", StringComparison.OrdinalIgnoreCase) < 0
+                    && Regex.IsMatch(c.Value, @"\bF10\b", RegexOptions.IgnoreCase)
+                    && ((c.Key ?? string.Empty).IndexOf("key", StringComparison.OrdinalIgnoreCase) >= 0
+                        || (c.Key ?? string.Empty).IndexOf("bind", StringComparison.OrdinalIgnoreCase) >= 0
+                        || (c.Key ?? string.Empty).IndexOf("shortcut", StringComparison.OrdinalIgnoreCase) >= 0
+                        || string.Equals(c.Value.Trim(), "F10", StringComparison.OrdinalIgnoreCase)))
+                .Select(c => $"{c.PluginName} ({c.Section}:{c.Key}={c.Value})")
+                .Distinct()
+                .Take(5)
+                .ToList()
+            : new List<string>();
 
         if (f10Hits.Count > 0)
         {
@@ -222,14 +233,15 @@ public static class KnownIssuesEngine
     {
         foreach (var w in summary.PeriodicWaves ?? new List<PeriodicWaveDto>())
         {
+            string metric = string.IsNullOrWhiteSpace(w.Metric) ? "unknown" : w.Metric;
             add(new Finding
             {
-                Id = $"PERIODIC_FRAMETIME_WAVE_{w.Metric.ToUpperInvariant()}",
+                Id = $"PERIODIC_FRAMETIME_WAVE_{SanitizeId(metric)}",
                 Severity = FindingSeverity.Medium,
                 Category = "perf",
                 Domain = "frames",
-                Title = $"Continuous periodic frame-time wave ({w.PeriodMs:F1} ms / {w.FrequencyHz:F2} Hz)",
-                Detail = $"{w.Metric} exhibits a persistent {w.PeakToPeakMs:F2} ms peak-to-peak wave (autocorr={w.AutocorrScore:F2}, dominant stage={w.DominantStage}).",
+                Title = FormattableString.Invariant($"Continuous periodic frame-time wave ({w.PeriodMs:F1} ms / {w.FrequencyHz:F2} Hz)"),
+                Detail = FormattableString.Invariant($"{metric} exhibits a persistent {w.PeakToPeakMs:F2} ms peak-to-peak wave (autocorr={w.AutocorrScore:F2}, dominant stage={w.DominantStage})."),
                 Recommendation = "Inspect timers, overlays, or background utilities polling at this frequency (or compare with a fresh client launch)."
             });
         }
@@ -243,8 +255,8 @@ public static class KnownIssuesEngine
                 Severity = c.Band == "micro" ? FindingSeverity.Medium : FindingSeverity.High,
                 Category = "perf",
                 Domain = "frames",
-                Title = $"Repeating {(c.Band == "micro" ? "micro-stutter" : "hitch")} every ~{c.PeriodSec:F1} s ({c.Count} spikes, median {c.MedianSpikeMs:F1} ms)",
-                Detail = $"Detected {c.Count} regular spikes >= {c.ThresholdMs:F0} ms at {c.PeriodSec:F2} s intervals (CV {c.CvPct:F1}%).",
+                Title = FormattableString.Invariant($"Repeating {(c.Band == "micro" ? "micro-stutter" : "hitch")} every ~{c.PeriodSec:F1} s ({c.Count} spikes, median {c.MedianSpikeMs:F1} ms)"),
+                Detail = FormattableString.Invariant($"Detected {c.Count} regular spikes >= {c.ThresholdMs:F0} ms at {c.PeriodSec:F2} s intervals (CV {c.CvPct:F1}%)."),
                 Recommendation = "Check timer-driven mods (e.g. 30 s profiler flushes, 10 s scanners) or run 'telem explain' / 'telem waits' on the spike frames."
             });
         }
@@ -259,8 +271,8 @@ public static class KnownIssuesEngine
                 Severity = FindingSeverity.Medium,
                 Category = "perf",
                 Domain = "frames",
-                Title = $"Mid-capture performance step shift at t={top.TimeS:F1}s ({top.Metric} {top.DeltaMs:+0.00;-0.00} ms)",
-                Detail = $"{top.Metric} shifted from {top.BeforeMedianMs:F2} ms to {top.AfterMedianMs:F2} ms at frame {top.Frame}.{corr}",
+                Title = FormattableString.Invariant($"Mid-capture performance step shift at t={top.TimeS:F1}s ({top.Metric} {top.DeltaMs:+0.00;-0.00} ms)"),
+                Detail = FormattableString.Invariant($"{top.Metric} shifted from {top.BeforeMedianMs:F2} ms to {top.AfterMedianMs:F2} ms at frame {top.Frame}.{corr}"),
                 Recommendation = "Inspect events, physics bodies, bot awakening, or config flips around this timestamp via 'telem timeline'."
             });
         }
@@ -381,7 +393,7 @@ public static class KnownIssuesEngine
         {
             var entry = configs.FirstOrDefault(c =>
                 (string.IsNullOrEmpty(chk.GuidContains) || (c.Guid ?? string.Empty).IndexOf(chk.GuidContains, StringComparison.OrdinalIgnoreCase) >= 0 || (c.PluginName ?? string.Empty).IndexOf(chk.GuidContains, StringComparison.OrdinalIgnoreCase) >= 0)
-                && (string.IsNullOrEmpty(chk.KeyContains) || (c.Key ?? string.Empty).IndexOf(chk.KeyContains, StringComparison.OrdinalIgnoreCase) >= 0 || (c.Section ?? string.Empty).IndexOf(chk.KeyContains, StringComparison.OrdinalIgnoreCase) >= 0));
+                && (string.IsNullOrEmpty(chk.KeyContains) || (c.Key ?? string.Empty).IndexOf(chk.KeyContains, StringComparison.OrdinalIgnoreCase) >= 0));
 
             if (entry == null)
             {
@@ -411,9 +423,14 @@ public static class KnownIssuesEngine
     {
         parsed = null;
         if (string.IsNullOrWhiteSpace(raw)) return false;
-        int cut = raw.IndexOfAny(new[] { '+', '-' });
-        string core = cut >= 0 ? raw.Substring(0, cut) : raw;
-        return Version.TryParse(core.Trim(), out parsed);
+        string trimmed = raw.Trim();
+        if (trimmed.Length > 1 && (trimmed[0] == 'v' || trimmed[0] == 'V') && char.IsDigit(trimmed[1]))
+            trimmed = trimmed.Substring(1);
+        int cut = trimmed.IndexOfAny(new[] { '+', '-', ' ' });
+        string core = cut >= 0 ? trimmed.Substring(0, cut) : trimmed;
+        if (!Version.TryParse(core.Trim(), out var v)) return false;
+        parsed = new Version(v.Major, v.Minor, Math.Max(0, v.Build), Math.Max(0, v.Revision));
+        return true;
     }
 
     private static string SanitizeId(string text)

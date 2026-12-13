@@ -45,11 +45,6 @@ internal sealed class HangWatchdog
     private static extern void OdtHang_Heartbeat(int frame, ulong qpcTicks, int suppress);
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-    private static extern int OdtHang_RegisterThread(
-        uint tid,
-        byte[] roleUtf8);
-
-    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern int OdtHang_GetPendingEventCount();
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -140,7 +135,7 @@ internal sealed class HangWatchdog
 
     internal static void InitCrashWatchdogFromPlugin(string pluginDir, string capturesDir)
     {
-        if (!_nativeLoaded) return;
+        if (!EnsureNativeLoaded()) return;
         try
         {
             OdtCrash_Init(capturesDir, Path.Combine(pluginDir, "blackbox.bin"), 0u);
@@ -180,14 +175,14 @@ internal sealed class HangWatchdog
 
     internal static void MarkCleanExit()
     {
-        if (!_nativeLoaded) return;
+        if (!EnsureNativeLoaded()) return;
         try { OdtCrash_MarkCleanExit(); }
         catch { }
     }
 
     internal static string QueryWineProtonString()
     {
-        if (!_nativeLoaded) return string.Empty;
+        if (!EnsureNativeLoaded()) return string.Empty;
         try
         {
             byte[] buf = new byte[128];
@@ -204,7 +199,7 @@ internal sealed class HangWatchdog
 
     internal static string TryReadPreviousBlackBoxJson(string prevBlackBoxPath)
     {
-        if (!_nativeLoaded || string.IsNullOrEmpty(prevBlackBoxPath) || !File.Exists(prevBlackBoxPath))
+        if (!EnsureNativeLoaded() || string.IsNullOrEmpty(prevBlackBoxPath) || !File.Exists(prevBlackBoxPath))
             return null;
         IntPtr ptr = IntPtr.Zero;
         try

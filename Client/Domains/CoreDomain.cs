@@ -180,8 +180,8 @@ internal sealed class CoreDomain : ITelemetryDomain
                         bool scrub = TelemetryConfig.ScrubPersonalInfo != null && TelemetryConfig.ScrubPersonalInfo.Value;
                         if (scrub)
                         {
-                            bool sensitive = PrivacyScrubber.IsSensitiveConfigKey(key) || IsSensitiveConfigSection(sec);
-                            val = ScrubJsonSafeConfigValue(PrivacyScrubber.IsSensitiveConfigKey(key) ? key : sec, sensitive, val);
+                            bool sensitive = PrivacyScrubber.IsSensitiveConfigKey(sec, key);
+                            val = ScrubJsonSafeConfigValue(sec, key, sensitive, val);
                         }
                         EventBus.Emit("config_changed", "core", new
                         {
@@ -517,12 +517,14 @@ internal sealed class CoreDomain : ITelemetryDomain
                 }
 
                 var (productVersion, fileVersion) = ReadCachedVersionInfo(location);
+                object rawInst = info?.Instance;
+                bool hasInstance = rawInst != null;
                 string asmName = null;
                 try
                 {
-                    if (info?.Instance != null)
+                    if (hasInstance)
                     {
-                        asmName = info.Instance.GetType().Assembly.GetName().Name;
+                        asmName = rawInst.GetType().Assembly.GetName().Name;
                     }
                 }
                 catch { }
@@ -543,7 +545,7 @@ internal sealed class CoreDomain : ITelemetryDomain
                     file_version = fileVersion,
                     location,
                     config_count = info?.Instance?.Config?.Count ?? 0,
-                    has_instance = info?.Instance != null,
+                    has_instance = hasInstance,
                     enabled
                 });
             }
@@ -1002,11 +1004,9 @@ internal sealed class CoreDomain : ITelemetryDomain
                 object safeDefVal = ToJsonSafeValue(defVal, entry.SettingType);
                 if (scrub)
                 {
-                    bool sensitive = PrivacyScrubber.IsSensitiveConfigKey(def.Key)
-                        || IsSensitiveConfigSection(def.Section);
-                    string keyOrSection = PrivacyScrubber.IsSensitiveConfigKey(def.Key) ? def.Key : def.Section;
-                    safeVal = ScrubJsonSafeConfigValue(keyOrSection, sensitive, safeVal);
-                    safeDefVal = ScrubJsonSafeConfigValue(keyOrSection, sensitive, safeDefVal);
+                    bool sensitive = PrivacyScrubber.IsSensitiveConfigKey(def.Section, def.Key);
+                    safeVal = ScrubJsonSafeConfigValue(def.Section, def.Key, sensitive, safeVal);
+                    safeDefVal = ScrubJsonSafeConfigValue(def.Section, def.Key, sensitive, safeDefVal);
                 }
 
                 entries.Add(new
@@ -1033,19 +1033,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         };
     }
 
-    private static bool IsSensitiveConfigSection(string section)
-    {
-        if (string.IsNullOrWhiteSpace(section)) return false;
-        if (PrivacyScrubber.IsSensitiveConfigKey(section)) return true;
-        string normalized = section.Replace(" ", string.Empty).Replace("-", string.Empty).Replace("_", string.Empty);
-        return normalized.IndexOf("password", StringComparison.OrdinalIgnoreCase) >= 0
-            || normalized.IndexOf("secret", StringComparison.OrdinalIgnoreCase) >= 0
-            || normalized.IndexOf("token", StringComparison.OrdinalIgnoreCase) >= 0
-            || normalized.IndexOf("apikey", StringComparison.OrdinalIgnoreCase) >= 0
-            || normalized.IndexOf("webhook", StringComparison.OrdinalIgnoreCase) >= 0;
-    }
-
-    private static object ScrubJsonSafeConfigValue(string keyOrSection, bool forceSensitive, object safeVal)
+    private static object ScrubJsonSafeConfigValue(string section, string key, bool forceSensitive, object safeVal)
     {
         if (safeVal == null || safeVal is bool) return safeVal;
         string str = safeVal as string;
@@ -1053,10 +1041,9 @@ internal sealed class CoreDomain : ITelemetryDomain
         {
             string raw = str ?? safeVal.ToString();
             if (string.IsNullOrEmpty(raw)) return safeVal;
-            string scrubKey = PrivacyScrubber.IsSensitiveConfigKey(keyOrSection) ? keyOrSection : "secret";
-            return PrivacyScrubber.ScrubConfigValue(scrubKey, raw);
+            return PrivacyScrubber.ScrubConfigValue(section, key, raw);
         }
-        return str != null ? PrivacyScrubber.ScrubConfigValue(keyOrSection, str) : safeVal;
+        return str != null ? PrivacyScrubber.ScrubConfigValue(section, key, str) : safeVal;
     }
 
     private static bool AreConfigValuesEqual(object a, object b, Type type)
@@ -1133,12 +1120,19 @@ internal sealed class CoreDomain : ITelemetryDomain
         }
 
         object actualNew = entry.BoxedValue;
+        object emittedVal = ToJsonSafeValue(actualNew, entry.SettingType);
+        bool scrubEvents = TelemetryConfig.ScrubPersonalInfo == null || TelemetryConfig.ScrubPersonalInfo.Value;
+        if (scrubEvents)
+        {
+            bool sens = PrivacyScrubber.IsSensitiveConfigKey(entry.Definition.Section, entry.Definition.Key);
+            emittedVal = ScrubJsonSafeConfigValue(entry.Definition.Section, entry.Definition.Key, sens, emittedVal);
+        }
         EventBus.Emit("config_set", "core", new
         {
             guid,
             section = entry.Definition.Section,
             key = entry.Definition.Key,
-            value = ToJsonSafeValue(actualNew, entry.SettingType),
+            value = emittedVal,
             persist
         });
 
@@ -1160,10 +1154,13 @@ internal sealed class CoreDomain : ITelemetryDomain
         string requestedPath = body?.Value<string>("path");
         int superSize = Math.Clamp(body?.Value<int?>("super_size") ?? 1, 1, 4);
 
+        string capturesRoot = Path.GetFullPath(Plugin.CapturesDir)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string capturesPrefix = capturesRoot + Path.DirectorySeparatorChar;
         string fullPath;
         if (string.IsNullOrWhiteSpace(requestedPath))
         {
-            string dir = Path.Combine(Plugin.PluginDir, "captures", "screenshots");
+            string dir = Path.Combine(capturesRoot, "screenshots");
             Directory.CreateDirectory(dir);
             fullPath = Path.GetFullPath(Path.Combine(dir, $"shot_{DateTime.Now:yyyyMMdd-HHmmss-fff}.png"));
         }
@@ -1171,8 +1168,12 @@ internal sealed class CoreDomain : ITelemetryDomain
         {
             string combined = Path.IsPathRooted(requestedPath)
                 ? requestedPath
-                : Path.Combine(Plugin.PluginDir, "captures", requestedPath);
+                : Path.Combine(capturesRoot, requestedPath);
             fullPath = Path.GetFullPath(combined);
+            if (!fullPath.StartsWith(capturesPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException($"Screenshot path must stay inside '{capturesRoot}'.");
+            }
             string ext = Path.GetExtension(fullPath);
             if (string.IsNullOrEmpty(ext))
             {
@@ -1254,61 +1255,8 @@ internal sealed class CoreDomain : ITelemetryDomain
     }
 
     // -------------------------------------------------------------------------
-    // Reflection / Unity Helpers
+    // Reflection / Unity Helpers (shared with LiveInspector)
     // -------------------------------------------------------------------------
-
-    private static void ResolveInspectRoot(string typeName, string path, out object instance, out Type type, out string label)
-    {
-        Type resolvedType = !string.IsNullOrWhiteSpace(typeName) ? ResolveType(typeName) : null;
-        if (!string.IsNullOrWhiteSpace(typeName) && resolvedType == null)
-        {
-            throw new TypeLoadException($"Type '{typeName}' could not be resolved.");
-        }
-
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            if (resolvedType == null)
-            {
-                throw new ArgumentException("core/inspect requires 'type' and/or 'path'.");
-            }
-            // Static type inspection
-            instance = null;
-            type = resolvedType;
-            label = resolvedType.FullName;
-            return;
-        }
-
-        GameObject go = FindGameObjectByPath(path);
-        if (go == null)
-        {
-            throw new KeyNotFoundException($"GameObject at path '{path}' not found.");
-        }
-
-        if (resolvedType == null || resolvedType == typeof(GameObject))
-        {
-            instance = go;
-            type = typeof(GameObject);
-            label = GetTransformPath(go.transform);
-            return;
-        }
-
-        if (typeof(Component).IsAssignableFrom(resolvedType))
-        {
-            var comp = go.GetComponent(resolvedType);
-            if (comp == null)
-            {
-                throw new KeyNotFoundException($"Component '{resolvedType.FullName}' not found on GameObject '{path}'.");
-            }
-            instance = comp;
-            type = comp.GetType();
-            label = $"{GetTransformPath(go.transform)}::{type.Name}";
-            return;
-        }
-
-        throw new ArgumentException($"Type '{resolvedType.FullName}' is not a Component or GameObject (cannot look up on path '{path}').");
-    }
-
-    private static bool IsUnityNull(object o) => o == null || (o is UnityEngine.Object uo && uo == null);
 
     internal static Type ResolveType(string typeName)
     {
@@ -1336,89 +1284,6 @@ internal sealed class CoreDomain : ITelemetryDomain
         return null;
     }
 
-    private static GameObject FindGameObjectByPath(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path)) return null;
-
-        var direct = GameObject.Find(path);
-        if (direct != null) return direct;
-
-        string normalized = path.Trim('/');
-        if (normalized.Length == 0) return null;
-
-        int slashIdx = normalized.IndexOf('/');
-        string rootName = slashIdx >= 0 ? normalized.Substring(0, slashIdx) : normalized;
-        string childPath = slashIdx >= 0 ? normalized.Substring(slashIdx + 1) : null;
-
-        var roots = new List<GameObject>(64);
-        int sceneCount = SceneManager.sceneCount;
-        for (int i = 0; i < sceneCount; i++)
-        {
-            Scene scene = SceneManager.GetSceneAt(i);
-            var hit = FindInSceneByPath(scene, rootName, childPath, roots);
-            if (hit != null) return hit;
-        }
-
-        var mgr = Chainloader.ManagerObject;
-        if (mgr != null && mgr.scene.IsValid())
-        {
-            var ddolHit = FindInSceneByPath(mgr.scene, rootName, childPath, roots);
-            if (ddolHit != null) return ddolHit;
-        }
-
-        return null;
-    }
-
-    private static GameObject FindInSceneByPath(Scene scene, string rootName, string childPath, List<GameObject> rootsBuffer)
-    {
-        if (!scene.IsValid() || !scene.isLoaded) return null;
-
-        rootsBuffer.Clear();
-        scene.GetRootGameObjects(rootsBuffer);
-
-        // Pass 1: exact root name + Transform.Find (O(depth), works on inactive children)
-        for (int i = 0; i < rootsBuffer.Count; i++)
-        {
-            var root = rootsBuffer[i];
-            if (root == null || !string.Equals(root.name, rootName, StringComparison.Ordinal)) continue;
-            if (childPath == null) return root;
-            Transform child = root.transform.Find(childPath);
-            if (child != null) return child.gameObject;
-        }
-
-        // Pass 2: case-insensitive fallback
-        string[] segments = childPath != null ? childPath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries) : null;
-        for (int i = 0; i < rootsBuffer.Count; i++)
-        {
-            var root = rootsBuffer[i];
-            if (root == null || !string.Equals(root.name, rootName, StringComparison.OrdinalIgnoreCase)) continue;
-            if (segments == null || segments.Length == 0) return root;
-
-            Transform cur = root.transform;
-            for (int s = 0; s < segments.Length && cur != null; s++)
-            {
-                Transform next = cur.Find(segments[s]);
-                if (next == null)
-                {
-                    int childCount = cur.childCount;
-                    for (int c = 0; c < childCount; c++)
-                    {
-                        var candidate = cur.GetChild(c);
-                        if (string.Equals(candidate.name, segments[s], StringComparison.OrdinalIgnoreCase))
-                        {
-                            next = candidate;
-                            break;
-                        }
-                    }
-                }
-                cur = next;
-            }
-            if (cur != null) return cur.gameObject;
-        }
-
-        return null;
-    }
-
     internal static string GetTransformPath(Transform tr)
     {
         if (tr == null) return string.Empty;
@@ -1431,122 +1296,6 @@ internal sealed class CoreDomain : ITelemetryDomain
             cur = cur.parent;
         }
         return string.Join("/", stack);
-    }
-
-    private static bool TryReadMember(
-        object instance,
-        Type type,
-        string name,
-        out object value,
-        out Type valueType,
-        out PropertyInfo matchedProperty,
-        out FieldInfo matchedField)
-    {
-        value = null;
-        valueType = null;
-        matchedProperty = null;
-        matchedField = null;
-        if (type == null || string.IsNullOrEmpty(name)) return false;
-
-        BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic |
-            (instance == null ? BindingFlags.Static : BindingFlags.Instance | BindingFlags.Static);
-
-        var prop = FindPropertyInHierarchy(type, name, flags);
-        if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0)
-        {
-            matchedProperty = prop;
-            valueType = prop.PropertyType;
-            value = prop.GetValue(instance);
-            return true;
-        }
-
-        var field = FindFieldInHierarchy(type, name, flags);
-        if (field != null)
-        {
-            matchedField = field;
-            valueType = field.FieldType;
-            value = field.GetValue(instance);
-            return true;
-        }
-
-        return false;
-    }
-
-    private static PropertyInfo FindPropertyInHierarchy(Type type, string name, BindingFlags flags)
-    {
-        for (Type cur = type; cur != null; cur = cur.BaseType)
-        {
-            var props = cur.GetProperties(flags | BindingFlags.DeclaredOnly);
-            for (int i = 0; i < props.Length; i++)
-            {
-                var p = props[i];
-                if (p.Name == name && p.GetIndexParameters().Length == 0)
-                {
-                    return p;
-                }
-            }
-        }
-        return null;
-    }
-
-    private static FieldInfo FindFieldInHierarchy(Type type, string name, BindingFlags flags)
-    {
-        for (Type cur = type; cur != null; cur = cur.BaseType)
-        {
-            var field = cur.GetField(name, flags | BindingFlags.DeclaredOnly);
-            if (field != null) return field;
-        }
-        return null;
-    }
-
-    private static bool IsCloningUnityAssetProperty(object instance, string propName)
-    {
-        if (instance == null) return false;
-        if (instance is Renderer &&
-            (string.Equals(propName, "material", StringComparison.Ordinal) ||
-             string.Equals(propName, "materials", StringComparison.Ordinal)))
-        {
-            return true;
-        }
-        if (instance is MeshFilter &&
-            string.Equals(propName, "mesh", StringComparison.Ordinal))
-        {
-            return true;
-        }
-        if (instance is PostProcessVolume &&
-            string.Equals(propName, "profile", StringComparison.Ordinal))
-        {
-            return true;
-        }
-        return false;
-    }
-
-    private static Dictionary<string, object> SummarizeObjectMembers(object instance, Type type)
-    {
-        var dict = new Dictionary<string, object>(StringComparer.Ordinal);
-        BindingFlags flags = BindingFlags.Public | (instance == null ? BindingFlags.Static : BindingFlags.Instance);
-
-        foreach (var f in type.GetFields(flags))
-        {
-            if (dict.Count >= 64) break;
-            try { dict[f.Name] = ToJsonSafeValue(f.GetValue(instance), f.FieldType); }
-            catch (Exception ex) { dict[f.Name] = $"<error: {ex.Message}>"; }
-        }
-
-        foreach (var p in type.GetProperties(flags))
-        {
-            if (dict.Count >= 96) break;
-            if (!p.CanRead || p.GetIndexParameters().Length != 0) continue;
-            if (dict.ContainsKey(p.Name)) continue;
-            if (IsCloningUnityAssetProperty(instance, p.Name))
-            {
-                dict[p.Name] = "<skipped: clones asset; inspect shared*>";
-                continue;
-            }
-            try { dict[p.Name] = ToJsonSafeValue(p.GetValue(instance), p.PropertyType); }
-            catch (Exception ex) { dict[p.Name] = $"<error: {ex.Message}>"; }
-        }
-        return dict;
     }
 
     internal static object ToJsonSafeValue(object val, Type declaredType = null)

@@ -54,7 +54,7 @@ devshell; dotnet publish Host\Telem.Cli.csproj -c Release -r win-x64
 # Required after editing Native/*.c (enforces -Wall -Wextra -Werror and verifies zero msvcrt.dll imports)
 & 'C:\Program Files\Git\bin\bash.exe' Native/build.sh
 
-# Full offline C# + Shared v2 + PrivacyScrubber canary + NativeAOT golden-zip test suite (28 tests)
+# Full offline C# + Shared v2 + Host v2 + PrivacyScrubber canary + NativeAOT golden-zip test suite (34 tests)
 dotnet run --project Tests\Telemetry.Tests\Telemetry.Tests.csproj
 
 # Release ZIP packaging -> dist/SPT-Telemetry-<version>.zip

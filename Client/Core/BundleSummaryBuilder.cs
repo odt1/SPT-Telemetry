@@ -258,7 +258,13 @@ internal static class BundleSummaryBuilder
                 catch { }
 
                 // Rename source crash_raw.json so it is not re-packaged on subsequent launches.
-                try { File.Move(crashRawPath, crashRawPath + ".packaged"); } catch { }
+                try
+                {
+                    string packagedPath = crashRawPath + ".packaged";
+                    if (File.Exists(packagedPath)) File.Delete(packagedPath);
+                    File.Move(crashRawPath, packagedPath);
+                }
+                catch { }
             }
 
             if (summary.Crash != null)
@@ -477,14 +483,23 @@ internal static class BundleSummaryBuilder
             {
                 foreach (var c in arr.OfType<JObject>())
                 {
+                    string sec = c.Value<string>("section") ?? string.Empty;
+                    string key = c.Value<string>("key") ?? string.Empty;
+                    string rawVal = c["value"]?.ToString() ?? string.Empty;
+                    string rawDef = c["default_value"]?.ToString() ?? string.Empty;
+                    if (PrivacyScrubber.IsSensitiveConfigKey(sec, key))
+                    {
+                        rawVal = PrivacyScrubber.ScrubConfigValue(sec, key, rawVal);
+                        rawDef = PrivacyScrubber.ScrubConfigValue(sec, key, rawDef);
+                    }
                     summary.Configs.Add(new ConfigEntryDto
                     {
                         Guid = c.Value<string>("guid") ?? string.Empty,
                         PluginName = c.Value<string>("plugin_name") ?? string.Empty,
-                        Section = c.Value<string>("section") ?? string.Empty,
-                        Key = c.Value<string>("key") ?? string.Empty,
-                        Value = c["value"]?.ToString() ?? string.Empty,
-                        DefaultValue = c["default_value"]?.ToString() ?? string.Empty,
+                        Section = sec,
+                        Key = key,
+                        Value = rawVal,
+                        DefaultValue = rawDef,
                         IsDefault = c.Value<bool?>("is_default") ?? !(c.Value<bool?>("changed") ?? false)
                     });
                 }
@@ -649,7 +664,28 @@ internal static class BundleSummaryBuilder
         {
             try
             {
-                summary.GameplayFreezes = hangsObj.Value<long?>("total_freezes") ?? 0;
+                long freezes = hangsObj.Value<long?>("total_freezes") ?? 0;
+                long loadStalls = 0;
+                if (hangsObj["events"] is JArray evArr)
+                {
+                    long gpFreezes = 0;
+                    foreach (var ev in evArr.OfType<JObject>())
+                    {
+                        string kind = ev.Value<string>("kind") ?? string.Empty;
+                        string ctx = ev.Value<string>("context") ?? string.Empty;
+                        if (string.Equals(kind, "freeze", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (string.Equals(ctx, "raid_loading", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(ctx, "menu_transition", StringComparison.OrdinalIgnoreCase))
+                                loadStalls++;
+                            else
+                                gpFreezes++;
+                        }
+                    }
+                    if (gpFreezes + loadStalls > 0) freezes = gpFreezes;
+                }
+                summary.GameplayFreezes = freezes;
+                summary.LoadingStalls = loadStalls;
                 summary.SampledHitches = hangsObj.Value<long?>("total_hitches") ?? 0;
                 summary.LowFpsBursts = hangsObj.Value<long?>("total_bursts") ?? 0;
                 if (hangsObj["mod_cpu_summary"] is JObject mcsObj && mcsObj["by_plugin"] is JArray byPlug)
@@ -764,15 +800,15 @@ internal static class BundleSummaryBuilder
                     Map = r.Value<string>("map") ?? string.Empty,
                     DurationSec = r.Value<double?>("duration_sec"),
                     LoadSec = r.Value<double?>("load_sec"),
-                    UnloadSec = r.Value<double?>("unload_sec"),
-                    EndPrivateMb = endObj?.Value<double?>("process_private_mb"),
-                    EndMonoMb = endObj?.Value<double?>("mono_used_mb"),
-                    EndNonstreamTexMb = endObj?.Value<double?>("non_streaming_tex_mb"),
-                    EndBundles = endObj?.Value<int?>("bundle_count"),
-                    EndPools = endObj?.Value<int?>("pools_count"),
-                    EndDontDestroyPools = endObj?.Value<int?>("dont_destroy_pools_count"),
-                    EndDxgiLocalMb = endObj?.Value<double?>("dxgi_local_mb"),
-                    EndDxgiNonlocalMb = endObj?.Value<double?>("dxgi_nonlocal_mb"),
+                    UnloadSec = r.Value<double?>("exfil_unload_sec") ?? r.Value<double?>("unload_sec"),
+                    EndPrivateMb = r.Value<double?>("end_private_mb") ?? endObj?.Value<double?>("process_private_mb"),
+                    EndMonoMb = r.Value<double?>("end_mono_heap_mb") ?? endObj?.Value<double?>("mono_used_mb"),
+                    EndNonstreamTexMb = r.Value<double?>("end_non_streaming_mb") ?? endObj?.Value<double?>("non_streaming_tex_mb"),
+                    EndBundles = r.Value<int?>("end_bundle_count") ?? endObj?.Value<int?>("bundle_count"),
+                    EndPools = r.Value<int?>("end_pools_count") ?? endObj?.Value<int?>("pools_count"),
+                    EndDontDestroyPools = r.Value<int?>("end_dont_destroy_pools_count") ?? endObj?.Value<int?>("dont_destroy_pools_count"),
+                    EndDxgiLocalMb = r.Value<double?>("end_dxgi_local_mb") ?? endObj?.Value<double?>("dxgi_local_mb"),
+                    EndDxgiNonlocalMb = r.Value<double?>("end_dxgi_nonlocal_mb") ?? endObj?.Value<double?>("dxgi_nonlocal_mb"),
                     MipUploadsDelta = r.Value<ulong?>("mip_uploads_delta")
                 });
             }

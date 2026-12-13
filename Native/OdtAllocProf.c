@@ -79,7 +79,6 @@ typedef struct TypeEntry {
     uint64_t  bg_bytes;
     uint64_t  bg_count;
     uint32_t  max_bytes;
-    uint32_t  min_bytes;
 } TypeEntry;
 
 typedef struct ThreadEntry {
@@ -100,7 +99,6 @@ typedef struct StackEntry {
     uint32_t  max_bytes;
     uint64_t  hash;
     uint64_t  est_bytes;
-    uint64_t  raw_bytes;
     uint64_t  samples;
     void     *frames[MAX_FRAMES];
 } StackEntry;
@@ -134,16 +132,13 @@ static int64_t      g_deadline_qpc = 0;
 static TypeEntry   *g_types = NULL;
 static uint32_t     g_types_used = 0;
 static uint64_t     g_types_overflow_bytes = 0;
-static uint64_t     g_types_overflow_count = 0;
 
 static ThreadEntry *g_threads = NULL;
 static uint32_t     g_threads_used = 0;
-static uint64_t     g_threads_overflow_bytes = 0;
 
 static StackEntry  *g_stacks = NULL;
 static uint32_t     g_stacks_used = 0;
 static uint64_t     g_stacks_overflow_bytes = 0;
-static uint64_t     g_stacks_overflow_samples = 0;
 
 static uint64_t     g_total_bytes = 0;
 static uint64_t     g_total_count = 0;
@@ -207,13 +202,11 @@ static void record_type_locked(void *klass, uint32_t sz, uint8_t is_main) {
             if (is_main) { e->main_bytes += sz; e->main_count += 1; }
             else         { e->bg_bytes += sz;   e->bg_count += 1; }
             if (sz > e->max_bytes) e->max_bytes = sz;
-            if (sz < e->min_bytes) e->min_bytes = sz;
             return;
         }
         if (e->klass == NULL) {
             if (g_types_used >= (TYPE_CAP * 3u) / 4u) {
                 g_types_overflow_bytes += sz;
-                g_types_overflow_count += 1;
                 return;
             }
             e->klass = klass;
@@ -224,14 +217,12 @@ static void record_type_locked(void *klass, uint32_t sz, uint8_t is_main) {
             e->bg_bytes = is_main ? 0 : sz;
             e->bg_count = is_main ? 0 : 1;
             e->max_bytes = sz;
-            e->min_bytes = sz;
             g_types_used += 1;
             return;
         }
         idx = (idx + 1u) & mask;
     }
     g_types_overflow_bytes += sz;
-    g_types_overflow_count += 1;
 }
 
 static void record_thread_locked(uint32_t tid, uint32_t sz, uint8_t is_main) {
@@ -246,7 +237,6 @@ static void record_thread_locked(uint32_t tid, uint32_t sz, uint8_t is_main) {
         }
         if (!e->used) {
             if (g_threads_used >= (THREAD_CAP * 3u) / 4u) {
-                g_threads_overflow_bytes += sz;
                 return;
             }
             e->used = 1;
@@ -259,7 +249,6 @@ static void record_thread_locked(uint32_t tid, uint32_t sz, uint8_t is_main) {
         }
         idx = (idx + 1u) & mask;
     }
-    g_threads_overflow_bytes += sz;
 }
 
 static void record_stack_locked(void *klass, uint8_t is_main, uint32_t tid, const WalkCtx *w, uint64_t est_bytes, uint32_t raw_sz) {
@@ -281,7 +270,6 @@ static void record_stack_locked(void *klass, uint8_t is_main, uint32_t tid, cons
                 }
                 if (eq) {
                     e->est_bytes += est_bytes;
-                    e->raw_bytes += raw_sz;
                     e->samples += 1;
                     e->last_tid = tid;
                     if (raw_sz > e->max_bytes) e->max_bytes = raw_sz;
@@ -291,7 +279,6 @@ static void record_stack_locked(void *klass, uint8_t is_main, uint32_t tid, cons
         } else {
             if (g_stacks_used >= (STACK_CAP * 3u) / 4u) {
                 g_stacks_overflow_bytes += est_bytes;
-                g_stacks_overflow_samples += 1;
                 return;
             }
             e->used = 1;
@@ -302,7 +289,6 @@ static void record_stack_locked(void *klass, uint8_t is_main, uint32_t tid, cons
             e->max_bytes = raw_sz;
             e->hash = h;
             e->est_bytes = est_bytes;
-            e->raw_bytes = raw_sz;
             e->samples = 1;
             for (uint8_t i = 0; i < w->depth; ++i) e->frames[i] = w->frames[i];
             g_stacks_used += 1;
@@ -314,7 +300,6 @@ static void record_stack_locked(void *klass, uint8_t is_main, uint32_t tid, cons
         idx = (idx + 1u) & mask;
     }
     g_stacks_overflow_bytes += est_bytes;
-    g_stacks_overflow_samples += 1;
 }
 
 static void on_method_free(void *prof, void *method) {
@@ -336,7 +321,7 @@ static void on_method_free(void *prof, void *method) {
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
-    if (saved_gle != 0) SetLastError(saved_gle);
+    if (GetLastError() != saved_gle) SetLastError(saved_gle);
 }
 
 static void on_gc_allocation(void *prof, void *obj) {
@@ -347,14 +332,14 @@ static void on_gc_allocation(void *prof, void *obj) {
 
     DWORD saved_gle = GetLastError();
     if (TlsGetValue(g_tls_in_cb) != NULL) {
-        if (saved_gle != 0) SetLastError(saved_gle);
+        if (GetLastError() != saved_gle) SetLastError(saved_gle);
         return;
     }
 
     InterlockedIncrement(&g_in_flight);
     if (InterlockedCompareExchange(&g_active, 0, 0) == 0) {
         InterlockedDecrement(&g_in_flight);
-        if (saved_gle != 0) SetLastError(saved_gle);
+        if (GetLastError() != saved_gle) SetLastError(saved_gle);
         return;
     }
 
@@ -404,7 +389,7 @@ static void on_gc_allocation(void *prof, void *obj) {
                     InterlockedExchange(&g_active, 0);
                     TlsSetValue(g_tls_in_cb, NULL);
                     InterlockedDecrement(&g_in_flight);
-                    if (saved_gle != 0) SetLastError(saved_gle);
+                    if (GetLastError() != saved_gle) SetLastError(saved_gle);
                     return;
                 }
             }
@@ -439,7 +424,7 @@ static void on_gc_allocation(void *prof, void *obj) {
 
     TlsSetValue(g_tls_in_cb, NULL);
     InterlockedDecrement(&g_in_flight);
-    if (saved_gle != 0) SetLastError(saved_gle);
+    if (GetLastError() != saved_gle) SetLastError(saved_gle);
 }
 
 #ifdef ODT_ALLOC_TEST
@@ -471,10 +456,6 @@ static int resolve_mono_api(void) {
     HMODULE mod = GetModuleHandleA("mono-2.0-bdwgc.dll");
     if (!mod) return 0;
 
-    #define LOAD_FN(field, name) \
-        g_api.field = (fn_##field##_t)(void*)GetProcAddress(mod, name); \
-        if (!g_api.field) return 0;
-
     g_api.profiler_create            = (fn_mono_profiler_create_t)(void*)GetProcAddress(mod, "mono_profiler_create");
     g_api.profiler_enable_allocations= (fn_mono_profiler_enable_allocations_t)(void*)GetProcAddress(mod, "mono_profiler_enable_allocations");
     g_api.profiler_set_gc_alloc_cb   = (fn_mono_profiler_set_gc_alloc_cb_t)(void*)GetProcAddress(mod, "mono_profiler_set_gc_allocation_callback");
@@ -490,7 +471,6 @@ static int resolve_mono_api(void) {
     g_api.method_full_name           = (fn_mono_method_full_name_t)(void*)GetProcAddress(mod, "mono_method_full_name");
     g_api.method_get_class           = (fn_mono_method_get_class_t)(void*)GetProcAddress(mod, "mono_method_get_class");
     g_api.mono_free                  = (fn_mono_free_t)(void*)GetProcAddress(mod, "mono_free");
-    #undef LOAD_FN
 
     if (!g_api.profiler_create || !g_api.profiler_enable_allocations || !g_api.profiler_set_gc_alloc_cb ||
         !g_api.object_get_class || !g_api.object_get_size || !g_api.class_get_name ||
@@ -504,11 +484,7 @@ static int resolve_mono_api(void) {
 
     g_prof_handle = g_api.profiler_create(NULL);
     if (!g_prof_handle) return 0;
-    g_api.profiler_enable_allocations();
-    if (g_api.profiler_set_method_free_cb) {
-        g_api.profiler_set_method_free_cb(g_prof_handle, on_method_free);
-        g_method_free_registered = 1;
-    }
+    if (!g_api.profiler_enable_allocations()) return 0;
     g_api_ready = 1;
     return 1;
 }
@@ -565,13 +541,10 @@ ODT_EXPORT int32_t OdtAlloc_Start(uint32_t main_tid, uint32_t duration_ms, uint3
     memset(g_stacks, 0, STACK_CAP * sizeof(StackEntry));
     g_types_used = 0;
     g_types_overflow_bytes = 0;
-    g_types_overflow_count = 0;
     g_threads_used = 0;
-    g_threads_overflow_bytes = 0;
     g_stacks_used = 0;
     InterlockedExchange(&g_has_stacks, 0);
     g_stacks_overflow_bytes = 0;
-    g_stacks_overflow_samples = 0;
     g_total_bytes = 0;
     g_total_count = 0;
     g_main_bytes = 0;
@@ -1044,6 +1017,16 @@ ODT_EXPORT int32_t OdtAlloc_BuildReportJson(uint32_t top_types, uint32_t top_sta
     sb_puts(&sb, "]}");
 
     ReleaseSRWLockShared(&g_lock);
+
+    // Report consumed: zero live-stack marker and detach method_free callback so idle overhead returns to 0%.
+    AcquireSRWLockExclusive(&g_lock);
+    g_stacks_used = 0;
+    InterlockedExchange(&g_has_stacks, 0);
+    ReleaseSRWLockExclusive(&g_lock);
+    if (g_api.profiler_set_method_free_cb && g_prof_handle && g_method_free_registered) {
+        g_api.profiler_set_method_free_cb(g_prof_handle, NULL);
+        g_method_free_registered = 0;
+    }
 
     free(type_list);
     free(thread_list);

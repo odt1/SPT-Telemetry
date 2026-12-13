@@ -136,6 +136,10 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
 
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
+        if (inRaid != _wasInRaid)
+        {
+            lock (_deathsLock) _recentDeaths.Clear();
+        }
         if (_wasInRaid && !inRaid && _aiPaused)
         {
             SetAiPaused(false);

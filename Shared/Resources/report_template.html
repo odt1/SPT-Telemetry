@@ -130,6 +130,9 @@ pre{background:#090c10;border:1px solid var(--border);padding:9px;border-radius:
 .warn-banner{background:#3c1618;border:1px solid var(--crit);padding:10px 14px;border-radius:8px;margin-bottom:12px;font-size:13px}
 .show-more-bar{padding:8px 12px;text-align:center;background:var(--panel2);border-top:1px solid var(--border)}
 .cpu-bar{display:inline-block;height:7px;background:var(--accent);border-radius:3px;vertical-align:middle;margin-right:6px}
+table.cfg-table{table-layout:fixed}
+table.cfg-table th,table.cfg-table td{overflow-wrap:anywhere;word-break:break-word}
+.cfg-pre{margin:4px 0 0;max-height:140px}
 .toast{position:fixed;bottom:18px;right:18px;background:#1f6feb;color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;box-shadow:0 6px 24px rgba(0,0,0,0.5);opacity:0;transition:opacity 0.2s;pointer-events:none;z-index:50}
 .toast.show{opacity:1}
 </style>
@@ -355,9 +358,16 @@ function renderStaticChrome(){
 
   if(D.session_delta && (D.session_delta.added_mods?.length || D.session_delta.updated_mods?.length || D.session_delta.removed_mods?.length || D.session_delta.changed_config_files?.length)){
     const sd = D.session_delta;
+    const deltaPill = entry => {
+      const raw = String(entry || "");
+      const baseId = raw.split(/\s+/)[0] || raw;
+      const friendly = friendlyMod(baseId);
+      const rest = raw.slice(baseId.length);
+      return `<span class="pill" data-mod="${esc(friendly)}" title="${esc(raw + " (click to filter by " + friendly + ")")}">${esc(friendly)}${rest ? `<span class="muted">${esc(rest)}</span>` : ""}</span>`;
+    };
     vHtml += `<div class="card" style="margin-bottom:12px;border-color:var(--accent)"><h3>Changes Since Last ${sd.baseline_was_clean?"Clean ":""}Session <span class="mono muted">${esc((sd.baseline_utc||"").slice(0,19).replace("T"," "))}</span></h3>
-      ${sd.added_mods?.length?`<div class="kv"><span class="k">Added Mods</span><span class="v">${sd.added_mods.map(m => modPill(m)).join("")}</span></div>`:""}
-      ${sd.updated_mods?.length?`<div class="kv"><span class="k">Updated Mods</span><span class="v">${sd.updated_mods.map(m => modPill(m)).join("")}</span></div>`:""}
+      ${sd.added_mods?.length?`<div class="kv"><span class="k">Added Mods</span><span class="v">${sd.added_mods.map(deltaPill).join("")}</span></div>`:""}
+      ${sd.updated_mods?.length?`<div class="kv"><span class="k">Updated Mods</span><span class="v">${sd.updated_mods.map(deltaPill).join("")}</span></div>`:""}
       ${sd.removed_mods?.length?`<div class="kv"><span class="k">Removed Mods</span><span class="v">${esc(sd.removed_mods.join(", "))}</span></div>`:""}
       ${sd.changed_config_files?.length?`<div class="kv"><span class="k">Changed Config Files</span><span class="v">${esc(sd.changed_config_files.join(", "))}</span></div>`:""}
     </div>`;
@@ -511,6 +521,12 @@ function drawInteractiveChart(canvasId, tipId, xs, series, events, unit, autoSca
   c.onmouseleave = () => { tip.style.display = "none"; paint(null); };
 }
 
+function renderCfgVal(val, cls){
+  const s = String(val == null ? "" : val);
+  if(s.length <= 140) return `<span class="${cls}">${esc(s)}</span>`;
+  return `<span class="${cls}">${esc(s.slice(0, 110))}...</span><details><summary>Show full (${s.length} chars)</summary><pre class="cfg-pre">${esc(s)}</pre></details>`;
+}
+
 function renderContent(){
   const sys = D.system || {}, fr = D.frames || {}, mem = D.memory || {};
   const vramPct = (mem.dxgi_local_mb && mem.dxgi_budget_mb) ? Math.min(100, (100 * mem.dxgi_local_mb / mem.dxgi_budget_mb)) : null;
@@ -590,7 +606,7 @@ function renderContent(){
       ${cr.mono_gc_descriptor_match?`<div style="margin:6px 0"><strong>Mono GC Match:</strong> <code>${esc(cr.mono_gc_descriptor_match)}</code></div>`:""}
       ${(cr.tdr_events||[]).length?`<div class="warn-banner" style="margin-top:8px"><strong>GPU Driver Reset (TDR Event 4101):</strong><br>${cr.tdr_events.map(esc).join("<br>")}</div>`:""}
       ${cr.disassembly?`<details open><summary>Faulting Instruction Disassembly</summary><pre>${esc(cr.disassembly)}</pre></details>`:""}
-      <details open><summary>Unwound Stack Trace (${(cr.stack||[]).length} frames)</summary><pre>${(cr.stack||[]).map(f=>`#${f.index} ${f.symbol || ((f.module||"JIT/Cave")+"+"+f.rva_hex)} (${f.ip_hex})`).join("\n")}</pre></details>
+      <details open><summary>Unwound Stack Trace (${(cr.stack||[]).length} frames)</summary><pre>${esc((cr.stack||[]).map(f=>`#${f.index} ${f.symbol || ((f.module||"JIT/Cave")+"+"+f.rva_hex)} (${f.ip_hex})`).join("\n"))}</pre></details>
       ${(cr.black_box_breadcrumbs||[]).length?`<details><summary>Black Box Last Breadcrumbs (${cr.black_box_breadcrumbs.length})</summary><pre>${esc(cr.black_box_breadcrumbs.slice(-40).join("\n"))}</pre></details>`:""}
     </div></section>`;
   }
@@ -759,12 +775,21 @@ function renderContent(){
       html += `<div class="scroll"><table><thead><tr><th style="width:105px">Overlap</th><th style="width:185px">Subsystem</th><th>Target Method / Class</th><th>Mods Patching It</th><th style="width:130px">Risk Flags</th></tr></thead><tbody>`;
       for(const c of shownColls){
         const t = formatTargetShort(c.target);
-        const fOwners = Array.from(new Set((c.owners || []).map(friendlyMod)));
+        const ownerMap = new Map();
+        for(const rawId of (c.owners || [])){
+          const fm = friendlyMod(rawId);
+          if(!ownerMap.has(fm)) ownerMap.set(fm, []);
+          const arr = ownerMap.get(fm);
+          if(rawId && rawId !== fm && !arr.includes(rawId)) arr.push(rawId);
+        }
+        const ownerPills = Array.from(ownerMap.entries()).map(([fm, raws]) =>
+          modPill(fm, raws.length ? "Harmony ID: " + raws.join(", ") : "")
+        ).join("");
         html += `<tr>
           <td><span class="badge ${c.kind==="same_method"?"b-MEDIUM":"b-MUTED"}">${c.kind==="same_method"?"Same Method":"Same Class"}</span></td>
           <td><span class="pill pill-sub" data-sub-jump="${esc(c.subsystem)}">${esc(c.subsystem||"Other")}</span></td>
           <td class="wrap-cell mono" title="${esc(t.full)}"><strong>${esc(t.short)}</strong><span class="muted">${esc(t.sig)}</span></td>
-          <td>${fOwners.map((m, i) => modPill(m, (c.owners||[])[i] && (c.owners||[])[i] !== m ? "Harmony ID: " + c.owners[i] : "")).join("")}</td>
+          <td>${ownerPills}</td>
           <td>${(c.risk_flags||[]).length ? c.risk_flags.map(rf => `<span class="badge b-HIGH">${esc(rf)}</span>`).join(" ") : `<span class="muted">-</span>`}</td>
         </tr>`;
       }
@@ -819,8 +844,8 @@ function renderContent(){
     if(!cfgs.length){
       html += `<div class="card muted">No plugin configs match the current filter. Uncheck "Changed from default only" to search all ${allCfgs.length} config entries.</div>`;
     } else {
-      html += `<div class="scroll"><table><thead><tr><th style="width:210px">Plugin</th><th style="width:180px">Section</th><th>Setting Key</th><th>Current Value</th><th>Default</th></tr></thead><tbody>` +
-        shownCfgs.map(c => `<tr><td>${modPill(c.plugin_name||c.guid, c.guid)}</td><td>${esc(c.section)}</td><td class="mono wrap-cell">${esc(c.key)}</td><td class="mono wrap-cell ${!c.is_default?"v-warn":""}"><strong>${esc(c.value)}</strong></td><td class="mono muted wrap-cell">${esc(c.default_value)}</td></tr>`).join("") +
+      html += `<div class="scroll"><table class="cfg-table"><thead><tr><th style="width:17%">Plugin</th><th style="width:15%">Section</th><th style="width:22%">Setting Key</th><th style="width:26%">Current Value</th><th style="width:20%">Default</th></tr></thead><tbody>` +
+        shownCfgs.map(c => `<tr><td>${modPill(c.plugin_name||c.guid, c.guid)}</td><td>${esc(c.section)}</td><td class="mono wrap-cell">${esc(c.key)}</td><td class="mono wrap-cell">${renderCfgVal(c.value, !c.is_default ? "v-warn" : "")}</td><td class="mono muted wrap-cell">${renderCfgVal(c.default_value, "muted")}</td></tr>`).join("") +
       `</tbody></table>`;
       if(!state.showAllConfigs && cfgs.length > 200){
         html += `<div class="show-more-bar"><button class="btn" id="btnAllCfgs">Show all ${cfgs.length} matching configs</button></div>`;

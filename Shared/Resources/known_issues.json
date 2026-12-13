@@ -86,7 +86,7 @@
       ]
     },
     {
-      "id": "CONFLICT_F10_HOTKEY",
+      "id": "CONFLICT_F10_REALSOUNDSIMULATION",
       "severity": "MEDIUM",
       "category": "conflict",
       "title": "F10 hotkey collision risk with ODT-Telemetry",
@@ -94,6 +94,9 @@
       "recommendation": "Rebind either ODT-Telemetry's Replay Flush hotkey or the colliding mod's F10 keybind in F12.",
       "require_all_mods": [
         { "tokens": ["realsoundsimulation", "real sound simulation"] }
+      ],
+      "config_checks": [
+        { "guid_contains": "odt.telemetry", "key_contains": "replay", "expected_value": "F10", "match_if_missing": true }
       ]
     },
     {

@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
+using OdtTelemetry.Shared.Analysis;
 
 namespace OdtTelemetry.Tests;
 
@@ -45,6 +46,7 @@ internal static class Program
         Run("Telemetry review hardening invariants: non-blocking locks, job_in_flight, fastMode, exact reflection signatures", () => TestTelemetryReviewHardeningInvariants(repoRoot));
         Run("EngineFixes v0.21.4 escape-hatch compatibility + sustained low-FPS burst, NVML/VRAM, opt-in freeze dumps, and per-mod CPU/GPU attribution", () => TestV0214CompatAndDropDiagnostics(repoRoot));
         SharedV2Tests.RunAll(repoRoot, Run, Assert);
+        HostV2Tests.RunAll(repoRoot, Run, Assert);
 
         Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;

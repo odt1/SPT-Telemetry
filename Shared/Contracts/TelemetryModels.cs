@@ -179,6 +179,9 @@ public sealed class SessionDeltaSummary
     public List<string> UpdatedMods { get; set; } = new();
     public List<string> ChangedConfigFiles { get; set; } = new();
 
+#if NET10_0_OR_GREATER
+    [System.Text.Json.Serialization.JsonIgnore]
+#endif
     public bool HasChanges =>
         AddedMods.Count > 0 || RemovedMods.Count > 0 || UpdatedMods.Count > 0 || ChangedConfigFiles.Count > 0;
 }

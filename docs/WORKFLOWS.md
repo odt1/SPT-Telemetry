@@ -28,15 +28,15 @@ Best when playing normally and hunting intermittent stutters, hitches, or quick 
 
 1. **Instant Hitch Replay (`F10`)**:
    - Play normally; the zero-alloc ring buffer continuously holds the last 5 minutes (36,000 frames).
-   - Right after a stutter, freeze, or bug, press `F10`. The HUD banner confirms the save: `ODT-Telemetry` flushes the trailing 60 seconds (`Flight Recorder -> Replay Flush Seconds`) along with `SUMMARY.md`, live domain `snapshots/*.json`, head+tail spam-collapsed `logs/`, and a privacy-scrubbed `<capture_id>.zip` archive in `captures/`.
-   - Later, open `SUMMARY.md`, run `.\telem.ps1 report latest --rebuild --print` (or `.\telem.ps1 report path\to\replay.zip --print`) to inspect GC frames, camera spikes, and `PlayerLoop` stage outliers, or batch-triage multiple replays with `.\telem.ps1 triage path\to\replays_folder\`.
+   - Right after a stutter, freeze, or bug, press `F10`. The HUD banner confirms the save: `ODT-Telemetry` flushes the trailing 60 seconds (`Flight Recorder -> Replay Flush Seconds`) and the 1-hour `session_heartbeat.csv` along with `SUMMARY.md`, offline interactive `REPORT.html`, live domain `snapshots/*.json`, head+tail spam-collapsed `logs/`, and a privacy-scrubbed `<capture_id>.zip` archive in `captures/`.
+   - Later, double-click `REPORT.html` inside the `.zip`, drop the `.zip` onto `telem.exe`, or run `.\telem.ps1 report latest --html` / `.\telem.ps1 explain latest --top 5` to inspect GC frames, camera spikes, and `PlayerLoop` stage outliers, or batch-triage multiple replays with `.\telem.ps1 triage path\to\replays_folder\ --html`.
 2. **Zero-Alt-Tab Deep Capture (`Shift+F10`)**:
    - Enable `Control Plane -> Enable HTTP Control Plane` in BepInEx `F12` (disabled by default for end users).
    - Open an **Administrator PowerShell** once before launching the game and run:
      ```powershell
-     .\telem.ps1 watch --duration 15 --snapshots shadows,bots
+     .\telem.ps1 watch --duration 15 --wpr --presentmon
      ```
-   - Play in fullscreen/borderless. Whenever you encounter a slow spot, press `Shift+F10`. The watch daemon runs WPR + PresentMon + frame capture + live JIT resolve + DuckDB bundling while you never leave the game.
+   - Play in fullscreen/borderless. Whenever you encounter a slow spot, press `Shift+F10`. The watch daemon runs WPR + PresentMon + frame capture + live JIT resolve + `SUMMARY.md`/`REPORT.html` bundling while you never leave the game.
 3. **One-Key A/B Benchmark (`Ctrl+F10`)**:
    - Enable `Control Plane -> Enable Remote Control` in BepInEx `F12` (disabled by default for end users).
    - Set `Hotkeys -> Default Benchmark Preset` in `F12` (defaults to `sun_shadows.json`, or drop your own `.json` into `BepInEx/plugins/ODT-Telemetry/presets/`).
@@ -54,19 +54,20 @@ Best when iterating on a mod feature and comparing builds deterministically (ena
    ```powershell
    @'
    {"save":"streets_lexos_sun"}
-   '@ | .\telem.ps1 action raid pose --file -
+   '@ | .\telem.ps1 action raid/pose --file -
    ```
 3. **Copy and customize [`examples/presets/ab_config_toggle.json`](../examples/presets/ab_config_toggle.json)**:
    - Keep `"interleave_baselines": true`, `"freeze_cam": true`, `"lock_weather": true`.
    - Include `"weather": {"cloud_density": -1.0, "fog": 0.0, "rain": 0.0, "hour": 12.0}` for any rendering/lighting/shadow test so clouds cannot cross `0.4` mid-sweep.
-   - Set `settle_sec` long enough for your feature to finish applying (`>= 1.3 s` for weather/sun; `>= 8–10 s` for multi-frame budgeted state machines).
-4. **Run from an Administrator PowerShell** (3 s Alt-Tab countdown + focus check + completion beep are automatic):
+   - Set `settle_sec` long enough for your feature to finish applying (`>= 1.3 s` for weather/sun; `>= 8-10 s` for multi-frame budgeted state machines).
+4. **Validate and run the A/B benchmark**:
    ```powershell
-   .\telem.ps1 bench --file examples\presets\ab_config_toggle.json --etw --presentmon --snapshots shadows
+   .\telem.ps1 bench --validate examples\presets\ab_config_toggle.json
+   .\telem.ps1 bench --file examples\presets\ab_config_toggle.json
    ```
 5. **Compare two builds or unscoped vs. scoped captures**:
    ```powershell
-   .\telem.ps1 compare latest~1 latest --phases-a 0,2,4 --phases-b 0,2,4
+   .\telem.ps1 diff latest~1 latest
    ```
 6. See [`examples/scripts/quick_ab_test.ps1`](../examples/scripts/quick_ab_test.ps1) for a complete runnable script and [`examples/scripts/parse_report.py`](../examples/scripts/parse_report.py) for automated pass/fail assertions.
 
@@ -78,23 +79,22 @@ When working with an AI coding agent in your mod repository:
 2. **Typical agent loop**:
    - **Orient**: Agent runs `.\telem.ps1 doctor --json` and `.\telem.ps1 status` to inspect live state and see whether the current shell is elevated.
    - **Audit**: Agent runs `snap harmony`, `snap errors`, `snap bots`, `snap shadows`, or `snap configs` (non-elevated) to narrow hypotheses without guessing.
-   - **Targeted probe**: Agent creates a custom `ProbeSpec` JSON targeting your mod's suspect `Update`/`LateUpdate` methods and runs `.\telem.ps1 probe --file ... --duration 5 --callers` to get exact `ms/frame` and top callers with zero permanent overhead.
-   - **Elevated ETW + PresentMon handoff**: Because most agent shells run non-elevated, the agent writes a custom `ExperimentSpec` JSON and gives you one copy-paste **Administrator PowerShell** command (`.\telem.ps1 bench --file ... --etw --presentmon`). You Alt-Tab to the game during the 3-second countdown, wait for the completion beep, and reply "done".
-   - **Analyze & verify**: Agent reads `report.md` / `report.json`, runs ad-hoc `.\telem.ps1 sql latest "..."` queries on `capture.duckdb` to verify whether gains came from `Main`, `Render`, `Optic`, or `GPU`, implements the fix, and re-runs `compare latest~1 latest` to prove the delta statistically.
+   - **Targeted probe**: Agent runs `.\telem.ps1 gpuprobe --duration 4 --camera "FPS Camera"` for GPU/shader passes, or creates a custom `ProbeSpec` JSON targeting your mod's suspect `Update`/`LateUpdate` methods and runs `.\telem.ps1 probe --file ... --duration 5` to get exact `ms/frame` and top callers with zero permanent overhead.
+   - **Elevated ETW + PresentMon handoff**: Because most agent shells run non-elevated, the agent gives you one copy-paste **Administrator PowerShell** command (`.\telem.ps1 capture --duration 15 --wpr --presentmon`) when OS callstacks or hardware GPU busy timelines are needed. You Alt-Tab to the game, wait for completion, and reply "done".
+   - **Analyze & verify**: Agent runs `.\telem.ps1 report latest --html`, `.\telem.ps1 explain latest --top 5`, `.\telem.ps1 butterfly latest --module UnityPlayer`, or ad-hoc `.\telem.ps1 sql latest "..."` queries to verify whether gains came from `Main`, `Render`, `Optic`, or `GPU`, implements the fix, and re-runs `diff latest~1 latest` to prove the delta statistically.
 
 ## 5. Scenario-Specific Playbooks
 
 ### Sun Shadows, Culling & PiP Optics
 
-- Run `.\telem.ps1 bench sun_shadows.json --etw --presentmon --snapshots shadows` on a clear sunny outdoor spot to separate `DistantShadow`, shadow distance, cascade count, and overcast cutoff costs.
-- For PiP scope optimizations, always benchmark **both unscoped and scoped** (`@' {"aiming":true} '@ | .\telem.ps1 action raid ads --file -` or ADS manually before running `derp_scoped.json` / your custom preset), and inspect `mean_optic`, `mean_optic_cull`, `mean_optic_draw`, `mean_main_cull`, and `mean_main_draw` in `v_phase_summary`.
-- If you record a free-play capture where you ADS on and off, `report.md` automatically generates a **Scoped vs. Unscoped Split** table whenever both states have at least 20 frames.
+- Run `.\telem.ps1 bench --preset sun_shadows.json` on a clear sunny outdoor spot to separate `DistantShadow`, shadow distance, cascade count, and overcast cutoff costs.
+- For PiP scope optimizations, always benchmark **both unscoped and scoped** (`@' {"aiming":true} '@ | .\telem.ps1 action raid/ads --file -` or ADS manually before running `derp_scoped.json` / your custom preset), and inspect `optic_total_ms`, `optic_cull_ms`, `optic_draw_ms`, `main_cull_ms`, and `main_draw_ms` in `frames` via `telem sql`.
+- If you record a free-play capture where you ADS on and off, `SUMMARY.md` and `REPORT.html` automatically generate a **Scoped vs. Unscoped Split** summary whenever both states have at least 20 frames.
 
 ### Bot AI CPU vs. Bot Rendering Cost
 
-- Run `.\telem.ps1 bench bots_pause_ab.json --etw --presentmon --snapshots bots` at a steady bot count. Because `eft:Bots.PauseAI` pauses AI ticks without despawning bots, `Δmedian` cleanly isolates AI + raycast CPU from skinning/animator/rendering cost.
-- Follow immediately with `.\telem.ps1 probe bot_update --duration 5` and `.\telem.ps1 probe physics_casts --duration 5 --callers` to see which mod or vanilla subsystem issues the most `Physics.Raycast`/`SphereCast`/`OverlapSphere` calls per frame.
-- On longer captures where bot counts vary (or using `bots/clear` + `bots/spawn`), check the **Bot-Scaling OLS Regression** section in `report.md` for marginal `ms/bot` coefficients.
+- Run `.\telem.ps1 bench --preset bots_pause_ab.json` at a steady bot count. Because `eft:Bots.PauseAI` pauses AI ticks without despawning bots, `delta median` cleanly isolates AI + raycast CPU from skinning/animator/rendering cost.
+- Follow immediately with `.\telem.ps1 probe bot_update --duration 5` and `.\telem.ps1 probe physics_casts --duration 5` to see which mod or vanilla subsystem issues the most `Physics.Raycast`/`SphereCast`/`OverlapSphere` calls per frame.
 
 ### UI Layout Rebuild Stutters (Main Menu, Inventory, HUD)
 
@@ -102,7 +102,7 @@ When working with an AI coding agent in your mod repository:
   ```powershell
   @'
   {"duration_sec":2.0}
-  '@ | .\telem.ps1 action ui capture --file -
+  '@ | .\telem.ps1 action ui/capture --file -
   Start-Sleep -Seconds 2.5
   .\telem.ps1 snap ui
   ```
@@ -118,18 +118,16 @@ When working with an AI coding agent in your mod repository:
   ```
   Verify `plugins_scanned == total_assemblies` (every loaded plugin assembly scanned under per-assembly node budgeting) and inspect `leaks[]` for any mod retaining `Player`, `BotOwner`, `GameWorld`, or airdrop references after raid unload. (Avoid calling `--param now=true` after a `post_raid_auto` scan has already completed if you want to preserve its results.)
 
-### Staged 10-Minute Systems Smoke Suite (`smoke`)
+### Automated Multi-Raid Soak Suite (`smoke`)
 
-From `MainMenu` in an **Administrator PowerShell**, run:
+From `MainMenu` (or `HideoutGame`) in PowerShell, run:
 
 ```powershell
-.\telem.ps1 smoke --location tarkovstreets --duration 600
+.\telem.ps1 smoke --map factory4_day --raids 2 --raid-sec 15 --check-leaks
 ```
 
-This single command orchestrates six segmented WPR ETW + PresentMon stages end-to-end:
+This single command orchestrates automated multi-raid load, in-raid soak, unload, and post-raid leak verification end-to-end:
 
-1. **Stage 1 (`01_menu_ui`)**: Captures pre-raid `harmony`, `errors`, and `ui` snapshots, runs a Main Menu ETW+PresentMon capture (`ui` and `errors` snapshots), and then runs `ui/capture` rebuild diagnostics (after ETW stops so hooks do not pollute the trace).
-2. **Stage 2 (`02_raid_load`)**: Triggers `menu/start_raid`, profiles the entire scene-load transition with stall survival, and records `raid_load_timeline.json`.
-3. **Stage 3 (`03_bots_pause_ab` + probes)**: Post-spawn warmup, early snapshots (`shadows`, `scene`, `bots`, `mipstreaming`, and `leaks?resources=true`), early `ui/capture`, `bots_pause_ab.json` A/B sweep, and early `bot_update`, `physics_casts`, and `early_shadow_hooks` (`shadow_hooks`) surgical probes.
-4. **Stage 4 (`04_midraid_bots`, `05_lateraid_bots`, `timeline.jsonl`)**: Endurance loop tracking Mono heap OLS slope (`MB/min`), Gen0 GCs, bot count & FPS trajectory, plus mid-raid and late-raid ETW+PresentMon windows and late `bot_update` + `physics_casts` probes.
-5. **Stage 5 (`06_raid_unload` + post-raid audit)**: Calls `menu/leave_raid`, profiles unload stalls, collects `post_raid_auto` without overwriting it (or waits 10 s and runs on-demand `leaks?now=true` when auto-scan is disabled), captures `leaks`, `errors`, `harmony`, and `mipstreaming`, harvests logs/WER/RaidReview, and writes `smoke_summary.md` and `smoke_summary.json`.
+1. Triggers `menu/start_raid` for each raid (safely unloading `HideoutGame` if needed) and waits for `in_raid == true`.
+2. Soaks in raid for `--raid-sec` seconds while collecting frame vitals, memory/VRAM/pool growth, and errors.
+3. Calls `menu/leave_raid`, waits for return to `MainMenu`, and runs post-raid static leak verification (`--check-leaks`) to detect surviving `Player`, `BotOwner`, `GameWorld`, or airdrop references across raids.

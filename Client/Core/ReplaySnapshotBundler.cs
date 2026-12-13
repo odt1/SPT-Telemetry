@@ -578,7 +578,10 @@ internal static class ReplaySnapshotBundler
                     var entry = archive.CreateEntry(relPath, System.IO.Compression.CompressionLevel.Optimal);
                     using var entryStream = entry.Open();
 
-                    if (scrubText && PrivacyScrubber.IsScrubbableFileExtension(relPath))
+                    // REPORT.html already scrubs its embedded JSON payload with isJson: true in
+                    // BundleSummaryBuilder.RenderReportHtml; avoid re-scrubbing raw HTML/JS markup.
+                    bool skipHtmlRescrub = string.Equals(relPath, "REPORT.html", StringComparison.OrdinalIgnoreCase);
+                    if (scrubText && !skipHtmlRescrub && PrivacyScrubber.IsScrubbableFileExtension(relPath))
                     {
                         bool isJsonFile = relPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
                             || relPath.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase);
@@ -875,28 +878,30 @@ internal static class ReplaySnapshotBundler
     {
         workingSet = 0;
         privateMem = 0;
+        // Query Win32 directly first (zero managed Process allocations; Unity's Mono
+        // Process.WorkingSet64 / PrivateMemorySize64 return 0 anyway).
         try
         {
-            using var proc = Process.GetCurrentProcess();
-            workingSet = proc.WorkingSet64;
-            privateMem = proc.PrivateMemorySize64;
+            var pmc = new ProcessMemoryCountersEx
+            {
+                cb = (uint)Marshal.SizeOf<ProcessMemoryCountersEx>()
+            };
+            if (K32GetProcessMemoryInfo(GetCurrentProcess(), out pmc, pmc.cb))
+            {
+                workingSet = (long)pmc.WorkingSetSize.ToUInt64();
+                privateMem = (long)pmc.PrivateUsage.ToUInt64();
+                if (workingSet > 0 && privateMem > 0) return;
+            }
         }
         catch { }
 
-        // Unity's Mono Process.WorkingSet64 / PrivateMemorySize64 return 0; query Win32 directly.
         if (workingSet <= 0 || privateMem <= 0)
         {
             try
             {
-                var pmc = new ProcessMemoryCountersEx
-                {
-                    cb = (uint)Marshal.SizeOf<ProcessMemoryCountersEx>()
-                };
-                if (K32GetProcessMemoryInfo(GetCurrentProcess(), out pmc, pmc.cb))
-                {
-                    if (workingSet <= 0) workingSet = (long)pmc.WorkingSetSize.ToUInt64();
-                    if (privateMem <= 0) privateMem = (long)pmc.PrivateUsage.ToUInt64();
-                }
+                using var proc = Process.GetCurrentProcess();
+                if (workingSet <= 0) workingSet = proc.WorkingSet64;
+                if (privateMem <= 0) privateMem = proc.PrivateMemorySize64;
             }
             catch { }
         }

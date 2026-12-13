@@ -181,6 +181,11 @@ internal sealed class BenchRunner
 
         ValidateFiniteTiming(spec.SettleSec, "settle_sec");
         ValidateFiniteTiming(spec.MeasureSec, "measure_sec");
+        if (spec.CameraPan != null)
+        {
+            ValidateFiniteTiming(spec.CameraPan.YawDeg, "camera_pan.yaw_deg");
+            ValidateFiniteTiming(spec.CameraPan.PitchDeg, "camera_pan.pitch_deg");
+        }
         for (int i = 0; i < spec.Phases.Count; i++)
         {
             var p = spec.Phases[i];
@@ -403,17 +408,19 @@ internal sealed class BenchRunner
                 if (!_inSettle)
                 {
                     ApplyDeterministicCameraPan(now);
-                    MaybeCapturePhaseScreenshot(now);
                 }
                 return;
             }
 
             if (_inSettle)
             {
+                // Capture phase screenshot at end of settle (while IsSettle is still true) so PNG
+                // readback/encoding never pollutes measured frames.
+                CapturePhaseScreenshotNow();
+
                 // Transition settle -> measure
                 _inSettle = false;
                 _phaseMeasureStartTime = now;
-                _phaseScreenshotTaken = false;
                 var rec = _executed[_phaseCursor];
                 rec.MeasureStartQpc = QpcClock.Now();
                 _recorder.SetPhase(_phaseCursor, isSettle: false);
@@ -590,11 +597,12 @@ internal sealed class BenchRunner
             measure_sec = phaseMeasure
         });
 
+        _phaseScreenshotTaken = false;
         if (!_inSettle)
         {
+            CapturePhaseScreenshotNow();
             _executed[_phaseCursor].MeasureStartQpc = qpc;
             _phaseMeasureStartTime = Time.realtimeSinceStartup;
-            _phaseScreenshotTaken = false;
             _phaseEndsAt = _phaseMeasureStartTime + Math.Max(0.1f, phaseMeasure);
             HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {phase.Name} (MEAS)");
         }
@@ -637,11 +645,9 @@ internal sealed class BenchRunner
         catch { }
     }
 
-    private void MaybeCapturePhaseScreenshot(float now)
+    private void CapturePhaseScreenshotNow()
     {
         if (_phaseScreenshotTaken || _spec == null || !_spec.CaptureScreenshots || _capture == null) return;
-        float dur = Math.Max(0.1f, _executed[_phaseCursor].MeasureSec);
-        if (now - _phaseMeasureStartTime < dur * 0.5f) return;
         _phaseScreenshotTaken = true;
         try
         {

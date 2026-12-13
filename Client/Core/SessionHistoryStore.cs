@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Tasks;
 using BepInEx;
 using BepInEx.Bootstrap;
 using Newtonsoft.Json;
@@ -28,8 +29,10 @@ internal sealed class SessionHistoryStore
     };
 
     private readonly string _historyPath;
-    private SessionHistoryEntry _current;
-    internal SessionDeltaSummary DeltaSinceLastClean { get; private set; }
+    private readonly object _fileLock = new();
+    private volatile SessionHistoryEntry _current;
+    private volatile SessionDeltaSummary _deltaSinceLastClean;
+    internal SessionDeltaSummary DeltaSinceLastClean => _deltaSinceLastClean;
 
     internal SessionHistoryStore(string pluginDir)
     {
@@ -38,46 +41,65 @@ internal sealed class SessionHistoryStore
 
     internal void InitializeOnStartup(string eftVersion)
     {
-        try
+        // Snapshot Chainloader.PluginInfos on MainThread, then offload all disk I/O + SHA-256 hashing.
+        Dictionary<string, string> modVersions = CollectLoadedModVersions();
+        string cfgDir = string.Empty;
+        try { cfgDir = Path.Combine(BepInEx.Paths.BepInExRootPath, "config"); } catch { }
+        string ver = eftVersion ?? string.Empty;
+        string sessionId = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss");
+        string utc = DateTime.UtcNow.ToString("O");
+
+        Task.Run(() =>
         {
-            var prior = LoadEntries();
-            _current = new SessionHistoryEntry
+            try
             {
-                SessionId = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss"),
-                Utc = DateTime.UtcNow.ToString("O"),
-                CleanExit = false,
-                EftVersion = eftVersion ?? string.Empty,
-                SptVersion = "4.1.6",
-                ModVersions = CollectLoadedModVersions(),
-                ConfigHashes = CollectConfigHashes()
-            };
+                var configHashes = CollectConfigHashes(cfgDir);
+                var entry = new SessionHistoryEntry
+                {
+                    SessionId = sessionId,
+                    Utc = utc,
+                    CleanExit = false,
+                    EftVersion = ver,
+                    SptVersion = "4.1.6",
+                    ModVersions = modVersions,
+                    ConfigHashes = configHashes
+                };
 
-            // Compare against most recent clean session (falling back to immediately preceding session)
-            var baseline = prior.LastOrDefault(e => e.CleanExit) ?? prior.LastOrDefault();
-            if (baseline != null)
-                DeltaSinceLastClean = ComputeDelta(baseline, _current);
+                lock (_fileLock)
+                {
+                    var prior = LoadEntries();
+                    var baseline = prior.LastOrDefault(e => e.CleanExit) ?? prior.LastOrDefault();
+                    if (baseline != null)
+                        _deltaSinceLastClean = ComputeDelta(baseline, entry);
 
-            prior.Add(_current);
-            if (prior.Count > MaxEntries) prior.RemoveRange(0, prior.Count - MaxEntries);
-            SaveEntries(prior);
-        }
-        catch { }
+                    _current = entry;
+                    prior.Add(entry);
+                    if (prior.Count > MaxEntries) prior.RemoveRange(0, prior.Count - MaxEntries);
+                    SaveEntriesAtomic(prior);
+                }
+            }
+            catch { }
+        });
     }
 
     internal void MarkCleanExit(double? fpsP50, long realErrors)
     {
-        if (_current == null) return;
         try
         {
-            _current.CleanExit = true;
-            _current.FpsP50 = fpsP50;
-            _current.RealErrorsCount = realErrors;
-            var entries = LoadEntries();
-            int idx = entries.FindIndex(e => e.SessionId == _current.SessionId);
-            if (idx >= 0) entries[idx] = _current;
-            else entries.Add(_current);
-            if (entries.Count > MaxEntries) entries.RemoveRange(0, entries.Count - MaxEntries);
-            SaveEntries(entries);
+            lock (_fileLock)
+            {
+                var cur = _current;
+                if (cur == null) return;
+                cur.CleanExit = true;
+                cur.FpsP50 = fpsP50;
+                cur.RealErrorsCount = realErrors;
+                var entries = LoadEntries();
+                int idx = entries.FindIndex(e => e.SessionId == cur.SessionId);
+                if (idx >= 0) entries[idx] = cur;
+                else entries.Add(cur);
+                if (entries.Count > MaxEntries) entries.RemoveRange(0, entries.Count - MaxEntries);
+                SaveEntriesAtomic(entries);
+            }
         }
         catch { }
     }
@@ -99,12 +121,22 @@ internal sealed class SessionHistoryStore
         return list;
     }
 
-    private void SaveEntries(List<SessionHistoryEntry> entries)
+    private void SaveEntriesAtomic(List<SessionHistoryEntry> entries)
     {
         var sb = new StringBuilder();
         foreach (var e in entries)
             sb.AppendLine(JsonConvert.SerializeObject(e, Formatting.None, SnakeSettings));
-        File.WriteAllText(_historyPath, sb.ToString(), Utf8NoBom);
+        string tmp = _historyPath + ".tmp";
+        try
+        {
+            File.WriteAllText(tmp, sb.ToString(), Utf8NoBom);
+            RingRecorder.ReplaceFileAtomic(tmp, _historyPath);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
     }
 
     private static Dictionary<string, string> CollectLoadedModVersions()
@@ -123,13 +155,12 @@ internal sealed class SessionHistoryStore
         return map;
     }
 
-    private static Dictionary<string, string> CollectConfigHashes()
+    private static Dictionary<string, string> CollectConfigHashes(string cfgDir)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            string cfgDir = Path.Combine(BepInEx.Paths.BepInExRootPath, "config");
-            if (!Directory.Exists(cfgDir)) return map;
+            if (string.IsNullOrEmpty(cfgDir) || !Directory.Exists(cfgDir)) return map;
             using var sha = SHA256.Create();
             foreach (string f in Directory.GetFiles(cfgDir, "*.cfg"))
             {

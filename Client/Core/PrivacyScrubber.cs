@@ -90,7 +90,7 @@ internal static class PrivacyScrubber
         RegexTimeout);
 
     private static readonly Regex JsonPlayerNameRegex = new(
-        @"(?<prefix>""(?:profile_name|nickname|last_aggressor)""\s*:\s*"")(?<val>(?:\\.|[^""\\\r\n])+)""",
+        @"(?<prefix>""(?:profile_name|nickname|last_aggressor|aggressor)""\s*:\s*"")(?<val>(?:\\.|[^""\\\r\n])+)""",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 

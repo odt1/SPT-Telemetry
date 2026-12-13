@@ -33,6 +33,7 @@ internal sealed class GpuProbeRunner
     private const int GpuEvtFrameEnd   = 0x00020000;
     private const int GpuEvtPassBegin  = 0x00030000;
     private const int GpuEvtPassEnd    = 0x00040000;
+    private const int GpuEvtGenShift   = 24;
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern int OdtGpu_InitFromTexture(IntPtr nativeTexturePtr);
@@ -76,7 +77,6 @@ internal sealed class GpuProbeRunner
     {
         public Camera Camera;
         public CameraEvent Evt;
-        public CommandBuffer[] Originals;
         public List<CommandBuffer> Injected = new();
     }
 
@@ -92,16 +92,15 @@ internal sealed class GpuProbeRunner
         public long MaxBufferBytes;
     }
 
-    private static GpuProbeRunner _activeInstance;
+    private static volatile GpuProbeRunner _activeInstance;
     private static readonly ConcurrentDictionary<string, ManagedBufferBucket> BufferBuckets = new(StringComparer.Ordinal);
-    [ThreadStatic] private static long _tlsStartQpc;
 
     private Texture2D _initTex;
     private bool _nativeGpuReady;
     private bool _running;
     private float _startedAt;
     private float _endsAt;
-    private float _requestedDurationSec;
+    private float _nextClockSampleAt;
     private int _startFrame;
     private bool _sceneHooked;
     private Harmony _harmony;
@@ -113,7 +112,6 @@ internal sealed class GpuProbeRunner
     private volatile string _lastError;
 
     internal bool IsRunning => _running;
-    internal GpuProbeResultDto LastResult => _lastResult;
 
     internal static uint QueryDeviceRemovedReasonSafe()
     {
@@ -129,7 +127,7 @@ internal sealed class GpuProbeRunner
         string cameraFilter = null)
     {
         if (_running) throw new InvalidOperationException("A GPU probe is already running.");
-        if (!HangWatchdog.IsNativeLoaded)
+        if (!HangWatchdog.EnsureNativeLoaded())
             throw new InvalidOperationException("OdtHangWatch.dll is not loaded; native D3D11 timestamps unavailable.");
         if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11)
             throw new InvalidOperationException($"GPU probe requires Direct3D11 (active: {SystemInfo.graphicsDeviceType}).");
@@ -172,81 +170,104 @@ internal sealed class GpuProbeRunner
             if (targetCams.Count == 0)
                 throw new InvalidOperationException("No active matching cameras found for GPU probe.");
 
-            // Bracket every existing CommandBuffer in exact execution order on each target camera.
-            for (int ci = 0; ci < targetCams.Count && _passes.Count < MaxPasses; ci++)
+            // Discover all existing CommandBuffers first so we know exact pass count before starting native probe.
+            var planned = new List<(Camera Cam, CameraEvent Evt, CommandBuffer[] Orig)>();
+            int totalPasses = 0;
+            for (int ci = 0; ci < targetCams.Count && totalPasses < MaxPasses; ci++)
             {
                 Camera cam = targetCams[ci];
-                for (int ei = 0; ei < AllCameraEvents.Length && _passes.Count < MaxPasses; ei++)
+                for (int ei = 0; ei < AllCameraEvents.Length && totalPasses < MaxPasses; ei++)
                 {
                     CameraEvent evt = AllCameraEvents[ei];
                     CommandBuffer[] orig = cam.GetCommandBuffers(evt);
                     if (orig == null || orig.Length == 0) continue;
-
-                    var mod = new ModifiedCamEvent
+                    planned.Add((cam, evt, orig));
+                    for (int j = 0; j < orig.Length && totalPasses < MaxPasses; j++)
                     {
-                        Camera = cam,
-                        Evt = evt,
-                        Originals = orig
-                    };
-
-                    cam.RemoveCommandBuffers(evt);
-                    for (int j = 0; j < orig.Length; j++)
-                    {
-                        var cb = orig[j];
-                        if (cb == null) continue;
-                        if (_passes.Count < MaxPasses)
-                        {
-                            int passIdx = _passes.Count;
-                            _passes.Add(new PassMeta
-                            {
-                                Index = passIdx,
-                                CameraName = cam.name,
-                                StageName = evt.ToString(),
-                                PassName = string.IsNullOrEmpty(cb.name) ? $"(unnamed #{j})" : cb.name
-                            });
-
-                            var beginCb = new CommandBuffer { name = $"ODT_GpuBegin_{passIdx}" };
-                            beginCb.IssuePluginEvent(cbPtr, GpuEvtPassBegin | passIdx);
-                            cam.AddCommandBuffer(evt, beginCb);
-                            mod.Injected.Add(beginCb);
-
-                            cam.AddCommandBuffer(evt, cb);
-
-                            var endCb = new CommandBuffer { name = $"ODT_GpuEnd_{passIdx}" };
-                            endCb.IssuePluginEvent(cbPtr, GpuEvtPassEnd | passIdx);
-                            cam.AddCommandBuffer(evt, endCb);
-                            mod.Injected.Add(endCb);
-                        }
-                        else
-                        {
-                            cam.AddCommandBuffer(evt, cb);
-                        }
+                        if (orig[j] != null) totalPasses++;
                     }
-                    _modifiedEvents.Add(mod);
                 }
             }
 
+            // Start native probe first to obtain a fresh 4-bit probe generation (1..15) so stale
+            // queued IssuePluginEvent calls from any prior probe are ignored by the RenderThread.
+            int gen = OdtGpu_StartProbe(totalPasses, hookD3dContext ? 1 : 0);
+            if (gen <= 0)
+                throw new InvalidOperationException($"OdtGpu_StartProbe failed (rc={gen}).");
+            int genBits = (gen & 0x0F) << GpuEvtGenShift;
+
+            // Bracket every existing CommandBuffer in exact execution order on each target camera.
+            for (int pi = 0; pi < planned.Count && _passes.Count < MaxPasses; pi++)
+            {
+                var (cam, evt, orig) = planned[pi];
+                var mod = new ModifiedCamEvent
+                {
+                    Camera = cam,
+                    Evt = evt
+                };
+
+                cam.RemoveCommandBuffers(evt);
+                for (int j = 0; j < orig.Length; j++)
+                {
+                    var cb = orig[j];
+                    if (cb == null) continue;
+                    if (_passes.Count < MaxPasses)
+                    {
+                        int passIdx = _passes.Count;
+                        _passes.Add(new PassMeta
+                        {
+                            Index = passIdx,
+                            CameraName = cam.name,
+                            StageName = evt.ToString(),
+                            PassName = string.IsNullOrEmpty(cb.name) ? $"(unnamed #{j})" : cb.name
+                        });
+
+                        var beginCb = new CommandBuffer { name = $"ODT_GpuBegin_{passIdx}" };
+                        beginCb.IssuePluginEvent(cbPtr, genBits | GpuEvtPassBegin | passIdx);
+                        cam.AddCommandBuffer(evt, beginCb);
+                        mod.Injected.Add(beginCb);
+
+                        cam.AddCommandBuffer(evt, cb);
+
+                        var endCb = new CommandBuffer { name = $"ODT_GpuEnd_{passIdx}" };
+                        endCb.IssuePluginEvent(cbPtr, genBits | GpuEvtPassEnd | passIdx);
+                        cam.AddCommandBuffer(evt, endCb);
+                        mod.Injected.Add(endCb);
+                    }
+                    else
+                    {
+                        cam.AddCommandBuffer(evt, cb);
+                    }
+                }
+                _modifiedEvents.Add(mod);
+            }
+
             // Inject frame-begin at the earliest guaranteed stage of firstCam (DeferredShading
-            // never executes BeforeDepthTexture; it begins at BeforeGBuffer) and frame-end at AfterEverything.
+            // skips BeforeDepthTexture unless depthTextureMode is enabled) and frame-end at AfterEverything.
             Camera firstCam = targetCams[0];
             Camera lastCam = targetCams[targetCams.Count - 1];
             CameraEvent frameBeginEvt = firstCam.actualRenderingPath == RenderingPath.DeferredShading
                 ? CameraEvent.BeforeGBuffer
                 : CameraEvent.BeforeForwardOpaque;
-            PrependFrameMarker(firstCam, frameBeginEvt, cbPtr, GpuEvtFrameBegin, "ODT_GpuFrameBegin");
-            AppendFrameMarker(lastCam, CameraEvent.AfterEverything, cbPtr, GpuEvtFrameEnd, "ODT_GpuFrameEnd");
-
-            int rc = OdtGpu_StartProbe(_passes.Count, hookD3dContext ? 1 : 0);
-            if (rc != 0)
-                throw new InvalidOperationException($"OdtGpu_StartProbe failed (rc={rc}).");
+            bool depthStagesActive = firstCam.actualRenderingPath != RenderingPath.DeferredShading ||
+                                     firstCam.depthTextureMode != DepthTextureMode.None;
+            for (int pi = 0; pi < planned.Count; pi++)
+            {
+                if (!ReferenceEquals(planned[pi].Cam, firstCam)) continue;
+                var ev = planned[pi].Evt;
+                if (ev < frameBeginEvt && (depthStagesActive || ev >= CameraEvent.BeforeGBuffer))
+                    frameBeginEvt = ev;
+            }
+            PrependFrameMarker(firstCam, frameBeginEvt, cbPtr, genBits | GpuEvtFrameBegin, "ODT_GpuFrameBegin");
+            AppendFrameMarker(lastCam, CameraEvent.AfterEverything, cbPtr, genBits | GpuEvtFrameEnd, "ODT_GpuFrameEnd");
 
             _activeInstance = this;
             if (trackComputeBuffers)
                 InstallComputeBufferPatches();
 
-            _requestedDurationSec = durationSec;
             _startedAt = Time.realtimeSinceStartup;
             _endsAt = _startedAt + durationSec;
+            _nextClockSampleAt = _startedAt;
             _startFrame = Time.frameCount;
             _running = true;
             HookSceneUnloaded(true);
@@ -274,10 +295,15 @@ internal sealed class GpuProbeRunner
         if (!_running) return;
         try
         {
-            if (HangWatchdog.TryQueryGpuInfo(out var gpu) && gpu.HasGfxClock && gpu.GpuClockMhz > 0)
-                _clockSamplesMhz.Add(gpu.GpuClockMhz);
+            float now = Time.realtimeSinceStartup;
+            if (now >= _nextClockSampleAt)
+            {
+                _nextClockSampleAt = now + 0.25f;
+                if (HangWatchdog.TryQueryGpuInfo(out var gpu) && gpu.HasGfxClock && gpu.GpuClockMhz > 0)
+                    _clockSamplesMhz.Add(gpu.GpuClockMhz);
+            }
 
-            if (Time.realtimeSinceStartup >= _endsAt)
+            if (now >= _endsAt)
                 Finish();
         }
         catch (Exception ex)
@@ -323,7 +349,10 @@ internal sealed class GpuProbeRunner
         if (_nativeGpuReady) return;
         if (_initTex == null)
         {
-            _initTex = new Texture2D(1, 1, TextureFormat.RGBA32, mipChain: false);
+            _initTex = new Texture2D(1, 1, TextureFormat.RGBA32, mipChain: false)
+            {
+                hideFlags = HideFlags.DontSave
+            };
             _initTex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
         }
         IntPtr nativePtr = _initTex.GetNativeTexturePtr();
@@ -341,7 +370,7 @@ internal sealed class GpuProbeRunner
         var marker = new CommandBuffer { name = name };
         marker.IssuePluginEvent(cbPtr, eventId);
 
-        var mod = FindOrAddMod(cam, evt, orig);
+        var mod = FindOrAddMod(cam, evt);
         cam.RemoveCommandBuffers(evt);
         cam.AddCommandBuffer(evt, marker);
         for (int i = 0; i < orig.Length; i++)
@@ -351,23 +380,22 @@ internal sealed class GpuProbeRunner
 
     private void AppendFrameMarker(Camera cam, CameraEvent evt, IntPtr cbPtr, int eventId, string name)
     {
-        var orig = cam.GetCommandBuffers(evt) ?? Array.Empty<CommandBuffer>();
         var marker = new CommandBuffer { name = name };
         marker.IssuePluginEvent(cbPtr, eventId);
 
-        var mod = FindOrAddMod(cam, evt, orig);
+        var mod = FindOrAddMod(cam, evt);
         cam.AddCommandBuffer(evt, marker);
         mod.Injected.Add(marker);
     }
 
-    private ModifiedCamEvent FindOrAddMod(Camera cam, CameraEvent evt, CommandBuffer[] orig)
+    private ModifiedCamEvent FindOrAddMod(Camera cam, CameraEvent evt)
     {
         for (int i = 0; i < _modifiedEvents.Count; i++)
         {
             if (ReferenceEquals(_modifiedEvents[i].Camera, cam) && _modifiedEvents[i].Evt == evt)
                 return _modifiedEvents[i];
         }
-        var mod = new ModifiedCamEvent { Camera = cam, Evt = evt, Originals = orig };
+        var mod = new ModifiedCamEvent { Camera = cam, Evt = evt };
         _modifiedEvents.Add(mod);
         return mod;
     }
@@ -552,26 +580,22 @@ internal sealed class GpuProbeRunner
 
     private void RestoreCommandBuffers()
     {
+        // Remove ONLY our injected probe markers so any CommandBuffers added or removed by
+        // game/mod code mid-probe remain untouched and disposed buffers are never re-attached.
         for (int i = _modifiedEvents.Count - 1; i >= 0; i--)
         {
             var mod = _modifiedEvents[i];
-            try
-            {
-                if (mod.Camera != null)
-                {
-                    mod.Camera.RemoveCommandBuffers(mod.Evt);
-                    if (mod.Originals != null)
-                    {
-                        for (int j = 0; j < mod.Originals.Length; j++)
-                            if (mod.Originals[j] != null) mod.Camera.AddCommandBuffer(mod.Evt, mod.Originals[j]);
-                    }
-                }
-            }
-            catch { }
-
             for (int j = 0; j < mod.Injected.Count; j++)
             {
-                try { mod.Injected[j]?.Release(); } catch { }
+                var cb = mod.Injected[j];
+                if (cb == null) continue;
+                try
+                {
+                    if (mod.Camera != null)
+                        mod.Camera.RemoveCommandBuffer(mod.Evt, cb);
+                }
+                catch { }
+                try { cb.Release(); } catch { }
             }
         }
         _modifiedEvents.Clear();
@@ -585,25 +609,38 @@ internal sealed class GpuProbeRunner
             _harmony = h;
 
             var prefix = new HarmonyMethod(typeof(GpuProbeRunner), nameof(BufferOpPrefix));
+            var internalSetPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(ComputeBufferInternalSetDataPostfix));
+            var internalGetPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(ComputeBufferInternalGetDataPostfix));
             var setDataPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(ComputeBufferSetDataPostfix));
             var getDataPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(ComputeBufferGetDataPostfix));
             var copyCountPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(ComputeBufferCopyCountPostfix));
             var cmdDispatchPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(CmdDispatchComputePostfix));
 
-            // Patch non-generic Array overloads of ComputeBuffer.SetData / GetData (safe under Mono, zero gshared hazard!)
-            foreach (var m in typeof(ComputeBuffer).GetMethods(BindingFlags.Public | BindingFlags.Instance))
+            // Prefer Unity's non-generic internal entrypoints (covers Array, List<T>, NativeArray<T>
+            // with exact count * elemSize bytes and zero Mono gshared hazard); fall back to public Array overloads.
+            bool patchedSet = false;
+            bool patchedGet = false;
+            const BindingFlags anyInstance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            var internalSet = typeof(ComputeBuffer).GetMethod("InternalSetData", anyInstance);
+            if (internalSet != null && !internalSet.IsGenericMethod)
             {
-                if (m.IsGenericMethod) continue;
-                if (m.Name == nameof(ComputeBuffer.SetData))
+                try { h.Patch(internalSet, prefix: prefix, postfix: internalSetPost); patchedSet = true; } catch { }
+            }
+            var internalGet = typeof(ComputeBuffer).GetMethod("InternalGetData", anyInstance);
+            if (internalGet != null && !internalGet.IsGenericMethod)
+            {
+                try { h.Patch(internalGet, prefix: prefix, postfix: internalGetPost); patchedGet = true; } catch { }
+            }
+
+            if (!patchedSet || !patchedGet)
+            {
+                foreach (var m in typeof(ComputeBuffer).GetMethods(BindingFlags.Public | BindingFlags.Instance))
                 {
+                    if (m.IsGenericMethod) continue;
                     var ps = m.GetParameters();
-                    if (ps.Length == 1 && ps[0].ParameterType == typeof(Array))
+                    if (!patchedSet && m.Name == nameof(ComputeBuffer.SetData) && ps.Length == 1 && ps[0].ParameterType == typeof(Array))
                         try { h.Patch(m, prefix: prefix, postfix: setDataPost); } catch { }
-                }
-                else if (m.Name == nameof(ComputeBuffer.GetData))
-                {
-                    var ps = m.GetParameters();
-                    if (ps.Length == 1 && ps[0].ParameterType == typeof(Array))
+                    else if (!patchedGet && m.Name == nameof(ComputeBuffer.GetData) && ps.Length == 1 && ps[0].ParameterType == typeof(Array))
                         try { h.Patch(m, prefix: prefix, postfix: getDataPost); } catch { }
                 }
             }
@@ -612,14 +649,26 @@ internal sealed class GpuProbeRunner
             if (copyCount != null)
                 try { h.Patch(copyCount, prefix: prefix, postfix: copyCountPost); } catch { }
 
-            foreach (var m in typeof(CommandBuffer).GetMethods(BindingFlags.Public | BindingFlags.Instance))
+            bool patchedCmdDispatch = false;
+            foreach (var m in typeof(CommandBuffer).GetMethods(anyInstance))
             {
                 if (m.IsGenericMethod) continue;
-                if (m.Name == nameof(CommandBuffer.DispatchCompute))
+                if (m.Name == "Internal_DispatchCompute" || m.Name == "Internal_DispatchComputeIndirect")
                 {
-                    var ps = m.GetParameters();
-                    if (ps.Length == 5 && ps[0].ParameterType == typeof(ComputeShader))
-                        try { h.Patch(m, prefix: prefix, postfix: cmdDispatchPost); } catch { }
+                    try { h.Patch(m, prefix: prefix, postfix: cmdDispatchPost); patchedCmdDispatch = true; } catch { }
+                }
+            }
+            if (!patchedCmdDispatch)
+            {
+                foreach (var m in typeof(CommandBuffer).GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (m.IsGenericMethod) continue;
+                    if (m.Name == nameof(CommandBuffer.DispatchCompute))
+                    {
+                        var ps = m.GetParameters();
+                        if (ps.Length >= 3 && ps[0].ParameterType == typeof(ComputeShader))
+                            try { h.Patch(m, prefix: prefix, postfix: cmdDispatchPost); } catch { }
+                    }
                 }
             }
         }
@@ -639,42 +688,59 @@ internal sealed class GpuProbeRunner
         }
     }
 
-    private static void BufferOpPrefix()
+    private static void BufferOpPrefix(out long __state)
     {
-        if (_activeInstance == null) return;
-        _tlsStartQpc = QpcClock.Now();
+        __state = _activeInstance != null ? QpcClock.Now() : 0L;
     }
 
-    private static void ComputeBufferSetDataPostfix(ComputeBuffer __instance, Array data)
+    private static void ComputeBufferInternalSetDataPostfix(ComputeBuffer __instance, int count, int elemSize, long __state)
     {
-        if (_activeInstance == null) return;
-        long dt = Math.Max(0L, QpcClock.Now() - _tlsStartQpc);
+        if (_activeInstance == null || __state <= 0L) return;
+        long dt = Math.Max(0L, QpcClock.Now() - __state);
+        long bufBytes = __instance != null ? (long)__instance.count * __instance.stride : 0L;
+        long xfer = count > 0 && elemSize > 0 ? (long)count * elemSize : bufBytes;
+        RecordManagedBufferOp("ComputeBuffer.SetData", dt, xfer, bufBytes, isSyncReadback: false);
+    }
+
+    private static void ComputeBufferInternalGetDataPostfix(ComputeBuffer __instance, int count, int elemSize, long __state)
+    {
+        if (_activeInstance == null || __state <= 0L) return;
+        long dt = Math.Max(0L, QpcClock.Now() - __state);
+        long bufBytes = __instance != null ? (long)__instance.count * __instance.stride : 0L;
+        long xfer = count > 0 && elemSize > 0 ? (long)count * elemSize : bufBytes;
+        RecordManagedBufferOp("ComputeBuffer.GetData", dt, xfer, bufBytes, isSyncReadback: true);
+    }
+
+    private static void ComputeBufferSetDataPostfix(ComputeBuffer __instance, Array data, long __state)
+    {
+        if (_activeInstance == null || __state <= 0L) return;
+        long dt = Math.Max(0L, QpcClock.Now() - __state);
         long bufBytes = __instance != null ? (long)__instance.count * __instance.stride : 0L;
         long xfer = data != null ? (long)data.Length * (__instance?.stride ?? 4) : bufBytes;
         RecordManagedBufferOp("ComputeBuffer.SetData", dt, xfer, bufBytes, isSyncReadback: false);
     }
 
-    private static void ComputeBufferGetDataPostfix(ComputeBuffer __instance, Array data)
+    private static void ComputeBufferGetDataPostfix(ComputeBuffer __instance, Array data, long __state)
     {
-        if (_activeInstance == null) return;
-        long dt = Math.Max(0L, QpcClock.Now() - _tlsStartQpc);
+        if (_activeInstance == null || __state <= 0L) return;
+        long dt = Math.Max(0L, QpcClock.Now() - __state);
         long bufBytes = __instance != null ? (long)__instance.count * __instance.stride : 0L;
         long xfer = data != null ? (long)data.Length * (__instance?.stride ?? 4) : bufBytes;
         RecordManagedBufferOp("ComputeBuffer.GetData", dt, xfer, bufBytes, isSyncReadback: true);
     }
 
-    private static void ComputeBufferCopyCountPostfix(ComputeBuffer src)
+    private static void ComputeBufferCopyCountPostfix(ComputeBuffer src, long __state)
     {
-        if (_activeInstance == null) return;
-        long dt = Math.Max(0L, QpcClock.Now() - _tlsStartQpc);
+        if (_activeInstance == null || __state <= 0L) return;
+        long dt = Math.Max(0L, QpcClock.Now() - __state);
         long bufBytes = src != null ? (long)src.count * src.stride : 0L;
         RecordManagedBufferOp("ComputeBuffer.CopyCount", dt, 4L, bufBytes, isSyncReadback: false);
     }
 
-    private static void CmdDispatchComputePostfix(ComputeShader computeShader)
+    private static void CmdDispatchComputePostfix(ComputeShader computeShader, long __state)
     {
-        if (_activeInstance == null) return;
-        long dt = Math.Max(0L, QpcClock.Now() - _tlsStartQpc);
+        if (_activeInstance == null || __state <= 0L) return;
+        long dt = Math.Max(0L, QpcClock.Now() - __state);
         string shaderName = computeShader != null ? computeShader.name : "ComputeShader";
         RecordManagedBufferOp($"CommandBuffer.DispatchCompute({shaderName})", dt, 0L, 0L, isSyncReadback: false);
     }

@@ -8,6 +8,7 @@ using BepInEx.Configuration;
 using Comfort.Common;
 using EFT;
 using OdtTelemetry.Core;
+using OdtTelemetry.Shared.Analysis;
 using UnityEngine;
 using UnityEngine.Profiling;
 using UnityEngine.Scripting;

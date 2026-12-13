@@ -62,17 +62,22 @@ static WCHAR         g_crash_bb_path[DUMP_PATH_LEN];
 static HANDLE        g_bb_file           = INVALID_HANDLE_VALUE;
 static HANDLE        g_bb_mapping        = NULL;
 static OdtBlackBox  *g_bb_view           = NULL;
-static LPTOP_LEVEL_EXCEPTION_FILTER g_prev_uef = NULL;
+static LPTOP_LEVEL_EXCEPTION_FILTER g_orig_uef      = NULL;
+static LPTOP_LEVEL_EXCEPTION_FILTER volatile g_rechained_uef = NULL;
+static volatile LONG                g_uef_depth     = 0;
 static char          g_wine_info[128];
 
 static SRWLOCK       g_crash_mod_lock    = SRWLOCK_INIT;
-static CrashModEntry g_crash_mods[ODT_CRASH_MOD_CAP];
-static volatile LONG g_crash_mod_count   = 0;
+static CrashModEntry g_crash_mods[2][ODT_CRASH_MOD_CAP];
+static volatile LONG g_crash_mod_count[2] = { 0, 0 };
+static volatile LONG g_crash_mod_active   = 0;
 
-// Static preallocated crash-path buffers (zero malloc on crash)
+// Static preallocated crash-path buffers (zero malloc / minimal stack on crash)
 static uint8_t       g_crash_stack_buf[STACK_COPY_BYTES];
 static UnwoundStack  g_crash_unwound;
 static char          g_crash_json_buf[ODT_CRASH_JSON_CAP];
+static WCHAR         g_crash_dir_buf[DUMP_PATH_LEN];
+static WCHAR         g_crash_file_buf[DUMP_PATH_LEN];
 
 static const char *exception_code_name(DWORD code) {
     switch (code) {
@@ -136,7 +141,8 @@ static void extract_pe_rsds(uint64_t mod_base, CrashModEntry *entry) {
 
     IMAGE_NT_HEADERS64 nt;
     if (!safe_read_proc_mem(mod_base + (uint64_t)(uint32_t)dos.e_lfanew, &nt, sizeof(nt)) ||
-        nt.Signature != IMAGE_NT_SIGNATURE) return;
+        nt.Signature != IMAGE_NT_SIGNATURE ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
 
     entry->image_size = nt.OptionalHeader.SizeOfImage;
     entry->timestamp  = nt.FileHeader.TimeDateStamp;
@@ -166,7 +172,14 @@ static void extract_pe_rsds(uint64_t mod_base, CrashModEntry *entry) {
 }
 
 ODT_EXPORT void OdtCrash_RefreshModules(void) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    HANDLE snap = INVALID_HANDLE_VALUE;
+    DWORD pid = GetCurrentProcessId();
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if (snap != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_BAD_LENGTH) return;
+        Sleep(1);
+    }
     if (snap == INVALID_HANDLE_VALUE) return;
 
     MODULEENTRY32W me;
@@ -174,10 +187,12 @@ ODT_EXPORT void OdtCrash_RefreshModules(void) {
     uint32_t n = 0;
 
     AcquireSRWLockExclusive(&g_crash_mod_lock);
+    int cur = (int)(InterlockedCompareExchange(&g_crash_mod_active, 0, 0) & 1);
+    int next = 1 - cur;
     if (Module32FirstW(snap, &me)) {
         do {
             if (n >= ODT_CRASH_MOD_CAP) break;
-            CrashModEntry *e = &g_crash_mods[n];
+            CrashModEntry *e = &g_crash_mods[next][n];
             memset(e, 0, sizeof(*e));
             e->base = (uint64_t)(uintptr_t)me.modBaseAddr;
             e->image_size = (uint32_t)me.modBaseSize;
@@ -187,20 +202,23 @@ ODT_EXPORT void OdtCrash_RefreshModules(void) {
             n += 1u;
         } while (Module32NextW(snap, &me));
     }
-    InterlockedExchange(&g_crash_mod_count, (LONG)n);
+    InterlockedExchange(&g_crash_mod_count[next], (LONG)n);
+    InterlockedExchange(&g_crash_mod_active, (LONG)next);
     ReleaseSRWLockExclusive(&g_crash_mod_lock);
     CloseHandle(snap);
 }
 
 static int find_crash_mod_lockless(uint64_t ip, const char **out_name, uint64_t *out_rva) {
-    LONG cnt = InterlockedCompareExchange(&g_crash_mod_count, 0, 0);
+    int active = (int)(InterlockedCompareExchange(&g_crash_mod_active, 0, 0) & 1);
+    LONG cnt = InterlockedCompareExchange(&g_crash_mod_count[active], 0, 0);
     if (cnt <= 0) return 0;
     if ((uint32_t)cnt > ODT_CRASH_MOD_CAP) cnt = (LONG)ODT_CRASH_MOD_CAP;
+    const CrashModEntry *mods = g_crash_mods[active];
     for (LONG i = 0; i < cnt; ++i) {
-        uint64_t b = g_crash_mods[i].base;
-        uint64_t end = b + (uint64_t)g_crash_mods[i].image_size;
+        uint64_t b = mods[i].base;
+        uint64_t end = b + (uint64_t)mods[i].image_size;
         if (ip >= b && ip < end) {
-            *out_name = g_crash_mods[i].name;
+            *out_name = mods[i].name;
             *out_rva  = ip - b;
             return 1;
         }
@@ -241,8 +259,8 @@ static void write_crash_raw_json_to_file(const EXCEPTION_POINTERS *ep, const WCH
         }
     }
 
-    // 2. Unwind x64 stack using OdtHangWatch's proven unwinder
-    unwind_offline(ctx, g_crash_stack_buf, rsp, stack_len, &g_crash_unwound);
+    // 2. Unwind x64 stack locklessly (zero SRWLOCK / loader-lock calls inside crash handler)
+    unwind_offline_ex(ctx, g_crash_stack_buf, rsp, stack_len, &g_crash_unwound, 1);
 
     // 3. Classify RIP region & safely copy up to 64 code bytes around RIP
     uint8_t rip_bytes[64];
@@ -323,13 +341,15 @@ static void write_crash_raw_json_to_file(const EXCEPTION_POINTERS *ep, const WCH
         (unsigned long long)ctx->R12, (unsigned long long)ctx->R13, (unsigned long long)ctx->R14, (unsigned long long)ctx->R15,
         (unsigned long long)ctx->Rip, (unsigned long)ctx->EFlags);
 
-    // BlackBox metadata
+    // BlackBox metadata (bounded reads in case memory was torn)
     jw_puts(&jw, ",\"phase\":");
-    jw_json_str(&jw, g_bb_view ? g_bb_view->phase : "unknown");
+    if (g_bb_view) jw_json_str_n(&jw, g_bb_view->phase, sizeof(g_bb_view->phase));
+    else jw_json_str(&jw, "unknown");
     jw_puts(&jw, ",\"active_plugin\":");
-    jw_json_str(&jw, g_bb_view ? g_bb_view->active_plugin : "");
+    if (g_bb_view) jw_json_str_n(&jw, g_bb_view->active_plugin, sizeof(g_bb_view->active_plugin));
+    else jw_json_str(&jw, "");
     jw_puts(&jw, ",\"wine_proton\":");
-    jw_json_str(&jw, g_wine_info);
+    jw_json_str_n(&jw, g_wine_info, sizeof(g_wine_info));
 
     // Stack frames
     jw_puts(&jw, ",\"stack\":[");
@@ -360,15 +380,18 @@ static void write_crash_raw_json_to_file(const EXCEPTION_POINTERS *ep, const WCH
     }
     jw_puts(&jw, "]");
 
-    // Cached PE modules + RSDS PDB GUIDs (capped cleanly)
+    // Cached PE modules + RSDS PDB GUIDs (capped cleanly, double-buffered lockless snapshot)
     jw_puts(&jw, ",\"modules\":[");
-    LONG mcnt = InterlockedCompareExchange(&g_crash_mod_count, 0, 0);
+    int mactive = (int)(InterlockedCompareExchange(&g_crash_mod_active, 0, 0) & 1);
+    LONG mcnt = InterlockedCompareExchange(&g_crash_mod_count[mactive], 0, 0);
+    if (mcnt < 0) mcnt = 0;
     if (mcnt > (LONG)ODT_CRASH_MOD_CAP) mcnt = (LONG)ODT_CRASH_MOD_CAP;
+    const CrashModEntry *marr = g_crash_mods[mactive];
     for (LONG i = 0; i < mcnt; ++i) {
-        const CrashModEntry *m = &g_crash_mods[i];
+        const CrashModEntry *m = &marr[i];
         if (i > 0) jw_puts(&jw, ",");
         jw_puts(&jw, "{\"name\":");
-        jw_json_str(&jw, m->name);
+        jw_json_str_n(&jw, m->name, sizeof(m->name));
         jw_printf(&jw, ",\"base_hex\":\"0x%016llX\",\"image_size\":%u,\"timestamp\":%u,\"pdb_guid\":\"",
             (unsigned long long)m->base, m->image_size, m->timestamp);
         if (m->has_pdb) {
@@ -390,19 +413,34 @@ static void write_crash_raw_json_to_file(const EXCEPTION_POINTERS *ep, const WCH
     // BlackBox last breadcrumbs (chronological)
     jw_puts(&jw, ",\"black_box_breadcrumbs\":[");
     if (g_bb_view) {
-        LONG seq = InterlockedCompareExchange(&g_bb_view->log_seq, 0, 0);
-        LONG total = (seq > (LONG)ODT_BB_LOG_SLOTS) ? (LONG)ODT_BB_LOG_SLOTS : seq;
-        LONG start = (seq > (LONG)ODT_BB_LOG_SLOTS) ? (seq - (LONG)ODT_BB_LOG_SLOTS) : 0;
-        for (LONG k = 0; k < total; ++k) {
-            if (k > 0) jw_puts(&jw, ",");
-            uint32_t idx = (uint32_t)((start + k) % (LONG)ODT_BB_LOG_SLOTS);
-            jw_json_str(&jw, g_bb_view->logs[idx]);
+        uint32_t seq = (uint32_t)InterlockedCompareExchange(&g_bb_view->log_seq, 0, 0);
+        uint32_t total = (seq > ODT_BB_LOG_SLOTS) ? ODT_BB_LOG_SLOTS : seq;
+        uint32_t start = seq - total;
+        for (uint32_t k = 0; k < total; ++k) {
+            if (k > 0u) jw_puts(&jw, ",");
+            uint32_t idx = (start + k) & (ODT_BB_LOG_SLOTS - 1u);
+            jw_json_str_n(&jw, g_bb_view->logs[idx], ODT_BB_LOG_LEN);
         }
     }
     jw_puts(&jw, "]}\n");
     fw_flush(&jw);
     FlushFileBuffers(hf);
     CloseHandle(hf);
+}
+
+typedef struct CrashOverflowArg {
+    const EXCEPTION_POINTERS *ep;
+    const WCHAR *out_file;
+} CrashOverflowArg;
+
+static CrashOverflowArg g_crash_overflow_arg;
+
+static DWORD WINAPI crash_overflow_worker(LPVOID arg) {
+    const CrashOverflowArg *ctx = (const CrashOverflowArg *)arg;
+    if (ctx && ctx->ep && ctx->out_file) {
+        write_crash_raw_json_to_file(ctx->ep, ctx->out_file);
+    }
+    return 0;
 }
 
 static void handle_fatal_exception_once(EXCEPTION_POINTERS *ep) {
@@ -419,26 +457,52 @@ static void handle_fatal_exception_once(EXCEPTION_POINTERS *ep) {
     if (g_crash_cap_dir[0] != L'\0') {
         SYSTEMTIME st;
         GetLocalTime(&st);
-        WCHAR dir_buf[DUMP_PATH_LEN];
-        WCHAR file_buf[DUMP_PATH_LEN];
-        _snwprintf(dir_buf, DUMP_PATH_LEN, L"%ls\\crash_%04u%02u%02u-%02u%02u%02u_pid%lu",
+        _snwprintf(g_crash_dir_buf, DUMP_PATH_LEN, L"%ls\\crash_%04u%02u%02u-%02u%02u%02u_pid%lu",
             g_crash_cap_dir,
             (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
             (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond,
             (unsigned long)GetCurrentProcessId());
-        dir_buf[DUMP_PATH_LEN - 1u] = L'\0';
+        g_crash_dir_buf[DUMP_PATH_LEN - 1u] = L'\0';
         CreateDirectoryW(g_crash_cap_dir, NULL);
-        CreateDirectoryW(dir_buf, NULL);
-        _snwprintf(file_buf, DUMP_PATH_LEN, L"%ls\\crash_raw.json", dir_buf);
-        file_buf[DUMP_PATH_LEN - 1u] = L'\0';
-        write_crash_raw_json_to_file(ep, file_buf);
+        CreateDirectoryW(g_crash_dir_buf, NULL);
+        _snwprintf(g_crash_file_buf, DUMP_PATH_LEN, L"%ls\\crash_raw.json", g_crash_dir_buf);
+        g_crash_file_buf[DUMP_PATH_LEN - 1u] = L'\0';
+
+        if (code == EXCEPTION_STACK_OVERFLOW) {
+            // Run crash dump on a fresh 64 KB stack thread so exhausted stack cannot double-fault.
+            g_crash_overflow_arg.ep = ep;
+            g_crash_overflow_arg.out_file = g_crash_file_buf;
+            HANDLE hThr = CreateThread(NULL, 65536u, crash_overflow_worker, &g_crash_overflow_arg, 0, NULL);
+            if (hThr) {
+                WaitForSingleObject(hThr, 5000u);
+                CloseHandle(hThr);
+                return;
+            }
+        }
+        write_crash_raw_json_to_file(ep, g_crash_file_buf);
     }
 }
 
 static LONG WINAPI odt_unhandled_exception_filter(EXCEPTION_POINTERS *ep) {
     handle_fatal_exception_once(ep);
-    if (g_prev_uef) return g_prev_uef(ep);
-    return EXCEPTION_CONTINUE_SEARCH;
+
+    // Break mutual recursion when Unity/Mono saved our preloader filter as its prev_uef
+    // and OdtCrash_RechainHandlers later saved Unity's filter as g_rechained_uef.
+    LONG depth = InterlockedIncrement(&g_uef_depth);
+    LPTOP_LEVEL_EXCEPTION_FILTER rechained =
+        (LPTOP_LEVEL_EXCEPTION_FILTER)InterlockedCompareExchangePointer(
+            (PVOID volatile *)&g_rechained_uef, NULL, NULL);
+    LPTOP_LEVEL_EXCEPTION_FILTER next = NULL;
+    if (depth == 1) {
+        next = rechained ? rechained : g_orig_uef;
+    } else if (depth == 2) {
+        if (g_orig_uef && g_orig_uef != rechained) {
+            next = g_orig_uef;
+        }
+    }
+    LONG rc = next ? next(ep) : EXCEPTION_CONTINUE_SEARCH;
+    InterlockedDecrement(&g_uef_depth);
+    return rc;
 }
 
 ODT_EXPORT int32_t OdtCrash_Init(const wchar_t *captures_dir, const wchar_t *blackbox_path, uint32_t flags) {
@@ -463,13 +527,13 @@ ODT_EXPORT int32_t OdtCrash_Init(const wchar_t *captures_dir, const wchar_t *bla
         wcsncpy(g_crash_bb_path, blackbox_path, DUMP_PATH_LEN - 1u);
         g_crash_bb_path[DUMP_PATH_LEN - 1u] = L'\0';
 
-        // Preserve any previous dirty blackbox.bin -> blackbox.prev.bin for next-launch crash bundling
+        // Preserve any previous dirty blackbox.bin -> blackbox.bin.prev for next-launch crash bundling
         HANDLE hPrev = CreateFileW(g_crash_bb_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hPrev != INVALID_HANDLE_VALUE) {
-            OdtBlackBox hdr;
+            uint32_t hdr[4] = { 0, 0, 0, 0 }; // magic, version, pid, clean_exit
             DWORD nr = 0;
-            if (ReadFile(hPrev, &hdr, (DWORD)sizeof(hdr), &nr, NULL) && nr >= 32u &&
-                hdr.magic == ODT_BB_MAGIC && hdr.clean_exit == 0) {
+            if (ReadFile(hPrev, hdr, (DWORD)sizeof(hdr), &nr, NULL) && nr == (DWORD)sizeof(hdr) &&
+                hdr[0] == ODT_BB_MAGIC && hdr[1] == ODT_BB_VERSION && hdr[3] == 0u) {
                 CloseHandle(hPrev);
                 WCHAR prev_path[DUMP_PATH_LEN];
                 _snwprintf(prev_path, DUMP_PATH_LEN, L"%ls.prev", g_crash_bb_path);
@@ -504,24 +568,40 @@ ODT_EXPORT int32_t OdtCrash_Init(const wchar_t *captures_dir, const wchar_t *bla
                     copy_cstr(g_bb_view->wine_proton, sizeof(g_bb_view->wine_proton), g_wine_info);
                     copy_cstr(g_bb_view->phase, sizeof(g_bb_view->phase), "preloader");
                     FlushViewOfFile(g_bb_view, sizeof(OdtBlackBox));
+                } else {
+                    CloseHandle(g_bb_mapping);
+                    g_bb_mapping = NULL;
+                    CloseHandle(g_bb_file);
+                    g_bb_file = INVALID_HANDLE_VALUE;
                 }
+            } else {
+                CloseHandle(g_bb_file);
+                g_bb_file = INVALID_HANDLE_VALUE;
             }
         }
     }
 
+    ULONG stack_guarantee = 32768u;
+    SetThreadStackGuarantee(&stack_guarantee);
     OdtCrash_RefreshModules();
     // Use ONLY chained SetUnhandledExceptionFilter (re-chained after Unity/Mono init via OdtCrash_RechainHandlers).
     // NEVER install VEH or VCH: Mono's VEH catches managed NullReferenceException signals
     // and returns EXCEPTION_CONTINUE_EXECUTION, which triggers VCH on every normal handled NRE.
-    g_prev_uef = SetUnhandledExceptionFilter(odt_unhandled_exception_filter);
+    LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(odt_unhandled_exception_filter);
+    if (prev && prev != odt_unhandled_exception_filter) {
+        g_orig_uef = prev;
+    }
     return 0;
 }
 
 ODT_EXPORT void OdtCrash_RechainHandlers(void) {
     if (InterlockedCompareExchange(&g_crash_disabled, 0, 0) != 0) return;
+    if (InterlockedCompareExchange(&g_crash_inited, 0, 0) == 0) return;
+    ULONG stack_guarantee = 32768u;
+    SetThreadStackGuarantee(&stack_guarantee);
     LPTOP_LEVEL_EXCEPTION_FILTER cur = SetUnhandledExceptionFilter(odt_unhandled_exception_filter);
-    if (cur && cur != odt_unhandled_exception_filter) {
-        g_prev_uef = cur;
+    if (cur && cur != odt_unhandled_exception_filter && cur != g_orig_uef) {
+        InterlockedExchangePointer((PVOID volatile *)&g_rechained_uef, (PVOID)cur);
     }
     OdtCrash_RefreshModules();
 }
@@ -532,8 +612,8 @@ ODT_EXPORT void OdtCrash_SetBreadcrumb(const char *phase_utf8, const char *detai
         copy_cstr(g_bb_view->phase, sizeof(g_bb_view->phase), phase_utf8);
     if (detail_utf8)
         copy_cstr(g_bb_view->active_plugin, sizeof(g_bb_view->active_plugin), detail_utf8);
-    LONG seq = InterlockedIncrement(&g_bb_view->log_seq) - 1;
-    uint32_t slot = (uint32_t)(seq % (LONG)ODT_BB_LOG_SLOTS);
+    uint32_t seq = (uint32_t)(InterlockedIncrement(&g_bb_view->log_seq) - 1);
+    uint32_t slot = seq & (ODT_BB_LOG_SLOTS - 1u);
     snprintf(g_bb_view->logs[slot], ODT_BB_LOG_LEN, "[%s] %s",
         phase_utf8 ? phase_utf8 : "phase",
         detail_utf8 ? detail_utf8 : "");
@@ -542,8 +622,8 @@ ODT_EXPORT void OdtCrash_SetBreadcrumb(const char *phase_utf8, const char *detai
 
 ODT_EXPORT void OdtCrash_AppendLog(uint64_t qpc_ticks, int32_t frame, const char *line_utf8) {
     if (!g_bb_view || !line_utf8) return;
-    LONG seq = InterlockedIncrement(&g_bb_view->log_seq) - 1;
-    uint32_t slot = (uint32_t)(seq % (LONG)ODT_BB_LOG_SLOTS);
+    uint32_t seq = (uint32_t)(InterlockedIncrement(&g_bb_view->log_seq) - 1);
+    uint32_t slot = seq & (ODT_BB_LOG_SLOTS - 1u);
     snprintf(g_bb_view->logs[slot], ODT_BB_LOG_LEN, "F%d@%llu %s",
         frame, (unsigned long long)qpc_ticks, line_utf8);
     g_bb_view->logs[slot][ODT_BB_LOG_LEN - 1u] = '\0';
@@ -579,7 +659,9 @@ ODT_EXPORT int32_t OdtCrash_GetWineProton(char *out_buf, int32_t out_cap) {
 ODT_EXPORT void OdtHang_SetGameplayContext(int32_t in_raid, int32_t is_loading, const char *screen_utf8) {
     InterlockedExchange(&g_ctx_in_raid, in_raid ? 1 : 0);
     InterlockedExchange(&g_ctx_is_loading, is_loading ? 1 : 0);
+    AcquireSRWLockExclusive(&g_cfg_lock);
     copy_cstr(g_ctx_screen, sizeof(g_ctx_screen), screen_utf8 ? screen_utf8 : "");
+    ReleaseSRWLockExclusive(&g_cfg_lock);
     if (g_bb_view) {
         InterlockedExchange(&g_bb_view->in_raid, in_raid ? 1 : 0);
         InterlockedExchange(&g_bb_view->is_loading, is_loading ? 1 : 0);
@@ -598,34 +680,38 @@ ODT_EXPORT int32_t OdtCrash_ReadBlackBoxJson(const wchar_t *bb_path, char **out_
     DWORD nr = 0;
     BOOL ok = ReadFile(hf, bb, (DWORD)sizeof(OdtBlackBox), &nr, NULL);
     CloseHandle(hf);
-    if (!ok || nr < 64u || bb->magic != ODT_BB_MAGIC) {
+    if (!ok || nr < 64u || bb->magic != ODT_BB_MAGIC || bb->version != ODT_BB_VERSION) {
         free(bb);
         return -4;
     }
+
+    double ram_mb   = isfinite(bb->ram_mb) ? (double)bb->ram_mb : 0.0;
+    double mono_mb  = isfinite(bb->mono_mb) ? (double)bb->mono_mb : 0.0;
+    double vram_l   = isfinite(bb->vram_local_mb) ? (double)bb->vram_local_mb : 0.0;
+    double vram_nl  = isfinite(bb->vram_nonlocal_mb) ? (double)bb->vram_nonlocal_mb : 0.0;
 
     JsonWriter jw;
     jw_init_heap(&jw, 4096u);
     jw_printf(&jw, "{\"version\":%u,\"pid\":%u,\"clean_exit\":%s,\"start_utc\":",
         bb->version, bb->pid, bb->clean_exit ? "true" : "false");
-    jw_json_str(&jw, bb->start_utc);
-    jw_puts(&jw, ",\"wine_proton\":"); jw_json_str(&jw, bb->wine_proton);
-    jw_puts(&jw, ",\"phase\":");       jw_json_str(&jw, bb->phase);
-    jw_puts(&jw, ",\"active_plugin\":"); jw_json_str(&jw, bb->active_plugin);
-    jw_puts(&jw, ",\"screen_type\":"); jw_json_str(&jw, bb->screen_type);
+    jw_json_str_n(&jw, bb->start_utc, sizeof(bb->start_utc));
+    jw_puts(&jw, ",\"wine_proton\":");   jw_json_str_n(&jw, bb->wine_proton, sizeof(bb->wine_proton));
+    jw_puts(&jw, ",\"phase\":");         jw_json_str_n(&jw, bb->phase, sizeof(bb->phase));
+    jw_puts(&jw, ",\"active_plugin\":"); jw_json_str_n(&jw, bb->active_plugin, sizeof(bb->active_plugin));
+    jw_puts(&jw, ",\"screen_type\":");   jw_json_str_n(&jw, bb->screen_type, sizeof(bb->screen_type));
     jw_printf(&jw, ",\"in_raid\":%s,\"is_loading\":%s,\"last_frame\":%d,\"last_qpc\":%llu,"
         "\"ram_mb\":%.1f,\"mono_mb\":%.1f,\"vram_local_mb\":%.1f,\"vram_nonlocal_mb\":%.1f,\"breadcrumbs\":[",
         bb->in_raid ? "true" : "false", bb->is_loading ? "true" : "false",
         (int)bb->last_frame, (unsigned long long)bb->last_qpc,
-        (double)bb->ram_mb, (double)bb->mono_mb, (double)bb->vram_local_mb, (double)bb->vram_nonlocal_mb);
+        ram_mb, mono_mb, vram_l, vram_nl);
 
-    LONG seq = bb->log_seq;
-    LONG total = (seq > (LONG)ODT_BB_LOG_SLOTS) ? (LONG)ODT_BB_LOG_SLOTS : seq;
-    LONG start = (seq > (LONG)ODT_BB_LOG_SLOTS) ? (seq - (LONG)ODT_BB_LOG_SLOTS) : 0;
-    for (LONG k = 0; k < total; ++k) {
-        if (k > 0) jw_puts(&jw, ",");
-        uint32_t idx = (uint32_t)((start + k) % (LONG)ODT_BB_LOG_SLOTS);
-        bb->logs[idx][ODT_BB_LOG_LEN - 1u] = '\0';
-        jw_json_str(&jw, bb->logs[idx]);
+    uint32_t seq = (bb->log_seq > 0) ? (uint32_t)bb->log_seq : 0u;
+    uint32_t total = (seq > ODT_BB_LOG_SLOTS) ? ODT_BB_LOG_SLOTS : seq;
+    uint32_t start = seq - total;
+    for (uint32_t k = 0; k < total; ++k) {
+        if (k > 0u) jw_puts(&jw, ",");
+        uint32_t idx = (start + k) & (ODT_BB_LOG_SLOTS - 1u);
+        jw_json_str_n(&jw, bb->logs[idx], ODT_BB_LOG_LEN);
     }
     jw_puts(&jw, "]}");
     free(bb);

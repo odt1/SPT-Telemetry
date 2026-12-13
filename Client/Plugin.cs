@@ -149,7 +149,10 @@ public sealed class Plugin : BaseUnityPlugin
             BuildStatus,
             () => _remoteControlEnabled,
             _hangWatchdog,
-            _gpuProbe);
+            _gpuProbe,
+            () => _heartbeatRing?.SnapshotChronological(),
+            () => _sessionHistory?.DeltaSinceLastClean,
+            () => _previousSessionNote);
 
         TelemetryConfig.EnableHttpControlPlane.SettingChanged += OnControlPlaneSettingChanged;
         TelemetryConfig.ListenPort.SettingChanged += OnControlPlaneSettingChanged;
@@ -356,21 +359,7 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 var scalars = _recorder.LatestScalars;
                 _raidLedger?.Tick2Hz(ref scalars);
-                var rolling = _recorder.GetRollingStats();
-                double fpsP50 = 0.0, fpsP95 = 0.0;
-                if (rolling != null)
-                {
-                    try
-                    {
-                        var rt = rolling.GetType();
-                        object p50v = rt.GetProperty("p50_dt_ms")?.GetValue(rolling);
-                        object p95v = rt.GetProperty("p95_dt_ms")?.GetValue(rolling);
-                        if (p50v is double d50 && d50 > 0.01) fpsP50 = 1000.0 / d50;
-                        if (p95v is double d95 && d95 > 0.01) fpsP95 = 1000.0 / d95;
-                    }
-                    catch { }
-                }
-                _heartbeatRing?.Tick2Hz(ref scalars, fpsP50, fpsP95, LeakWatchdogDomain.RealErrorsTotal);
+                _heartbeatRing?.Tick2Hz(ref scalars, _recorder, LeakWatchdogDomain.RealErrorsTotal);
 
                 bool isLoading = !scalars.InRaid && !scalars.InHideout && UnityEngine.SceneManagement.SceneManager.sceneCount > 1;
                 HangWatchdog.SetGameplayContext(scalars.InRaid, isLoading, _lastScreenType ?? "Unknown");
@@ -436,11 +425,22 @@ public sealed class Plugin : BaseUnityPlugin
             string latestCrashRaw = null;
             if (Directory.Exists(CapturesDir))
             {
-                var crashFiles = Directory.GetFiles(CapturesDir, "crash_raw*.json", SearchOption.TopDirectoryOnly);
-                if (crashFiles.Length > 0)
+                var crashFiles = new List<string>();
+                foreach (string f in Directory.GetFiles(CapturesDir, "crash_raw*.json", SearchOption.TopDirectoryOnly))
                 {
-                    Array.Sort(crashFiles, StringComparer.OrdinalIgnoreCase);
-                    latestCrashRaw = crashFiles[crashFiles.Length - 1];
+                    if (!f.EndsWith(".packaged", StringComparison.OrdinalIgnoreCase))
+                        crashFiles.Add(f);
+                }
+                foreach (string dir in Directory.GetDirectories(CapturesDir, "crash_*", SearchOption.TopDirectoryOnly))
+                {
+                    string candidate = Path.Combine(dir, "crash_raw.json");
+                    if (File.Exists(candidate))
+                        crashFiles.Add(candidate);
+                }
+                if (crashFiles.Count > 0)
+                {
+                    crashFiles.Sort((a, b) => File.GetLastWriteTimeUtc(a).CompareTo(File.GetLastWriteTimeUtc(b)));
+                    latestCrashRaw = crashFiles[crashFiles.Count - 1];
                 }
             }
 
@@ -502,7 +502,14 @@ public sealed class Plugin : BaseUnityPlugin
         if (_cleanExitMarked) return;
         _cleanExitMarked = true;
         try { HangWatchdog.MarkCleanExit(); } catch { }
-        try { _sessionHistory?.MarkCleanExit(null, LeakWatchdogDomain.RealErrorsTotal); } catch { }
+        double? fpsP50 = null;
+        try
+        {
+            if (_recorder != null && _recorder.TryGetRollingPercentilesMs(out double p50Ms, out _) && p50Ms > 0.01)
+                fpsP50 = Math.Round(1000.0 / p50Ms, 1);
+        }
+        catch { }
+        try { _sessionHistory?.MarkCleanExit(fpsP50, LeakWatchdogDomain.RealErrorsTotal); } catch { }
     }
 
     private void OnDestroy()
@@ -779,6 +786,7 @@ public sealed class Plugin : BaseUnityPlugin
             bench = _bench.GetStatus(),
             probe = _probes.GetStatus(),
             alloc_running = _alloc?.IsRunning ?? false,
+            gpu_probe_running = _gpuProbe?.IsRunning ?? false,
             hang_watchdog = new
             {
                 running = _hangWatchdog?.IsRunning ?? false,

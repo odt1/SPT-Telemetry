@@ -183,12 +183,13 @@ internal static class LiveInspector
         string path = body?.Value<string>("path");
         string sceneFilter = body?.Value<string>("scene");
         int? instanceId = body?.Value<int?>("instance_id");
+        bool scanAll = body?.Value<bool?>("scan_all") ?? false;
         string memberPath = body?.Value<string>("member");
         bool includeNonPublic = body?.Value<bool?>("include_non_public") ?? false;
         int maxItems = Math.Clamp(body?.Value<int?>("max_items") ?? 16, 0, 128);
 
         SplitImplicitMemberChain(ref typeName, ref memberPath);
-        ResolveInspectRoot(typeName, path, sceneFilter, instanceId, out object rootInstance, out Type rootType, out string targetLabel);
+        ResolveInspectRoot(typeName, path, sceneFilter, instanceId, scanAll, out object rootInstance, out Type rootType, out string targetLabel);
 
         if (string.IsNullOrWhiteSpace(memberPath))
         {
@@ -284,8 +285,9 @@ internal static class LiveInspector
         if (valueToken == null)
             throw new ArgumentException("core/inspect set_member requires 'value'.");
 
+        bool scanAll = body?.Value<bool?>("scan_all") ?? false;
         SplitImplicitMemberChain(ref typeName, ref memberPath);
-        ResolveInspectRoot(typeName, path, sceneFilter, instanceId, out object rootInstance, out Type rootType, out string targetLabel);
+        ResolveInspectRoot(typeName, path, sceneFilter, instanceId, scanAll, out object rootInstance, out Type rootType, out string targetLabel);
 
         var tokens = ParseMemberPath(memberPath);
         if (tokens.Count == 0 || tokens[tokens.Count - 1].IsIndex)
@@ -474,6 +476,7 @@ internal static class LiveInspector
             }
             if (target is IEnumerable seq && !(target is string))
             {
+                if (elemIdx > 10000) return false;
                 int cur = 0;
                 foreach (var item in seq)
                 {
@@ -483,7 +486,7 @@ internal static class LiveInspector
                         valueType = value?.GetType() ?? typeof(object);
                         return true;
                     }
-                    cur++;
+                    if (++cur > 10000) break;
                 }
             }
         }
@@ -526,6 +529,7 @@ internal static class LiveInspector
         string path,
         string sceneFilter,
         int? instanceId,
+        bool scanAll,
         out object instance,
         out Type type,
         out string label)
@@ -539,6 +543,10 @@ internal static class LiveInspector
             Type searchType = (resolvedType != null && typeof(UnityEngine.Object).IsAssignableFrom(resolvedType))
                 ? resolvedType
                 : typeof(UnityEngine.Object);
+            if (searchType == typeof(UnityEngine.Object) && !scanAll)
+            {
+                throw new ArgumentException("instance_id lookup requires a concrete UnityEngine.Object 'type' (e.g. GameObject, Camera) or explicit 'scan_all': true to avoid scanning every loaded Unity object.");
+            }
             UnityEngine.Object hit = null;
             foreach (var obj in Resources.FindObjectsOfTypeAll(searchType))
             {

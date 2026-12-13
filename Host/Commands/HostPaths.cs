@@ -13,7 +13,6 @@ internal static class HostPaths
 {
     public const string DefaultHost = "127.0.0.1";
     public const int DefaultPort = 7777;
-    public const int DefaultWatchPort = 7778;
     public const string EftProcessName = "EscapeFromTarkov.exe";
 
     private static readonly string WptDefaultDir = @"C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit";
@@ -24,12 +23,7 @@ internal static class HostPaths
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool QueryPerformanceFrequency(out long freq);
 
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool QueryPerformanceCounter(out long counter);
-
     public static long GetQpcFrequency() => QueryPerformanceFrequency(out long f) && f > 0 ? f : 10_000_000L;
-    public static long GetQpcNow() => QueryPerformanceCounter(out long c) ? c : 0L;
 
     public static bool IsAdmin()
     {
@@ -141,13 +135,20 @@ internal static class HostPaths
 
     public static string ExtractEmbeddedWprp()
     {
-        string outPath = Path.Combine(Path.GetTempPath(), "odt_telem_eft_cpu.wprp");
-        var asm = typeof(HostPaths).Assembly;
-        using var stream = asm.GetManifestResourceStream("OdtTelemetry.Host.Resources.eft_cpu.wprp");
-        if (stream == null) return null;
-        using var fs = File.Create(outPath);
-        stream.CopyTo(fs);
-        return outPath;
+        try
+        {
+            var asm = typeof(HostPaths).Assembly;
+            string resName = asm.GetManifestResourceNames()
+                .FirstOrDefault(n => n.EndsWith("eft_cpu.wprp", StringComparison.OrdinalIgnoreCase));
+            if (resName == null) return null;
+            string outPath = Path.Combine(Path.GetTempPath(), "odt_telem_eft_cpu.wprp");
+            using var stream = asm.GetManifestResourceStream(resName);
+            if (stream == null) return null;
+            using var fs = File.Create(outPath);
+            stream.CopyTo(fs);
+            return outPath;
+        }
+        catch { return null; }
     }
 
     public static List<string> FindRecentLocalWerDumps(DateTime? aroundUtc, int windowHours = 24)

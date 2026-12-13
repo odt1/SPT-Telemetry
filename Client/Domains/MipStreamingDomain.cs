@@ -16,6 +16,7 @@ using EFT.Visual;
 using GPUInstancer;
 using HarmonyLib;
 using OdtTelemetry.Core;
+using OdtTelemetry.Shared.Analysis;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
@@ -471,18 +472,37 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         return false;
     }
 
+    private static int _cachedSceneHandle = int.MinValue;
+    private static bool _cachedSceneInRaid;
+    private static bool _cachedSceneInHideout;
+    private static string _cachedSceneKey;
+
     private static string BuildUploadSceneKey(bool inRaid, bool inHideout)
     {
-        string sceneName = string.Empty;
         try
         {
-            sceneName = SceneManager.GetActiveScene().name ?? string.Empty;
+            Scene active = SceneManager.GetActiveScene();
+            int handle = active.handle;
+            if (handle == _cachedSceneHandle &&
+                inRaid == _cachedSceneInRaid &&
+                inHideout == _cachedSceneInHideout &&
+                _cachedSceneKey != null)
+            {
+                return _cachedSceneKey;
+            }
+            string sceneName = active.name ?? string.Empty;
+            string mode = inRaid ? "raid" : (inHideout ? "hideout" : "menu");
+            string key = $"{sceneName}|{mode}";
+            _cachedSceneHandle = handle;
+            _cachedSceneInRaid = inRaid;
+            _cachedSceneInHideout = inHideout;
+            _cachedSceneKey = key;
+            return key;
         }
         catch
         {
+            return inRaid ? "|raid" : (inHideout ? "|hideout" : "|menu");
         }
-        string mode = inRaid ? "raid" : (inHideout ? "hideout" : "menu");
-        return $"{sceneName}|{mode}";
     }
 
     private static bool? ReadConfigEntryBool(Type settingsType, string fieldName, out ConfigEntryBase entry)

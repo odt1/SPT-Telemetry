@@ -9,22 +9,20 @@
 #>
 $ErrorActionPreference = 'Stop'
 
-$exeCandidates = @(
-    (Join-Path $PSScriptRoot 'telem.exe'),
-    (Join-Path $PSScriptRoot 'Host\bin\Release\net10.0\win-x64\publish\telem.exe'),
-    (Join-Path $PSScriptRoot 'Host\bin\Debug\net10.0\telem.exe')
-)
-
+$siblingExe = Join-Path $PSScriptRoot 'telem.exe'
 $telemExe = $null
-foreach ($c in $exeCandidates) {
-    if (Test-Path -LiteralPath $c -PathType Leaf) {
-        $telemExe = $c
-        break
+if (Test-Path -LiteralPath $siblingExe -PathType Leaf) {
+    $telemExe = $siblingExe
+} else {
+    $buildCandidates = @(
+        (Join-Path $PSScriptRoot 'Host\bin\Release\net10.0\win-x64\publish\telem.exe'),
+        (Join-Path $PSScriptRoot 'Host\bin\Debug\net10.0\telem.exe')
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        ForEach-Object { Get-Item -LiteralPath $_ } |
+        Sort-Object LastWriteTimeUtc -Descending
+    if ($buildCandidates.Count -gt 0) {
+        $telemExe = $buildCandidates[0].FullName
     }
-}
-
-if (-not $telemExe) {
-    throw "telem.exe not found under $PSScriptRoot. Build/publish Host\Telem.Cli.csproj first."
 }
 
 $wantsStdin = $false
@@ -36,9 +34,23 @@ foreach ($arg in $args) {
     }
 }
 
-if ($wantsStdin -and $MyInvocation.ExpectingInput) {
-    $input | & $telemExe @args
-} else {
-    & $telemExe @args
+if ($telemExe) {
+    if ($wantsStdin -and $MyInvocation.ExpectingInput) {
+        $input | & $telemExe @args
+    } else {
+        & $telemExe @args
+    }
+    exit $LASTEXITCODE
 }
-exit $LASTEXITCODE
+
+$proj = Join-Path $PSScriptRoot 'Host\Telem.Cli.csproj'
+if (Test-Path -LiteralPath $proj -PathType Leaf) {
+    if ($wantsStdin -and $MyInvocation.ExpectingInput) {
+        $input | dotnet run --project $proj -- @args
+    } else {
+        dotnet run --project $proj -- @args
+    }
+    exit $LASTEXITCODE
+}
+
+throw "telem.exe not found under $PSScriptRoot. Build/publish Host\Telem.Cli.csproj first."

@@ -1,0 +1,648 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using OdtTelemetry.Host.Commands;
+using OdtTelemetry.Host.Forensics;
+using OdtTelemetry.Host.Store;
+using OdtTelemetry.Shared.Analysis;
+using OdtTelemetry.Shared.Contracts;
+using OdtTelemetry.Shared.Rendering;
+using OdtTelemetry.Shared.Serialization;
+
+namespace OdtTelemetry.Host.Orchestration;
+
+/// <summary>
+/// Live host orchestration workflows for telem.exe:
+/// - `capture` (synchronized client capture + optional WPR/PresentMon + optional surgical/GPU probe + report)
+/// - `bench` (run/poll bracketed A/B preset + phase delta &amp; GPU clock-boost confound report)
+/// - `gpuprobe` (run/poll D3D11 + ComputeBuffer profiler + formatted pass/buffer table)
+/// - `smoke` (automated multi-raid soak/regression driver via menu automation endpoints)
+/// - `watch` (127.0.0.1:7778 listener for Shift+F10 in-game deep capture triggers)
+/// - `harvest` (offline game/server log + crash/blackbox collector even when EFT is closed)
+/// </summary>
+internal static class LiveOrchestrator
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
+
+    internal static int RunCapture(
+        double durationSec,
+        string tag,
+        bool useWpr,
+        bool usePresentMon,
+        string probePreset,
+        bool runGpuProbe,
+        bool enablePlayerLoop,
+        string outPath)
+    {
+        using var client = new LiveHttpClient(timeoutSec: 30.0);
+        client.CheckEngineFixesDisabledAllWarning();
+
+        string wprExe = useWpr ? HostPaths.FindWprExe() : null;
+        string pmExe = usePresentMon ? HostPaths.FindPresentMonExe() : null;
+        if (useWpr && string.IsNullOrEmpty(wprExe))
+            Console.Error.WriteLine("[WARN] --wpr requested but wpr.exe not found; continuing without WPR.");
+        if (usePresentMon && string.IsNullOrEmpty(pmExe))
+            Console.Error.WriteLine("[WARN] --presentmon requested but PresentMon not found; continuing without PresentMon.");
+        if (useWpr && !HostPaths.IsAdmin())
+            Console.Error.WriteLine("[WARN] --wpr usually requires an elevated (Admin) shell.");
+
+        string wprProfilePath = null;
+        bool wprStarted = false;
+        Process pmProc = null;
+
+        // Start client capture first so we know exact capture directory
+        string startBody = $"{{\"tag\":{JsonStr(tag ?? "capture")},\"enable_player_loop\":{(enablePlayerLoop ? "true" : "false")}}}";
+        string startResp = client.PostJsonRaw("/capture/start", startBody);
+        string capDir = null;
+        string capId = null;
+        using (var doc = JsonDocument.Parse(startResp))
+        {
+            var r = LiveHttpClient.UnwrapData(doc.RootElement);
+            if (r.TryGetProperty("directory", out var d)) capDir = d.GetString();
+            if (r.TryGetProperty("id", out var id)) capId = id.GetString();
+        }
+        Console.Error.WriteLine($"[capture] Started {capId ?? "(capture)"} for {durationSec:F1}s -> {capDir}");
+
+        try
+        {
+            if (useWpr && !string.IsNullOrEmpty(wprExe))
+            {
+                wprProfilePath = ExtractEmbeddedWprp();
+                if (!string.IsNullOrEmpty(wprProfilePath))
+                {
+                    int rc = RunProcess(wprExe, $"-start \"{wprProfilePath}!EftCpuProfile\" -filemode", 15000);
+                    wprStarted = rc == 0;
+                    if (!wprStarted) Console.Error.WriteLine($"[WARN] wpr -start failed (rc={rc}).");
+                }
+            }
+
+            if (usePresentMon && !string.IsNullOrEmpty(pmExe) && !string.IsNullOrEmpty(capDir))
+            {
+                string pmCsv = Path.Combine(capDir, "presentmon.csv");
+                pmProc = StartBackgroundProcess(pmExe, $"--process_name EscapeFromTarkov.exe --output_file \"{pmCsv}\" --stop_existing_session --no_console_stats");
+            }
+
+            if (!string.IsNullOrWhiteSpace(probePreset))
+            {
+                double pDur = Math.Min(durationSec, 5.0);
+                client.PostJsonRaw("/probe/run", $"{{\"preset\":{JsonStr(probePreset)},\"duration_sec\":{pDur.ToString("F2", CultureInfo.InvariantCulture)},\"capture_callers\":true}}");
+            }
+            if (runGpuProbe)
+            {
+                double gDur = Math.Min(durationSec, 4.0);
+                client.PostJsonRaw("/gpuprobe/run", $"{{\"duration_sec\":{gDur.ToString("F2", CultureInfo.InvariantCulture)},\"track_compute_buffers\":true,\"hook_d3d_context\":true}}");
+            }
+
+            Thread.Sleep((int)Math.Max(200, durationSec * 1000));
+        }
+        finally
+        {
+            try { client.PostJsonRaw("/capture/stop", "{}"); } catch { }
+
+            if (pmProc != null)
+            {
+                try { if (!pmProc.HasExited) pmProc.Kill(); } catch { }
+                try { pmProc.Dispose(); } catch { }
+            }
+
+            if (wprStarted && !string.IsNullOrEmpty(capDir))
+            {
+                string etlPath = Path.Combine(capDir, "trace.etl");
+                int rc = RunProcess(wprExe, $"-stop \"{etlPath}\"", 60000);
+                if (rc == 0) Console.Error.WriteLine($"[capture] Saved ETW trace -> {etlPath}");
+                else Console.Error.WriteLine($"[WARN] wpr -stop returned {rc}");
+            }
+        }
+
+        if (!string.IsNullOrEmpty(capDir) && Directory.Exists(capDir))
+        {
+            // Grab companion snapshots & status cleanly
+            string snapsDir = Path.Combine(capDir, "snapshots");
+            Directory.CreateDirectory(snapsDir);
+            SaveLiveEndpoint(client, "/status", Path.Combine(capDir, "status.json"));
+            foreach (string dom in new[] { "errors", "memory", "hangs", "bots", "scene", "mipstreaming", "culling" })
+                SaveLiveEndpoint(client, $"/snapshot/{dom}?fast=true", Path.Combine(snapsDir, $"{dom}.json"));
+
+            if (runGpuProbe)
+                SaveLiveEndpoint(client, "/gpuprobe/status", Path.Combine(snapsDir, "gpuprobe.json"));
+            if (!string.IsNullOrWhiteSpace(probePreset))
+                SaveLiveEndpoint(client, "/probe/status", Path.Combine(snapsDir, $"probe_{probePreset}.json"));
+
+            using var handle = CaptureHandle.Open(capDir);
+            var sum = handle.BuildSummary();
+            string md = SummaryMarkdownRenderer.Render(sum);
+            File.WriteAllText(Path.Combine(capDir, "SUMMARY.md"), md, Utf8NoBom);
+            File.WriteAllText(Path.Combine(capDir, "REPORT.html"), ReportHtmlRenderer.Render(sum), Utf8NoBom);
+            WriteOut(md, outPath);
+        }
+        return 0;
+    }
+
+    internal static int RunGpuProbeFormatted(double durationSec, bool trackBuffers, bool hookD3d, string cameraFilter, bool asJson, string outPath)
+    {
+        using var client = new LiveHttpClient(timeoutSec: 30.0);
+        string body = $"{{\"duration_sec\":{durationSec.ToString("F2", CultureInfo.InvariantCulture)},\"track_compute_buffers\":{(trackBuffers ? "true" : "false")},\"hook_d3d_context\":{(hookD3d ? "true" : "false")}"
+            + (string.IsNullOrWhiteSpace(cameraFilter) ? "}" : $",\"camera\":{JsonStr(cameraFilter)}}}");
+        client.PostJsonRaw("/gpuprobe/run", body);
+
+        // Poll until finished (max duration + 8s)
+        var deadline = DateTime.UtcNow.AddSeconds(durationSec + 8.0);
+        Thread.Sleep((int)(durationSec * 1000) + 400);
+        string raw = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            raw = client.GetRaw("/gpuprobe/status");
+            using var doc = JsonDocument.Parse(raw);
+            var r = LiveHttpClient.UnwrapData(doc.RootElement);
+            if (!r.TryGetProperty("running", out var runEl) || !runEl.GetBoolean()) break;
+            Thread.Sleep(250);
+        }
+        raw ??= client.GetRaw("/gpuprobe/status");
+
+        // Persist in captures/_gpuprobes
+        try
+        {
+            string dir = Path.Combine(HostPaths.ResolveCapturesDir(), "_gpuprobes");
+            Directory.CreateDirectory(dir);
+            string saved = Path.Combine(dir, $"{DateTime.Now:yyyyMMdd-HHmmss}_gpuprobe.json");
+            File.WriteAllText(saved, raw, Utf8NoBom);
+            Console.Error.WriteLine($"Saved GPU probe result to {saved}");
+        }
+        catch { }
+
+        if (asJson)
+        {
+            WriteOut(raw, outPath);
+            return 0;
+        }
+
+        using var parsed = JsonDocument.Parse(raw);
+        var pRoot = LiveHttpClient.UnwrapData(parsed.RootElement);
+        if (!pRoot.TryGetProperty("last_result", out var lr) || lr.ValueKind != JsonValueKind.Object)
+        {
+            WriteOut(raw, outPath);
+            return 0;
+        }
+
+        var dto = JsonSerializer.Deserialize(lr.GetRawText(), TelemetryJsonContext.Default.GpuProbeResultDto);
+        if (dto == null) { WriteOut(raw, outPath); return 0; }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"# GPU & ComputeBuffer Probe ({dto.DurationSec:F2}s, {dto.FramesSampled} frames, disjoint drops: {dto.DisjointDrops})");
+        sb.AppendLine($"- **Total GPU p50**: {dto.TotalGpuP50Ms:F3} ms | **Median GPU Clock**: {(dto.GpuClockMedianMhz > 0 ? $"{dto.GpuClockMedianMhz:F0} MHz" : "n/a")}");
+        sb.AppendLine();
+
+        if (dto.Passes.Count > 0)
+        {
+            sb.AppendLine("## Per-Stage Pass Timings (Sorted by GPU p50)");
+            sb.AppendLine();
+            sb.AppendLine("| Camera | Stage | Pass | RT CPU p50 | GPU p50 | GPU p95 | Share | Dispatches | Draws | Upload KB | Readback KB | Buf CPU ms | UAV Haz | Dims |");
+            sb.AppendLine("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+            foreach (var p in dto.Passes)
+            {
+                sb.AppendLine($"| {p.Camera} | {p.Stage} | `{p.PassName}` | {p.RtCpuP50Ms:F3} | **{p.GpuP50Ms:F3}** | {p.GpuP95Ms:F3} | {p.GpuSharePct:F1}% | {p.Dispatches} | {p.Draws} | {p.BufferUploadKb:F1} | {p.BufferReadbackKb:F1} | {p.BufferCpuMs:F3} | {p.UavHazards} | {p.DispatchDims} |");
+            }
+            sb.AppendLine();
+        }
+
+        if (dto.ManagedBufferCallers.Count > 0)
+        {
+            sb.AppendLine("## Managed ComputeBuffer / DispatchCompute Callers");
+            sb.AppendLine();
+            sb.AppendLine("| Assembly | Caller | Operation | Calls/f | CPU ms/f | KB/f | Max Buf KB | Sync Readback |");
+            sb.AppendLine("|---|---|---|---:|---:|---:|---:|:---:|");
+            foreach (var c in dto.ManagedBufferCallers)
+            {
+                sb.AppendLine($"| `{c.OwnerAssembly}` | `{c.Caller}` | `{c.Op}` | {c.CallsPerFrame} | {c.CpuMsPerFrame:F3} | {c.BytesPerFrameKb:F1} | {c.MaxBufferSizeKb:F1} | {(c.IsSyncReadback ? "YES" : "-")} |");
+            }
+            sb.AppendLine();
+        }
+
+        if (dto.Findings.Count > 0)
+        {
+            sb.AppendLine("## Shader & GPU Findings");
+            sb.AppendLine();
+            foreach (var f in dto.Findings)
+                sb.AppendLine($"- **[`{f.Severity}`] {f.Id}**: {f.Title} - {f.Detail}");
+        }
+
+        WriteOut(sb.ToString(), outPath);
+        return 0;
+    }
+
+    internal static int RunBenchAndAnalyze(string specBody, bool wait, bool asJson, string outPath)
+    {
+        using var live = new LiveHttpClient(timeoutSec: 30.0);
+        live.CheckEngineFixesDisabledAllWarning();
+        string startRaw = live.PostJsonRaw("/bench/run", specBody);
+        if (!wait)
+        {
+            WriteOut(startRaw, outPath);
+            return 0;
+        }
+
+        string capDir = null;
+        double estSec = 10.0;
+        using (var d = JsonDocument.Parse(startRaw))
+        {
+            var dr = LiveHttpClient.UnwrapData(d.RootElement);
+            if (dr.TryGetProperty("capture_dir", out var cd)) capDir = cd.GetString();
+            if (dr.TryGetProperty("estimated_sec", out var es) && es.TryGetDouble(out double ev)) estSec = ev;
+        }
+        Console.Error.WriteLine($"[bench] Running (~{estSec:F1}s) -> {capDir}");
+
+        var deadline = DateTime.UtcNow.AddSeconds(Math.Max(30.0, estSec * 2.5 + 20.0));
+        while (DateTime.UtcNow < deadline)
+        {
+            Thread.Sleep(500);
+            string stRaw = live.GetRaw("/bench/status");
+            using var stDoc = JsonDocument.Parse(stRaw);
+            var sr = LiveHttpClient.UnwrapData(stDoc.RootElement);
+            bool running = sr.TryGetProperty("running", out var r) && r.GetBoolean();
+            bool writing = sr.TryGetProperty("writing", out var w) && w.GetBoolean();
+            if (!running && !writing) break;
+        }
+
+        if (string.IsNullOrEmpty(capDir) || !Directory.Exists(capDir))
+        {
+            WriteOut(live.GetRaw("/bench/status"), outPath);
+            return 0;
+        }
+
+        // Analyze per-phase stats + GPU clock confound check directly from frames.csv + phases.json
+        string report = AnalyzeBenchCapture(capDir, asJson);
+        WriteOut(report, outPath);
+        return 0;
+    }
+
+    internal static string AnalyzeBenchCapture(string capDir, bool asJson)
+    {
+        using var cap = CaptureHandle.Open(capDir);
+        var rows = cap.ReadFrames();
+        string phasesJson = cap.ReadText("phases.json");
+        var phaseNames = new Dictionary<int, string>();
+        if (!string.IsNullOrEmpty(phasesJson))
+        {
+            try
+            {
+                using var pdoc = JsonDocument.Parse(phasesJson);
+                if (pdoc.RootElement.TryGetProperty("phases", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var p in arr.EnumerateArray())
+                    {
+                        int idx = p.TryGetProperty("index", out var ip) ? ip.GetInt32() : -1;
+                        string nm = p.TryGetProperty("name", out var np) ? np.GetString() : $"phase_{idx}";
+                        if (idx >= 0) phaseNames[idx] = nm ?? $"phase_{idx}";
+                    }
+                }
+            }
+            catch { }
+        }
+
+        var byPhase = new SortedDictionary<int, List<FrameRow>>();
+        foreach (var r in rows)
+        {
+            if (r.IsSettle != 0 || r.PhaseIdx < 0) continue;
+            if (!byPhase.TryGetValue(r.PhaseIdx, out var list))
+            {
+                list = new List<FrameRow>();
+                byPhase[r.PhaseIdx] = list;
+            }
+            list.Add(r);
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"# Benchmark Phase Summary: `{cap.CaptureId}`");
+        sb.AppendLine();
+        sb.AppendLine("| Phase | Name | Frames | p50 dt ms | FPS p50 | p95 dt ms | Main ms | Render ms | Draws | GPU Util% | GPU Clock MHz |");
+        sb.AppendLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+        double minPhaseClock = double.MaxValue;
+        double maxPhaseClock = 0.0;
+        foreach (var kv in byPhase)
+        {
+            var sum = SignalAnalyzer.SummarizeFrames(kv.Value);
+            string nm = phaseNames.TryGetValue(kv.Key, out var n) ? n : $"Phase_{kv.Key}";
+            if (sum.GpuClockMedianMhz.HasValue && sum.GpuClockMedianMhz.Value > 0)
+            {
+                if (sum.GpuClockMedianMhz.Value < minPhaseClock) minPhaseClock = sum.GpuClockMedianMhz.Value;
+                if (sum.GpuClockMedianMhz.Value > maxPhaseClock) maxPhaseClock = sum.GpuClockMedianMhz.Value;
+            }
+            sb.AppendLine($"| {kv.Key} | `{nm}` | {sum.Count} | **{sum.P50DtMs:F3}** | {sum.FpsP50:F1} | {sum.P95DtMs:F3} | {sum.MainThreadP50Ms ?? 0:F2} | {sum.RenderThreadP50Ms ?? 0:F2} | {sum.DrawCallsMean ?? 0:F0} | {sum.GpuUtilMeanPct ?? 0:F0}% | {sum.GpuClockMedianMhz ?? 0:F0} |");
+        }
+
+        if (maxPhaseClock > 0 && minPhaseClock < double.MaxValue && (maxPhaseClock - minPhaseClock) / maxPhaseClock > 0.08)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"> **[WARN] GPU_CLOCK_CONFOUND**: Median GPU clock varied across phases ({minPhaseClock:F0} MHz to {maxPhaseClock:F0} MHz, >8%). Phase-to-phase GPU deltas may be confounded by dynamic boost/throttling.");
+        }
+
+        return sb.ToString();
+    }
+
+    internal static int RunSmoke(string map, int raids, double raidHoldSec, bool checkLeaks, string outPath)
+    {
+        using var client = new LiveHttpClient(timeoutSec: 30.0);
+        client.CheckEngineFixesDisabledAllWarning();
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"# ODT-Telemetry Automated Smoke Suite (`{map}`, {raids} raid(s), {raidHoldSec:F0}s/raid)");
+        sb.AppendLine();
+        bool allPass = true;
+
+        for (int r = 1; r <= raids; r++)
+        {
+            Console.Error.WriteLine($"[smoke] Raid {r}/{raids}: starting {map}...");
+            var swLoad = Stopwatch.StartNew();
+            client.PostJsonRaw("/action/menu/start_raid", $"{{\"map\":{JsonStr(map)}}}");
+
+            // Wait up to 180s for in_raid == true
+            bool entered = WaitForInRaid(client, wantInRaid: true, timeoutSec: 180.0);
+            swLoad.Stop();
+            if (!entered)
+            {
+                sb.AppendLine($"- **Raid {r} (`{map}`)**: **FAIL** - timed out waiting for raid load ({swLoad.Elapsed.TotalSeconds:F1}s).");
+                allPass = false;
+                break;
+            }
+
+            Thread.Sleep((int)(raidHoldSec * 1000));
+
+            string memRaw = client.GetRaw("/snapshot/memory");
+            string errRaw = client.GetRaw("/snapshot/errors");
+            string mipRaw = client.GetRaw("/snapshot/mipstreaming?fast=true");
+            string cullRaw = client.GetRaw("/snapshot/culling?fast=true");
+
+            int memAnom = ReadIntField(memRaw, "anomaly_count");
+            int mipAnom = ReadIntField(mipRaw, "anomaly_count");
+            int cullAnom = ReadIntField(cullRaw, "anomaly_count");
+            int errTotal = ReadIntField(errRaw, "total_errors");
+
+            Console.Error.WriteLine($"[smoke] Raid {r}/{raids}: leaving raid...");
+            var swUnload = Stopwatch.StartNew();
+            client.PostJsonRaw("/action/menu/leave_raid", "{}");
+            bool exited = WaitForInRaid(client, wantInRaid: false, timeoutSec: 120.0);
+            swUnload.Stop();
+
+            string leakNote = "";
+            if (exited && checkLeaks)
+            {
+                Thread.Sleep(5000);
+                string leakRaw = client.GetRaw("/snapshot/leaks?now=1");
+                int survivors = 0;
+                using (var ldoc = JsonDocument.Parse(leakRaw))
+                {
+                    var lr = LiveHttpClient.UnwrapData(ldoc.RootElement);
+                    if (lr.TryGetProperty("last_scan", out var ls) && ls.TryGetProperty("surviving_total", out var st))
+                        survivors = st.GetInt32();
+                }
+                leakNote = $", leak_survivors={survivors}";
+            }
+
+            sb.AppendLine($"- **Raid {r} (`{map}`)**: load={swLoad.Elapsed.TotalSeconds:F1}s, unload={swUnload.Elapsed.TotalSeconds:F1}s, errors={errTotal}, anomalies(mem={memAnom}, mip={mipAnom}, cull={cullAnom}){leakNote} -> **{(exited && memAnom == 0 ? "PASS" : "WARN")}**");
+            if (!exited) allPass = false;
+        }
+
+        sb.AppendLine();
+        sb.AppendLine($"**Verdict**: {(allPass ? "PASS" : "FAIL / WARN")}");
+        WriteOut(sb.ToString(), outPath);
+        return allPass ? 0 : 1;
+    }
+
+    internal static int RunWatch(int listenPort, double durationSec, bool useWpr, bool usePresentMon)
+    {
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{listenPort}/");
+        listener.Start();
+        Console.WriteLine($"ODT-Telemetry host watch listening on http://127.0.0.1:{listenPort}/trigger (press Shift+F10 in-game, Ctrl+C to stop)...");
+
+        while (true)
+        {
+            var ctx = listener.GetContext();
+            string tag = "hotkey";
+            try
+            {
+                using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                string body = sr.ReadToEnd();
+                if (!string.IsNullOrWhiteSpace(body))
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    if (doc.RootElement.TryGetProperty("tag", out var t)) tag = t.GetString() ?? "hotkey";
+                }
+            }
+            catch { }
+
+            byte[] ok = Encoding.UTF8.GetBytes("{\"accepted\":true}");
+            ctx.Response.StatusCode = 200;
+            ctx.Response.ContentType = "application/json";
+            ctx.Response.ContentLength64 = ok.Length;
+            ctx.Response.OutputStream.Write(ok, 0, ok.Length);
+            ctx.Response.Close();
+
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] Trigger received (tag={tag}); starting {durationSec:F0}s capture...");
+            try
+            {
+                RunCapture(durationSec, tag, useWpr, usePresentMon, null, false, true, null);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[watch] Capture failed: {ex.Message}");
+            }
+        }
+    }
+
+    internal static int RunHarvest(string outDirArg)
+    {
+        string sptRoot = HostPaths.ResolveSptRoot();
+        string capsDir = HostPaths.ResolveCapturesDir(sptRoot);
+        string destDir = !string.IsNullOrWhiteSpace(outDirArg)
+            ? Path.GetFullPath(outDirArg)
+            : Path.Combine(capsDir, $"{DateTime.Now:yyyyMMdd-HHmmss}_harvest");
+        Directory.CreateDirectory(destDir);
+        string logsDir = Path.Combine(destDir, "logs");
+        Directory.CreateDirectory(logsDir);
+
+        int copied = 0;
+        void TryCopy(string src, string dst)
+        {
+            if (string.IsNullOrWhiteSpace(src) || !File.Exists(src)) return;
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+                using var s = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var d = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None);
+                s.CopyTo(d);
+                copied++;
+            }
+            catch { }
+        }
+
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string unityDir = Path.Combine(userProfile, "AppData", "LocalLow", "Battlestate Games", "EscapeFromTarkov");
+        TryCopy(Path.Combine(unityDir, "Player.log"), Path.Combine(logsDir, "Player.log"));
+        TryCopy(Path.Combine(unityDir, "Player-prev.log"), Path.Combine(logsDir, "Player-prev.log"));
+        TryCopy(Path.Combine(sptRoot, "BepInEx", "LogOutput.log"), Path.Combine(logsDir, "LogOutput.log"));
+
+        string eftLogs = Path.Combine(sptRoot, "Logs");
+        if (Directory.Exists(eftLogs))
+        {
+            var latest = new DirectoryInfo(eftLogs).GetDirectories("log_*").OrderByDescending(d => d.LastWriteTimeUtc).FirstOrDefault();
+            if (latest != null)
+            {
+                foreach (var f in latest.GetFiles("*.log"))
+                    TryCopy(f.FullName, Path.Combine(logsDir, "eft", latest.Name, f.Name));
+            }
+        }
+
+        string srvLogs = Path.Combine(sptRoot, "SPT", "user", "logs");
+        if (Directory.Exists(srvLogs))
+        {
+            var latestSrv = new DirectoryInfo(srvLogs).GetFiles("spt*.log").OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault();
+            if (latestSrv != null) TryCopy(latestSrv.FullName, Path.Combine(logsDir, "server", latestSrv.Name));
+        }
+
+        // Also harvest latest crash_raw.json if present
+        if (Directory.Exists(capsDir))
+        {
+            var crashRaw = Directory.GetFiles(capsDir, "crash_raw*.json", SearchOption.TopDirectoryOnly)
+                .OrderByDescending(f => File.GetLastWriteTimeUtc(f)).FirstOrDefault();
+            if (crashRaw != null) TryCopy(crashRaw, Path.Combine(destDir, "crash_raw.json"));
+        }
+
+        using var cap = CaptureHandle.Open(destDir);
+        var sum = cap.BuildSummary();
+        if (sum.Crash != null) CrashSymbolizer.Enrich(sum.Crash);
+        File.WriteAllText(Path.Combine(destDir, "SUMMARY.md"), SummaryMarkdownRenderer.Render(sum), Utf8NoBom);
+        File.WriteAllText(Path.Combine(destDir, "REPORT.html"), ReportHtmlRenderer.Render(sum), Utf8NoBom);
+
+        Console.WriteLine($"Harvested {copied} file(s) -> {destDir}");
+        Console.WriteLine($"Generated {Path.Combine(destDir, "SUMMARY.md")} and {Path.Combine(destDir, "REPORT.html")}");
+        return 0;
+    }
+
+    // --- Helpers ---
+
+    private static bool WaitForInRaid(LiveHttpClient client, bool wantInRaid, double timeoutSec)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                string st = client.GetRaw("/status");
+                using var doc = JsonDocument.Parse(st);
+                var sr = LiveHttpClient.UnwrapData(doc.RootElement);
+                bool inRaid = sr.TryGetProperty("in_raid", out var ir) && ir.GetBoolean();
+                if (inRaid == wantInRaid) return true;
+            }
+            catch { }
+            Thread.Sleep(1000);
+        }
+        return false;
+    }
+
+    private static int ReadIntField(string json, string prop)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var r = LiveHttpClient.UnwrapData(doc.RootElement);
+            if (r.TryGetProperty(prop, out var v) && v.TryGetInt32(out int n)) return n;
+        }
+        catch { }
+        return 0;
+    }
+
+    private static void SaveLiveEndpoint(LiveHttpClient client, string route, string destPath)
+    {
+        try
+        {
+            string raw = client.GetRaw(route);
+            try
+            {
+                using var doc = JsonDocument.Parse(raw);
+                var inner = LiveHttpClient.UnwrapData(doc.RootElement);
+                File.WriteAllText(destPath, inner.GetRawText(), Utf8NoBom);
+                return;
+            }
+            catch { }
+            File.WriteAllText(destPath, raw, Utf8NoBom);
+        }
+        catch { }
+    }
+
+    private static string ExtractEmbeddedWprp()
+    {
+        try
+        {
+            var asm = typeof(LiveOrchestrator).Assembly;
+            string resName = asm.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith("eft_cpu.wprp", StringComparison.OrdinalIgnoreCase));
+            if (resName == null) return null;
+            string tmp = Path.Combine(Path.GetTempPath(), "odt_telemetry_eft_cpu.wprp");
+            using var src = asm.GetManifestResourceStream(resName);
+            using var dst = File.Create(tmp);
+            src?.CopyTo(dst);
+            return tmp;
+        }
+        catch { return null; }
+    }
+
+    private static int RunProcess(string exe, string args, int timeoutMs)
+    {
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = args,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            });
+            if (p == null) return -1;
+            p.WaitForExit(timeoutMs);
+            return p.HasExited ? p.ExitCode : -2;
+        }
+        catch { return -3; }
+    }
+
+    private static Process StartBackgroundProcess(string exe, string args)
+    {
+        try
+        {
+            return Process.Start(new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = args,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            });
+        }
+        catch { return null; }
+    }
+
+    private static void WriteOut(string text, string outPath)
+    {
+        if (!string.IsNullOrEmpty(outPath))
+        {
+            string dir = Path.GetDirectoryName(Path.GetFullPath(outPath));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(outPath, text, Utf8NoBom);
+            Console.Error.WriteLine($"Wrote {outPath}");
+        }
+        else Console.Write(text);
+    }
+
+    private static string JsonStr(string s) => s == null ? "null" : JsonSerializer.Serialize(s, TelemetryJsonContext.Default.String);
+}

@@ -36,7 +36,7 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
 
     public void Register(TelemetryRegistry registry)
     {
-        registry.RegisterAction("menu", "start_raid", ActionStartRaid);
+        registry.RegisterAction("menu", "start_raid", ActionStartRaid, "location", "bot_amount", "difficulty", "side", "time", "bosses", "allow_locked");
     }
 
     public void OnTick2Hz(ref WorldScalars scalars)
@@ -59,7 +59,7 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             }
         }
 
-        if (Singleton<AbstractGame>.Instantiated)
+        if (Singleton<AbstractGame>.Instantiated && !(Singleton<AbstractGame>.Instance is HideoutGame))
         {
             throw new InvalidOperationException("Cannot start raid: an AbstractGame instance is already active.");
         }

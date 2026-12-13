@@ -34,6 +34,18 @@ internal sealed class SessionRaidEntry
     public int StartTex2dCount { get; set; }
     public int EndTex2dCount { get; set; }
     public int HarmonyPatchedCount { get; set; }
+    public int StartBundleCount { get; set; }
+    public int EndBundleCount { get; set; }
+    public int? StartPoolsCount { get; set; }
+    public int? EndPoolsCount { get; set; }
+    public int? StartDontDestroyPoolsCount { get; set; }
+    public int? EndDontDestroyPoolsCount { get; set; }
+    public double? StartDxgiLocalMb { get; set; }
+    public double? EndDxgiLocalMb { get; set; }
+    public double? StartDxgiNonlocalMb { get; set; }
+    public double? EndDxgiNonlocalMb { get; set; }
+    public ulong StartMipUploadCount { get; set; }
+    public ulong EndMipUploadCount { get; set; }
 
     internal object ToDto() => new
     {
@@ -56,7 +68,20 @@ internal sealed class SessionRaidEntry
         end_rt_mb = EndRtMb.HasValue ? Math.Round(EndRtMb.Value, 2) : (double?)null,
         start_tex2d_count = StartTex2dCount,
         end_tex2d_count = EndTex2dCount,
-        harmony_patched_count = HarmonyPatchedCount
+        harmony_patched_count = HarmonyPatchedCount,
+        start_bundle_count = StartBundleCount,
+        end_bundle_count = EndBundleCount,
+        start_pools_count = StartPoolsCount,
+        end_pools_count = EndPoolsCount,
+        start_dont_destroy_pools_count = StartDontDestroyPoolsCount,
+        end_dont_destroy_pools_count = EndDontDestroyPoolsCount,
+        start_dxgi_local_mb = StartDxgiLocalMb.HasValue ? Math.Round(StartDxgiLocalMb.Value, 1) : (double?)null,
+        end_dxgi_local_mb = EndDxgiLocalMb.HasValue ? Math.Round(EndDxgiLocalMb.Value, 1) : (double?)null,
+        start_dxgi_nonlocal_mb = StartDxgiNonlocalMb.HasValue ? Math.Round(StartDxgiNonlocalMb.Value, 1) : (double?)null,
+        end_dxgi_nonlocal_mb = EndDxgiNonlocalMb.HasValue ? Math.Round(EndDxgiNonlocalMb.Value, 1) : (double?)null,
+        start_mip_upload_count = StartMipUploadCount,
+        end_mip_upload_count = EndMipUploadCount,
+        mip_uploads_delta = EndMipUploadCount >= StartMipUploadCount ? EndMipUploadCount - StartMipUploadCount : 0UL
     };
 }
 
@@ -211,7 +236,19 @@ internal sealed class SessionRaidLedger
                 EndRtMb = snap.RtMb,
                 StartTex2dCount = snap.Tex2dCount,
                 EndTex2dCount = snap.Tex2dCount,
-                HarmonyPatchedCount = snap.HarmonyPatchedCount
+                HarmonyPatchedCount = snap.HarmonyPatchedCount,
+                StartBundleCount = snap.BundleCount,
+                EndBundleCount = snap.BundleCount,
+                StartPoolsCount = snap.PoolsCount,
+                EndPoolsCount = snap.PoolsCount,
+                StartDontDestroyPoolsCount = snap.DontDestroyPoolsCount,
+                EndDontDestroyPoolsCount = snap.DontDestroyPoolsCount,
+                StartDxgiLocalMb = snap.DxgiLocalMb,
+                EndDxgiLocalMb = snap.DxgiLocalMb,
+                StartDxgiNonlocalMb = snap.DxgiNonlocalMb,
+                EndDxgiNonlocalMb = snap.DxgiNonlocalMb,
+                StartMipUploadCount = snap.MipUploadCount,
+                EndMipUploadCount = snap.MipUploadCount
             };
 
             lock (_sync)
@@ -240,6 +277,12 @@ internal sealed class SessionRaidLedger
                     _currentRaid.EndRtMb = snap.RtMb;
                     _currentRaid.EndTex2dCount = snap.Tex2dCount;
                     _currentRaid.HarmonyPatchedCount = snap.HarmonyPatchedCount;
+                    _currentRaid.EndBundleCount = snap.BundleCount;
+                    _currentRaid.EndPoolsCount = snap.PoolsCount;
+                    _currentRaid.EndDontDestroyPoolsCount = snap.DontDestroyPoolsCount;
+                    _currentRaid.EndDxgiLocalMb = snap.DxgiLocalMb;
+                    _currentRaid.EndDxgiNonlocalMb = snap.DxgiNonlocalMb;
+                    _currentRaid.EndMipUploadCount = snap.MipUploadCount;
 
                     if (_completedRaids.Count >= MaxStoredRaids)
                     {
@@ -280,6 +323,12 @@ internal sealed class SessionRaidLedger
             live.EndRtMb = snap.RtMb;
             live.EndTex2dCount = snap.Tex2dCount;
             live.HarmonyPatchedCount = snap.HarmonyPatchedCount;
+            live.EndBundleCount = snap.BundleCount;
+            live.EndPoolsCount = snap.PoolsCount;
+            live.EndDontDestroyPoolsCount = snap.DontDestroyPoolsCount;
+            live.EndDxgiLocalMb = snap.DxgiLocalMb;
+            live.EndDxgiNonlocalMb = snap.DxgiNonlocalMb;
+            live.EndMipUploadCount = snap.MipUploadCount;
             currentDto = live.ToDto();
         }
 
@@ -301,6 +350,12 @@ internal sealed class SessionRaidLedger
         public double? RtMb;
         public int Tex2dCount;
         public int HarmonyPatchedCount;
+        public int BundleCount;
+        public int? PoolsCount;
+        public int? DontDestroyPoolsCount;
+        public double? DxgiLocalMb;
+        public double? DxgiNonlocalMb;
+        public ulong MipUploadCount;
     }
 
     private static MemSnap CaptureLightweightMemory()
@@ -308,9 +363,46 @@ internal sealed class SessionRaidLedger
         var snap = new MemSnap();
         try { snap.MonoHeapMb = Profiler.GetMonoUsedSizeLong() / BytesPerMb; } catch { }
         try { snap.NonStreamingMb = Texture.nonStreamingTextureMemory / BytesPerMb; } catch { }
+        try { snap.MipUploadCount = Texture.streamingMipmapUploadCount; } catch { }
         try
         {
             snap.Tex2dCount = (int)(Texture.streamingTextureCount + Texture.nonStreamingTextureCount);
+        }
+        catch { }
+        try
+        {
+            int bcnt = 0;
+            foreach (var _ in AssetBundle.GetAllLoadedAssetBundles()) bcnt++;
+            snap.BundleCount = bcnt;
+        }
+        catch { }
+        try
+        {
+            if (Comfort.Common.Singleton<EFT.ObjectsFactory>.Instantiated && Comfort.Common.Singleton<EFT.ObjectsFactory>.Instance?._pools != null)
+            {
+                int totalPools = 0, ddPools = 0;
+                foreach (var kv in Comfort.Common.Singleton<EFT.ObjectsFactory>.Instance._pools)
+                {
+                    var dict = kv.Value?.PoolsDictionary;
+                    if (dict == null) continue;
+                    foreach (var pk in dict)
+                    {
+                        totalPools++;
+                        if (pk.Value != null && pk.Value.DontDestroy) ddPools++;
+                    }
+                }
+                snap.PoolsCount = totalPools;
+                snap.DontDestroyPoolsCount = ddPools;
+            }
+        }
+        catch { }
+        try
+        {
+            if (HangWatchdog.TryQueryVramInfo(out double localMb, out _, out double nonlocalMb, out _))
+            {
+                snap.DxgiLocalMb = localMb;
+                snap.DxgiNonlocalMb = nonlocalMb;
+            }
         }
         catch { }
 

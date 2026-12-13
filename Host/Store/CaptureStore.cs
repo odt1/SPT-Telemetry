@@ -1,0 +1,1268 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using OdtTelemetry.Host.Commands;
+using OdtTelemetry.Shared.Analysis;
+using OdtTelemetry.Shared.Contracts;
+using OdtTelemetry.Shared.Serialization;
+
+namespace OdtTelemetry.Host.Store;
+
+internal sealed class CaptureInventoryItem
+{
+    public string Name { get; set; } = string.Empty;
+    public string FullPath { get; set; } = string.Empty;
+    public string Kind { get; set; } = "dir"; // "dir" | "zip"
+    public string Map { get; set; } = string.Empty;
+    public double SizeMb { get; set; }
+    public bool HasDb { get; set; }
+    public bool HasEtw { get; set; }
+    public bool HasPresentMon { get; set; }
+    public DateTime ModifiedUtc { get; set; }
+}
+
+/// <summary>
+/// Universal read-only capture abstraction transparently opening directories, .zip archives
+/// (virtual filesystem without mandatory extraction), raw-log folders/zips, bare capture names
+/// inside captures_dir, and latest[~N] aliases. Bridges both v1 (1.0.0) and v2 schemas seamlessly.
+/// </summary>
+internal sealed class CaptureHandle : IDisposable
+{
+    private readonly ZipArchive _zip;
+    private readonly Dictionary<string, ZipArchiveEntry> _zipMap;
+    private readonly string _rootPrefix;
+
+    public string SourcePath { get; }
+    public string CaptureId { get; }
+    public bool IsZip => _zip != null;
+    public string DirectoryPath => IsZip ? null : SourcePath;
+
+    private CaptureHandle(string sourcePath, string captureId, ZipArchive zip, Dictionary<string, ZipArchiveEntry> zipMap, string rootPrefix)
+    {
+        SourcePath = sourcePath;
+        CaptureId = captureId;
+        _zip = zip;
+        _zipMap = zipMap;
+        _rootPrefix = rootPrefix ?? string.Empty;
+    }
+
+    public static CaptureHandle Open(string targetArg, string capturesDir = null)
+    {
+        string resolved = CaptureStore.ResolveTargetPath(targetArg, capturesDir);
+        if (File.Exists(resolved) && resolved.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+        {
+            var zip = ZipFile.OpenRead(resolved);
+            var map = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+            string prefix = DetectZipRootPrefix(zip);
+            foreach (var entry in zip.Entries)
+            {
+                if (string.IsNullOrEmpty(entry.Name)) continue;
+                string norm = NormalizePath(entry.FullName);
+                if (!string.IsNullOrEmpty(prefix) && norm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    norm = norm.Substring(prefix.Length);
+                if (!map.ContainsKey(norm)) map[norm] = entry;
+            }
+            string id = Path.GetFileNameWithoutExtension(resolved);
+            return new CaptureHandle(resolved, id, zip, map, prefix);
+        }
+
+        if (Directory.Exists(resolved))
+        {
+            string root = resolved;
+            // Handle single nested capture directory (e.g. extracted zip wrapper)
+            if (!File.Exists(Path.Combine(root, "frames.csv")) && !File.Exists(Path.Combine(root, "status.json")))
+            {
+                var subdirs = Directory.GetDirectories(root).Where(d => !Path.GetFileName(d).Equals("__MACOSX", StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (subdirs.Length == 1 && (File.Exists(Path.Combine(subdirs[0], "frames.csv")) || File.Exists(Path.Combine(subdirs[0], "status.json"))))
+                    root = subdirs[0];
+            }
+            string id = Path.GetFileName(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            return new CaptureHandle(root, id, null, null, string.Empty);
+        }
+
+        throw new FileNotFoundException($"Capture not found: '{targetArg}' (resolved '{resolved}')");
+    }
+
+    public bool FileExists(string relPath)
+    {
+        string norm = NormalizePath(relPath);
+        if (IsZip) return _zipMap.ContainsKey(norm);
+        return File.Exists(Path.Combine(SourcePath, norm.Replace('/', Path.DirectorySeparatorChar)));
+    }
+
+    public List<string> ListFiles(string prefix = "")
+    {
+        string normPrefix = NormalizePath(prefix);
+        if (IsZip)
+        {
+            return _zipMap.Keys
+                .Where(k => string.IsNullOrEmpty(normPrefix) || k.StartsWith(normPrefix, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        var list = new List<string>();
+        string baseDir = string.IsNullOrEmpty(normPrefix)
+            ? SourcePath
+            : Path.Combine(SourcePath, normPrefix.Replace('/', Path.DirectorySeparatorChar));
+        if (!Directory.Exists(baseDir)) return list;
+
+        int cut = SourcePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length + 1;
+        foreach (string full in Directory.EnumerateFiles(baseDir, "*", SearchOption.AllDirectories))
+        {
+            if (full.Length > cut)
+                list.Add(NormalizePath(full.Substring(cut)));
+        }
+        list.Sort(StringComparer.OrdinalIgnoreCase);
+        return list;
+    }
+
+    public string ReadText(string relPath, long maxBytes = 32L * 1024L * 1024L)
+    {
+        string norm = NormalizePath(relPath);
+        if (IsZip)
+        {
+            if (!_zipMap.TryGetValue(norm, out var entry)) return null;
+            using var s = entry.Open();
+            return ReadBoundedUtf8(s, maxBytes);
+        }
+
+        string full = Path.Combine(SourcePath, norm.Replace('/', Path.DirectorySeparatorChar));
+        if (!File.Exists(full)) return null;
+        using var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        return ReadBoundedUtf8(fs, maxBytes);
+    }
+
+    public JsonDocument ReadJson(string relPath)
+    {
+        string raw = ReadText(relPath);
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        try
+        {
+            var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("ok", out _)
+                && doc.RootElement.TryGetProperty("data", out var data)
+                && data.ValueKind == JsonValueKind.Object)
+            {
+                string inner = data.GetRawText();
+                doc.Dispose();
+                return JsonDocument.Parse(inner);
+            }
+            return doc;
+        }
+        catch { return null; }
+    }
+
+    public List<FrameRow> ReadFrames(double? windowStartS = null, double? windowEndS = null)
+    {
+        var rows = new List<FrameRow>();
+        string raw = ReadText("frames.csv", 64L * 1024L * 1024L);
+        if (string.IsNullOrWhiteSpace(raw)) return rows;
+
+        using var sr = new StringReader(raw);
+        string headerLine = sr.ReadLine();
+        if (string.IsNullOrWhiteSpace(headerLine)) return rows;
+        string[] headers = headerLine.Split(',');
+        var idx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < headers.Length; i++)
+            idx[headers[i].Trim()] = i;
+
+        int Col(string name) => idx.TryGetValue(name, out int pos) ? pos : -1;
+        int cQpc = Col("qpc_ticks"), cFrame = Col("frame"), cTime = Col("time_s"), cPhase = Col("phase_idx"), cSettle = Col("is_settle");
+        int cDt = Col("dt_ms"), cMain = Col("main_thread_ms"), cDraws = Col("draw_calls"), cSetpass = Col("setpass"), cShadows = Col("shadow_casters");
+        int cBatches = Col("batches"), cSkinned = Col("skinned_meshes"), cCamCnt = Col("cam_count");
+        int cMainTot = Col("main_total_ms"), cMainCull = Col("main_cull_ms"), cMainDraw = Col("main_draw_ms");
+        int cOptTot = Col("optic_total_ms"), cOptCull = Col("optic_cull_ms"), cOptDraw = Col("optic_draw_ms"), cOtherCams = Col("other_cams_ms");
+        int cEarly = Col("stage_early_ms"), cFixed = Col("stage_fixed_ms"), cUpd = Col("stage_update_ms"), cPre = Col("stage_prelate_ms"), cPost = Col("stage_postlate_ms");
+        int cGc = Col("gc_gen0_delta"), cMono = Col("mono_heap_mb"), cGcMode = Col("gc_mode"), cScoped = Col("is_scoped"), cTurn = Col("cam_turn_deg");
+        int cClouds = Col("clouds"), cBots = Col("bots_alive"), cActive = Col("bots_active"), cCombat = Col("bots_combat"), cVis = Col("bots_visible");
+        int cRags = Col("ragdolls_active"), cAnims = Col("animators_active"), cDistRem = Col("distant_shadow_rem");
+        int cRt = Col("render_thread_ms"), cPw = Col("stage_present_wait_ms");
+        int cVramLoc = Col("vram_local_mb"), cVramNon = Col("vram_nonlocal_mb"), cVramBud = Col("vram_budget_mb");
+        int cGpuUtil = Col("gpu_util_pct"), cGpuClk = Col("gpu_clock_mhz"), cGpuTemp = Col("gpu_temp_c"), cGpuThr = Col("gpu_throttle_mask");
+        int cPhysBodies = Col("physics_bodies"), cPhysSim = Col("physics_sim_active"), cDormant = Col("bots_dormant"), cExcRate = Col("first_chance_exc_rate");
+
+        string line;
+        while ((line = sr.ReadLine()) != null)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            string[] parts = line.Split(',');
+            double timeS = GetD(parts, cTime, 0.0);
+            if (windowStartS.HasValue && timeS < windowStartS.Value) continue;
+            if (windowEndS.HasValue && timeS > windowEndS.Value) continue;
+
+            rows.Add(new FrameRow
+            {
+                QpcTicks = GetL(parts, cQpc, 0L),
+                Frame = GetI(parts, cFrame, 0),
+                TimeS = timeS,
+                PhaseIdx = GetI(parts, cPhase, -1),
+                IsSettle = GetI(parts, cSettle, 0),
+                DtMs = GetD(parts, cDt, 0.0),
+                MainThreadMs = GetD(parts, cMain, -1.0),
+                DrawCalls = GetI(parts, cDraws, 0),
+                Setpass = GetI(parts, cSetpass, 0),
+                ShadowCasters = GetI(parts, cShadows, 0),
+                Batches = GetI(parts, cBatches, 0),
+                SkinnedMeshes = GetI(parts, cSkinned, 0),
+                CamCount = GetI(parts, cCamCnt, 1),
+                MainTotalMs = GetD(parts, cMainTot, 0.0),
+                MainCullMs = GetD(parts, cMainCull, 0.0),
+                MainDrawMs = GetD(parts, cMainDraw, 0.0),
+                OpticTotalMs = GetD(parts, cOptTot, 0.0),
+                OpticCullMs = GetD(parts, cOptCull, 0.0),
+                OpticDrawMs = GetD(parts, cOptDraw, 0.0),
+                OtherCamsMs = GetD(parts, cOtherCams, 0.0),
+                StageEarlyMs = GetD(parts, cEarly, -1.0),
+                StageFixedMs = GetD(parts, cFixed, -1.0),
+                StageUpdateMs = GetD(parts, cUpd, -1.0),
+                StagePrelateMs = GetD(parts, cPre, -1.0),
+                StagePostlateMs = GetD(parts, cPost, -1.0),
+                GcGen0Delta = GetI(parts, cGc, 0),
+                MonoHeapMb = GetD(parts, cMono, 0.0),
+                GcMode = GetI(parts, cGcMode, -1),
+                IsScoped = GetI(parts, cScoped, 0),
+                CamTurnDeg = GetD(parts, cTurn, 0.0),
+                Clouds = GetD(parts, cClouds, 0.0),
+                BotsAlive = GetI(parts, cBots, 0),
+                BotsActive = GetI(parts, cActive, 0),
+                BotsCombat = GetI(parts, cCombat, 0),
+                BotsVisible = GetI(parts, cVis, 0),
+                RagdollsActive = GetI(parts, cRags, 0),
+                AnimatorsActive = GetI(parts, cAnims, 0),
+                DistantShadowRem = GetI(parts, cDistRem, -1),
+                RenderThreadMs = GetD(parts, cRt, -1.0),
+                StagePresentWaitMs = GetD(parts, cPw, -1.0),
+                VramLocalMb = GetD(parts, cVramLoc, -1.0),
+                VramNonlocalMb = GetD(parts, cVramNon, -1.0),
+                VramBudgetMb = GetD(parts, cVramBud, -1.0),
+                GpuUtilPct = GetI(parts, cGpuUtil, -1),
+                GpuClockMhz = GetI(parts, cGpuClk, -1),
+                GpuTempC = GetI(parts, cGpuTemp, -1),
+                GpuThrottleMask = GetUL(parts, cGpuThr, 0UL),
+                PhysicsBodies = GetI(parts, cPhysBodies, -1),
+                PhysicsSimActive = GetI(parts, cPhysSim, -1),
+                BotsDormant = GetI(parts, cDormant, -1),
+                FirstChanceExcRate = GetI(parts, cExcRate, -1)
+            });
+        }
+        return rows;
+    }
+
+    public List<SessionHeartbeatRow> ReadHeartbeat()
+    {
+        var list = new List<SessionHeartbeatRow>();
+        string raw = ReadText("session_heartbeat.csv");
+        if (string.IsNullOrWhiteSpace(raw)) return list;
+        using var sr = new StringReader(raw);
+        string header = sr.ReadLine();
+        if (string.IsNullOrWhiteSpace(header)) return list;
+        var cols = header.Split(',').Select((n, i) => (n: n.Trim(), i)).ToDictionary(x => x.n, x => x.i, StringComparer.OrdinalIgnoreCase);
+        int C(string k) => cols.TryGetValue(k, out int i) ? i : -1;
+        string line;
+        while ((line = sr.ReadLine()) != null)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            string[] p = line.Split(',');
+            list.Add(new SessionHeartbeatRow
+            {
+                Utc = GetS(p, C("utc")),
+                QpcTicks = GetL(p, C("qpc_ticks"), 0),
+                UptimeS = GetD(p, C("uptime_s"), 0),
+                Map = GetS(p, C("map")),
+                Phase = GetS(p, C("phase")),
+                FpsP50 = GetD(p, C("fps_p50"), 0),
+                FpsP95 = GetD(p, C("fps_p95"), 0),
+                RamPrivateMb = GetD(p, C("ram_private_mb"), 0),
+                MonoUsedMb = GetD(p, C("mono_used_mb"), 0),
+                VramLocalMb = GetD(p, C("vram_local_mb"), 0),
+                VramNonlocalMb = GetD(p, C("vram_nonlocal_mb"), 0),
+                AssetBundles = GetI(p, C("asset_bundles"), 0),
+                ObjectsFactoryPools = GetI(p, C("objects_factory_pools"), 0),
+                MipUploadsTotal = GetUL(p, C("mip_uploads_total"), 0),
+                BotsAlive = GetI(p, C("bots_alive"), 0),
+                PhysicsBodies = GetI(p, C("physics_bodies"), 0),
+                ErrorsRealTotal = GetL(p, C("errors_real_total"), 0)
+            });
+        }
+        return list;
+    }
+
+    public List<TimelineEvent> ReadEvents()
+    {
+        var list = new List<TimelineEvent>();
+        string raw = ReadText("events.jsonl");
+        if (string.IsNullOrWhiteSpace(raw)) return list;
+        using var sr = new StringReader(raw);
+        string line;
+        while ((line = sr.ReadLine()) != null)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var r = doc.RootElement;
+                string kind = Str(r, "Kind") ?? Str(r, "kind") ?? Str(r, "type") ?? "event";
+                string src = Str(r, "Domain") ?? Str(r, "domain") ?? Str(r, "source") ?? string.Empty;
+                string summary = Str(r, "summary") ?? Str(r, "detail") ?? Str(r, "message");
+                if (string.IsNullOrEmpty(summary) && (r.TryGetProperty("Data", out var data) || r.TryGetProperty("data", out data)))
+                    summary = SummarizeEventData(kind, data);
+                if (string.IsNullOrEmpty(summary) && r.TryGetProperty("payload", out var payload))
+                    summary = SummarizeEventData(kind, payload);
+
+                list.Add(new TimelineEvent
+                {
+                    QpcTicks = Lng(r, "QpcTicks") ?? Lng(r, "qpc_ticks") ?? Lng(r, "qpc") ?? 0,
+                    Frame = Int(r, "Frame") ?? Int(r, "frame") ?? 0,
+                    TimeS = Dbl(r, "TimeSec") ?? Dbl(r, "time_s"),
+                    Utc = Str(r, "Utc") ?? Str(r, "utc") ?? Str(r, "ts_utc") ?? string.Empty,
+                    Kind = kind,
+                    Source = src,
+                    Summary = summary ?? string.Empty
+                });
+            }
+            catch { }
+        }
+        return list;
+    }
+
+    public string FindSnapshotPath(string domain)
+    {
+        string d = (domain ?? string.Empty).Trim().ToLowerInvariant();
+        string[] candidates = d switch
+        {
+            "configs" => new[] { "snapshots/configs.json", "snapshots/configs_changed.json", "configs.json", "configs_changed.json" },
+            _ => new[] { $"snapshots/{d}.json", $"{d}.json" }
+        };
+        foreach (string c in candidates)
+        {
+            if (FileExists(c)) return c;
+        }
+        return null;
+    }
+
+    public JsonDocument ReadSnapshot(string domain)
+    {
+        string p = FindSnapshotPath(domain);
+        return p != null ? ReadJson(p) : null;
+    }
+
+    /// <summary>
+    /// Extracts a single file to a temp path if inside a zip (needed for duckdb.exe / xperf.exe).
+    /// </summary>
+    public string MaterializeFileToDisk(string relPath)
+    {
+        string norm = NormalizePath(relPath);
+        if (!IsZip)
+        {
+            string full = Path.Combine(SourcePath, norm.Replace('/', Path.DirectorySeparatorChar));
+            return File.Exists(full) ? full : null;
+        }
+        if (!_zipMap.TryGetValue(norm, out var entry)) return null;
+        string tmpDir = Path.Combine(Path.GetTempPath(), "odt_telem_mat", CaptureId);
+        Directory.CreateDirectory(tmpDir);
+        string dest = Path.Combine(tmpDir, Path.GetFileName(norm));
+        using var src = entry.Open();
+        using var dst = File.Create(dest);
+        src.CopyTo(dst);
+        return dest;
+    }
+
+    public BundleSummary BuildSummary(double? windowStartS = null, double? windowEndS = null)
+    {
+        var summary = new BundleSummary { SchemaVersion = TelemetrySchema.CurrentVersion };
+        summary.System.CaptureId = CaptureId;
+
+        var frames = ReadFrames(windowStartS, windowEndS);
+        bool hasFrames = frames.Count > 0;
+        summary.SourceKind = FileExists("crash_raw.json") ? "crash"
+            : (hasFrames ? (FileExists("trace.etl") || FileExists("capture.duckdb") ? "capture" : "replay") : "raw_logs");
+
+        // 1. status.json (supports both v1 and v2 layouts + cpu_affinity key fix)
+        var serverMods = new List<ModEntryDto>();
+        using (var stDoc = ReadJson("status.json"))
+        {
+            if (stDoc != null) PopulateFromStatus(summary, stDoc.RootElement, serverMods);
+        }
+
+        // 2. Frames & universal signal analysis
+        if (hasFrames)
+        {
+            summary.Frames = SignalAnalyzer.SummarizeFrames(frames, summary.System.FpsLimit);
+            summary.StepTransitions = SignalAnalyzer.DetectStageStepChanges(frames);
+            summary.PeriodicWaves = SignalAnalyzer.DetectPeriodicCadence(frames);
+            summary.PeriodicSpikes = SignalAnalyzer.DetectPeriodicSpikeChains(frames);
+            summary.TopSpikes = SignalAnalyzer.ExtractTopSpikes(frames);
+            SignalAnalyzer.DownsampleChartSeries(frames, 700, out var ts, out var dt, out var up, out var pl);
+            summary.ChartTimeS = ts;
+            summary.ChartDtMs = dt;
+            summary.ChartUpdateMs = up;
+            summary.ChartPostlateMs = pl;
+        }
+
+        summary.SessionHeartbeat = ReadHeartbeat();
+
+        // 3. Snapshots (gracefully skipping missing ones)
+        using (var modsDoc = ReadSnapshot("mods"))
+            if (modsDoc != null) PopulateMods(summary, modsDoc.RootElement);
+        using (var cfgDoc = ReadSnapshot("configs"))
+            if (cfgDoc != null) PopulateConfigs(summary, cfgDoc.RootElement);
+        using (var memDoc = ReadSnapshot("memory"))
+            if (memDoc != null) PopulateMemory(summary, memDoc.RootElement);
+        using (var mipDoc = ReadSnapshot("mipstreaming"))
+            if (mipDoc != null) PopulateMipStreaming(summary, mipDoc.RootElement);
+        using (var sceneDoc = ReadSnapshot("scene"))
+            if (sceneDoc != null) PopulateScene(summary, sceneDoc.RootElement);
+        using (var errDoc = ReadSnapshot("errors"))
+            if (errDoc != null) PopulateErrors(summary, errDoc.RootElement);
+        using (var hangDoc = ReadSnapshot("hangs"))
+            if (hangDoc != null) PopulateHangs(summary, hangDoc.RootElement);
+        using (var harmDoc = ReadSnapshot("harmony"))
+            if (harmDoc != null) PopulateHarmony(summary, harmDoc.RootElement);
+        using (var raidsDoc = ReadSnapshot("session_raids"))
+            if (raidsDoc != null) PopulateSessionRaids(summary, raidsDoc.RootElement);
+        using (var botsDoc = ReadSnapshot("bots"))
+            if (botsDoc != null) PopulateBots(summary, botsDoc.RootElement);
+
+        // 4. Raw-log fallback if no snapshots existed (user sent plain LogOutput.log / Player.log zip)
+        if (summary.Mods.Count == 0)
+            PopulateModsFromRawLogOutput(summary);
+
+        // 5. Player-prev.log & crash_raw.json & local WER dumps
+        PopulatePlayerPrevSummary(summary);
+        if (FileExists("crash_raw.json"))
+        {
+            string rawCrash = ReadText("crash_raw.json");
+            if (!string.IsNullOrWhiteSpace(rawCrash))
+            {
+                try { summary.Crash = JsonSerializer.Deserialize(rawCrash, TelemetryJsonContext.Default.CrashRawRecord); }
+                catch { }
+            }
+        }
+
+        DateTime? capUtc = DateTime.TryParse(summary.System.CapturedUtc, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedUtc)
+            ? parsedUtc : null;
+        summary.RecentLocalCrashDumps = HostPaths.FindRecentLocalWerDumps(capUtc);
+
+        // 6. Merged timeline (events.jsonl + frame transitions)
+        summary.Timeline = BuildMergedTimeline(frames, ReadEvents());
+
+        // 7. Declarative KnownIssues + universal rules
+        var catalog = KnownIssuesEngine.LoadEmbeddedCatalog();
+        KnownIssuesEngine.EvaluateInto(summary, catalog, serverMods);
+
+        return summary;
+    }
+
+    private static void PopulateFromStatus(BundleSummary s, JsonElement root, List<ModEntryDto> serverMods)
+    {
+        var st = Obj(root, "status") ?? root;
+        var sys = Obj(root, "system");
+        var mem = sys.HasValue ? Obj(sys.Value, "memory") : null;
+        var aff = sys.HasValue ? Obj(sys.Value, "cpu_affinity") : null;
+        var gfx = sys.HasValue ? Obj(sys.Value, "eft_graphics") : null;
+        var game = sys.HasValue ? Obj(sys.Value, "eft_game") : null;
+
+        s.System.CapturedUtc = Str(root, "captured_at_utc") ?? Str(st, "captured_at_utc") ?? Str(st, "utc") ?? string.Empty;
+        s.System.Map = Str(st, "map") ?? Str(st, "scene") ?? string.Empty;
+        s.System.InRaid = Bool(st, "in_raid") ?? false;
+        s.System.TelemetryVersion = Str(st, "version") ?? string.Empty;
+        s.System.IsHeadless = (Bool(st, "is_headless") ?? false) || (sys.HasValue && (Bool(sys.Value, "is_headless") ?? false));
+
+        if (sys.HasValue)
+        {
+            s.System.EftVersion = Str(sys.Value, "app_version") ?? string.Empty;
+            s.System.UnityVersion = Str(sys.Value, "unity_version") ?? string.Empty;
+            s.System.OsVersion = Str(sys.Value, "os") ?? string.Empty;
+            s.System.WineProton = Str(sys.Value, "wine_proton") ?? string.Empty;
+            s.System.Cpu = Str(sys.Value, "cpu") ?? string.Empty;
+            s.System.CpuLogicalCores = Int(sys.Value, "cpu_cores") ?? 0;
+            s.System.Gpu = Str(sys.Value, "gpu") ?? string.Empty;
+            s.System.GpuVramMb = Int(sys.Value, "gpu_vram_mb") ?? 0;
+            s.System.GpuApi = Str(sys.Value, "gpu_api") ?? string.Empty;
+            s.System.SystemRamMb = Int(sys.Value, "system_ram_mb") ?? 0;
+        }
+
+        // Fix v1 cpu_affinity key mismatch: accept both v2/actual C# keys AND legacy alias keys
+        if (aff.HasValue)
+        {
+            s.System.ProcessAffinityMask = Str(aff.Value, "process_mask_hex") ?? Str(aff.Value, "process_affinity_hex") ?? string.Empty;
+            s.System.ActiveLogicalCores = Int(aff.Value, "active_logical_cores") ?? Int(aff.Value, "allowed_logical_cores") ?? s.System.CpuLogicalCores;
+            int total = Int(aff.Value, "total_logical_cores") ?? Int(aff.Value, "system_logical_cores") ?? 0;
+            if (total > 0) s.System.CpuLogicalCores = total;
+            s.System.OnlyPhysicalCoresSetting = Bool(aff.Value, "eft_only_physical_cores_setting") ?? Bool(aff.Value, "only_physical_cores_setting");
+        }
+
+        if (gfx.HasValue)
+        {
+            int? w = Int(gfx.Value, "width"), h = Int(gfx.Value, "height");
+            if (w.HasValue && h.HasValue) s.System.DisplayResolution = $"{w}x{h}";
+            s.System.FpsLimit = Int(gfx.Value, "game_framerate_limit") ?? Int(gfx.Value, "fps_limit");
+        }
+
+        if (game.HasValue)
+        {
+            s.System.AutoEmptyWorkingSet = Bool(game.Value, "auto_empty_working_set");
+            s.System.OnlyPhysicalCoresSetting ??= Bool(game.Value, "only_physical_cores");
+        }
+
+        if (mem.HasValue)
+        {
+            s.Memory.ProcessPrivateMb ??= Dbl(mem.Value, "process_private_mb");
+            s.Memory.ProcessWorkingSetMb ??= Dbl(mem.Value, "process_working_set_mb");
+            s.Memory.MonoUsedMb ??= Dbl(mem.Value, "mono_used_mb");
+            s.Memory.CommitChargeMb ??= Dbl(mem.Value, "commit_charge_mb");
+            s.Memory.CommitLimitMb ??= Dbl(mem.Value, "commit_limit_mb");
+            s.Memory.DxgiLocalMb ??= Dbl(mem.Value, "dxgi_vram_usage_mb");
+            s.Memory.DxgiBudgetMb ??= Dbl(mem.Value, "dxgi_vram_budget_mb");
+            s.Memory.DxgiNonlocalMb ??= Dbl(mem.Value, "dxgi_vram_nonlocal_usage_mb");
+        }
+
+        var srv = Obj(root, "server_mods");
+        if (srv.HasValue)
+        {
+            s.System.ServerModsCount = Int(srv.Value, "count");
+            if (srv.Value.TryGetProperty("mods", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in arr.EnumerateArray())
+                {
+                    serverMods.Add(new ModEntryDto
+                    {
+                        Guid = Str(item, "guid") ?? Str(item, "name") ?? string.Empty,
+                        Name = Str(item, "name") ?? Str(item, "guid") ?? string.Empty,
+                        Version = Str(item, "version") ?? string.Empty
+                    });
+                }
+            }
+        }
+    }
+
+    private static void PopulateMods(BundleSummary s, JsonElement root)
+    {
+        JsonElement arr;
+        if ((root.TryGetProperty("mods", out arr) || root.TryGetProperty("plugins", out arr))
+            && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var p in arr.EnumerateArray())
+            {
+                s.Mods.Add(new ModEntryDto
+                {
+                    Guid = Str(p, "guid") ?? string.Empty,
+                    Name = Str(p, "name") ?? Str(p, "guid") ?? string.Empty,
+                    Version = Str(p, "version") ?? string.Empty,
+                    ProductVersion = Str(p, "product_version") ?? string.Empty,
+                    AssemblyName = Str(p, "assembly_name") ?? string.Empty,
+                    Enabled = Bool(p, "enabled") ?? true
+                });
+            }
+            s.System.ClientModsCount = s.Mods.Count;
+        }
+
+        if (root.TryGetProperty("root_graphics_dlls", out var rgd) && rgd.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in rgd.EnumerateArray())
+            {
+                string label = item.ValueKind == JsonValueKind.String ? item.GetString() : (Str(item, "name") ?? Str(item, "file"));
+                if (!string.IsNullOrEmpty(label)) s.System.NativeHooks.Add(label);
+            }
+        }
+        if (root.TryGetProperty("native_hooks", out var nh) && nh.ValueKind == JsonValueKind.Object)
+        {
+            foreach (string key in new[] { "root_proxy_dlls", "injected_overlays" })
+            {
+                if (nh.TryGetProperty(key, out var narr) && narr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in narr.EnumerateArray())
+                    {
+                        string nm = item.ValueKind == JsonValueKind.String ? item.GetString() : $"{Str(item, "name")} ({Str(item, "product") ?? Str(item, "version")})";
+                        if (!string.IsNullOrEmpty(nm) && !s.System.NativeHooks.Contains(nm)) s.System.NativeHooks.Add(nm);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void PopulateConfigs(BundleSummary s, JsonElement root)
+    {
+        JsonElement arr;
+        if (root.TryGetProperty("entries", out arr) || root.TryGetProperty("configs", out arr))
+        {
+            if (arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var c in arr.EnumerateArray())
+                {
+                    string val = ValStr(c, "value");
+                    string defVal = ValStr(c, "default_value") ?? ValStr(c, "default");
+                    bool isDef = Bool(c, "is_default") ?? string.Equals(val, defVal, StringComparison.Ordinal);
+                    s.Configs.Add(new ConfigEntryDto
+                    {
+                        Guid = Str(c, "guid") ?? string.Empty,
+                        PluginName = Str(c, "plugin_name") ?? Str(c, "guid") ?? string.Empty,
+                        Section = Str(c, "section") ?? string.Empty,
+                        Key = Str(c, "key") ?? string.Empty,
+                        Value = val ?? string.Empty,
+                        DefaultValue = defVal ?? string.Empty,
+                        IsDefault = isDef
+                    });
+                }
+            }
+        }
+    }
+
+    private static void PopulateMemory(BundleSummary s, JsonElement root)
+    {
+        var mn = Obj(root, "managed_and_native");
+        if (mn.HasValue)
+        {
+            s.Memory.ProcessPrivateMb = Dbl(mn.Value, "process_private_mb") ?? s.Memory.ProcessPrivateMb;
+            s.Memory.ProcessWorkingSetMb = Dbl(mn.Value, "process_working_set_mb") ?? s.Memory.ProcessWorkingSetMb;
+            s.Memory.MonoUsedMb = Dbl(mn.Value, "mono_used_mb") ?? s.Memory.MonoUsedMb;
+            // Fix v1 report.py key mismatch: check nested dxgi_vram.nonlocal_usage_mb first!
+            var dxgi = Obj(mn.Value, "dxgi_vram");
+            if (dxgi.HasValue)
+            {
+                s.Memory.DxgiLocalMb = Dbl(dxgi.Value, "local_usage_mb") ?? Dbl(dxgi.Value, "usage_mb") ?? s.Memory.DxgiLocalMb;
+                s.Memory.DxgiBudgetMb = Dbl(dxgi.Value, "local_budget_mb") ?? Dbl(dxgi.Value, "budget_mb") ?? s.Memory.DxgiBudgetMb;
+                s.Memory.DxgiNonlocalMb = Dbl(dxgi.Value, "nonlocal_usage_mb") ?? s.Memory.DxgiNonlocalMb;
+            }
+            s.Memory.DxgiNonlocalMb ??= Dbl(mn.Value, "dxgi_nonlocal_usage_mb");
+        }
+
+        // Fix v1 report.py key mismatch: check gc.mode first!
+        var gc = Obj(root, "gc");
+        if (gc.HasValue)
+            s.Memory.GcMode = Str(gc.Value, "mode") ?? Str(gc.Value, "current_mode") ?? Str(gc.Value, "gc_mode") ?? string.Empty;
+
+        var ab = Obj(root, "asset_bundles");
+        if (ab.HasValue)
+            s.Memory.AssetBundlesLoaded = Int(ab.Value, "loaded_count") ?? Int(ab.Value, "count");
+
+        var of = Obj(root, "objects_factory");
+        if (of.HasValue)
+        {
+            s.Memory.ObjectsFactoryPoolsTotal = Int(of.Value, "total_pools");
+            s.Memory.ObjectsFactoryStaleCrossRaid = Int(of.Value, "stale_cross_raid_total");
+            s.Memory.ObjectsFactoryZombies = Int(of.Value, "zombie_total");
+        }
+
+        var ef = Obj(root, "enginefixes_health") ?? Obj(root, "enginefixes");
+        if (ef.HasValue)
+        {
+            bool disAll = Bool(ef.Value, "disabled_all") ?? false;
+            string ver = Str(ef.Value, "version") ?? "?";
+            int caves = Int(ef.Value, "active_cave_count") ?? Int(ef.Value, "active_caves") ?? Int(ef.Value, "caves_active") ?? 0;
+            if (caves == 0 && ef.Value.TryGetProperty("active_caves", out var acArr) && acArr.ValueKind == JsonValueKind.Array)
+                caves = acArr.GetArrayLength();
+            int failed = Int(ef.Value, "failed_toggles_count") ?? 0;
+            if (ef.Value.TryGetProperty("failed_toggles", out var ft) && ft.ValueKind == JsonValueKind.Array)
+                failed = Math.Max(failed, ft.GetArrayLength());
+            s.System.EngineFixesDisabledAll = disAll;
+            s.System.EngineFixesBanner = disAll
+                ? $"v{ver} (**DISABLED ALL FIXES = TRUE**)"
+                : $"v{ver} (caves={caves}, failed_toggles={failed})";
+        }
+
+        IngestAnomalies(s, root, "memory", "memory");
+    }
+
+    private static void PopulateMipStreaming(BundleSummary s, JsonElement root)
+    {
+        var mem = Obj(root, "memory");
+        if (mem.HasValue)
+        {
+            s.Memory.MipBudgetMb = Dbl(mem.Value, "budget_mb");
+            s.Memory.MipDesiredMb = Dbl(mem.Value, "desired_texture_mb") ?? Dbl(mem.Value, "desired_mb");
+            s.Memory.MipCurrentMb = Dbl(mem.Value, "current_texture_mb") ?? Dbl(mem.Value, "current_mb");
+            s.Memory.MipDormantNonstreamMb = Dbl(mem.Value, "dormant_nonstream_mb");
+            s.Memory.MipUploadRate10s = Dbl(mem.Value, "upload_rate_10s_per_sec") ?? Dbl(mem.Value, "upload_rate_per_sec");
+            s.Memory.MipUploadsTotal = ULng(mem.Value, "upload_count") ?? ULng(mem.Value, "streaming_mipmap_upload_count");
+        }
+        IngestAnomalies(s, root, "mipstreaming", "visuals");
+    }
+
+    private static void PopulateScene(BundleSummary s, JsonElement root)
+    {
+        var rts = Obj(root, "render_textures");
+        if (rts.HasValue && rts.Value.TryGetProperty("duplicate_render_textures", out var dupArr) && dupArr.ValueKind == JsonValueKind.Array)
+            s.Memory.DuplicateRtGroups = dupArr.GetArrayLength();
+
+        var phys = Obj(root, "physics_simulation");
+        if (phys.HasValue)
+            s.Memory.ActiveClothCount = Int(phys.Value, "active_cloth_count");
+
+        IngestAnomalies(s, root, "scene", "visuals");
+    }
+
+    private static void PopulateBots(BundleSummary s, JsonElement root)
+    {
+        IngestAnomalies(s, root, "bots", "bots");
+    }
+
+    private static void PopulateErrors(BundleSummary s, JsonElement root)
+    {
+        s.TotalErrors = Lng(root, "total_errors") ?? 0;
+        if (!root.TryGetProperty("errors", out var arr) || arr.ValueKind != JsonValueKind.Array) return;
+
+        long real = 0, noise = 0;
+        foreach (var e in arr.EnumerateArray())
+        {
+            long cnt = Lng(e, "count") ?? 1;
+            string src = Str(e, "source") ?? string.Empty;
+            string msg = Str(e, "message") ?? Str(e, "sample_message") ?? Str(e, "type_or_prefix") ?? string.Empty;
+            string stack = Str(e, "sample_stack") ?? string.Empty;
+            bool isNoise = Bool(e, "is_noise") ?? DiagHeuristics.IsBenignErrorNoise(src, msg);
+            bool killsCoro = Bool(e, "kills_coroutine") ?? DiagHeuristics.IsCoroutineKillStack(stack, out string coroMethod);
+            if (killsCoro) coroMethod = Str(e, "coroutine_method") ?? (DiagHeuristics.IsCoroutineKillStack(stack, out var cm) ? cm : "SetupCoroutine.InvokeMoveNext");
+            else coroMethod = string.Empty;
+
+            if (isNoise) noise += cnt; else real += cnt;
+
+            var item = new ErrorSummaryItemDto
+            {
+                Count = cnt,
+                Source = src,
+                AttributedAssembly = Str(e, "attributed_assembly") ?? "UnityEngine (native)",
+                TopFrame = Str(e, "top_mod_frame") ?? string.Empty,
+                KillsCoroutine = killsCoro,
+                CoroutineMethod = coroMethod,
+                IsNoise = isNoise,
+                FirstFrame = Int(e, "first_frame") ?? 0,
+                LastFrame = Int(e, "last_frame") ?? 0,
+                Message = msg,
+                SampleStack = stack
+            };
+
+            if (e.TryGetProperty("throwing_frame_patchers", out var tp) && tp.ValueKind == JsonValueKind.Array)
+                foreach (var x in tp.EnumerateArray()) if (x.ValueKind == JsonValueKind.String) item.ThrowingPatchers.Add(x.GetString());
+            if (e.TryGetProperty("ancestor_dmd_patchers", out var ad) && ad.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var x in ad.EnumerateArray())
+                {
+                    var dto = new AncestorDmdDto { Method = Str(x, "method") ?? string.Empty, Depth = Int(x, "depth") ?? 0 };
+                    if (x.TryGetProperty("owners", out var ow) && ow.ValueKind == JsonValueKind.Array)
+                        foreach (var o in ow.EnumerateArray()) if (o.ValueKind == JsonValueKind.String) dto.Owners.Add(o.GetString());
+                    item.AncestorDmds.Add(dto);
+                }
+            }
+            s.TopErrors.Add(item);
+        }
+
+        if (s.TotalErrors == 0) s.TotalErrors = real + noise;
+        s.RealErrors = real;
+        s.NoiseErrors = noise;
+        s.TopErrors.Sort((a, b) =>
+        {
+            int c1 = b.KillsCoroutine.CompareTo(a.KillsCoroutine);
+            if (c1 != 0) return c1;
+            int c2 = a.IsNoise.CompareTo(b.IsNoise);
+            if (c2 != 0) return c2;
+            return b.Count.CompareTo(a.Count);
+        });
+    }
+
+    private static void PopulateHangs(BundleSummary s, JsonElement root)
+    {
+        long freezes = Lng(root, "total_freezes") ?? Lng(root, "freezes_count") ?? Lng(root, "hangs_count") ?? 0;
+        long loadStalls = 0;
+        if (root.TryGetProperty("events", out var evArr) && evArr.ValueKind == JsonValueKind.Array)
+        {
+            long gpFreezes = 0;
+            foreach (var ev in evArr.EnumerateArray())
+            {
+                string kind = (Str(ev, "kind") ?? string.Empty).ToLowerInvariant();
+                string ctx = (Str(ev, "context") ?? string.Empty).ToLowerInvariant();
+                if (kind == "freeze" || kind == "hang")
+                {
+                    if (ctx == "raid_loading" || ctx == "menu_transition") loadStalls++;
+                    else gpFreezes++;
+                }
+            }
+            if (gpFreezes + loadStalls > 0) freezes = gpFreezes;
+        }
+        s.GameplayFreezes = freezes;
+        s.LoadingStalls = loadStalls;
+        s.SampledHitches = Lng(root, "total_hitches") ?? Lng(root, "hitches_sampled") ?? Lng(root, "hitches_count") ?? 0;
+        s.LowFpsBursts = Lng(root, "total_bursts") ?? Lng(root, "low_fps_bursts") ?? 0;
+
+        var mcs = Obj(root, "mod_cpu_summary");
+        if (mcs.HasValue && mcs.Value.TryGetProperty("by_plugin", out var bp) && bp.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var p in bp.EnumerateArray())
+            {
+                s.ModCpuSummary.Add(new ModCpuAttributionDto
+                {
+                    Guid = Str(p, "guid") ?? string.Empty,
+                    Name = Str(p, "name") ?? Str(p, "guid") ?? string.Empty,
+                    MainInclusivePct = Dbl(p, "main_inclusive_pct") ?? 0.0,
+                    MainSelfPct = Dbl(p, "main_self_pct") ?? 0.0,
+                    WorkerInclusivePct = Dbl(p, "worker_inclusive_pct") ?? 0.0
+                });
+            }
+        }
+    }
+
+    private static void PopulateHarmony(BundleSummary s, JsonElement root)
+    {
+        var subMap = new Dictionary<string, (HashSet<string> Mods, int Methods, int Colls, int TypeOverlaps, HashSet<string> Apis)>(StringComparer.OrdinalIgnoreCase);
+        var typeOwners = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        void Touch(string sub, string owner, bool isMethod, bool isColl)
+        {
+            if (!subMap.TryGetValue(sub, out var rec))
+                rec = (new HashSet<string>(StringComparer.OrdinalIgnoreCase), 0, 0, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(owner)) rec.Mods.Add(owner);
+            if (isMethod) rec.Methods++;
+            if (isColl) rec.Colls++;
+            subMap[sub] = rec;
+        }
+
+        // v2 precomputed subsystem_suspects
+        if (root.TryGetProperty("subsystem_suspects", out var subArr) && subArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in subArr.EnumerateArray())
+            {
+                var dto = new SubsystemSuspectsDto
+                {
+                    Subsystem = Str(item, "subsystem") ?? "Other",
+                    PatchedMethodCount = Int(item, "patched_method_count") ?? 0,
+                    SameMethodCollisions = Int(item, "same_method_collisions") ?? 0,
+                    SameTypeOverlaps = Int(item, "same_type_overlaps") ?? 0
+                };
+                if (item.TryGetProperty("mods", out var ma) && ma.ValueKind == JsonValueKind.Array)
+                    foreach (var m in ma.EnumerateArray()) if (m.ValueKind == JsonValueKind.String) dto.Mods.Add(m.GetString());
+                if (item.TryGetProperty("api_touches", out var aa) && aa.ValueKind == JsonValueKind.Array)
+                    foreach (var a in aa.EnumerateArray()) if (a.ValueKind == JsonValueKind.String) dto.ApiTouches.Add(a.GetString());
+                s.SubsystemSuspects.Add(dto);
+            }
+        }
+
+        // Collisions (both v1 and v2)
+        if (root.TryGetProperty("collisions", out var colArr) && colArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var c in colArr.EnumerateArray())
+            {
+                string tgt = Str(c, "target") ?? string.Empty;
+                SplitTarget(tgt, out string decl, out string meth);
+                string sub = DiagHeuristics.ClassifyHarmonySubsystem(decl, meth);
+                var dto = new HarmonyCollisionSummaryDto { Kind = "same_method", Target = tgt, Subsystem = sub };
+                if (c.TryGetProperty("owners", out var oa) && oa.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var o in oa.EnumerateArray())
+                    {
+                        if (o.ValueKind != JsonValueKind.String) continue;
+                        string ow = o.GetString();
+                        dto.Owners.Add(ow);
+                        Touch(sub, ow, false, false);
+                    }
+                }
+                Touch(sub, null, true, true);
+                if (c.TryGetProperty("risk_flags", out var rf) && rf.ValueKind == JsonValueKind.Array)
+                    foreach (var f in rf.EnumerateArray()) if (f.ValueKind == JsonValueKind.String) dto.RiskFlags.Add(f.GetString());
+                s.HarmonyCollisions.Add(dto);
+            }
+        }
+
+        // v2 all_targets map -> automatically builds same-type overlaps & subsystem suspects!
+        if (root.TryGetProperty("all_targets", out var at) && at.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in at.EnumerateObject())
+            {
+                SplitTarget(prop.Name, out string decl, out string meth);
+                string sub = DiagHeuristics.ClassifyHarmonySubsystem(decl, meth);
+                if (!typeOwners.TryGetValue(decl, out var set)) { set = new HashSet<string>(StringComparer.OrdinalIgnoreCase); typeOwners[decl] = set; }
+                int ownersHere = 0;
+                if (prop.Value.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var o in prop.Value.EnumerateArray())
+                    {
+                        if (o.ValueKind != JsonValueKind.String) continue;
+                        string ow = o.GetString();
+                        set.Add(ow);
+                        Touch(sub, ow, false, false);
+                        ownersHere++;
+                    }
+                }
+                if (ownersHere == 1) Touch(sub, null, true, false);
+            }
+
+            foreach (var kv in typeOwners.Where(x => x.Value.Count >= 2 && !string.IsNullOrEmpty(x.Key)))
+            {
+                string sub = DiagHeuristics.ClassifyHarmonySubsystem(kv.Key, string.Empty);
+                if (subMap.TryGetValue(sub, out var rec)) { rec.TypeOverlaps++; subMap[sub] = rec; }
+                s.HarmonyCollisions.Add(new HarmonyCollisionSummaryDto
+                {
+                    Kind = "same_type",
+                    Target = kv.Key,
+                    Subsystem = sub,
+                    Owners = kv.Value.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList()
+                });
+            }
+        }
+
+        if (s.SubsystemSuspects.Count == 0 && subMap.Count > 0)
+        {
+            foreach (var kv in subMap.OrderByDescending(x => x.Value.Colls * 10 + x.Value.TypeOverlaps * 3 + x.Value.Mods.Count))
+            {
+                s.SubsystemSuspects.Add(new SubsystemSuspectsDto
+                {
+                    Subsystem = kv.Key,
+                    Mods = kv.Value.Mods.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
+                    PatchedMethodCount = kv.Value.Methods,
+                    SameMethodCollisions = kv.Value.Colls,
+                    SameTypeOverlaps = kv.Value.TypeOverlaps,
+                    ApiTouches = kv.Value.Apis.ToList()
+                });
+            }
+        }
+    }
+
+    private static void PopulateSessionRaids(BundleSummary s, JsonElement root)
+    {
+        if (!root.TryGetProperty("raids", out var arr) || arr.ValueKind != JsonValueKind.Array) return;
+        foreach (var r in arr.EnumerateArray())
+        {
+            s.SessionRaids.Add(new RaidLedgerRowDto
+            {
+                RaidIndex = Int(r, "raid_index") ?? Int(r, "index") ?? (s.SessionRaids.Count + 1),
+                Map = Str(r, "map") ?? string.Empty,
+                DurationSec = Dbl(r, "duration_sec"),
+                LoadSec = Dbl(r, "load_sec"),
+                UnloadSec = Dbl(r, "unload_sec"),
+                EndPrivateMb = Dbl(r, "end_private_mb") ?? Dbl(r, "end_process_private_mb"),
+                EndMonoMb = Dbl(r, "end_mono_mb") ?? Dbl(r, "end_mono_used_mb"),
+                EndNonstreamTexMb = Dbl(r, "end_non_streaming_mb") ?? Dbl(r, "end_nonstream_tex_mb"),
+                EndBundles = Int(r, "end_bundle_count") ?? Int(r, "end_bundles"),
+                EndPools = Int(r, "end_pools_count"),
+                EndDontDestroyPools = Int(r, "end_dont_destroy_pools_count"),
+                EndDxgiLocalMb = Dbl(r, "end_dxgi_local_mb"),
+                EndDxgiNonlocalMb = Dbl(r, "end_dxgi_nonlocal_mb"),
+                MipUploadsDelta = ULng(r, "mip_uploads_delta")
+            });
+        }
+    }
+
+    private void PopulateModsFromRawLogOutput(BundleSummary s)
+    {
+        string log = ReadText("logs/LogOutput.log") ?? ReadText("LogOutput.log");
+        if (string.IsNullOrWhiteSpace(log)) return;
+        var rx = new Regex(@"\[Info\s*:\s*BepInEx\]\s*Loading\s*\[(.+?)\s+([0-9][^\]]*)\]", RegexOptions.Compiled);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match m in rx.Matches(log))
+        {
+            string name = m.Groups[1].Value.Trim();
+            string ver = m.Groups[2].Value.Trim();
+            if (seen.Add(name))
+                s.Mods.Add(new ModEntryDto { Guid = name, Name = name, Version = ver });
+        }
+        s.System.ClientModsCount = s.Mods.Count;
+    }
+
+    private void PopulatePlayerPrevSummary(BundleSummary s)
+    {
+        string raw = ReadText("logs/Player-prev.log") ?? ReadText("Player-prev.log");
+        if (string.IsNullOrWhiteSpace(raw)) return;
+        var notes = new List<string>();
+        bool crash = raw.IndexOf("Crash!!!", StringComparison.OrdinalIgnoreCase) >= 0
+            || raw.IndexOf("Access Violation", StringComparison.OrdinalIgnoreCase) >= 0
+            || raw.IndexOf("mono_add_process_object", StringComparison.OrdinalIgnoreCase) >= 0;
+        if (crash)
+        {
+            notes.Add("CRASH MARKER detected in `Player-prev.log`!");
+            s.Findings.Add(new Finding
+            {
+                Id = "PREVIOUS_SESSION_CRASHED",
+                Severity = FindingSeverity.High,
+                Category = "crash",
+                Domain = "logs",
+                Title = "Previous EFT session crashed (Crash!!! / Access Violation in Player-prev.log)",
+                Detail = "logs/Player-prev.log contains native crash markers from the prior game launch.",
+                Recommendation = "Run 'telem logs <cap> --file Player-prev --grep \"Crash|Violation|mono_\"' or check local CrashDumps."
+            });
+        }
+        int unloads = Regex.Matches(raw, @"Unloading \d+ Unused Serialized files").Count;
+        if (unloads > 0) notes.Add($"Prior session recorded {unloads} Unity asset unload transition(s).");
+        if (raw.IndexOf("EngineFixes", StringComparison.OrdinalIgnoreCase) >= 0) notes.Add("EngineFixes referenced in prior session.");
+        if (notes.Count > 0) s.PreviousSessionNote = string.Join(" ", notes);
+    }
+
+    private static List<TimelineEvent> BuildMergedTimeline(List<FrameRow> frames, List<TimelineEvent> rawEvents)
+    {
+        var all = new List<TimelineEvent>(rawEvents);
+        if (frames != null && frames.Count > 1)
+        {
+            long originQpc = frames[0].QpcTicks;
+            double originTime = frames[0].TimeS;
+            double qpcFreq = 10_000_000.0;
+            if (frames[frames.Count - 1].TimeS > originTime + 0.5 && frames[frames.Count - 1].QpcTicks > originQpc)
+                qpcFreq = (frames[frames.Count - 1].QpcTicks - originQpc) / (frames[frames.Count - 1].TimeS - originTime);
+
+            for (int i = 0; i < all.Count; i++)
+            {
+                if (!all[i].TimeS.HasValue && all[i].QpcTicks > 0 && originQpc > 0)
+                    all[i].TimeS = Math.Round(originTime + (all[i].QpcTicks - originQpc) / qpcFreq, 2);
+            }
+
+            int prevBots = frames[0].BotsAlive, prevRags = frames[0].RagdollsActive, prevPhys = frames[0].PhysicsSimActive;
+            for (int i = 1; i < frames.Count; i++)
+            {
+                var r = frames[i];
+                if (r.BotsAlive != prevBots)
+                {
+                    all.Add(new TimelineEvent { QpcTicks = r.QpcTicks, Frame = r.Frame, TimeS = Math.Round(r.TimeS, 2), Kind = "state", Source = "frames", Summary = $"bots_alive {prevBots} -> {r.BotsAlive}" });
+                    prevBots = r.BotsAlive;
+                }
+                if (r.RagdollsActive != prevRags)
+                {
+                    all.Add(new TimelineEvent { QpcTicks = r.QpcTicks, Frame = r.Frame, TimeS = Math.Round(r.TimeS, 2), Kind = "state", Source = "frames", Summary = $"ragdolls_active {prevRags} -> {r.RagdollsActive}" });
+                    prevRags = r.RagdollsActive;
+                }
+                if (r.PhysicsSimActive >= 0 && prevPhys >= 0 && r.PhysicsSimActive != prevPhys)
+                {
+                    all.Add(new TimelineEvent { QpcTicks = r.QpcTicks, Frame = r.Frame, TimeS = Math.Round(r.TimeS, 2), Kind = "state", Source = "frames", Summary = $"physics_sim_active {prevPhys} -> {r.PhysicsSimActive} (bodies={r.PhysicsBodies})" });
+                    prevPhys = r.PhysicsSimActive;
+                }
+                if (r.GcGen0Delta > 0)
+                    all.Add(new TimelineEvent { QpcTicks = r.QpcTicks, Frame = r.Frame, TimeS = Math.Round(r.TimeS, 2), Kind = "gc", Source = "frames", Summary = $"GC Gen0 +{r.GcGen0Delta} (dt={r.DtMs:F1}ms)" });
+                else if (r.DtMs >= 50.0)
+                    all.Add(new TimelineEvent { QpcTicks = r.QpcTicks, Frame = r.Frame, TimeS = Math.Round(r.TimeS, 2), Kind = "spike", Source = "frames", Summary = $"Frame spike dt={r.DtMs:F1}ms (U={r.StageUpdateMs:F1} Pre={r.StagePrelateMs:F1} Post={r.StagePostlateMs:F1})" });
+            }
+        }
+
+        all.Sort((a, b) =>
+        {
+            if (a.TimeS.HasValue && b.TimeS.HasValue) return a.TimeS.Value.CompareTo(b.TimeS.Value);
+            return a.Frame.CompareTo(b.Frame);
+        });
+        return all;
+    }
+
+    private static void IngestAnomalies(BundleSummary s, JsonElement root, string domain, string category)
+    {
+        if (root.TryGetProperty("findings", out var farr) && farr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var f in farr.EnumerateArray())
+            {
+                s.Findings.Add(new Finding
+                {
+                    Id = Str(f, "id") ?? $"{domain.ToUpperInvariant()}_FINDING",
+                    Severity = Str(f, "severity") ?? FindingSeverity.Medium,
+                    Category = Str(f, "category") ?? category,
+                    Domain = domain,
+                    Title = Str(f, "title") ?? Str(f, "id") ?? domain,
+                    Detail = Str(f, "detail") ?? string.Empty,
+                    Recommendation = Str(f, "recommendation") ?? string.Empty
+                });
+            }
+        }
+
+        if (root.TryGetProperty("anomalies", out var aarr) && aarr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in aarr.EnumerateArray())
+            {
+                if (a.ValueKind != JsonValueKind.String) continue;
+                string code = a.GetString() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(code)) continue;
+                string sev = code.Contains("ZOMBIE") || code.Contains("COROUTINE") || code.Contains("UNION_CRASH") || code.Contains("DEAD")
+                    ? FindingSeverity.High : FindingSeverity.Medium;
+                s.Findings.Add(new Finding
+                {
+                    Id = code,
+                    Severity = sev,
+                    Category = category,
+                    Domain = domain,
+                    Title = $"{domain} anomaly: {code}",
+                    Detail = $"Emitted by {domain} snapshot."
+                });
+            }
+        }
+    }
+
+    private static string SummarizeEventData(string kind, JsonElement data)
+    {
+        if (data.ValueKind == JsonValueKind.String) return data.GetString();
+        if (data.ValueKind != JsonValueKind.Object) return data.ToString();
+        var parts = new List<string>();
+        foreach (var p in data.EnumerateObject().Take(6))
+            parts.Add($"{p.Name}={p.Value}");
+        return string.Join(", ", parts);
+    }
+
+    private static void SplitTarget(string target, out string decl, out string method)
+    {
+        decl = target ?? string.Empty;
+        method = string.Empty;
+        int paren = decl.IndexOf('(');
+        if (paren > 0) decl = decl.Substring(0, paren);
+        int dot = decl.LastIndexOf('.');
+        if (dot > 0)
+        {
+            method = decl.Substring(dot + 1);
+            decl = decl.Substring(0, dot);
+        }
+    }
+
+    private static string DetectZipRootPrefix(ZipArchive zip)
+    {
+        string firstDir = null;
+        foreach (var e in zip.Entries)
+        {
+            if (string.IsNullOrEmpty(e.Name)) continue;
+            string n = NormalizePath(e.FullName);
+            if (n.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase)) continue;
+            int slash = n.IndexOf('/');
+            if (slash < 0) return string.Empty;
+            string top = n.Substring(0, slash + 1);
+            if (firstDir == null) firstDir = top;
+            else if (!firstDir.Equals(top, StringComparison.OrdinalIgnoreCase)) return string.Empty;
+        }
+        return firstDir ?? string.Empty;
+    }
+
+    private static string NormalizePath(string p) => (p ?? string.Empty).Replace('\\', '/').TrimStart('/');
+
+    private static string ReadBoundedUtf8(Stream s, long maxBytes)
+    {
+        using var ms = new MemoryStream();
+        byte[] buf = new byte[65536];
+        long total = 0;
+        int n;
+        while ((n = s.Read(buf, 0, buf.Length)) > 0)
+        {
+            long allow = Math.Min(n, maxBytes - total);
+            if (allow > 0) { ms.Write(buf, 0, (int)allow); total += allow; }
+            if (total >= maxBytes) break;
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    private static JsonElement? Obj(JsonElement e, string key) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Object ? v : null;
+    private static string Str(JsonElement e, string key) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    private static string ValStr(JsonElement e, string key) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && v.ValueKind != JsonValueKind.Null ? v.ToString() : null;
+    private static bool? Bool(JsonElement e, string key) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False) ? v.GetBoolean() : null;
+    private static int? Int(JsonElement e, string key) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int x) ? x : null;
+    private static long? Lng(JsonElement e, string key) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long x) ? x : null;
+    private static ulong? ULng(JsonElement e, string key) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetUInt64(out ulong x) ? x : null;
+    private static double? Dbl(JsonElement e, string key) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out double x) && !double.IsNaN(x) && !double.IsInfinity(x) ? x : null;
+
+    private static string GetS(string[] p, int i) => i >= 0 && i < p.Length ? p[i].Trim() : string.Empty;
+    private static int GetI(string[] p, int i, int def) => i >= 0 && i < p.Length && int.TryParse(p[i].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : def;
+    private static long GetL(string[] p, int i, long def) => i >= 0 && i < p.Length && long.TryParse(p[i].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long v) ? v : def;
+    private static ulong GetUL(string[] p, int i, ulong def) => i >= 0 && i < p.Length && ulong.TryParse(p[i].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong v) ? v : def;
+    private static double GetD(string[] p, int i, double def) => i >= 0 && i < p.Length && double.TryParse(p[i].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : def;
+
+    public void Dispose() => _zip?.Dispose();
+}
+
+internal static class CaptureStore
+{
+    private static readonly Regex LatestRx = new(@"^latest(?:~(\d+))?$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex MapInNameRx = new(@"^\d{8}-\d{6}_([^_]+)", RegexOptions.Compiled);
+
+    public static List<CaptureInventoryItem> ListCaptures(string capturesDir = null, int limit = 20)
+    {
+        string dir = string.IsNullOrWhiteSpace(capturesDir) ? HostPaths.ResolveCapturesDir() : capturesDir;
+        var items = new List<CaptureInventoryItem>();
+        if (!Directory.Exists(dir)) return items;
+
+        foreach (string d in Directory.GetDirectories(dir))
+        {
+            string name = Path.GetFileName(d);
+            if (name.StartsWith("_", StringComparison.Ordinal)) continue;
+            bool valid = File.Exists(Path.Combine(d, "frames.csv")) || File.Exists(Path.Combine(d, "status.json")) || File.Exists(Path.Combine(d, "crash_raw.json"));
+            if (!valid) continue;
+            var di = new DirectoryInfo(d);
+            long bytes = 0;
+            try { bytes = di.EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length); } catch { }
+            items.Add(new CaptureInventoryItem
+            {
+                Name = name,
+                FullPath = d,
+                Kind = "dir",
+                Map = GuessMap(name),
+                SizeMb = Math.Round(bytes / (1024.0 * 1024.0), 2),
+                HasDb = File.Exists(Path.Combine(d, "capture.duckdb")),
+                HasEtw = File.Exists(Path.Combine(d, "trace.etl")) || File.Exists(Path.Combine(d, "etw_samples.csv")),
+                HasPresentMon = File.Exists(Path.Combine(d, "presentmon.csv")) || File.Exists(Path.Combine(d, "presentmon_norm.csv")),
+                ModifiedUtc = di.LastWriteTimeUtc
+            });
+        }
+
+        foreach (string z in Directory.GetFiles(dir, "*.zip"))
+        {
+            var fi = new FileInfo(z);
+            string stem = Path.GetFileNameWithoutExtension(z);
+            items.Add(new CaptureInventoryItem
+            {
+                Name = fi.Name,
+                FullPath = z,
+                Kind = "zip",
+                Map = GuessMap(stem),
+                SizeMb = Math.Round(fi.Length / (1024.0 * 1024.0), 2),
+                ModifiedUtc = fi.LastWriteTimeUtc
+            });
+        }
+
+        return items
+            .OrderByDescending(i => i.ModifiedUtc)
+            .ThenByDescending(i => i.Name, StringComparer.OrdinalIgnoreCase)
+            .Take(limit)
+            .ToList();
+    }
+
+    public static string ResolveTargetPath(string arg, string capturesDir = null)
+    {
+        if (string.IsNullOrWhiteSpace(arg))
+            throw new ArgumentException("Capture target path is required.");
+
+        string dir = string.IsNullOrWhiteSpace(capturesDir) ? HostPaths.ResolveCapturesDir() : capturesDir;
+        var m = LatestRx.Match(arg.Trim());
+        if (m.Success)
+        {
+            int back = m.Groups[1].Success ? int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
+            // Deduplicate dir + zip sharing the same stem (preferring dir when both exist)
+            var all = ListCaptures(dir, 500);
+            var dedup = new List<CaptureInventoryItem>();
+            var seenStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in all.OrderByDescending(x => x.ModifiedUtc).ThenBy(x => x.Kind == "dir" ? 0 : 1))
+            {
+                string stem = item.Kind == "zip" ? Path.GetFileNameWithoutExtension(item.Name) : item.Name;
+                if (seenStems.Add(stem)) dedup.Add(item);
+            }
+            if (back >= dedup.Count)
+                throw new FileNotFoundException($"Requested '{arg}' but only {dedup.Count} capture(s) exist in '{dir}'.");
+            return dedup[back].FullPath;
+        }
+
+        if (Directory.Exists(arg) || File.Exists(arg))
+            return Path.GetFullPath(arg);
+
+        // Bare capture name fallback inside captures_dir (dir or .zip)
+        string candDir = Path.Combine(dir, arg);
+        if (Directory.Exists(candDir) || File.Exists(candDir)) return candDir;
+        string candZip = Path.Combine(dir, arg.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ? arg : arg + ".zip");
+        if (File.Exists(candZip)) return candZip;
+
+        return Path.GetFullPath(arg);
+    }
+
+    private static string GuessMap(string name)
+    {
+        var m = MapInNameRx.Match(name ?? string.Empty);
+        return m.Success ? m.Groups[1].Value : "-";
+    }
+}

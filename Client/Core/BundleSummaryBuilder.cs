@@ -1,0 +1,721 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using Newtonsoft.Json.Serialization;
+using OdtTelemetry.Shared.Analysis;
+using OdtTelemetry.Shared.Contracts;
+using OdtTelemetry.Shared.Rendering;
+
+namespace OdtTelemetry.Core;
+
+/// <summary>
+/// Builds a canonical Telemetry.Shared BundleSummary from in-process replay captures or prior-crash
+/// records, runs SignalAnalyzer + KnownIssuesEngine, and renders the slim inverted-pyramid SUMMARY.md
+/// and self-contained single-file interactive REPORT.html (always privacy-scrubbed before HTML embedding).
+/// </summary>
+internal static class BundleSummaryBuilder
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
+    private static readonly JsonSerializerSettings SnakeCompactSettings = new()
+    {
+        ContractResolver = new DefaultContractResolver { NamingStrategy = new SnakeCaseNamingStrategy() },
+        NullValueHandling = NullValueHandling.Ignore,
+        ReferenceLoopHandling = ReferenceLoopHandling.Ignore
+    };
+
+    private static KnownIssuesCatalog _cachedCatalog;
+
+    private static KnownIssuesCatalog GetCatalog()
+    {
+        if (_cachedCatalog != null) return _cachedCatalog;
+        try
+        {
+            string raw = KnownIssuesEngine.ReadEmbeddedCatalogJson();
+            if (!string.IsNullOrWhiteSpace(raw))
+                _cachedCatalog = JsonConvert.DeserializeObject<KnownIssuesCatalog>(raw, SnakeCompactSettings);
+        }
+        catch { }
+        _cachedCatalog ??= new KnownIssuesCatalog();
+        return _cachedCatalog;
+    }
+
+    internal static BundleSummary BuildForReplay(
+        CaptureHandle handle,
+        ReplayDiagnosticPayload payload,
+        FrameSample[] frames,
+        string statusJsonText,
+        Dictionary<string, string> serializedByKey,
+        IReadOnlyList<SessionHeartbeatRow> heartbeatRows,
+        SessionDeltaSummary sessionDelta,
+        string previousSessionNote)
+    {
+        var summary = new BundleSummary
+        {
+            SchemaVersion = TelemetrySchema.CurrentVersion,
+            SourceKind = "replay",
+            SessionDelta = sessionDelta,
+            PreviousSessionNote = previousSessionNote ?? string.Empty
+        };
+
+        if (heartbeatRows != null && heartbeatRows.Count > 0)
+            summary.SessionHeartbeat = heartbeatRows.ToList();
+
+        // 1. System / Status
+        var sys = summary.System;
+        sys.CaptureId = handle?.Id ?? "replay";
+        sys.CapturedUtc = payload?.CapturedAtUtc ?? DateTime.UtcNow.ToString("O");
+
+        var serverMods = new List<ModEntryDto>();
+        if (!string.IsNullOrEmpty(statusJsonText))
+        {
+            try
+            {
+                var root = JObject.Parse(statusJsonText);
+                var st = root["status"] as JObject;
+                var sysObj = root["system"] as JObject;
+                var memObj = sysObj?["memory"] as JObject;
+                var affObj = sysObj?["cpu_affinity"] as JObject;
+                var dispObj = sysObj?["display"] as JObject;
+                var eftGfx = sysObj?["eft_graphics"] as JObject;
+                var eftGame = sysObj?["eft_game"] as JObject;
+                var srvMods = root["server_mods"] as JObject;
+
+                sys.Map = st?.Value<string>("map") ?? "unknown";
+                sys.InRaid = st?.Value<bool?>("in_raid") ?? false;
+                sys.IsHeadless = sysObj?.Value<bool?>("is_headless") ?? false;
+                sys.EftVersion = sysObj?.Value<string>("app_version") ?? string.Empty;
+                sys.UnityVersion = sysObj?.Value<string>("unity_version") ?? string.Empty;
+                sys.TelemetryVersion = st?.Value<string>("version") ?? string.Empty;
+                sys.OsVersion = sysObj?.Value<string>("os") ?? string.Empty;
+                sys.WineProton = sysObj?.Value<string>("wine_proton") ?? string.Empty;
+                sys.Cpu = sysObj?.Value<string>("cpu") ?? string.Empty;
+                sys.CpuLogicalCores = sysObj?.Value<int?>("cpu_cores") ?? 0;
+                sys.ActiveLogicalCores = affObj?.Value<int?>("active_logical_cores") ?? sys.CpuLogicalCores;
+                sys.ProcessAffinityMask = affObj?.Value<string>("process_mask_hex") ?? string.Empty;
+                sys.OnlyPhysicalCoresSetting = affObj?.Value<bool?>("eft_only_physical_cores_setting")
+                    ?? eftGame?.Value<bool?>("set_affinity_to_logical_cores");
+                sys.AutoEmptyWorkingSet = eftGame?.Value<bool?>("auto_empty_working_set");
+                sys.Gpu = sysObj?.Value<string>("gpu") ?? string.Empty;
+                sys.GpuVramMb = sysObj?.Value<int?>("gpu_vram_mb") ?? 0;
+                sys.GpuApi = sysObj?.Value<string>("gpu_api") ?? string.Empty;
+                sys.SystemRamMb = sysObj?.Value<int?>("system_ram_mb") ?? 0;
+                if (dispObj != null)
+                {
+                    int w = dispObj.Value<int?>("width") ?? 0;
+                    int h = dispObj.Value<int?>("height") ?? 0;
+                    if (w > 0 && h > 0) sys.DisplayResolution = $"{w}x{h}";
+                }
+                if (eftGfx != null && eftGfx.Value<bool?>("disable_game_fps_limit") != true)
+                    sys.FpsLimit = eftGfx.Value<int?>("game_fps_limit");
+
+                if (srvMods?.Value<bool?>("found") == true)
+                {
+                    sys.ServerModsCount = srvMods.Value<int?>("count");
+                    if (srvMods["mods"] is JArray smArr)
+                    {
+                        foreach (var sm in smArr.OfType<JObject>())
+                        {
+                            serverMods.Add(new ModEntryDto
+                            {
+                                Guid = sm.Value<string>("name") ?? string.Empty,
+                                Name = sm.Value<string>("name") ?? string.Empty,
+                                Version = sm.Value<string>("version") ?? string.Empty
+                            });
+                        }
+                    }
+                }
+
+                if (memObj != null)
+                {
+                    summary.Memory.ProcessPrivateMb = memObj.Value<double?>("process_private_mb");
+                    summary.Memory.ProcessWorkingSetMb = memObj.Value<double?>("process_working_set_mb");
+                    summary.Memory.MonoUsedMb = memObj.Value<double?>("mono_used_mb");
+                    summary.Memory.CommitChargeMb = memObj.Value<double?>("commit_charge_mb");
+                    summary.Memory.CommitLimitMb = memObj.Value<double?>("commit_limit_mb");
+                    summary.Memory.DxgiLocalMb = memObj.Value<double?>("dxgi_vram_usage_mb");
+                    summary.Memory.DxgiBudgetMb = memObj.Value<double?>("dxgi_vram_budget_mb");
+                    summary.Memory.DxgiNonlocalMb = memObj.Value<double?>("dxgi_vram_nonlocal_usage_mb");
+                    summary.Memory.GcMode = memObj.Value<string>("gc_mode") ?? string.Empty;
+                }
+            }
+            catch { }
+        }
+
+        // 2. Frames + Universal Signal Analysis
+        if (frames != null && frames.Length > 0)
+        {
+            var rows = ConvertFrames(frames);
+            summary.Frames = SignalAnalyzer.SummarizeFrames(rows, sys.FpsLimit);
+            summary.StepTransitions = SignalAnalyzer.DetectStageStepChanges(rows);
+            summary.PeriodicWaves = SignalAnalyzer.DetectPeriodicCadence(rows);
+            summary.PeriodicSpikes = SignalAnalyzer.DetectPeriodicSpikeChains(rows);
+            summary.TopSpikes = SignalAnalyzer.ExtractTopSpikes(rows, 10);
+            SignalAnalyzer.DownsampleChartSeries(rows, 600, out var t, out var dt, out var up, out var pl);
+            summary.ChartTimeS = t;
+            summary.ChartDtMs = dt;
+            summary.ChartUpdateMs = up;
+            summary.ChartPostlateMs = pl;
+        }
+
+        // 3. Domain Snapshots
+        PopulateFromSnapshots(summary, serializedByKey);
+
+        // 4. Universal Known-Issues & Hazard Evaluation
+        KnownIssuesEngine.EvaluateInto(summary, GetCatalog(), serverMods);
+        summary.Findings.Sort((a, b) =>
+        {
+            int c = FindingSeverity.Rank(a.Severity).CompareTo(FindingSeverity.Rank(b.Severity));
+            return c != 0 ? c : string.Compare(a.Id, b.Id, StringComparison.Ordinal);
+        });
+
+        return summary;
+    }
+
+    internal static string RenderSummaryMarkdown(BundleSummary summary)
+        => SummaryMarkdownRenderer.Render(summary);
+
+    internal static string RenderReportHtml(BundleSummary summary, bool scrub, ScrubContext scrubCtx)
+    {
+        string rawJson = JsonConvert.SerializeObject(summary ?? new BundleSummary(), Formatting.None, SnakeCompactSettings);
+        string safeJson = scrub ? PrivacyScrubber.ScrubText(rawJson, scrubCtx, isJson: true) : rawJson;
+        return ReportHtmlRenderer.RenderFromJson(safeJson);
+    }
+
+    /// <summary>
+    /// Automatically packages a shareable CrashReport-&lt;ts&gt;.zip on startup whenever a prior-session
+    /// dirty blackbox (`blackbox.bin.prev`) or unbundled `crash_raw.json` is detected.
+    /// </summary>
+    internal static string PackagePriorCrashReport(
+        string pluginDir,
+        string capturesDir,
+        string gameRootPath,
+        string playerPrevLogPath,
+        string bepInExLogPath,
+        string priorBlackboxJson,
+        string crashRawPath,
+        ScrubContext scrubCtx,
+        bool scrubZip)
+    {
+        try
+        {
+            string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss");
+            string reportName = $"CrashReport-{stamp}";
+            string reportDir = Path.Combine(capturesDir, reportName);
+            Directory.CreateDirectory(reportDir);
+
+            var summary = new BundleSummary
+            {
+                SchemaVersion = TelemetrySchema.CurrentVersion,
+                SourceKind = "crash",
+                PreviousSessionNote = "Auto-packaged prior crash report from blackbox/crash handler."
+            };
+            summary.System.CaptureId = reportName;
+            summary.System.CapturedUtc = DateTime.UtcNow.ToString("O");
+            summary.System.TelemetryVersion = ModInfo.DisplayVersion;
+
+            if (!string.IsNullOrWhiteSpace(priorBlackboxJson))
+            {
+                File.WriteAllText(Path.Combine(reportDir, "blackbox.json"), priorBlackboxJson, Utf8NoBom);
+                try
+                {
+                    var bb = JObject.Parse(priorBlackboxJson);
+                    summary.System.WineProton = bb.Value<string>("wine_proton") ?? string.Empty;
+                    if (summary.Crash == null)
+                        summary.Crash = new CrashRawRecord();
+                    summary.Crash.Phase = bb.Value<string>("phase") ?? string.Empty;
+                    summary.Crash.ActivePlugin = bb.Value<string>("active_plugin") ?? string.Empty;
+                    summary.Crash.WineProton = summary.System.WineProton;
+                    if (bb["breadcrumbs"] is JArray bc)
+                    {
+                        foreach (var item in bc)
+                            summary.Crash.BlackBoxBreadcrumbs.Add(item?.ToString() ?? string.Empty);
+                    }
+                }
+                catch { }
+            }
+
+            if (!string.IsNullOrWhiteSpace(crashRawPath) && File.Exists(crashRawPath))
+            {
+                string rawCrashText = File.ReadAllText(crashRawPath, Encoding.UTF8);
+                File.WriteAllText(Path.Combine(reportDir, "crash_raw.json"), rawCrashText, Utf8NoBom);
+                try
+                {
+                    var parsed = JsonConvert.DeserializeObject<CrashRawRecord>(rawCrashText, SnakeCompactSettings);
+                    if (parsed != null)
+                    {
+                        if (summary.Crash != null && (parsed.BlackBoxBreadcrumbs == null || parsed.BlackBoxBreadcrumbs.Count == 0))
+                            parsed.BlackBoxBreadcrumbs = summary.Crash.BlackBoxBreadcrumbs;
+                        summary.Crash = parsed;
+                        if (string.IsNullOrEmpty(summary.System.WineProton))
+                            summary.System.WineProton = parsed.WineProton ?? string.Empty;
+                    }
+                }
+                catch { }
+
+                // Rename source crash_raw.json so it is not re-packaged on subsequent launches.
+                try { File.Move(crashRawPath, crashRawPath + ".packaged"); } catch { }
+            }
+
+            if (summary.Crash != null)
+            {
+                string excCode = string.IsNullOrEmpty(summary.Crash.ExceptionCodeHex) ? "UNCLEAN_EXIT" : summary.Crash.ExceptionCodeHex;
+                string topFrame = summary.Crash.Stack != null && summary.Crash.Stack.Count > 0
+                    ? $"{summary.Crash.Stack[0].Module}+{summary.Crash.Stack[0].RvaHex}"
+                    : summary.Crash.RipRegionKind;
+                summary.Findings.Add(new Finding
+                {
+                    Id = "PRIOR_SESSION_CRASH",
+                    Severity = FindingSeverity.Critical,
+                    Category = "crash",
+                    Domain = "crash",
+                    Title = $"Prior session terminated abnormally ({excCode})",
+                    Detail = $"Phase={summary.Crash.Phase}, ActivePlugin={summary.Crash.ActivePlugin}, Top={topFrame}, Fault={summary.Crash.FaultAddressHex} ({summary.Crash.AccessKind}).",
+                    Recommendation = "Run `telem crash` on this zip on a machine with PDB symbols (`C:\\symbols`) for full native symbolization and disassembly, or share the zip."
+                });
+            }
+
+            string logsDir = Path.Combine(reportDir, "logs");
+            Directory.CreateDirectory(logsDir);
+            if (!string.IsNullOrWhiteSpace(playerPrevLogPath) && File.Exists(playerPrevLogPath))
+                ReplaySnapshotBundler.CopyLogFileSafe(playerPrevLogPath, Path.Combine(logsDir, "Player-prev.log"), "unity_player_prev_log", 2L * 1024L * 1024L, out _);
+            if (!string.IsNullOrWhiteSpace(bepInExLogPath) && File.Exists(bepInExLogPath))
+                ReplaySnapshotBundler.CopyLogFileSafe(bepInExLogPath, Path.Combine(logsDir, "LogOutput.log"), "bepinex_log", 2L * 1024L * 1024L, out _);
+
+            string summaryMd = RenderSummaryMarkdown(summary);
+            File.WriteAllText(Path.Combine(reportDir, "SUMMARY.md"), summaryMd, Utf8NoBom);
+            string reportHtml = RenderReportHtml(summary, scrubZip, scrubCtx);
+            File.WriteAllText(Path.Combine(reportDir, "REPORT.html"), reportHtml, Utf8NoBom);
+
+            var dummyHandle = new CaptureHandle
+            {
+                Id = reportName,
+                Directory = reportDir,
+                ArchivePath = Path.Combine(capturesDir, reportName + ".zip"),
+                ArchiveIncluded = true
+            };
+            ReplaySnapshotBundler.CreateReplayZipArchive(dummyHandle, scrubZip, scrubCtx);
+            return dummyHandle.ArchivePath;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed packaging prior crash report: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static List<FrameRow> ConvertFrames(FrameSample[] frames)
+    {
+        var list = new List<FrameRow>(frames.Length);
+        for (int i = 0; i < frames.Length; i++)
+        {
+            ref readonly var f = ref frames[i];
+            list.Add(new FrameRow
+            {
+                QpcTicks = f.QpcTicks,
+                Frame = f.Frame,
+                TimeS = f.TimeSec,
+                PhaseIdx = f.PhaseIdx,
+                IsSettle = f.IsSettle,
+                DtMs = f.DtMs,
+                MainThreadMs = f.MainThreadMs,
+                DrawCalls = f.DrawCalls,
+                Setpass = f.SetPass,
+                ShadowCasters = f.ShadowCasters,
+                Batches = f.Batches,
+                SkinnedMeshes = f.SkinnedMeshes,
+                CamCount = f.CamCount,
+                MainTotalMs = f.MainTotalMs,
+                MainCullMs = f.MainCullMs,
+                MainDrawMs = f.MainDrawMs,
+                OpticTotalMs = f.OpticTotalMs,
+                OpticCullMs = f.OpticCullMs,
+                OpticDrawMs = f.OpticDrawMs,
+                OtherCamsMs = f.OtherCamsMs,
+                StageEarlyMs = f.StageEarlyMs,
+                StageFixedMs = f.StageFixedMs,
+                StageUpdateMs = f.StageUpdateMs,
+                StagePrelateMs = f.StagePreLateMs,
+                StagePostlateMs = f.StagePostLateMs,
+                GcGen0Delta = f.GcGen0Delta,
+                MonoHeapMb = f.MonoHeapMb,
+                GcMode = f.GcModeEnabled,
+                IsScoped = f.IsScoped,
+                CamTurnDeg = f.CamTurnDeg,
+                PosX = f.PosX,
+                PosY = f.PosY,
+                PosZ = f.PosZ,
+                Yaw = f.Yaw,
+                Pitch = f.Pitch,
+                SunAlt = f.SunAltDeg,
+                Clouds = f.Clouds,
+                Fog = f.Fog,
+                Rain = f.Rain,
+                SunIntensity = f.SunIntensity,
+                SunShadows = f.SunShadowsMode,
+                ShadowCascades = f.ShadowCascades,
+                ShadowDist = f.ShadowDist,
+                LodBias = f.LodBias,
+                Indoor = f.Indoor,
+                BotsAlive = f.BotsAlive,
+                BotsActive = f.BotsActive,
+                BotsCombat = f.BotsCombat,
+                BotsVisible = f.BotsVisible,
+                Bots30m = f.BotsWithin30m,
+                Bots80m = f.BotsWithin80m,
+                BotsLoading = f.BotsLoading,
+                BotsDelayed = f.BotsDelayed,
+                RagdollsActive = f.RagdollsActive,
+                AnimatorsActive = f.AnimatorsActive,
+                SmoothieLodSkipped = f.SmoothieLodSkipped,
+                DistantShadowRem = f.DistantShadowRemaining,
+                RenderThreadMs = f.RenderThreadMs,
+                StagePresentWaitMs = f.StagePresentWaitMs,
+                VramLocalMb = f.VramLocalMb,
+                VramNonlocalMb = f.VramNonlocalMb,
+                VramBudgetMb = f.VramBudgetMb,
+                GpuUtilPct = f.GpuUtilPct,
+                GpuClockMhz = f.GpuClockMhz,
+                GpuTempC = f.GpuTempC,
+                GpuThrottleMask = f.GpuThrottleMask,
+                PhysicsBodies = f.PhysicsBodies,
+                PhysicsSimActive = f.PhysicsSimActive,
+                BotsDormant = f.BotsDormant,
+                FirstChanceExcRate = f.FirstChanceExcRate
+            });
+        }
+        return list;
+    }
+
+    private static void PopulateFromSnapshots(BundleSummary summary, Dictionary<string, string> serializedByKey)
+    {
+        if (serializedByKey == null) return;
+
+        bool TryGet(string key, out JObject obj)
+        {
+            obj = null;
+            if (!serializedByKey.TryGetValue(key, out string raw) || string.IsNullOrEmpty(raw)) return false;
+            try { obj = JObject.Parse(raw); return obj != null; } catch { return false; }
+        }
+
+        // mods.json
+        if (TryGet("mods", out var modsObj))
+        {
+            if (modsObj["mods"] is JArray arr)
+            {
+                summary.System.ClientModsCount = arr.Count;
+                foreach (var m in arr.OfType<JObject>())
+                {
+                    summary.Mods.Add(new ModEntryDto
+                    {
+                        Guid = m.Value<string>("guid") ?? string.Empty,
+                        Name = m.Value<string>("name") ?? string.Empty,
+                        Version = m.Value<string>("version") ?? string.Empty,
+                        ProductVersion = m.Value<string>("product_version") ?? string.Empty,
+                        AssemblyName = m.Value<string>("assembly_name") ?? string.Empty,
+                        Enabled = m.Value<bool?>("enabled") ?? true
+                    });
+                }
+            }
+            if (modsObj["native_hooks"] is JObject nh)
+            {
+                if (nh["root_proxy_dlls"] is JArray rpd)
+                {
+                    foreach (var x in rpd.OfType<JObject>())
+                    {
+                        string n = x.Value<string>("name");
+                        if (!string.IsNullOrEmpty(n)) summary.System.NativeHooks.Add(n);
+                    }
+                }
+                if (nh["injected_overlays"] is JArray ov)
+                {
+                    foreach (var x in ov)
+                    {
+                        string n = x?.ToString();
+                        if (!string.IsNullOrEmpty(n) && !summary.System.NativeHooks.Contains(n))
+                            summary.System.NativeHooks.Add(n);
+                    }
+                }
+            }
+            if (modsObj["install_hygiene"]?["warnings"] is JArray hyw)
+            {
+                foreach (var w in hyw)
+                {
+                    string ws = w?.ToString();
+                    if (!string.IsNullOrEmpty(ws))
+                        summary.Findings.Add(new Finding
+                        {
+                            Id = "INSTALL_HYGIENE_" + ws.Split(':')[0],
+                            Severity = FindingSeverity.Medium,
+                            Category = "hygiene",
+                            Domain = "mods",
+                            Title = $"Install hygiene warning: {ws}",
+                            Recommendation = "Resolve duplicate DLLs or non-standard install path before troubleshooting mod conflicts."
+                        });
+                }
+            }
+        }
+
+        // configs.json (or configs_changed.json)
+        if (TryGet("configs", out var cfgObj) || TryGet("configs_changed", out cfgObj))
+        {
+            if (cfgObj["entries"] is JArray arr)
+            {
+                foreach (var c in arr.OfType<JObject>())
+                {
+                    summary.Configs.Add(new ConfigEntryDto
+                    {
+                        Guid = c.Value<string>("guid") ?? string.Empty,
+                        PluginName = c.Value<string>("plugin_name") ?? string.Empty,
+                        Section = c.Value<string>("section") ?? string.Empty,
+                        Key = c.Value<string>("key") ?? string.Empty,
+                        Value = c["value"]?.ToString() ?? string.Empty,
+                        DefaultValue = c["default_value"]?.ToString() ?? string.Empty,
+                        IsDefault = c.Value<bool?>("is_default") ?? !(c.Value<bool?>("changed") ?? false)
+                    });
+                }
+            }
+        }
+
+        // errors.json
+        if (TryGet("errors", out var errObj))
+        {
+            summary.TotalErrors = errObj.Value<long?>("total_errors") ?? 0;
+            long realCnt = 0, noiseCnt = 0;
+            if (errObj["errors"] is JArray arr)
+            {
+                foreach (var e in arr.OfType<JObject>())
+                {
+                    long c = e.Value<long?>("count") ?? 1;
+                    bool isNoise = e.Value<bool?>("is_noise") ?? false;
+                    if (isNoise) noiseCnt += c; else realCnt += c;
+                    if (summary.TopErrors.Count < 30)
+                    {
+                        var dto = new ErrorSummaryItemDto
+                        {
+                            Count = c,
+                            Source = e.Value<string>("source") ?? string.Empty,
+                            AttributedAssembly = e.Value<string>("attributed_assembly") ?? string.Empty,
+                            TopFrame = e.Value<string>("top_mod_frame") ?? string.Empty,
+                            KillsCoroutine = e.Value<bool?>("kills_coroutine") ?? false,
+                            CoroutineMethod = e.Value<string>("coroutine_method") ?? string.Empty,
+                            IsNoise = isNoise,
+                            FirstFrame = e.Value<int?>("first_frame") ?? 0,
+                            LastFrame = e.Value<int?>("last_frame") ?? 0,
+                            Message = e.Value<string>("sample_message") ?? e.Value<string>("type_or_prefix") ?? string.Empty,
+                            SampleStack = e.Value<string>("sample_stack") ?? string.Empty
+                        };
+                        if (e["throwing_frame_patchers"] is JArray tp)
+                            foreach (var tpItem in tp) if (tpItem != null) dto.ThrowingPatchers.Add(tpItem.ToString());
+                        else if (e["harmony_patchers"] is JArray hp)
+                            foreach (var hpItem in hp) if (hpItem != null) dto.ThrowingPatchers.Add(hpItem.ToString());
+                        if (e["ancestor_dmd_patchers"] is JArray ap)
+                        {
+                            foreach (var a in ap.OfType<JObject>())
+                            {
+                                var ad = new AncestorDmdDto
+                                {
+                                    Method = a.Value<string>("method") ?? string.Empty,
+                                    Depth = a.Value<int?>("depth") ?? 0
+                                };
+                                if (a["owners"] is JArray ao)
+                                    foreach (var o in ao) if (o != null) ad.Owners.Add(o.ToString());
+                                dto.AncestorDmds.Add(ad);
+                            }
+                        }
+                        summary.TopErrors.Add(dto);
+                    }
+                }
+            }
+            summary.RealErrors = realCnt;
+            summary.NoiseErrors = noiseCnt;
+        }
+
+        // memory.json
+        if (TryGet("memory", out var memSnap))
+        {
+            if (memSnap["asset_bundles"] is JObject ab)
+                summary.Memory.AssetBundlesLoaded = ab.Value<int?>("loaded_count");
+            if (memSnap["objects_factory"] is JObject ofObj)
+            {
+                summary.Memory.ObjectsFactoryPoolsTotal = ofObj.Value<int?>("pools_total");
+                summary.Memory.ObjectsFactoryStaleCrossRaid = ofObj.Value<int?>("stale_cross_raid_count");
+                summary.Memory.ObjectsFactoryZombies = ofObj.Value<int?>("zombie_total");
+            }
+            if (memSnap["physics_and_cloth"] is JObject pc)
+                summary.Memory.ActiveClothCount = pc.Value<int?>("active_cloth_count");
+
+            if (memSnap["enginefixes_health"] is JObject ef && ef.Value<bool?>("loaded") == true)
+            {
+                string ver = ef.Value<string>("version") ?? "?";
+                bool disAll = ef.Value<bool?>("disabled_all") ?? false;
+                int caves = ef.Value<int?>("active_cave_count") ?? 0;
+                int failed = (ef["failed_toggles"] as JArray)?.Count ?? 0;
+                summary.System.EngineFixesDisabledAll = disAll;
+                summary.System.EngineFixesBanner = disAll
+                    ? $"EngineFixes {ver} LOADED (DISABLE ALL = ON, caves={caves})"
+                    : $"EngineFixes {ver} active (caves={caves}, failed_toggles={failed})";
+            }
+
+            AddDomainAnomalies(summary, "memory", memSnap["anomalies"] as JArray);
+        }
+
+        // mipstreaming.json
+        if (TryGet("mipstreaming", out var mipObj))
+        {
+            if (mipObj["memory"] is JObject mm)
+            {
+                summary.Memory.MipBudgetMb = mm.Value<double?>("budget_mb");
+                summary.Memory.MipDesiredMb = mm.Value<double?>("desired_mb");
+                summary.Memory.MipCurrentMb = mm.Value<double?>("current_mb");
+                summary.Memory.MipDormantNonstreamMb = mm.Value<double?>("dormant_nonstream_mb");
+            }
+            if (mipObj["unity"] is JObject mu)
+            {
+                summary.Memory.MipUploadRate10s = mu.Value<double?>("upload_rate_10s_per_sec")
+                    ?? mu.Value<double?>("upload_rate_per_sec");
+                summary.Memory.MipUploadsTotal = mu.Value<ulong?>("streaming_mipmap_upload_count");
+            }
+            AddDomainAnomalies(summary, "mipstreaming", mipObj["anomalies"] as JArray);
+        }
+
+        // scene.json, culling.json, bots.json, leaks.json
+        if (TryGet("scene", out var sceneObj))
+        {
+            if (sceneObj["render_textures"]?["duplicate_groups"] is JArray dg)
+                summary.Memory.DuplicateRtGroups = dg.Count;
+            AddDomainAnomalies(summary, "scene", sceneObj["anomalies"] as JArray);
+        }
+        if (TryGet("culling", out var cullObj))
+            AddDomainAnomalies(summary, "culling", cullObj["anomalies"] as JArray);
+        if (TryGet("bots", out var botsObj))
+            AddDomainAnomalies(summary, "bots", botsObj["anomalies"] as JArray);
+        if (TryGet("leaks", out var leaksObj))
+            AddDomainAnomalies(summary, "leaks", leaksObj["last_scan"]?["anomalies"] as JArray);
+
+        // hangs.json
+        if (TryGet("hangs", out var hangsObj))
+        {
+            summary.GameplayFreezes = hangsObj.Value<long?>("total_freezes") ?? 0;
+            summary.SampledHitches = hangsObj.Value<long?>("total_hitches") ?? 0;
+            summary.LowFpsBursts = hangsObj.Value<long?>("total_bursts") ?? 0;
+            if (hangsObj["mod_cpu_summary"]?["by_plugin"] is JArray byPlug)
+            {
+                foreach (var p in byPlug.OfType<JObject>().Take(16))
+                {
+                    summary.ModCpuSummary.Add(new ModCpuAttributionDto
+                    {
+                        Guid = p.Value<string>("guid") ?? string.Empty,
+                        Name = p.Value<string>("name") ?? p.Value<string>("guid") ?? string.Empty,
+                        MainInclusivePct = p.Value<double?>("main_inclusive_pct") ?? 0,
+                        MainSelfPct = p.Value<double?>("main_self_pct") ?? 0,
+                        WorkerInclusivePct = p.Value<double?>("worker_inclusive_pct") ?? 0
+                    });
+                }
+            }
+        }
+
+        // harmony.json
+        if (TryGet("harmony", out var harmObj))
+        {
+            if (harmObj["subsystem_suspects"] is JArray subs)
+            {
+                foreach (var s in subs.OfType<JObject>())
+                {
+                    var dto = new SubsystemSuspectsDto
+                    {
+                        Subsystem = s.Value<string>("subsystem") ?? string.Empty,
+                        PatchedMethodCount = s.Value<int?>("patched_method_count") ?? 0,
+                        SameMethodCollisions = s.Value<int?>("same_method_collisions") ?? 0,
+                        SameTypeOverlaps = s.Value<int?>("same_type_overlaps") ?? 0
+                    };
+                    if (s["mods"] is JArray ma) foreach (var x in ma) if (x != null) dto.Mods.Add(x.ToString());
+                    if (s["api_touches"] is JArray aa) foreach (var x in aa) if (x != null) dto.ApiTouches.Add(x.ToString());
+                    summary.SubsystemSuspects.Add(dto);
+                }
+            }
+            if (harmObj["collisions"] is JArray cols)
+            {
+                foreach (var c in cols.OfType<JObject>().Take(64))
+                {
+                    var dto = new HarmonyCollisionSummaryDto
+                    {
+                        Kind = "same_method",
+                        Target = c.Value<string>("target") ?? string.Empty,
+                        Subsystem = c.Value<string>("subsystem") ?? string.Empty
+                    };
+                    if (c["owners"] is JArray oa) foreach (var x in oa) if (x != null) dto.Owners.Add(x.ToString());
+                    if (c["risk_flags"] is JArray ra) foreach (var x in ra) if (x != null) dto.RiskFlags.Add(x.ToString());
+                    summary.HarmonyCollisions.Add(dto);
+                }
+            }
+            if (harmObj["same_type_overlaps"] is JArray sto)
+            {
+                foreach (var c in sto.OfType<JObject>().Take(32))
+                {
+                    var dto = new HarmonyCollisionSummaryDto
+                    {
+                        Kind = "same_type",
+                        Target = c.Value<string>("type") ?? string.Empty,
+                        Subsystem = c.Value<string>("subsystem") ?? string.Empty
+                    };
+                    if (c["owners"] is JArray oa) foreach (var x in oa) if (x != null) dto.Owners.Add(x.ToString());
+                    summary.HarmonyCollisions.Add(dto);
+                }
+            }
+        }
+
+        // session_raids.json
+        if (TryGet("session_raids", out var srObj) && srObj["raids"] is JArray raidsArr)
+        {
+            foreach (var r in raidsArr.OfType<JObject>())
+            {
+                var endObj = r["end"] as JObject;
+                summary.SessionRaids.Add(new RaidLedgerRowDto
+                {
+                    RaidIndex = r.Value<int?>("raid_index") ?? 0,
+                    Map = r.Value<string>("map") ?? string.Empty,
+                    DurationSec = r.Value<double?>("duration_sec"),
+                    LoadSec = r.Value<double?>("load_sec"),
+                    UnloadSec = r.Value<double?>("unload_sec"),
+                    EndPrivateMb = endObj?.Value<double?>("process_private_mb"),
+                    EndMonoMb = endObj?.Value<double?>("mono_used_mb"),
+                    EndNonstreamTexMb = endObj?.Value<double?>("non_streaming_tex_mb"),
+                    EndBundles = endObj?.Value<int?>("bundle_count"),
+                    EndPools = endObj?.Value<int?>("pools_count"),
+                    EndDontDestroyPools = endObj?.Value<int?>("dont_destroy_pools_count"),
+                    EndDxgiLocalMb = endObj?.Value<double?>("dxgi_local_mb"),
+                    EndDxgiNonlocalMb = endObj?.Value<double?>("dxgi_nonlocal_mb"),
+                    MipUploadsDelta = r.Value<ulong?>("mip_uploads_delta")
+                });
+            }
+        }
+    }
+
+    private static void AddDomainAnomalies(BundleSummary summary, string domain, JArray arr)
+    {
+        if (arr == null) return;
+        foreach (var item in arr)
+        {
+            string raw = item?.ToString();
+            if (string.IsNullOrEmpty(raw)) continue;
+            string code = raw.Split(':')[0].Trim();
+            string sev = (code.Contains("UNION_CRASH") || code.Contains("COROUTINE_DEAD") || code.Contains("VRAM_OVERSUBSCRIBED") || code.Contains("FAILED"))
+                ? FindingSeverity.High
+                : FindingSeverity.Medium;
+            summary.Findings.Add(new Finding
+            {
+                Id = code,
+                Severity = sev,
+                Category = domain,
+                Domain = domain,
+                Title = $"{domain}: {raw}",
+                Detail = $"Live anomaly reported by `{domain}` snapshot."
+            });
+        }
+    }
+}

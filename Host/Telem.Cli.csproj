@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>telem</AssemblyName>
+    <RootNamespace>OdtTelemetry.Host</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <Deterministic>true</Deterministic>
+    <PublishAot Condition="'$(Configuration)' == 'Release'">true</PublishAot>
+    <StripSymbols Condition="'$(Configuration)' == 'Release'">true</StripSymbols>
+    <OptimizationPreference>Speed</OptimizationPreference>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Shared\Telemetry.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Iced" Version="1.21.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\tools\eft_cpu.wprp" LogicalName="OdtTelemetry.Host.Resources.eft_cpu.wprp" Condition="Exists('..\tools\eft_cpu.wprp')" />
+  </ItemGroup>
+</Project>

@@ -28,6 +28,14 @@ internal sealed class BenchPhaseSpec
     [JsonProperty("mutations")] public List<MutationSpec> Mutations { get; set; } = new();
 }
 
+internal sealed class CameraPanSpec
+{
+    [JsonProperty("enabled")] public bool Enabled { get; set; }
+    [JsonProperty("yaw_deg")] public float YawDeg { get; set; } = 30.0f;
+    [JsonProperty("pitch_deg")] public float PitchDeg { get; set; }
+    [JsonProperty("ping_pong")] public bool PingPong { get; set; } = true;
+}
+
 internal sealed class ExperimentSpec
 {
     [JsonProperty("name")] public string Name { get; set; } = "bench";
@@ -35,6 +43,8 @@ internal sealed class ExperimentSpec
     [JsonProperty("measure_sec")] public float MeasureSec { get; set; } = 2.0f;
     [JsonProperty("interleave_baselines")] public bool InterleaveBaselines { get; set; } = true;
     [JsonProperty("freeze_cam")] public bool FreezeCam { get; set; } = true;
+    [JsonProperty("camera_pan")] public CameraPanSpec CameraPan { get; set; }
+    [JsonProperty("capture_screenshots")] public bool CaptureScreenshots { get; set; }
     [JsonProperty("lock_weather")] public bool LockWeather { get; set; }
     [JsonProperty("weather")] public JObject Weather { get; set; }
     [JsonProperty("enable_player_loop")] public bool EnablePlayerLoop { get; set; } = true;
@@ -89,6 +99,10 @@ internal sealed class BenchRunner
 
     private readonly Stack<(IMutatorHandler Handler, string Target, object Saved)> _activeUndo = new();
     private bool _weFrozeCam;
+    private bool _hasPanAnchor;
+    private Vector2 _panAnchorRot;
+    private float _phaseMeasureStartTime;
+    private bool _phaseScreenshotTaken;
     private bool _weLockedWeather;
     private JObject _savedLockedWeatherValues;
     private bool _appliedInitialWeather;
@@ -228,6 +242,21 @@ internal sealed class BenchRunner
             _sceneUnloadedAbortPending = false;
             HookSceneUnloaded(true);
             _weFrozeCam = false;
+            _hasPanAnchor = false;
+            if (spec.CameraPan != null && spec.CameraPan.Enabled)
+            {
+                try
+                {
+                    var gw = Comfort.Common.Singleton<EFT.GameWorld>.Instantiated ? Comfort.Common.Singleton<EFT.GameWorld>.Instance : null;
+                    var mp = gw?.MainPlayer;
+                    if (mp != null)
+                    {
+                        _panAnchorRot = mp.Rotation;
+                        _hasPanAnchor = true;
+                    }
+                }
+                catch { }
+            }
             if (spec.FreezeCam && _registry.TryGetAction("raid", "freeze_cam", out var freezeAct))
             {
                 try
@@ -369,12 +398,22 @@ internal sealed class BenchRunner
                 return;
             }
 
-            if (now < _phaseEndsAt) return;
+            if (now < _phaseEndsAt)
+            {
+                if (!_inSettle)
+                {
+                    ApplyDeterministicCameraPan(now);
+                    MaybeCapturePhaseScreenshot(now);
+                }
+                return;
+            }
 
             if (_inSettle)
             {
                 // Transition settle -> measure
                 _inSettle = false;
+                _phaseMeasureStartTime = now;
+                _phaseScreenshotTaken = false;
                 var rec = _executed[_phaseCursor];
                 rec.MeasureStartQpc = QpcClock.Now();
                 _recorder.SetPhase(_phaseCursor, isSettle: false);
@@ -554,14 +593,66 @@ internal sealed class BenchRunner
         if (!_inSettle)
         {
             _executed[_phaseCursor].MeasureStartQpc = qpc;
-            _phaseEndsAt = Time.realtimeSinceStartup + Math.Max(0.1f, phaseMeasure);
+            _phaseMeasureStartTime = Time.realtimeSinceStartup;
+            _phaseScreenshotTaken = false;
+            _phaseEndsAt = _phaseMeasureStartTime + Math.Max(0.1f, phaseMeasure);
             HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {phase.Name} (MEAS)");
         }
         else
         {
+            // Reset pan back to anchor during settle so every phase starts from the exact same view
+            RestorePanAnchorOnly();
             _phaseEndsAt = Time.realtimeSinceStartup + phaseSettle;
             HudBanner.SetPersistent("bench", $"BENCH {_spec.Name} [{_phaseCursor + 1}/{_expanded.Count}] {phase.Name} (SETTLE)");
         }
+    }
+
+    private void ApplyDeterministicCameraPan(float now)
+    {
+        if (!_hasPanAnchor || _spec?.CameraPan == null || !_spec.CameraPan.Enabled) return;
+        try
+        {
+            var gw = Comfort.Common.Singleton<EFT.GameWorld>.Instantiated ? Comfort.Common.Singleton<EFT.GameWorld>.Instance : null;
+            var mp = gw?.MainPlayer;
+            if (mp == null) return;
+            float dur = Math.Max(0.1f, _executed[_phaseCursor].MeasureSec);
+            float t = Mathf.Clamp01((now - _phaseMeasureStartTime) / dur);
+            float wave = _spec.CameraPan.PingPong ? Mathf.Sin(t * Mathf.PI) : t;
+            float yaw = _panAnchorRot.x + _spec.CameraPan.YawDeg * wave;
+            float pitch = Mathf.Clamp(_panAnchorRot.y + _spec.CameraPan.PitchDeg * wave, -85f, 85f);
+            mp.Rotation = new Vector2(yaw, pitch);
+        }
+        catch { }
+    }
+
+    private void RestorePanAnchorOnly()
+    {
+        if (!_hasPanAnchor) return;
+        try
+        {
+            var gw = Comfort.Common.Singleton<EFT.GameWorld>.Instantiated ? Comfort.Common.Singleton<EFT.GameWorld>.Instance : null;
+            var mp = gw?.MainPlayer;
+            if (mp != null) mp.Rotation = _panAnchorRot;
+        }
+        catch { }
+    }
+
+    private void MaybeCapturePhaseScreenshot(float now)
+    {
+        if (_phaseScreenshotTaken || _spec == null || !_spec.CaptureScreenshots || _capture == null) return;
+        float dur = Math.Max(0.1f, _executed[_phaseCursor].MeasureSec);
+        if (now - _phaseMeasureStartTime < dur * 0.5f) return;
+        _phaseScreenshotTaken = true;
+        try
+        {
+            string shotsDir = Path.Combine(_capture.Directory, "screenshots");
+            Directory.CreateDirectory(shotsDir);
+            string safeName = new string((_executed[_phaseCursor].Name ?? "phase").Select(c => char.IsLetterOrDigit(c) || c == '_' || c == '-' ? c : '_').ToArray());
+            string pngPath = Path.Combine(shotsDir, $"phase_{_phaseCursor:D2}_{safeName}.png");
+            ScreenCapture.CaptureScreenshot(pngPath, 1);
+            EventBus.Emit("bench_screenshot", "bench", new { phase = _phaseCursor, name = _executed[_phaseCursor].Name, path = pngPath });
+        }
+        catch { }
     }
 
     private void ApplyMutations(List<MutationSpec> mutations)
@@ -613,6 +704,9 @@ internal sealed class BenchRunner
             _savedLockedWeatherValues = null;
         }
         _appliedInitialWeather = false;
+
+        RestorePanAnchorOnly();
+        _hasPanAnchor = false;
 
         if (_weFrozeCam && _registry.TryGetAction("raid", "freeze_cam", out var freezeAct))
         {

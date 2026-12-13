@@ -57,6 +57,12 @@ internal struct WorldScalars
     public short GpuTempC;
     public ulong GpuThrottleMask;
 
+    // v2 2 Hz scalars (-1 = unavailable)
+    public short PhysicsBodies;
+    public sbyte PhysicsSimActive;
+    public short BotsDormant;
+    public int FirstChanceExcRate;
+
     public static WorldScalars CreateDefault() => new()
     {
         SunShadowsMode = -1,
@@ -67,7 +73,11 @@ internal struct WorldScalars
         VramBudgetMb = -1f,
         GpuUtilPct = -1,
         GpuClockMhz = -1,
-        GpuTempC = -1
+        GpuTempC = -1,
+        PhysicsBodies = -1,
+        PhysicsSimActive = -1,
+        BotsDormant = -1,
+        FirstChanceExcRate = 0
     };
 }
 
@@ -112,7 +122,11 @@ internal sealed class TelemetryRegistry
     private readonly List<ITelemetryDomain> _domains = new();
     private readonly Dictionary<string, Func<Dictionary<string, string>, object>> _snapshots =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string[]> _snapshotParams =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Func<JObject, object>> _actions =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string[]> _actionParams =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly List<IMutatorHandler> _mutators = new();
     private readonly Dictionary<string, Func<ProbeSpec>> _probePresets =
@@ -127,15 +141,19 @@ internal sealed class TelemetryRegistry
         domain.Register(this);
     }
 
-    internal void RegisterSnapshot(string name, Func<Dictionary<string, string>, object> handler)
+    internal void RegisterSnapshot(string name, Func<Dictionary<string, string>, object> handler, params string[] paramNames)
     {
         _snapshots[name] = handler ?? throw new ArgumentNullException(nameof(handler));
+        if (paramNames != null && paramNames.Length > 0)
+            _snapshotParams[name] = paramNames;
     }
 
-    internal void RegisterAction(string domain, string verb, Func<JObject, object> handler)
+    internal void RegisterAction(string domain, string verb, Func<JObject, object> handler, params string[] paramNames)
     {
         string key = $"{domain}/{verb}";
         _actions[key] = handler ?? throw new ArgumentNullException(nameof(handler));
+        if (paramNames != null && paramNames.Length > 0)
+            _actionParams[key] = paramNames;
     }
 
     internal void RegisterMutator(IMutatorHandler handler)
@@ -214,7 +232,9 @@ internal sealed class TelemetryRegistry
             remote_control_enabled = remoteControlEnabled,
             domains = _domains.Select(d => d.Name).ToArray(),
             snapshots = _snapshots.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),
+            snapshot_params = _snapshotParams.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(kv => kv.Key, kv => kv.Value),
             actions = _actions.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),
+            action_params = _actionParams.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(kv => kv.Key, kv => kv.Value),
             mutators = _mutators.Select(m => new { prefix = m.Prefix, description = m.Description }).ToArray(),
             probe_presets = _probePresets.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray()
         };

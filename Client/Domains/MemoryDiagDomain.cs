@@ -51,11 +51,16 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
 
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
+        bool isLoading = !inRaid && UnityEngine.SceneManagement.SceneManager.sceneCount > 1;
 
         object managedAndNative = InspectManagedAndNative(anomalies);
         object gcInfo = InspectGc(inRaid, anomalies, infoNotes);
         object assetBundles = InspectAssetBundles(inRaid, topN, anomalies);
+        object objectsFactory = InspectObjectsFactory(inRaid, isLoading, topN, anomalies);
+        object physicsSim = InspectPhysicsAndCloth(inRaid, anomalies);
+        object singletons = InspectCoreSingletons(anomalies);
         object engineFixesHealth = InspectEngineFixesHealth(anomalies);
+        object contributors = ModContributors.CollectSnapshot();
 
         return new
         {
@@ -69,7 +74,311 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
             managed_and_native = managedAndNative,
             gc = gcInfo,
             asset_bundles = assetBundles,
-            enginefixes_health = engineFixesHealth
+            objects_factory = objectsFactory,
+            physics_simulation = physicsSim,
+            core_singletons = singletons,
+            enginefixes_health = engineFixesHealth,
+            mod_contributors = contributors
+        };
+    }
+
+    private static object InspectObjectsFactory(bool inRaid, bool isLoading, int topN, List<string> anomalies)
+    {
+        try
+        {
+            if (!Singleton<ObjectsFactory>.Instantiated || Singleton<ObjectsFactory>.Instance == null)
+                return new { instantiated = false };
+
+            var factory = Singleton<ObjectsFactory>.Instance;
+            int currentRaidNum = factory.CurrentRaidNum;
+            int totalPools = 0, ddPools = 0, tempPools = 0;
+            int curRaid = 0, stale1 = 0, stale2Plus = 0, raid0OrHideout = 0, staleTotal = 0;
+            int nullData = 0, srcNull = 0, taskIncomplete = 0, taskCanceled = 0, taskFaulted = 0, nullParent = 0, disposed = 0;
+            bool playerPoolAlive = false, playerZombiePoolAlive = false;
+
+            if (factory._pools != null)
+            {
+                foreach (var kv in factory._pools)
+                {
+                    var pools = kv.Value;
+                    if (pools == null) continue;
+                    try
+                    {
+                        if (pools.PlayerAssetPool != null && !pools.PlayerAssetPool.IsDisposed) playerPoolAlive = true;
+                        if (pools.PlayerZombieAssetPool != null && !pools.PlayerZombieAssetPool.IsDisposed) playerZombiePoolAlive = true;
+                    }
+                    catch { }
+
+                    var dict = pools.PoolsDictionary;
+                    if (dict == null) continue;
+                    foreach (var pk in dict)
+                    {
+                        totalPools++;
+                        var data = pk.Value;
+                        if (data == null) { nullData++; continue; }
+                        if (data.DontDestroy)
+                        {
+                            ddPools++;
+                            int lastUse = data.LastRaidUseNumber;
+                            if (lastUse <= 0) raid0OrHideout++;
+                            else if (lastUse == currentRaidNum) curRaid++;
+                            else if (lastUse < currentRaidNum)
+                            {
+                                staleTotal++;
+                                int delta = currentRaidNum - lastUse;
+                                if (delta == 1) stale1++; else stale2Plus++;
+                            }
+                        }
+                        else
+                        {
+                            tempPools++;
+                        }
+
+                        var src = data.Source;
+                        if (src == null) { srcNull++; continue; }
+                        var task = src.Task;
+                        if (task == null || !task.IsCompleted) { taskIncomplete++; continue; }
+                        if (task.IsCanceled) { taskCanceled++; continue; }
+                        if (task.IsFaulted) { taskFaulted++; continue; }
+                        try
+                        {
+                            var pool = task.Result;
+                            if (pool != null)
+                            {
+                                if (pool.IsDisposed) disposed++;
+                                else if (pool.ParentObject == null) nullParent++;
+                            }
+                        }
+                        catch { taskFaulted++; }
+                    }
+                }
+            }
+
+            int zombieTotal = nullData + srcNull + taskIncomplete + taskCanceled + taskFaulted;
+            if (OdtTelemetry.Shared.Analysis.DiagHeuristics.IsObjectsFactoryZombiePoolsPresent(zombieTotal, isLoading))
+                anomalies.Add($"OBJECTSFACTORY_ZOMBIE_POOLS:{zombieTotal}");
+            if (OdtTelemetry.Shared.Analysis.DiagHeuristics.IsObjectsFactoryStaleCrossRaidHigh(inRaid, currentRaidNum, staleTotal))
+                anomalies.Add($"OBJECTSFACTORY_STALE_CROSS_RAID_POOLS:{staleTotal}");
+            if (OdtTelemetry.Shared.Analysis.DiagHeuristics.IsPlayerZombiePoolLeaked(inRaid, isLoading, playerZombiePoolAlive))
+                anomalies.Add("PLAYER_ZOMBIE_POOL_LEAKED");
+
+            int loadedBundlesKeys = 0, loadedBundlesTokens = 0;
+            if (factory._loadedBundles != null)
+            {
+                loadedBundlesKeys = factory._loadedBundles.Count;
+                foreach (var kv in factory._loadedBundles)
+                    if (kv.Value != null) loadedBundlesTokens += kv.Value.Count;
+            }
+
+            object depGraphSummary = null;
+            try
+            {
+                if (factory.EasyAssets is Diz.Resources.EasyAssets ea && ea.System?.Nodes != null)
+                {
+                    var nodes = ea.System.Nodes;
+                    int loadedN = 0, loadingN = 0, failedN = 0, unloadingN = 0;
+                    var incomingLoaded = new Dictionary<string, int>(StringComparer.Ordinal);
+                    var loadedList = new List<(string Key, int RefCount)>();
+                    foreach (var nkv in nodes)
+                    {
+                        var node = nkv.Value;
+                        if (node == null) continue;
+                        string state = node.Data?.LoadState?.Value.ToString() ?? string.Empty;
+                        if (state == "Loaded")
+                        {
+                            loadedN++;
+                            loadedList.Add((nkv.Key, node.RefCount));
+                            var deps = node.Dependencies;
+                            if (deps != null)
+                            {
+                                for (int d = 0; d < deps.Length; d++)
+                                {
+                                    string dk = deps[d]?.Data?.Key;
+                                    if (!string.IsNullOrEmpty(dk))
+                                        incomingLoaded[dk] = incomingLoaded.TryGetValue(dk, out int prev) ? prev + 1 : 1;
+                                }
+                            }
+                        }
+                        else if (state == "Loading") loadingN++;
+                        else if (state == "Failed") failedN++;
+                        else if (state == "Unloading") unloadingN++;
+                    }
+
+                    var topRoots = loadedList
+                        .Select(x =>
+                        {
+                            incomingLoaded.TryGetValue(x.Key, out int inc);
+                            return new { key = x.Key, ref_count = x.RefCount, incoming_loaded_edges = inc, excess_refcount = Math.Max(0, x.RefCount - inc) };
+                        })
+                        .OrderByDescending(x => x.excess_refcount)
+                        .ThenByDescending(x => x.ref_count)
+                        .Take(Math.Min(topN, 15))
+                        .ToArray();
+
+                    depGraphSummary = new
+                    {
+                        total_nodes = nodes.Count,
+                        loaded_nodes = loadedN,
+                        loading_nodes = loadingN,
+                        failed_nodes = failedN,
+                        unloading_nodes = unloadingN,
+                        top_high_refcount_roots = topRoots
+                    };
+                }
+            }
+            catch { }
+
+            return new
+            {
+                instantiated = true,
+                current_raid_num = currentRaidNum,
+                total_pools = totalPools,
+                dont_destroy_pools = ddPools,
+                temporary_pools = tempPools,
+                current_raid_count = curRaid,
+                stale_age_1_count = stale1,
+                stale_age_2_plus_count = stale2Plus,
+                hideout_or_raid0_count = raid0OrHideout,
+                stale_cross_raid_total = staleTotal,
+                null_data_count = nullData,
+                source_null_count = srcNull,
+                task_incomplete_count = taskIncomplete,
+                task_canceled_count = taskCanceled,
+                task_faulted_count = taskFaulted,
+                null_parent_count = nullParent,
+                already_disposed_count = disposed,
+                zombie_total = zombieTotal,
+                player_pool_alive = playerPoolAlive,
+                player_zombie_pool_alive = playerZombiePoolAlive,
+                loaded_bundles_keys = loadedBundlesKeys,
+                loaded_bundles_tokens = loadedBundlesTokens,
+                dependency_graph = depGraphSummary
+            };
+        }
+        catch (Exception ex)
+        {
+            return new { error = ex.Message };
+        }
+    }
+
+    private static object InspectPhysicsAndCloth(bool inRaid, List<string> anomalies)
+    {
+        try
+        {
+            bool updateCtrlEnabled = PhysicsExtensions.UpdateController._enabled;
+            bool canRunSim = PhysicsExtensions.Simulation.CanRunSimulate;
+            string updateMode = PhysicsExtensions.Simulation.UpdateMode.ToString();
+            double avgSimDtMs = Math.Round(PhysicsExtensions.Simulation.SimulationAVGDeltaTime * 1000.0, 3);
+            var rbs = PhysicsExtensions.UpdateController._rigidbodies;
+            int regCount = rbs?.Count ?? 0;
+            int unseenPlaceLive = 0;
+            int activeRagdolls = 0;
+            var ownerSummary = new List<object>();
+
+            if (rbs != null)
+            {
+                for (int i = 0; i < rbs.Count; i++)
+                {
+                    var rb = rbs[i].rigidbody;
+                    if (rb == null) continue;
+                    string rootName = rb.transform.root != null ? rb.transform.root.name : rb.name;
+                    string cat = rootName.IndexOf("btr", StringComparison.OrdinalIgnoreCase) >= 0 ? "BTR"
+                        : (rootName.IndexOf("tripwire", StringComparison.OrdinalIgnoreCase) >= 0 ? "Tripwire"
+                        : (rootName.IndexOf("airdrop", StringComparison.OrdinalIgnoreCase) >= 0 ? "Airdrop"
+                        : (rootName.IndexOf("corpse", StringComparison.OrdinalIgnoreCase) >= 0 || rootName.IndexOf("ragdoll", StringComparison.OrdinalIgnoreCase) >= 0 || rootName.IndexOf("player", StringComparison.OrdinalIgnoreCase) >= 0 ? "Corpse/Ragdoll" : "Other")));
+                    if (cat == "Corpse/Ragdoll") activeRagdolls++;
+
+                    Vector3 pos = rb.transform.position;
+                    float? springSpan = null;
+                    try
+                    {
+                        var sj = rb.GetComponent<SpringJoint>();
+                        if (sj != null && sj.connectedBody != null)
+                            springSpan = Vector3.Distance(pos, sj.connectedBody.transform.position);
+                    }
+                    catch { }
+
+                    if (OdtTelemetry.Shared.Analysis.DiagHeuristics.IsPooledPrefabLivePhysics(pos.y, springSpan))
+                        unseenPlaceLive++;
+
+                    if (ownerSummary.Count < 15)
+                    {
+                        ownerSummary.Add(new
+                        {
+                            name = rb.name,
+                            root = rootName,
+                            category = cat,
+                            pos_y = Math.Round(pos.y, 1),
+                            spring_span_m = springSpan.HasValue ? Math.Round(springSpan.Value, 1) : (double?)null
+                        });
+                    }
+                }
+            }
+
+            if (OdtTelemetry.Shared.Analysis.DiagHeuristics.IsPhysicsSimulateIdleLeak(inRaid, canRunSim, regCount, activeRagdolls))
+                anomalies.Add($"PHYSICS_SIMULATE_ACTIVE_NO_RAGDOLLS:{regCount}");
+            if (unseenPlaceLive > 0)
+                anomalies.Add($"POOLED_PREFAB_LIVE_PHYSICS:{unseenPlaceLive}");
+
+            int activeClothCount = 0;
+            try
+            {
+                var cloths = UnityEngine.Object.FindObjectsByType<Cloth>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                for (int i = 0; i < cloths.Length; i++)
+                    if (cloths[i] != null && cloths[i].enabled) activeClothCount++;
+            }
+            catch { }
+
+            return new
+            {
+                update_controller_enabled = updateCtrlEnabled,
+                can_run_simulate = canRunSim,
+                update_mode = updateMode,
+                unity_simulation_mode = Physics.simulationMode.ToString(),
+                fixed_delta_time_ms = Math.Round(Time.fixedDeltaTime * 1000.0, 3),
+                avg_sim_dt_ms = avgSimDtMs,
+                registered_rigidbodies_count = regCount,
+                unseen_place_live_bodies = unseenPlaceLive,
+                active_cloth_count = activeClothCount,
+                owners_summary = ownerSummary
+            };
+        }
+        catch (Exception ex)
+        {
+            return new { error = ex.Message };
+        }
+    }
+
+    private static object InspectCoreSingletons(List<string> anomalies)
+    {
+        bool hasEnv = false, haveRoot = false, zombieRoot = false;
+        string envScene = null;
+        try
+        {
+            var env = EnvironmentManagerBase.Instance;
+            hasEnv = !ReferenceEquals(env, null) && env != null;
+            if (hasEnv)
+            {
+                envScene = env.gameObject.scene.IsValid() ? env.gameObject.scene.name : null;
+                haveRoot = env._haveRoot;
+                var rtg = env._rootTriggerGroup;
+                bool rtgDead = ReferenceEquals(rtg, null) || rtg == null;
+                zombieRoot = OdtTelemetry.Shared.Analysis.DiagHeuristics.IsZombieEnvironmentTriggerGroup(true, haveRoot, rtgDead);
+                if (zombieRoot)
+                    anomalies.Add("ZOMBIE_ENVIRONMENT_TRIGGER_GROUP");
+            }
+        }
+        catch { }
+
+        return new
+        {
+            environment_manager = new
+            {
+                present = hasEnv,
+                scene = envScene,
+                have_root = haveRoot,
+                zombie_root_trigger_group = zombieRoot
+            }
         };
     }
 
@@ -424,6 +733,8 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
                 anomalies.Add($"ENGINEFIXES_FAILED_TOGGLES:{failedToggles.Count}");
             }
 
+            object systems = InspectEngineFixesSystems(asm);
+
             return new
             {
                 loaded = true,
@@ -436,12 +747,83 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
                 active_cave_count = activeCaves.Count,
                 active_caves = activeCaves,
                 failed_toggles = failedToggles,
-                unavailable_toggles = unavailableToggles
+                unavailable_toggles = unavailableToggles,
+                systems
             };
         }
         catch (Exception ex)
         {
             return new { loaded = true, error = ex.Message };
+        }
+    }
+
+    private static object InspectEngineFixesSystems(Assembly asm)
+    {
+        if (asm == null) return null;
+        try
+        {
+            Type loadingType = asm.GetType("EngineFixes.Systems.LoadingFixes");
+            Type sceneLoadType = asm.GetType("EngineFixes.Systems.SceneLoadOpt");
+            Type streamBundlesType = asm.GetType("EngineFixes.Systems.StreamableBundles");
+            Type jitPrewarmType = asm.GetType("EngineFixes.Systems.JitPrewarmOpt");
+            Type physicsGateType = asm.GetType("EngineFixes.Systems.PhysicsGateOpt");
+            Type viewmodelType = asm.GetType("EngineFixes.Systems.ViewmodelInterpolation");
+            Type assetPoolType = asm.GetType("EngineFixes.Systems.AssetPoolFixes");
+
+            return new
+            {
+                loading_fixes = loadingType == null ? null : new
+                {
+                    initialized = ReadStatic<bool?>(loadingType, "_initialized"),
+                    hooks_live = ReadStatic<bool?>(loadingType, "_hooksLive")
+                },
+                scene_load_opt = sceneLoadType == null ? null : new
+                {
+                    initialized = ReadStatic<bool?>(sceneLoadType, "_initialized"),
+                    parallel_depth = ReadStatic<int?>(sceneLoadType, "_parallelDepth"),
+                    pending_parallel_commits = ReadStatic<int?>(sceneLoadType, "_pendingParallelCommits")
+                },
+                streamable_bundles = streamBundlesType == null ? null : new
+                {
+                    armed = ReadStatic<bool?>(streamBundlesType, "_armed"),
+                    bundles_total = ReadStatic<int?>(streamBundlesType, "_bundlesTotal"),
+                    textures_total = ReadStatic<int?>(streamBundlesType, "_texturesTotal")
+                },
+                jit_prewarm_opt = jitPrewarmType == null ? null : new
+                {
+                    initialized = ReadStatic<bool?>(jitPrewarmType, "_initialized"),
+                    armed = ReadStatic<bool?>(jitPrewarmType, "_armed"),
+                    faulted = ReadStatic<bool?>(jitPrewarmType, "_faulted"),
+                    recorded_stored = ReadStatic<int?>(jitPrewarmType, "_recordedStored"),
+                    prewarm_compiled = ReadStatic<int?>(jitPrewarmType, "_prewarmCompiled"),
+                    prewarm_skipped = ReadStatic<int?>(jitPrewarmType, "_prewarmSkipped"),
+                    prewarm_quarantined = ReadStatic<int?>(jitPrewarmType, "_prewarmQuarantined")
+                },
+                physics_gate_opt = physicsGateType == null ? null : new
+                {
+                    initialized = ReadStatic<bool?>(physicsGateType, "_initialized"),
+                    held_count = ReadStatic<int?>(physicsGateType, "_heldCount")
+                },
+                viewmodel_interpolation = viewmodelType == null ? null : new
+                {
+                    initialized = ReadStatic<bool?>(viewmodelType, "_initialized"),
+                    swapped = ReadStatic<bool?>(viewmodelType, "_swapped"),
+                    tracked_fixed_step = ReadStatic<float?>(viewmodelType, "_trackedFixedStep")
+                },
+                asset_pool_fixes = assetPoolType == null ? null : new
+                {
+                    initialized = ReadStatic<bool?>(assetPoolType, "_initialized"),
+                    released_duplicate_tokens = ReadStatic<int?>(assetPoolType, "_releasedDuplicateTokens"),
+                    destroyed_orphaned_pool_objects = ReadStatic<int?>(assetPoolType, "_destroyedOrphanedPoolObjects"),
+                    cleaned_zombie_pools = ReadStatic<int?>(assetPoolType, "_cleanedZombiePools"),
+                    evicted_dont_destroy_pools = ReadStatic<int?>(assetPoolType, "_evictedDontDestroyPools"),
+                    disposed_zombie_player_pools = ReadStatic<int?>(assetPoolType, "_disposedZombiePlayerPools")
+                }
+            };
+        }
+        catch
+        {
+            return null;
         }
     }
 

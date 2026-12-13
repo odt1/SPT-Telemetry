@@ -1,70 +1,62 @@
 # AGENTS.md - Zero-Setup Guide for Coding Agents
 
-This file gives an AI coding agent everything needed to discover, verify, and operate `SPT-Telemetry` from a cold start with zero prior context.
+This file gives an AI coding agent everything needed to discover, verify, and operate `SPT-Telemetry` v2.0 from a cold start with zero prior context.
 
 ## 1. First-Step Discovery (Always Run First)
 
-Run the built-in environment doctor in JSON mode before issuing any capture, benchmark, or build command:
+Run the self-contained native `telem.exe` doctor in JSON mode before issuing any capture, benchmark, or build command:
 
 ```powershell
 .\telem.ps1 doctor --json
-```
-
-If Python is invoked directly (without PowerShell):
-
-```powershell
-python tools\telem\cli.py doctor --json
+# Or directly with the NativeAOT binary:
+.\telem.exe doctor --json
 ```
 
 Inspect the JSON output to determine:
 
-- `tools.duckdb.found`: Required for `bundle`, `report`, `compare`, and `sql`. If missing, instruct the user to run `winget install DuckDB.cli`.
-- `tools.wpr.found`, `tools.xperf.found`, `tools.presentmon.found`, and `is_admin`: Optional for basic snapshots/frametime A/B/probes/allocation profiling, required for `--etw` and `--presentmon`. When `is_admin` is `false`, hand the user a single copy-paste **Administrator PowerShell** command for `--etw --presentmon` runs instead of running them un-elevated.
-- `control_plane.reachable` and `control_plane.remote_control_enabled`: Whether `EscapeFromTarkov.exe` is currently running with `ODT-Telemetry.dll` listening on `http://127.0.0.1:7777` and whether remote control (`action`, `bench`, `probe`, `alloc`, `smoke`) is enabled. Both `Control Plane -> Enable HTTP Control Plane` and `Control Plane -> Enable Remote Control` default to `false` for end-user safety and can be toggled live in BepInEx `F12` without restarting the game.
-- `spt_root.path` and `captures_dir.path`: Resolved automatically from `TELEM_SPT_PATH`, `SPT_PATH`, parent directory auto-detection, or default `C:\Games\SPT`.
+- `control_plane.reachable`, `control_plane.version`, and `control_plane.remote_control_enabled`: Whether `EscapeFromTarkov.exe` is currently running with `ODT-Telemetry.dll` listening on `http://127.0.0.1:7777` and whether remote control (`action`, `inspect`, `bench`, `probe`, `gpuprobe`, `alloc`, `smoke`) is enabled. Both `Control Plane -> Enable HTTP Control Plane` and `Control Plane -> Enable Remote Control` default to `false` for end-user safety and toggle live in BepInEx `F12` without restarting.
+- `tools.duckdb.found`, `tools.wpr.found`, `tools.xperf.found`, `tools.presentmon.found`, and `is_admin`: All four external tools are **strictly optional** in v2.0 (`report`, `triage`, `diff`, `explain`, `logs`, `timeline`, `errors`, `harmony`, `configs`, `snap`, `crash`, `gpuprobe`, `probe`, `alloc`, `bench`, and `smoke` run natively inside `telem.exe` with zero Python and zero DuckDB). DuckDB is only needed for ad-hoc `telem sql`; WPR/xperf/PresentMon are only needed for `--wpr` / `--presentmon`, `telem waits`, and `telem butterfly`. When `is_admin` is `false`, hand the user a copy-paste **Administrator PowerShell** command for `--wpr` / `--presentmon` runs instead of running them un-elevated.
+- `spt_root` and `captures_dir`: Resolved automatically from `TELEM_SPT_PATH`, `SPT_PATH`, parent directory auto-detection, or default `C:\Games\SPT`.
 
 ## 2. Read the Operational Skill & Reference Docs
 
-- **[`skills/spt-telemetry/SKILL.md`](skills/spt-telemetry/SKILL.md)**: Full operational runbook (every CLI command, domain, mutator, DuckDB view, confound interpretation, and step-by-step workflows). Load this before running captures or benchmarks.
-- **[`docs/HTTP_API.md`](docs/HTTP_API.md)**: Exact REST endpoints, snapshot query parameters, action payloads, mutator prefixes, `ExperimentSpec`, and `ProbeSpec` schemas.
-- **[`docs/DATA_SCHEMA.md`](docs/DATA_SCHEMA.md)**: All 66 `frames.csv` columns, `capture.duckdb` tables/views, `report.json` schema, and parsing patterns.
-- **[`docs/WORKFLOWS.md`](docs/WORKFLOWS.md)**: Detailed recipes for shadows, scopes, bots, UI rebuilds, 150-mod audits, and offline Unity/Mono PDB setup.
-- **[`examples/`](examples/)**: Copy-ready preset templates, SQL cookbook, PowerShell script, and Python parser.
+- **[`skills/spt-telemetry/SKILL.md`](skills/spt-telemetry/SKILL.md)**: Full operational runbook (every v2.0 CLI subcommand, domain, mutator, confound check, and step-by-step workflow). Load this before running captures, benchmarks, or offline triage.
+- **[`docs/HTTP_API.md`](docs/HTTP_API.md)**: Exact REST endpoints (`/gpuprobe/*`, batched `/action/core/inspect`, `/snapshot/player_state`, mutators, `ExperimentSpec` with `camera_pan` and `capture_screenshots`, `ProbeSpec`).
+- **[`docs/DATA_SCHEMA.md`](docs/DATA_SCHEMA.md)**: All 70 `frames.csv` columns, `session_heartbeat.csv`, `crash_raw.json`, `BundleSummary` JSON schema, and SQL schema.
+- **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**: Shared C# core (`Telemetry.Shared`), NativeAOT `telem.exe`, 3-layer Crash Watchdog (`Preloader` + `OdtHangWatch.dll` + `telem crash`), and D3D11 `gpuprobe`.
 
 ## 3. Hard Operational Rules (Prevent Common Agent Mistakes)
 
-1. **Never guess CLI flags or HTTP payloads**: Check `skills/spt-telemetry/SKILL.md`, `docs/HTTP_API.md`, or `.\telem.ps1 <subcmd> --help` first.
-2. **Windows PowerShell 5.1 quote stripping**: PowerShell 5.1 strips unescaped `"` passed to native executables (`python`, `duckdb`, etc.). Always pass JSON bodies via `--file <path>` or stdin (`@' {...} '@ | .\telem.ps1 action <domain> <verb> --file -`), never inline double-quoted JSON strings.
-3. **Never run `xperf` without `-quiet`**: Unquiet `xperf` writes directly to `CONOUT$` and corrupts interactive terminals. The `telem` Python modules enforce `-quiet` and strictly offline `_NT_SYMBOL_PATH` automatically; preserve this if invoking `xperf` directly.
-4. **Resolve Mono JIT symbols while the game is still running**: JIT code addresses change on every launch and are unresolvable once the process exits. `capture`, `bench --etw`, and `smoke` call `/jit/resolve` automatically immediately after `wpr -stop`.
-5. **Respect Alt-Tab focus and countdown**: `capture`, `bench`, `probe`, and `alloc` wait `--delay 3` seconds by default, warn if the game window is not in the foreground, and beep on completion (`--beep`). Unfocused benchmarks can invert small CPU/render deltas, so instruct the user to keep the game focused during A/B runs.
-6. **Control confounds in A/B benchmarks**:
-   - Lock clear sun (`"lock_weather": true` and `"weather": {"cloud_density": -1.0, "fog": 0.0, "rain": 0.0}`) for rendering/shadow tests so clouds never cross `0.4` (where the game disables sun shadows).
-   - Set `settle_sec` (globally or per-phase) long enough for the mutator being tested (`>= 1.3 s` for weather/sun updates; `>= 8–10 s` for multi-frame budgeted state machines).
-   - Keep `"interleave_baselines": true` so `report.md` evaluates each test against the mean of its left and right flanking baselines and flags drift, sawtooth jitter, or engine bursts.
-7. **Never stop a running game or server you did not start**, and never overwrite user plugin configs permanently (`core/set_config` defaults to `persist: false` and `BenchRunner` disables `SaveOnConfigSet` during sweeps and restores all mutations on finish or abort).
-8. **BepInEx version safety when modifying C#**: `[BepInPlugin]` requires a numeric `System.Version`. `build/Spt.Common.targets` automatically strips `-prerelease` suffixes into `ModInfo.Version` while exposing the full string in `ModInfo.DisplayVersion`.
+1. **Never guess CLI flags or HTTP payloads**: Check `.\telem.exe --help`, `skills/spt-telemetry/SKILL.md`, or `docs/HTTP_API.md` first.
+2. **Windows PowerShell 5.1 quote stripping**: PowerShell 5.1 strips unescaped `"` passed to native executables (`telem.exe`, `duckdb.exe`, etc.). Always pass JSON bodies via `--file <path>` or stdin (`@' {...} '@ | .\telem.exe action <domain>/<verb> --file -`), never inline double-quoted JSON strings.
+3. **Never run `xperf` without `-quiet`**: Unquiet `xperf` writes directly to `CONOUT$` and corrupts interactive terminals. `telem.exe` enforces `-quiet` and strictly offline `_NT_SYMBOL_PATH` (`srv*C:\symbols`) automatically; preserve this if invoking `xperf` directly.
+4. **Always build `Client` with `-p:SptDeploy=false` while EFT is running**: Never stop a running `EscapeFromTarkov.exe` or `SPT.Server.exe` you did not start.
+5. **Control confounds in A/B benchmarks & shader runs**:
+   - Check `GPU_CLOCK_CONFOUND` warnings (>8% median GPU clock swing across phases) before trusting small GPU deltas.
+   - Lock clear sun (`"lock_weather": true`, `"weather": {"cloud_density": -1.0, "fog": 0.0, "rain": 0.0}`) for rendering/shadow tests so clouds never cross `0.4`.
+   - Use `"camera_pan"` for temporal shaders (`XeGTAO + NRD`, TAA, DLSS) and `"capture_screenshots": true` for paired visual QA across phases.
+   - Run `.\telem.exe bench --validate <preset>` against the live game before running a sweep to verify every `bepinex:` mutator key still exists.
+6. **Never overwrite user configs permanently**: `core/set_config` defaults to `persist: false` and `BenchRunner` sets `SaveOnConfigSet = false` during sweeps and restores all mutations on finish or abort.
+7. **BepInEx version safety when modifying C#**: `[BepInPlugin]` requires a numeric `System.Version`. `build/Spt.Common.targets` strips `-prerelease` suffixes into `ModInfo.Version` while exposing the full string in `ModInfo.DisplayVersion`.
+8. **Shared wire contract (`Telemetry.Shared`)**: `Client` serializes DTOs with `Newtonsoft.Json` (`SnakeCaseNamingStrategy`) and `Host` parses them with `System.Text.Json` source-gen (`TelemetryJsonContext`, `SnakeCaseLower`). Keep `SharedV2Tests` passing whenever modifying shared DTOs.
 
 ## 4. Build & Test Verification
 
 ```powershell
-# Compile client plugin without deploying over a running game
+# Build preloader and client plugin (pass -p:SptDeploy=false while EFT is running)
+dotnet build Preloader\Telemetry.Preloader.csproj -c Debug
 dotnet build Client\Telemetry.Client.csproj -c Debug -p:SptDeploy=false
 
+# Publish self-contained NativeAOT telem.exe (requires MSVC linker via VS devshell)
+devshell; dotnet publish Host\Telem.Cli.csproj -c Release -r win-x64
+
 # Rebuild native DLLs (Native/OdtAllocProf.dll + Native/OdtHangWatch.dll) via MSYS2 UCRT64 gcc
-# Required before Release builds if either DLL is missing or after editing Native/*.c (verifies zero msvcrt.dll imports)
+# Required after editing Native/*.c (enforces -Wall -Wextra -Werror and verifies zero msvcrt.dll imports)
 & 'C:\Program Files\Git\bin\bash.exe' Native/build.sh
 
-# Offline C# contract self-checks (66-column CSV alignment, presets, ETW GUID, numeric BepInVersion, M3/M6 & v0.21.4 wiring)
-# Pass -p:SptPath="D:\Games\SPT" when SPT is not in C:\Games\SPT
+# Full offline C# + Shared v2 + PrivacyScrubber canary + NativeAOT golden-zip test suite (28 tests)
 dotnet run --project Tests\Telemetry.Tests\Telemetry.Tests.csproj
 
-# Host Python + DuckDB + ETW + PresentMon + triage + smoke pipeline test suite
-python -W default -m unittest discover -s tools\telem\tests -v
-
 # Release ZIP packaging -> dist/SPT-Telemetry-<version>.zip
-# Cleans Client\bin\Release, verifies required plugin/native/preset/host files, and writes '/' ZIP entries
 pwsh -NoProfile -File tools\package.ps1
-# Optional non-default SPT path:
-pwsh -NoProfile -File tools\package.ps1 -SptPath "D:\Games\SPT"
 ```

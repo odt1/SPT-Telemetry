@@ -1,0 +1,922 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using OdtTelemetry.Host.Commands;
+using OdtTelemetry.Host.Forensics;
+using OdtTelemetry.Host.Orchestration;
+using OdtTelemetry.Host.Store;
+using OdtTelemetry.Shared.Contracts;
+using OdtTelemetry.Shared.Rendering;
+using OdtTelemetry.Shared.Serialization;
+
+namespace OdtTelemetry.Host;
+
+internal static class Program
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
+
+    private static int Main(string[] args)
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        try
+        {
+            if (args.Length == 0 || IsHelp(args[0]))
+            {
+                PrintUsage();
+                return 0;
+            }
+
+            // Drag-and-drop UX: dropping a .zip, capture folder, or crash_raw.json directly onto telem.exe opens REPORT.html!
+            if (File.Exists(args[0]) || Directory.Exists(args[0]))
+                return RunDragDropOpen(args[0]);
+
+            string cmd = args[0].Trim().ToLowerInvariant();
+            string[] rest = args.Skip(1).ToArray();
+
+            return cmd switch
+            {
+                "doctor" => CmdDoctor(rest),
+                "list" => CmdList(rest),
+                "report" => CmdReport(rest),
+                "triage" => CmdTriage(rest),
+                "diff" or "compare" => CmdDiff(rest),
+                "explain" or "spikes" => CmdExplain(rest),
+                "waits" => CmdWaits(rest),
+                "butterfly" => CmdButterfly(rest),
+                "logs" => CmdLogs(rest),
+                "timeline" => CmdTimeline(rest),
+                "errors" => CmdErrors(rest),
+                "harmony" => CmdHarmony(rest),
+                "configs" => CmdConfigs(rest),
+                "snap" => CmdSnap(rest),
+                "sql" => CmdSql(rest),
+                "crash" => CmdCrash(rest),
+                "status" => CmdLiveGet("/status", rest),
+                "caps" => CmdLiveGet("/capabilities", rest),
+                "action" => CmdAction(rest),
+                "inspect" => CmdInspect(rest),
+                "flush" => CmdFlush(rest),
+                "probe" => CmdProbe(rest),
+                "gpuprobe" => CmdGpuProbe(rest),
+                "alloc" => CmdAlloc(rest),
+                "bench" => CmdBench(rest),
+                "capture" => CmdCapture(rest),
+                "smoke" => CmdSmoke(rest),
+                "watch" => CmdWatch(rest),
+                "harvest" => CmdHarvest(rest),
+                _ => UnknownCommand(cmd)
+            };
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[ERROR] {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static int RunDragDropOpen(string path)
+    {
+        string full = Path.GetFullPath(path);
+        if (File.Exists(full) && Path.GetFileName(full).Equals("crash_raw.json", StringComparison.OrdinalIgnoreCase))
+        {
+            var crash = JsonSerializer.Deserialize(File.ReadAllText(full, Encoding.UTF8), TelemetryJsonContext.Default.CrashRawRecord);
+            CrashSymbolizer.Enrich(crash);
+            var sum = new BundleSummary { SourceKind = "crash", Crash = crash };
+            sum.System.CaptureId = Path.GetFileName(Path.GetDirectoryName(full) ?? "crash");
+            string htmlPath = Path.Combine(Path.GetDirectoryName(full) ?? Path.GetTempPath(), "REPORT.html");
+            File.WriteAllText(htmlPath, ReportHtmlRenderer.Render(sum), Utf8NoBom);
+            Console.WriteLine($"Generated {htmlPath}");
+            HostPaths.OpenInBrowser(htmlPath);
+            return 0;
+        }
+
+        var targets = TriageEngine.ExpandTargets(new[] { full });
+        if (targets.Count == 0)
+            throw new FileNotFoundException($"No telemetry capture or archive found at '{full}'.");
+
+        var (_, summary) = TriageEngine.RunTriage(targets);
+        string outDir = Directory.Exists(full) ? full : (Path.GetDirectoryName(full) ?? Path.GetTempPath());
+        string stem = Directory.Exists(full) ? "REPORT.html" : $"{Path.GetFileNameWithoutExtension(full)}_REPORT.html";
+        string outHtml = Path.Combine(outDir, stem);
+        File.WriteAllText(outHtml, ReportHtmlRenderer.Render(summary), Utf8NoBom);
+        Console.WriteLine($"Generated {outHtml}");
+        HostPaths.OpenInBrowser(outHtml);
+        return 0;
+    }
+
+    private static int CmdDoctor(string[] args)
+    {
+        bool asJson = HasFlag(args, "--json");
+        string spt = HostPaths.ResolveSptRoot();
+        string caps = HostPaths.ResolveCapturesDir(spt);
+        string duck = HostPaths.FindDuckDbExe();
+        string wpr = HostPaths.FindWprExe();
+        string xperf = HostPaths.FindXperfExe();
+        string pm = HostPaths.FindPresentMonExe();
+        bool admin = HostPaths.IsAdmin();
+        using var client = new LiveHttpClient(timeoutSec: 1.5);
+        bool reachable = client.TryCheckHealth(out bool remoteCtrl, out string ver);
+
+        if (asJson)
+        {
+            var sb = new StringBuilder();
+            sb.Append("{\n");
+            sb.Append($"  \"is_admin\": {(admin ? "true" : "false")},\n");
+            sb.Append($"  \"spt_root\": {JsonStr(spt)},\n");
+            sb.Append($"  \"captures_dir\": {JsonStr(caps)},\n");
+            sb.Append($"  \"symbols_path\": {JsonStr(HostPaths.ResolveSymbolsPath())},\n");
+            sb.Append($"  \"tools\": {{\n");
+            sb.Append($"    \"duckdb\": {{ \"found\": {(duck != null ? "true" : "false")}, \"path\": {JsonStr(duck)} }},\n");
+            sb.Append($"    \"wpr\": {{ \"found\": {(wpr != null ? "true" : "false")}, \"path\": {JsonStr(wpr)} }},\n");
+            sb.Append($"    \"xperf\": {{ \"found\": {(xperf != null ? "true" : "false")}, \"path\": {JsonStr(xperf)} }},\n");
+            sb.Append($"    \"presentmon\": {{ \"found\": {(pm != null ? "true" : "false")}, \"path\": {JsonStr(pm)} }}\n");
+            sb.Append("  },\n");
+            sb.Append($"  \"control_plane\": {{ \"reachable\": {(reachable ? "true" : "false")}, \"remote_control_enabled\": {(remoteCtrl ? "true" : "false")}, \"version\": {JsonStr(ver)} }}\n");
+            sb.Append("}\n");
+            Console.Write(sb.ToString());
+            return 0;
+        }
+
+        Console.WriteLine("ODT-Telemetry Host Doctor (v2.0 Native)");
+        Console.WriteLine($"  Admin:         {admin}");
+        Console.WriteLine($"  SPT Root:      {spt}");
+        Console.WriteLine($"  Captures Dir:  {caps}");
+        Console.WriteLine($"  Symbols:       {HostPaths.ResolveSymbolsPath()}");
+        Console.WriteLine($"  Control Plane: {(reachable ? $"reachable (v{ver}, remote_control={remoteCtrl})" : "not reachable")}");
+        Console.WriteLine($"  DuckDB (opt):  {duck ?? "(not installed)"}");
+        Console.WriteLine($"  WPR (opt):     {wpr ?? "(not installed)"}");
+        Console.WriteLine($"  xperf (opt):   {xperf ?? "(not installed)"}");
+        Console.WriteLine($"  PresentMon:    {pm ?? "(not installed)"}");
+        return 0;
+    }
+
+    private static int CmdList(string[] args)
+    {
+        int limit = GetIntOpt(args, "--limit", 15);
+        bool asJson = HasFlag(args, "--json");
+        var items = CaptureStore.ListCaptures(limit: limit);
+
+        if (asJson)
+        {
+            var sb = new StringBuilder("[\n");
+            for (int i = 0; i < items.Count; i++)
+            {
+                var x = items[i];
+                sb.Append($"  {{\"name\":{JsonStr(x.Name)},\"kind\":{JsonStr(x.Kind)},\"map\":{JsonStr(x.Map)},\"size_mb\":{x.SizeMb.ToString("F2", CultureInfo.InvariantCulture)},\"db\":{(x.HasDb ? "true" : "false")},\"etw\":{(x.HasEtw ? "true" : "false")},\"pm\":{(x.HasPresentMon ? "true" : "false")},\"mtime_utc\":{JsonStr(x.ModifiedUtc.ToString("O"))}}}");
+                sb.Append(i + 1 < items.Count ? ",\n" : "\n");
+            }
+            sb.Append("]\n");
+            Console.Write(sb.ToString());
+            return 0;
+        }
+
+        if (items.Count == 0)
+        {
+            Console.WriteLine($"No captures found in {HostPaths.ResolveCapturesDir()}.");
+            return 0;
+        }
+
+        Console.WriteLine("| Name | Kind | Map | Size MB | DB | ETW | PM | Modified (UTC) |");
+        Console.WriteLine("|---|---|---|---:|:---:|:---:|:---:|---|");
+        foreach (var x in items)
+            Console.WriteLine($"| `{x.Name}` | {x.Kind} | {x.Map} | {x.SizeMb:F2} | {(x.HasDb ? "Y" : "-")} | {(x.HasEtw ? "Y" : "-")} | {(x.HasPresentMon ? "Y" : "-")} | {x.ModifiedUtc:yyyy-MM-dd HH:mm:ss} |");
+        return 0;
+    }
+
+    private static int CmdReport(string[] args)
+    {
+        string target = GetPositional(args, 0) ?? "latest";
+        bool asJson = HasFlag(args, "--json");
+        bool writeHtml = HasFlag(args, "--html");
+        string outPath = GetOpt(args, "--out", "-o");
+        string filterMod = GetOpt(args, "--filter");
+        ParseWindow(GetOpt(args, "--window"), out double? winStart, out double? winEnd);
+
+        using var cap = CaptureHandle.Open(target);
+        var sum = cap.BuildSummary(winStart, winEnd);
+        if (sum.Crash != null) CrashSymbolizer.Enrich(sum.Crash);
+
+        var md = new StringBuilder(SummaryMarkdownRenderer.Render(sum));
+
+        // Append shadows.json SpeedTree/distance rollup when present
+        if (cap.FindSnapshotPath("shadows") != null)
+        {
+            md.Append("\n## Shadow Casters Summary\n\n");
+            LogAndTimelineQuery.SummarizeShadowsJson(md, cap);
+        }
+
+        // Append top-5 spikes feature table
+        if (sum.TopSpikes.Count > 0)
+        {
+            md.Append("\n## Top Spike Frames\n\n| Frame | t (s) | dt ms | Update | PreLate | PostLate | PW | Draws | Bots | Phys | GC | Hint |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n");
+            foreach (var sp in sum.TopSpikes)
+                md.Append($"| {sp.Frame} | {sp.TimeS:F2} | **{sp.DtMs:F2}** | {sp.StageUpdateMs:F1} | {sp.StagePrelateMs:F1} | {sp.StagePostlateMs:F1} | {sp.StagePresentWaitMs:F1} | {sp.DrawCalls} | {sp.BotsAlive} | {sp.PhysicsBodies} | {sp.GcGen0Delta} | {sp.CauseHint} |\n");
+        }
+
+        // Optional --filter <mod> ETW butterfly rollup
+        if (!string.IsNullOrEmpty(filterMod))
+        {
+            md.Append("\n## Filtered Mod ETW Rollup (`").Append(filterMod).Append("`)\n\n");
+            md.Append(WaitsAndExplainEngine.QueryButterfly(cap, filterMod, filterMod, callers: false, callees: false, topN: 10));
+        }
+
+        string text = asJson
+            ? JsonSerializer.Serialize(sum, TelemetryJsonContext.Default.BundleSummary)
+            : md.ToString();
+
+        WriteOutput(text, outPath);
+
+        if (writeHtml || (!cap.IsZip && !string.IsNullOrEmpty(cap.DirectoryPath)))
+        {
+            string htmlDest = !string.IsNullOrEmpty(cap.DirectoryPath)
+                ? Path.Combine(cap.DirectoryPath, "REPORT.html")
+                : Path.Combine(Path.GetDirectoryName(cap.SourcePath) ?? Path.GetTempPath(), $"{cap.CaptureId}_REPORT.html");
+            if (writeHtml)
+            {
+                File.WriteAllText(htmlDest, ReportHtmlRenderer.Render(sum), Utf8NoBom);
+                Console.Error.WriteLine($"Wrote {htmlDest}");
+            }
+        }
+        return 0;
+    }
+
+    private static int CmdTriage(string[] args)
+    {
+        var positionals = GetAllPositionals(args);
+        if (positionals.Count == 0) positionals.Add("latest");
+        bool asJson = HasFlag(args, "--json");
+        bool writeHtml = HasFlag(args, "--html");
+        string outPath = GetOpt(args, "--out", "-o");
+
+        var targets = TriageEngine.ExpandTargets(positionals);
+        if (targets.Count == 0)
+            throw new FileNotFoundException("No valid replay captures or .zip archives matched.");
+
+        var (md, combined) = TriageEngine.RunTriage(targets);
+        string text = asJson
+            ? JsonSerializer.Serialize(combined, TelemetryJsonContext.Default.BundleSummary)
+            : md;
+        WriteOutput(text, outPath);
+
+        if (writeHtml)
+        {
+            string htmlPath = !string.IsNullOrEmpty(outPath)
+                ? Path.ChangeExtension(outPath, ".html")
+                : Path.Combine(Path.GetDirectoryName(targets[0]) ?? Path.GetTempPath(), "TRIAGE_REPORT.html");
+            File.WriteAllText(htmlPath, ReportHtmlRenderer.Render(combined), Utf8NoBom);
+            Console.Error.WriteLine($"Wrote {htmlPath}");
+        }
+        return 0;
+    }
+
+    private static int CmdDiff(string[] args)
+    {
+        string argA = GetPositional(args, 0) ?? "latest~1";
+        string argB = GetPositional(args, 1) ?? "latest";
+        string onlyRaw = GetOpt(args, "--only", "--domains");
+        string guidFilter = GetOpt(args, "--guid");
+        int topN = GetIntOpt(args, "--top", 15);
+        string outPath = GetOpt(args, "--out", "-o");
+
+        HashSet<string> only = null;
+        if (!string.IsNullOrWhiteSpace(onlyRaw))
+            only = new HashSet<string>(onlyRaw.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim().ToLowerInvariant()));
+
+        using var capA = CaptureHandle.Open(argA);
+        using var capB = CaptureHandle.Open(argB);
+        string md = DiffEngine.RenderMarkdownDiff(capA, capB, only, guidFilter, topN);
+        WriteOutput(md, outPath);
+        return 0;
+    }
+
+    private static int CmdExplain(string[] args)
+    {
+        string target = GetPositional(args, 0) ?? "latest";
+        int topN = GetIntOpt(args, "--top", 5);
+        double minMs = GetDoubleOpt(args, "--min-ms", 30.0);
+        int? frame = GetOptIntNullable(args, "--frame");
+        string outPath = GetOpt(args, "--out", "-o");
+
+        using var cap = CaptureHandle.Open(target);
+        WriteOutput(WaitsAndExplainEngine.ExplainSpikes(cap, topN, minMs, frame), outPath);
+        return 0;
+    }
+
+    private static int CmdWaits(string[] args)
+    {
+        string target = GetPositional(args, 0) ?? "latest";
+        string tid = GetOpt(args, "--tid") ?? "main";
+        double minGap = GetDoubleOpt(args, "--min-gap-ms", 5.0);
+        int topN = GetIntOpt(args, "--top", 15);
+        int? frame = GetOptIntNullable(args, "--frame");
+        string outPath = GetOpt(args, "--out", "-o");
+
+        using var cap = CaptureHandle.Open(target);
+        WriteOutput(WaitsAndExplainEngine.RenderWaitsReport(cap, tid, minGap, frame, topN), outPath);
+        return 0;
+    }
+
+    private static int CmdButterfly(string[] args)
+    {
+        string target = GetPositional(args, 0) ?? "latest";
+        string sym = GetOpt(args, "--symbol");
+        string mod = GetOpt(args, "--module");
+        bool callers = HasFlag(args, "--callers");
+        bool callees = HasFlag(args, "--callees");
+        int topN = GetIntOpt(args, "--top", 20);
+        string outPath = GetOpt(args, "--out", "-o");
+
+        using var cap = CaptureHandle.Open(target);
+        WriteOutput(WaitsAndExplainEngine.QueryButterfly(cap, sym, mod, callers, callees, topN), outPath);
+        return 0;
+    }
+
+    private static int CmdLogs(string[] args)
+    {
+        string target = GetPositional(args, 0) ?? "latest";
+        string file = GetOpt(args, "--file") ?? "all";
+        string grep = GetOpt(args, "--grep");
+        int? aroundFrame = GetOptIntNullable(args, "--around-frame");
+        double? aroundTime = GetOptDoubleNullable(args, "--around-time");
+        double winSec = GetDoubleOpt(args, "--window", 2.0);
+        int limit = GetIntOpt(args, "--limit", 100);
+        bool unloads = HasFlag(args, "--unloads");
+        bool traces = HasFlag(args, "--traces");
+        string outPath = GetOpt(args, "--out", "-o");
+
+        using var cap = CaptureHandle.Open(target);
+        WriteOutput(LogAndTimelineQuery.QueryLogs(cap, file, grep, aroundFrame, aroundTime, winSec, limit, unloads, traces), outPath);
+        return 0;
+    }
+
+    private static int CmdTimeline(string[] args)
+    {
+        string target = GetPositional(args, 0) ?? "latest";
+        double? lastSec = GetOptDoubleNullable(args, "--last-sec");
+        int limit = GetIntOpt(args, "--limit", 120);
+        string outPath = GetOpt(args, "--out", "-o");
+        ParseFrameWindow(GetOpt(args, "--window"), out int? f1, out int? f2);
+
+        using var cap = CaptureHandle.Open(target);
+        WriteOutput(LogAndTimelineQuery.QueryTimeline(cap, f1, f2, lastSec, limit), outPath);
+        return 0;
+    }
+
+    private static int CmdErrors(string[] args)
+    {
+        string target = GetPositional(args, 0) ?? "latest";
+        string filter = GetOpt(args, "--filter");
+        bool exclNoise = HasFlag(args, "--exclude-noise");
+        bool dedupe = HasFlag(args, "--dedupe");
+        int? sinceFrame = GetOptIntNullable(args, "--since-frame");
+        int limit = GetIntOpt(args, "--limit", 30);
+        string outPath = GetOpt(args, "--out", "-o");
+
+        using var cap = CaptureHandle.Open(target);
+        WriteOutput(LogAndTimelineQuery.QueryErrors(cap, filter, exclNoise, dedupe, sinceFrame, limit), outPath);
+        return 0;
+    }
+
+    private static int CmdHarmony(string[] args)
+    {
+        string target = GetPositional(args, 0) ?? "latest";
+        string tRx = GetOpt(args, "--target");
+        string oRx = GetOpt(args, "--owner");
+        bool colls = HasFlag(args, "--collisions-only");
+        bool subs = HasFlag(args, "--subsystems");
+        int limit = GetIntOpt(args, "--limit", 80);
+        string outPath = GetOpt(args, "--out", "-o");
+
+        using var cap = CaptureHandle.Open(target);
+        WriteOutput(LogAndTimelineQuery.QueryHarmony(cap, tRx, oRx, colls, subs, limit), outPath);
+        return 0;
+    }
+
+    private static int CmdConfigs(string[] args)
+    {
+        string target = GetPositional(args, 0) ?? "latest";
+        string guid = GetOpt(args, "--guid");
+        string grep = GetOpt(args, "--grep");
+        bool changedOnly = HasFlag(args, "--changed-only");
+        int limit = GetIntOpt(args, "--limit", 120);
+        string outPath = GetOpt(args, "--out", "-o");
+
+        using var cap = CaptureHandle.Open(target);
+        WriteOutput(LogAndTimelineQuery.QueryConfigs(cap, guid, grep, changedOnly, limit), outPath);
+        return 0;
+    }
+
+    private static int CmdSnap(string[] args)
+    {
+        string domainsArg = GetPositional(args, 0) ?? throw new ArgumentException("Usage: telem snap <domain1,domain2,...> [--from <cap>] [--summary] [--out <file>]");
+        string fromCap = GetOpt(args, "--from");
+        bool summary = HasFlag(args, "--summary");
+        string outPath = GetOpt(args, "--out", "-o");
+        string guid = GetOpt(args, "--guid");
+        string section = GetOpt(args, "--section");
+        bool changedOnly = HasFlag(args, "--changed-only");
+        string[] domains = domainsArg.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(d => d.Trim()).ToArray();
+
+        if (!string.IsNullOrEmpty(fromCap))
+        {
+            using var cap = CaptureHandle.Open(fromCap);
+            if (summary || domains.Length > 1)
+            {
+                WriteOutput(LogAndTimelineQuery.SummarizeOfflineDomains(cap, domains), outPath);
+            }
+            else
+            {
+                string p = cap.FindSnapshotPath(domains[0]);
+                WriteOutput(p != null ? (cap.ReadText(p) ?? "{}") : $"Snapshot '{domains[0]}' not found in '{cap.CaptureId}'.\n", outPath);
+            }
+            return 0;
+        }
+
+        // Live HTTP snap (supports comma-separated multi-domain + --summary!)
+        using var client = new LiveHttpClient(timeoutSec: 20.0);
+        var qs = new List<string>();
+        if (!string.IsNullOrEmpty(guid)) qs.Add($"guid={Uri.EscapeDataString(guid)}");
+        if (!string.IsNullOrEmpty(section)) qs.Add($"section={Uri.EscapeDataString(section)}");
+        if (changedOnly) qs.Add("changed_only=true");
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] == "--param")
+            {
+                int eq = args[i + 1].IndexOf('=');
+                if (eq > 0) qs.Add($"{Uri.EscapeDataString(args[i + 1].Substring(0, eq))}={Uri.EscapeDataString(args[i + 1].Substring(eq + 1))}");
+            }
+        }
+        string querySuffix = qs.Count > 0 ? "?" + string.Join("&", qs) : string.Empty;
+
+        if (domains.Length == 1 && !summary)
+        {
+            WriteOutput(client.GetRaw($"/snapshot/{Uri.EscapeDataString(domains[0])}{querySuffix}"), outPath);
+            return 0;
+        }
+
+        var sb = new StringBuilder();
+        foreach (string d in domains)
+        {
+            string raw = client.GetRaw($"/snapshot/{Uri.EscapeDataString(d)}{querySuffix}");
+            if (!summary)
+            {
+                sb.Append($"=== {d} ===\n").Append(raw).Append('\n');
+            }
+            else
+            {
+                sb.Append("## `").Append(d).Append("`\n");
+                using var doc = JsonDocument.Parse(raw);
+                var inner = LiveHttpClient.UnwrapData(doc.RootElement);
+                if (inner.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var p in inner.EnumerateObject().Take(12))
+                        sb.Append("- `").Append(p.Name).Append("`: ").Append(p.Value.ValueKind == JsonValueKind.Object || p.Value.ValueKind == JsonValueKind.Array ? $"({p.Value.ValueKind})" : p.Value.ToString()).Append('\n');
+                }
+                sb.Append('\n');
+            }
+        }
+        WriteOutput(sb.ToString(), outPath);
+        return 0;
+    }
+
+    private static int CmdSql(string[] args)
+    {
+        string target = GetPositional(args, 0) ?? "latest";
+        bool schema = HasFlag(args, "--schema");
+        bool asJson = HasFlag(args, "--json");
+        string query = GetPositional(args, 1);
+        string outPath = GetOpt(args, "--out", "-o");
+        if (!schema && string.IsNullOrWhiteSpace(query))
+            throw new ArgumentException("Usage: telem sql <cap> \"<SQL>\" [--json] | telem sql <cap> --schema");
+
+        using var cap = CaptureHandle.Open(target);
+        WriteOutput(WaitsAndExplainEngine.RunSql(cap, query, schema, asJson), outPath);
+        return 0;
+    }
+
+    private static int CmdCrash(string[] args)
+    {
+        string target = GetPositional(args, 0) ?? throw new ArgumentException("Usage: telem crash <crash_raw.json|crash.zip|crash_dir> [--symbols <path>] [--json] [--html]");
+        string syms = GetOpt(args, "--symbols");
+        bool asJson = HasFlag(args, "--json");
+        bool html = HasFlag(args, "--html");
+        string outPath = GetOpt(args, "--out", "-o");
+
+        CrashRawRecord crash;
+        if (File.Exists(target) && target.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            crash = JsonSerializer.Deserialize(File.ReadAllText(target, Encoding.UTF8), TelemetryJsonContext.Default.CrashRawRecord);
+        }
+        else
+        {
+            using var cap = CaptureHandle.Open(target);
+            string raw = cap.ReadText("crash_raw.json") ?? throw new FileNotFoundException($"No crash_raw.json found inside '{target}'.");
+            crash = JsonSerializer.Deserialize(raw, TelemetryJsonContext.Default.CrashRawRecord);
+        }
+
+        CrashSymbolizer.Enrich(crash, syms);
+        if (asJson)
+            WriteOutput(JsonSerializer.Serialize(crash, TelemetryJsonContext.Default.CrashRawRecord), outPath);
+        else
+            WriteOutput(CrashSymbolizer.RenderMarkdown(crash), outPath);
+
+        if (html)
+        {
+            var sum = new BundleSummary { SourceKind = "crash", Crash = crash };
+            string htmlPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(target)) ?? Path.GetTempPath(), "CRASH_REPORT.html");
+            File.WriteAllText(htmlPath, ReportHtmlRenderer.Render(sum), Utf8NoBom);
+            Console.Error.WriteLine($"Wrote {htmlPath}");
+        }
+        return 0;
+    }
+
+    private static int CmdLiveGet(string endpoint, string[] args)
+    {
+        string outPath = GetOpt(args, "--out", "-o");
+        using var client = new LiveHttpClient();
+        WriteOutput(client.GetRaw(endpoint), outPath);
+        return 0;
+    }
+
+    private static int CmdAction(string[] args)
+    {
+        string first = GetPositional(args, 0) ?? throw new ArgumentException("Usage: telem action <domain>/<verb> [--json '{...}' | --file path|-]");
+        string route;
+        if (first.Contains('/'))
+        {
+            route = "/action/" + first.TrimStart('/');
+        }
+        else
+        {
+            string verb = GetPositional(args, 1) ?? throw new ArgumentException("Missing action verb.");
+            route = $"/action/{first}/{verb}";
+        }
+
+        string body = ReadBodyArg(args);
+        string outPath = GetOpt(args, "--out", "-o");
+        using var client = new LiveHttpClient(timeoutSec: 30.0);
+        WriteOutput(client.PostJsonRaw(route, body), outPath);
+        return 0;
+    }
+
+    private static int CmdInspect(string[] args)
+    {
+        var targets = GetAllPositionals(args);
+        if (targets.Count == 0)
+            throw new ArgumentException("Usage: telem inspect <Type.Member> [Type2.Member2 ...] [--non-public] [--max-items 20] [--instance-id N] [--scene name]");
+
+        bool nonPub = HasFlag(args, "--non-public");
+        int maxItems = GetIntOpt(args, "--max-items", 20);
+        int? instId = GetOptIntNullable(args, "--instance-id");
+        string scene = GetOpt(args, "--scene");
+        string outPath = GetOpt(args, "--out", "-o");
+
+        var sb = new StringBuilder("{\"queries\":[");
+        for (int i = 0; i < targets.Count; i++)
+        {
+            string spec = targets[i];
+            int dot = spec.LastIndexOf('.');
+            string typeName = dot > 0 ? spec.Substring(0, dot) : spec;
+            string member = dot > 0 ? spec.Substring(dot + 1) : string.Empty;
+            if (i > 0) sb.Append(',');
+            sb.Append($"{{\"op\":\"get_member\",\"type\":{JsonStr(typeName)},\"member\":{JsonStr(member)},\"include_non_public\":{(nonPub ? "true" : "false")},\"max_items\":{maxItems}");
+            if (instId.HasValue) sb.Append($",\"instance_id\":{instId.Value}");
+            if (!string.IsNullOrEmpty(scene)) sb.Append($",\"scene\":{JsonStr(scene)}");
+            sb.Append('}');
+        }
+        sb.Append("]}");
+
+        using var client = new LiveHttpClient(timeoutSec: 15.0);
+        WriteOutput(client.PostJsonRaw("/action/core/inspect", sb.ToString()), outPath);
+        return 0;
+    }
+
+    private static int CmdFlush(string[] args)
+    {
+        int sec = GetIntOpt(args, "--seconds", 60);
+        string tag = GetOpt(args, "--tag") ?? "replay";
+        string outPath = GetOpt(args, "--out", "-o");
+        using var client = new LiveHttpClient(timeoutSec: 30.0);
+        WriteOutput(client.PostJsonRaw("/capture/flush", $"{{\"seconds\":{sec},\"tag\":{JsonStr(tag)}}}"), outPath);
+        return 0;
+    }
+
+    private static int CmdProbe(string[] args)
+    {
+        string outPath = GetOpt(args, "--out", "-o");
+        if (HasFlag(args, "--last"))
+        {
+            string probesDir = Path.Combine(HostPaths.ResolveCapturesDir(), "_probes");
+            if (Directory.Exists(probesDir))
+            {
+                string newest = Directory.GetFiles(probesDir, "*.json").OrderByDescending(f => File.GetLastWriteTimeUtc(f)).FirstOrDefault();
+                if (newest != null) { WriteOutput(File.ReadAllText(newest, Encoding.UTF8), outPath); return 0; }
+            }
+            using var c2 = new LiveHttpClient();
+            WriteOutput(c2.GetRaw("/probe/status"), outPath);
+            return 0;
+        }
+
+        string preset = GetPositional(args, 0) ?? "mods";
+        double dur = GetDoubleOpt(args, "--duration", 5.0);
+        bool callers = !HasFlag(args, "--no-callers");
+        bool noSave = HasFlag(args, "--no-save");
+
+        using var client = new LiveHttpClient(timeoutSec: 30.0);
+        string body = $"{{\"preset\":{JsonStr(preset)},\"duration_sec\":{dur.ToString("F2", CultureInfo.InvariantCulture)},\"capture_callers\":{(callers ? "true" : "false")}}}";
+        client.PostJsonRaw("/probe/run", body);
+        System.Threading.Thread.Sleep((int)((dur + 1.0) * 1000));
+        string result = client.GetRaw("/probe/status");
+
+        if (!noSave)
+        {
+            string probesDir = Path.Combine(HostPaths.ResolveCapturesDir(), "_probes");
+            Directory.CreateDirectory(probesDir);
+            string saved = Path.Combine(probesDir, $"{DateTime.Now:yyyyMMdd-HHmmss}_{preset}.json");
+            File.WriteAllText(saved, result, Utf8NoBom);
+            Console.Error.WriteLine($"Saved probe result to {saved}");
+        }
+        WriteOutput(result, outPath);
+        return 0;
+    }
+
+    private static int CmdGpuProbe(string[] args)
+    {
+        double dur = GetDoubleOpt(args, "--duration", 3.0);
+        bool trackBuffers = !HasFlag(args, "--no-buffers");
+        bool hookD3d = !HasFlag(args, "--no-d3d-hook");
+        string cam = GetOpt(args, "--camera");
+        bool asJson = HasFlag(args, "--json");
+        string outPath = GetOpt(args, "--out", "-o");
+        return LiveOrchestrator.RunGpuProbeFormatted(dur, trackBuffers, hookD3d, cam, asJson, outPath);
+    }
+
+    private static int CmdCapture(string[] args)
+    {
+        double dur = GetDoubleOpt(args, "--duration", 10.0);
+        string tag = GetOpt(args, "--tag") ?? "capture";
+        bool wpr = HasFlag(args, "--wpr");
+        bool pm = HasFlag(args, "--presentmon");
+        string probe = GetOpt(args, "--probe");
+        bool gpu = HasFlag(args, "--gpuprobe");
+        bool playerLoop = !HasFlag(args, "--no-player-loop");
+        string outPath = GetOpt(args, "--out", "-o");
+        return LiveOrchestrator.RunCapture(dur, tag, wpr, pm, probe, gpu, playerLoop, outPath);
+    }
+
+    private static int CmdSmoke(string[] args)
+    {
+        string map = GetOpt(args, "--map") ?? "factory4_day";
+        int raids = GetIntOpt(args, "--raids", 2);
+        double holdSec = GetDoubleOpt(args, "--raid-sec", 15.0);
+        bool checkLeaks = HasFlag(args, "--check-leaks");
+        string outPath = GetOpt(args, "--out", "-o");
+        return LiveOrchestrator.RunSmoke(map, raids, holdSec, checkLeaks, outPath);
+    }
+
+    private static int CmdWatch(string[] args)
+    {
+        int port = GetIntOpt(args, "--port", 7778);
+        double dur = GetDoubleOpt(args, "--duration", 10.0);
+        bool wpr = HasFlag(args, "--wpr");
+        bool pm = HasFlag(args, "--presentmon");
+        return LiveOrchestrator.RunWatch(port, dur, wpr, pm);
+    }
+
+    private static int CmdHarvest(string[] args)
+    {
+        string outDir = GetOpt(args, "--out", "-o") ?? GetPositional(args, 0);
+        return LiveOrchestrator.RunHarvest(outDir);
+    }
+
+    private static int CmdAlloc(string[] args)
+    {
+        double dur = GetDoubleOpt(args, "--duration", 5.0);
+        string outPath = GetOpt(args, "--out", "-o");
+        using var client = new LiveHttpClient(timeoutSec: 30.0);
+        client.PostJsonRaw("/alloc/run", $"{{\"duration_sec\":{dur.ToString("F2", CultureInfo.InvariantCulture)}}}");
+        System.Threading.Thread.Sleep((int)((dur + 1.0) * 1000));
+        WriteOutput(client.GetRaw("/alloc/status"), outPath);
+        return 0;
+    }
+
+    private static int CmdBench(string[] args)
+    {
+        string presetsDir = Path.Combine(HostPaths.ResolveSptRoot(), "BepInEx", "plugins", "ODT-Telemetry", "presets");
+        if (HasFlag(args, "--list"))
+        {
+            if (!Directory.Exists(presetsDir)) { Console.WriteLine($"No presets directory at {presetsDir}"); return 0; }
+            Console.WriteLine("| Preset | Description |");
+            Console.WriteLine("|---|---|");
+            foreach (string f in Directory.GetFiles(presetsDir, "*.json").OrderBy(x => x))
+            {
+                string desc = "-";
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(f, Encoding.UTF8));
+                    if (doc.RootElement.TryGetProperty("description", out var d)) desc = d.GetString() ?? "-";
+                }
+                catch { }
+                Console.WriteLine($"| `{Path.GetFileName(f)}` | {desc} |");
+            }
+            return 0;
+        }
+
+        if (HasFlag(args, "--validate"))
+        {
+            string presetArg = GetPositional(args, 0);
+            string presetPath = File.Exists(presetArg) ? presetArg : Path.Combine(presetsDir, presetArg ?? "enginefixes_ab.json");
+            if (!File.Exists(presetPath)) throw new FileNotFoundException($"Preset not found: {presetPath}");
+            using var client = new LiveHttpClient(timeoutSec: 15.0);
+            string cfgRaw = client.GetRaw("/snapshot/configs");
+            using var cfgDoc = JsonDocument.Parse(cfgRaw);
+            var cfgRoot = LiveHttpClient.UnwrapData(cfgDoc.RootElement);
+            var existingKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (cfgRoot.TryGetProperty("entries", out var entries) && entries.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var e in entries.EnumerateArray())
+                {
+                    string g = e.TryGetProperty("guid", out var gp) ? gp.GetString() : "";
+                    string sec = e.TryGetProperty("section", out var sp) ? sp.GetString() : "";
+                    string k = e.TryGetProperty("key", out var kp) ? kp.GetString() : "";
+                    existingKeys.Add($"bepinex:{g}:{sec}:{k}");
+                }
+            }
+            using var pDoc = JsonDocument.Parse(File.ReadAllText(presetPath, Encoding.UTF8));
+            int missing = 0;
+            if (pDoc.RootElement.TryGetProperty("phases", out var phases) && phases.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var ph in phases.EnumerateArray())
+                {
+                    if (ph.TryGetProperty("mutations", out var muts) && muts.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var m in muts.EnumerateObject())
+                        {
+                            if (m.Name.StartsWith("bepinex:", StringComparison.OrdinalIgnoreCase) && !existingKeys.Contains(m.Name))
+                            {
+                                Console.Error.WriteLine($"[INVALID KEY] {m.Name} not found in live /snapshot/configs");
+                                missing++;
+                            }
+                        }
+                    }
+                }
+            }
+            Console.WriteLine(missing == 0 ? $"[OK] All BepInEx mutator keys in '{Path.GetFileName(presetPath)}' exist live." : $"[FAIL] {missing} stale/missing key(s).");
+            return missing == 0 ? 0 : 1;
+        }
+
+        string presetOpt = GetOpt(args, "--preset") ?? GetPositional(args, 0);
+        string specBody;
+        if (!string.IsNullOrEmpty(presetOpt) && !HasFlag(args, "--file") && !HasFlag(args, "--json"))
+        {
+            specBody = $"{{\"preset\":{JsonStr(presetOpt)}}}";
+        }
+        else
+        {
+            specBody = ReadBodyArg(args);
+        }
+        bool wait = !HasFlag(args, "--no-wait");
+        bool asJson = HasFlag(args, "--json-out");
+        return LiveOrchestrator.RunBenchAndAnalyze(specBody, wait, asJson, GetOpt(args, "--out", "-o"));
+    }
+
+    private static string ReadBodyArg(string[] args)
+    {
+        string file = GetOpt(args, "--file");
+        if (file == "-") return Console.In.ReadToEnd();
+        if (!string.IsNullOrEmpty(file)) return File.ReadAllText(file, Encoding.UTF8);
+        return GetOpt(args, "--json") ?? "{}";
+    }
+
+    private static void WriteOutput(string text, string outPath)
+    {
+        if (!string.IsNullOrEmpty(outPath))
+        {
+            string dir = Path.GetDirectoryName(Path.GetFullPath(outPath));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(outPath, text, Utf8NoBom);
+            Console.Error.WriteLine($"Wrote {outPath}");
+        }
+        else
+        {
+            Console.Write(text);
+        }
+    }
+
+    private static void ParseWindow(string raw, out double? start, out double? end)
+    {
+        start = null; end = null;
+        if (string.IsNullOrWhiteSpace(raw)) return;
+        string[] p = raw.Split(':');
+        if (p.Length >= 1 && double.TryParse(p[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double a)) start = a;
+        if (p.Length >= 2 && double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double b)) end = b;
+    }
+
+    private static void ParseFrameWindow(string raw, out int? start, out int? end)
+    {
+        start = null; end = null;
+        if (string.IsNullOrWhiteSpace(raw)) return;
+        string[] p = raw.Split(':');
+        if (p.Length >= 1 && int.TryParse(p[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int a)) start = a;
+        if (p.Length >= 2 && int.TryParse(p[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int b)) end = b;
+    }
+
+    private static bool IsHelp(string s) => s is "-h" or "--help" or "help";
+    private static bool HasFlag(string[] args, params string[] flags) => args.Any(a => flags.Any(f => a.Equals(f, StringComparison.OrdinalIgnoreCase)));
+
+    private static string GetOpt(string[] args, params string[] names)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            foreach (string n in names)
+            {
+                if (args[i].Equals(n, StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) return args[i + 1];
+                if (args[i].StartsWith(n + "=", StringComparison.OrdinalIgnoreCase)) return args[i].Substring(n.Length + 1);
+            }
+        }
+        return null;
+    }
+
+    private static int GetIntOpt(string[] args, string name, int def) =>
+        int.TryParse(GetOpt(args, name), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : def;
+    private static int? GetOptIntNullable(string[] args, string name) =>
+        int.TryParse(GetOpt(args, name), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : null;
+    private static double GetDoubleOpt(string[] args, string name, double def) =>
+        double.TryParse(GetOpt(args, name), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : def;
+    private static double? GetOptDoubleNullable(string[] args, string name) =>
+        double.TryParse(GetOpt(args, name), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : null;
+
+    private static List<string> GetAllPositionals(string[] args)
+    {
+        var list = new List<string>();
+        var optsWithVal = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "--limit", "--out", "-o", "--window", "--filter", "--only", "--domains", "--guid", "--top",
+            "--min-ms", "--frame", "--tid", "--min-gap-ms", "--symbol", "--module", "--file", "--grep",
+            "--around-frame", "--around-time", "--last-sec", "--since-frame", "--target", "--owner",
+            "--from", "--section", "--param", "--symbols", "--json", "--seconds", "--tag", "--duration",
+            "--max-items", "--instance-id", "--scene", "--camera", "--probe", "--map", "--raids", "--raid-sec",
+            "--port", "--preset"
+        };
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i].StartsWith("-", StringComparison.Ordinal))
+            {
+                if (!args[i].Contains('=') && optsWithVal.Contains(args[i])) i++;
+                continue;
+            }
+            list.Add(args[i]);
+        }
+        return list;
+    }
+
+    private static string GetPositional(string[] args, int index)
+    {
+        var all = GetAllPositionals(args);
+        return index < all.Count ? all[index] : null;
+    }
+
+    private static string JsonStr(string s) => s == null ? "null" : JsonSerializer.Serialize(s, TelemetryJsonContext.Default.String);
+
+    private static int UnknownCommand(string cmd)
+    {
+        Console.Error.WriteLine($"Unknown command '{cmd}'. Run 'telem --help' for usage.");
+        return 1;
+    }
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine("ODT-Telemetry v2.0 CLI (self-contained native executable)");
+        Console.WriteLine("Drag & drop any .zip, capture folder, or crash_raw.json onto telem.exe to open REPORT.html.\n");
+        Console.WriteLine("Offline Forensics & Comparison (accepts dir | .zip | raw-logs | bare name | latest[~N]):");
+        Console.WriteLine("  telem list [--limit 15] [--json]");
+        Console.WriteLine("  telem report <cap> [--window t1:t2] [--filter <mod>] [--html] [--json] [-o file]");
+        Console.WriteLine("  telem triage <cap_or_dir...> [--html] [--json] [-o file]");
+        Console.WriteLine("  telem diff <A> <B> [--only perf,memory,scene,mipstreaming,configs,errors,hangs,harmony] [--guid g]");
+        Console.WriteLine("  telem explain <cap> [--top 5|--frame N] [--min-ms 30]         (alias: spikes)");
+        Console.WriteLine("  telem waits <cap> [--tid main|render|<id>] [--min-gap-ms 5] [--frame N]");
+        Console.WriteLine("  telem butterfly <cap> [--symbol re] [--module sub] [--callers|--callees]");
+        Console.WriteLine("  telem logs <cap> [--file LogOutput|Player|Player-prev|eft:*|spt|all] [--grep re] [--around-frame N]");
+        Console.WriteLine("  telem timeline <cap> [--window f1:f2|--last-sec N]");
+        Console.WriteLine("  telem errors <cap> [--filter re] [--exclude-noise] [--dedupe] [--since-frame F]");
+        Console.WriteLine("  telem harmony <cap> [--target re] [--owner re] [--collisions-only] [--subsystems]");
+        Console.WriteLine("  telem configs <cap> [--guid sub] [--grep re] [--changed-only]");
+        Console.WriteLine("  telem snap <d1,d2,...> [--from <cap>] [--summary] [--guid g] [--changed-only]");
+        Console.WriteLine("  telem sql <cap> \"<SQL>\" [--json] | telem sql <cap> --schema");
+        Console.WriteLine("  telem crash <crash_raw.json|zip> [--symbols srv*C:\\symbols] [--html] [--json]\n");
+        Console.WriteLine("Live Control Plane & Profiling:");
+        Console.WriteLine("  telem doctor [--json] | status | caps | flush [--seconds 60] [--tag name]");
+        Console.WriteLine("  telem capture [--duration 10] [--tag name] [--wpr] [--presentmon] [--probe <preset>] [--gpuprobe]");
+        Console.WriteLine("  telem inspect <Type.Member ...> [--non-public] [--max-items 20] [--instance-id N] [--scene name]");
+        Console.WriteLine("  telem action <domain>/<verb> [--json '{...}' | --file body.json|-]");
+        Console.WriteLine("  telem probe <preset> [--duration 5] [--last] | gpuprobe [--duration 3] [--camera FPS] | alloc [--duration 5]");
+        Console.WriteLine("  telem bench [--list | --validate [preset] | --preset <name> | --file spec.json]");
+        Console.WriteLine("  telem smoke [--map factory4_day] [--raids 2] [--raid-sec 15] [--check-leaks]");
+        Console.WriteLine("  telem watch [--port 7778] [--duration 10] [--wpr] [--presentmon] | harvest [--out <dir>]");
+    }
+}

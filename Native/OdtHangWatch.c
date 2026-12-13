@@ -142,6 +142,10 @@ typedef struct HangEvent {
     uint8_t       recovered;
     uint32_t      sample_count;
     uint32_t      thread_count;
+    uint8_t       in_raid;
+    uint8_t       is_loading;
+    char          screen_type[64];
+    char          context[32];
     char          unrecovered_dump_path[DUMP_PATH_LEN];
     ThreadSamples threads[MAX_WATCHED_THREADS];
 } HangEvent;
@@ -194,6 +198,9 @@ static volatile LONG     g_low_fps_armed       = 1;
 // bits [8..15] = samples (4..48), bits [16..23] = interval_ms (20..200).
 static volatile LONG     g_burst_req           = 0;
 static volatile LONG     g_in_burst            = 0;
+static volatile LONG     g_ctx_in_raid         = 0;
+static volatile LONG     g_ctx_is_loading      = 0;
+static char              g_ctx_screen[64];
 
 static inline LONG pack_burst_req(uint32_t kind, uint32_t samples, uint32_t interval_ms) {
     if (samples < 4u) samples = 4u;
@@ -280,6 +287,18 @@ static void copy_cstr(char *dst, size_t dst_cap, const char *src) {
     if (n >= dst_cap) n = dst_cap - 1u;
     memcpy(dst, src, n);
     dst[n] = '\0';
+}
+
+static void stamp_event_gameplay_context(HangEvent *ev) {
+    if (!ev) return;
+    int in_r = InterlockedCompareExchange(&g_ctx_in_raid, 0, 0) != 0 ? 1 : 0;
+    int is_l = InterlockedCompareExchange(&g_ctx_is_loading, 0, 0) != 0 ? 1 : 0;
+    ev->in_raid = (uint8_t)in_r;
+    ev->is_loading = (uint8_t)is_l;
+    copy_cstr(ev->screen_type, sizeof(ev->screen_type), g_ctx_screen);
+    const char *ctx = is_l ? (in_r ? "raid_loading" : "menu_transition")
+                    : (in_r ? "raid" : "menu");
+    copy_cstr(ev->context, sizeof(ev->context), ctx);
 }
 
 static int ensure_buffers(void) {
@@ -1402,7 +1421,7 @@ static void write_event_json(JsonWriter *w, const HangEvent *ev) {
     jw_printf(w,
         "{\"kind\":\"%s\",\"duration_ms\":%.2f,\"frame\":%d,"
         "\"start_qpc\":%llu,\"end_qpc\":%llu,\"qpc_freq\":%llu,"
-        "\"recovered\":%s,\"sample_count\":%u,\"unrecovered_dump_path\":",
+        "\"recovered\":%s,\"sample_count\":%u,\"in_raid\":%s,\"is_loading\":%s,\"context\":",
         kind_str,
         ev->duration_ms,
         ev->frame,
@@ -1410,7 +1429,13 @@ static void write_event_json(JsonWriter *w, const HangEvent *ev) {
         (unsigned long long)ev->end_qpc,
         (unsigned long long)ev->qpc_freq,
         ev->recovered ? "true" : "false",
-        ev->sample_count);
+        ev->sample_count,
+        ev->in_raid ? "true" : "false",
+        ev->is_loading ? "true" : "false");
+    jw_json_str(w, ev->context[0] ? ev->context : "raid");
+    jw_puts(w, ",\"screen_type\":");
+    jw_json_str(w, ev->screen_type);
+    jw_puts(w, ",\"unrecovered_dump_path\":");
 
     if (ev->unrecovered_dump_path[0] != '\0') {
         jw_json_str(w, ev->unrecovered_dump_path);
@@ -1615,6 +1640,9 @@ static int write_unrecovered_dump(HangEvent *ev) {
 
 // --- Completed event ring buffer ---
 static void push_completed_event(const HangEvent *ev) {
+    HangEvent tagged = *ev;
+    if (tagged.context[0] == '\0') stamp_event_gameplay_context(&tagged);
+    ev = &tagged;
     AcquireSRWLockExclusive(&g_ring_lock);
     LONG cur = InterlockedCompareExchange(&g_ring_count, 0, 0);
     if (cur >= (LONG)EVENT_RING_CAP) {
@@ -2810,3 +2838,6 @@ ODT_EXPORT int32_t OdtHang_QueryGpuInfo(OdtGpuInfo *out_info) {
     ReleaseSRWLockExclusive(&g_nvml_lock);
     return (flags != 0u) ? 0 : -3;
 }
+
+#include "hangwatch_crash.c"
+#include "hangwatch_gpu.c"

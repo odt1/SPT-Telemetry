@@ -4,6 +4,7 @@ using System.Linq;
 using System.Reflection;
 using Comfort.Common;
 using EFT;
+using EFT.Ballistics;
 using EFT.CameraControl;
 using HarmonyLib;
 using Newtonsoft.Json.Linq;
@@ -27,6 +28,10 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
     private long _botLoadStartQpc;
 
     private readonly Plane[] _frustumPlanes = new Plane[6];
+    private readonly object _deathsLock = new();
+    private readonly List<object> _recentDeaths = new(16);
+    private const int MaxRecentDeaths = 16;
+    private bool _deathSubscribed;
 
     public string Name => "bots";
     public string Prefix => "eft:Bots.";
@@ -41,6 +46,66 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         registry.RegisterMutator(this);
         registry.RegisterProbePreset("bot_update", BuildBotUpdateProbe);
         registry.RegisterProbePreset("physics_casts", BuildPhysicsCastsProbe);
+
+        if (!_deathSubscribed)
+        {
+            try
+            {
+                Player.OnPlayerDeadStatic += OnPlayerDeadStatic;
+                _deathSubscribed = true;
+            }
+            catch { }
+        }
+    }
+
+    private void OnPlayerDeadStatic(Player victim, IPlayer aggressor, DamageInfo damageInfo, EBodyPart bodyPart)
+    {
+        try
+        {
+            if (victim == null) return;
+            Vector3 pos = Vector3.zero;
+            try { pos = victim.Position; } catch { }
+            string handsType = null;
+            string heldItem = null;
+            try
+            {
+                var hc = victim.HandsController;
+                if (hc != null)
+                {
+                    handsType = hc.GetType().Name;
+                    heldItem = hc.Item?.ShortName ?? hc.Item?.Name;
+                }
+            }
+            catch { }
+
+            string aggName = null;
+            try { aggName = aggressor?.Profile?.Nickname; } catch { }
+
+            var rec = new
+            {
+                timestamp_utc = DateTime.UtcNow.ToString("O"),
+                frame = Time.frameCount,
+                name = victim.Profile?.Nickname ?? victim.name,
+                profile_id = victim.ProfileId,
+                is_ai = victim.IsAI,
+                role = victim.Profile?.Info?.Settings?.Role.ToString(),
+                pos = new { x = Math.Round(pos.x, 2), y = Math.Round(pos.y, 2), z = Math.Round(pos.z, 2) },
+                damage_type = damageInfo.DamageType.ToString(),
+                body_part = bodyPart.ToString(),
+                aggressor = aggName,
+                hands_controller = handsType,
+                held_item = heldItem
+            };
+
+            lock (_deathsLock)
+            {
+                if (_recentDeaths.Count >= MaxRecentDeaths) _recentDeaths.RemoveAt(0);
+                _recentDeaths.Add(rec);
+            }
+
+            EventBus.Emit("bot_died", "bots", rec);
+        }
+        catch { }
     }
 
     public void OnTick2Hz(ref WorldScalars scalars)
@@ -53,8 +118,21 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         scalars.BotsWithin80m = 0;
         scalars.BotsLoading = 0;
         scalars.BotsDelayed = 0;
+        scalars.BotsDormant = 0;
         scalars.RagdollsActive = 0;
         scalars.AnimatorsActive = 0;
+
+        // Global PhysicsExtensions 2 Hz vitals (zero allocation)
+        try
+        {
+            scalars.PhysicsBodies = (short)Math.Min(short.MaxValue, PhysicsExtensions.UpdateController._rigidbodies?.Count ?? 0);
+            scalars.PhysicsSimActive = (sbyte)(PhysicsExtensions.Simulation.CanRunSimulate ? 1 : 0);
+        }
+        catch
+        {
+            scalars.PhysicsBodies = 0;
+            scalars.PhysicsSimActive = 0;
+        }
 
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
@@ -183,6 +261,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         int within30 = 0;
         int within80 = 0;
         int animActive = 0;
+        int dormant = 0;
 
         foreach (BotOwner bot in botSet)
         {
@@ -193,6 +272,11 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             if (bot.IsDead || health == null || !health.IsAlive) continue;
 
             alive++;
+
+            if (ReflectionBridge.IsOrbitBotDormant(bot.ProfileId ?? player.ProfileId))
+            {
+                dormant++;
+            }
 
             if (bot.BotState == EBotState.Active &&
                 (bot.StandBy == null || bot.StandBy.StandByType != BotStandByType.paused))
@@ -231,6 +315,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         scalars.BotsVisible = visible;
         scalars.BotsWithin30m = within30;
         scalars.BotsWithin80m = within80;
+        scalars.BotsDormant = (short)Math.Min(short.MaxValue, dormant);
         scalars.AnimatorsActive = animActive;
 
         EmitBotLoadBreadcrumbs(scalars.BotsLoading, scalars.BotsDelayed, alive);
@@ -284,6 +369,11 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
 
     public void OnShutdown()
     {
+        if (_deathSubscribed)
+        {
+            try { Player.OnPlayerDeadStatic -= OnPlayerDeadStatic; } catch { }
+            _deathSubscribed = false;
+        }
         _wasInRaid = false;
         SetAiPaused(false);
     }
@@ -563,11 +653,14 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             : (hasMainPlayer ? mainPlayer.Position : Vector3.zero);
 
         var rows = new List<object>();
+        var anomalies = new List<string>();
         int aliveCount = 0;
         int activeCount = 0;
+        int dormantCount = 0;
         int combatCount = 0;
         int visibleCount = 0;
         int stuckDeadCount = 0;
+        int staleVisionCount = 0;
 
         var botSet = botsController.Bots?._botOwners;
         if (botSet != null)
@@ -583,12 +676,31 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 if (isAlive) aliveCount++;
                 if (isStuckDead) stuckDeadCount++;
 
-                bool isActive = isAlive && bot.BotState == EBotState.Active &&
+                string profileId = bot.ProfileId ?? (hasPlayer ? player.ProfileId : null);
+                bool isDormant = isAlive && ReflectionBridge.IsOrbitBotDormant(profileId);
+                if (isDormant) dormantCount++;
+
+                bool isActive = isAlive && !isDormant && bot.BotState == EBotState.Active &&
                     (bot.StandBy == null || bot.StandBy.StandByType != BotStandByType.paused);
                 if (isActive) activeCount++;
 
                 bool hasEnemy = bot.Memory != null && bot.Memory.HaveEnemy;
                 if (isAlive && hasEnemy) combatCount++;
+
+                double? lookSensorHeadDriftM = null;
+                if (isActive && bot.LookSensor != null && bot.MyHead != null)
+                {
+                    try
+                    {
+                        Vector3 hp = bot.LookSensor.HeadPoint;
+                        Vector3 actualHead = bot.MyHead.position;
+                        float drift = Vector3.Distance(hp, actualHead);
+                        lookSensorHeadDriftM = Math.Round(drift, 2);
+                        if (drift > 3.0f || (hp == Vector3.zero && actualHead.sqrMagnitude > 1.0f))
+                            staleVisionCount++;
+                    }
+                    catch { }
+                }
 
                 Vector3 pos = hasPlayer ? player.Position : Vector3.zero;
                 float dist = hasRefPos && hasPlayer ? Vector3.Distance(pos, refPos) : -1f;
@@ -597,7 +709,6 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 bool isVisible = hasPlayer && CheckBotVisible(player, pos, hasCam, out inFrustum, out rendererVisible);
                 if (isAlive && isVisible) visibleCount++;
 
-                string profileId = bot.ProfileId ?? (hasPlayer ? player.ProfileId : null);
                 var profile = hasPlayer ? player.Profile : null;
                 var info = profile?.Info;
                 var settings = info?.Settings;
@@ -647,6 +758,8 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                     bot_is_dead = bot.IsDead,
                     health_is_alive = healthIsAlive,
                     stuck_dead = isStuckDead,
+                    dormant = isDormant,
+                    look_sensor_head_drift_m = lookSensorHeadDriftM,
                     has_corpse = hasCorpse,
                     ragdoll_physics_done = ragdollDone,
                     state = bot.BotState.ToString(),
@@ -671,7 +784,15 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             }
         }
 
+        if (staleVisionCount >= 2 || (ReflectionBridge.HasSainLoaded && activeCount >= 2 && staleVisionCount >= activeCount / 2))
+        {
+            anomalies.Add(ReflectionBridge.HasSainLoaded
+                ? $"SAIN_VISION_COROUTINE_DEAD:stale={staleVisionCount}/{activeCount}"
+                : $"STALE_BOT_LOOK_SENSOR:stale={staleVisionCount}/{activeCount}");
+        }
+
         int ragdollsActive = 0;
+        var activeRagdolls = new List<object>();
         var deadWithoutCorpse = new List<object>();
         if (gw != null && gw._allPlayersEverExisted != null)
         {
@@ -683,6 +804,73 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 if (corpse != null && corpse.HasRagdoll && corpse.Ragdoll != null && !corpse.Ragdoll._isPhysicsDone)
                 {
                     ragdollsActive++;
+                    try
+                    {
+                        var rd = corpse.Ragdoll;
+                        Vector3 pPos = corpse.transform.position;
+                        float distM = hasRefPos ? Vector3.Distance(pPos, refPos) : -1f;
+                        string handsCtrl = p.HandsController?.GetType().Name;
+                        string heldItem = p.HandsController?.Item?.ShortName ?? p.HandsController?.Item?.Name;
+                        bool? armsAnimEnabled = null;
+                        try
+                        {
+                            if (p._animators != null && p._animators.Length > 1 && p._animators[1] != null)
+                                armsAnimEnabled = p._animators[1].enabled;
+                        }
+                        catch { }
+
+                        float maxAngVel = 0f;
+                        Vector3 pelvisPos = pPos;
+                        if (rd._rigidbodySpawners != null)
+                        {
+                            for (int ri = 0; ri < rd._rigidbodySpawners.Length; ri++)
+                            {
+                                var rb = rd._rigidbodySpawners[ri]?.Rigidbody;
+                                if (rb == null) continue;
+                                if (ri == 0) pelvisPos = rb.position;
+                                float av = rb.angularVelocity.magnitude;
+                                if (av > maxAngVel) maxAngVel = av;
+                            }
+                        }
+
+                        Rigidbody wrb = rd._weaponRigidbody;
+                        object weaponRbPos = null;
+                        double? weaponToPelvisM = null;
+                        if (wrb != null)
+                        {
+                            Vector3 wp = wrb.position;
+                            weaponRbPos = new { x = Math.Round(wp.x, 2), y = Math.Round(wp.y, 2), z = Math.Round(wp.z, 2) };
+                            weaponToPelvisM = Math.Round(Vector3.Distance(wp, pelvisPos), 2);
+                            float wav = wrb.angularVelocity.magnitude;
+                            if (wav > maxAngVel) maxAngVel = wav;
+                        }
+                        string weaponJointType = rd._weaponJoint != null ? rd._weaponJoint.GetType().Name : null;
+                        string agg = null;
+                        try { agg = p.LastAggressor?.Profile?.Nickname; } catch { }
+
+                        if (maxAngVel > 15.0f || (weaponToPelvisM.HasValue && weaponToPelvisM.Value > 2.5))
+                        {
+                            anomalies.Add($"ANOMALY_SPINNING_RAGDOLL_OR_FLOATING_WEAPON:{p.Profile?.Nickname ?? p.name}(angVel={maxAngVel:F1},wDist={weaponToPelvisM ?? 0:F1}m)");
+                        }
+
+                        activeRagdolls.Add(new
+                        {
+                            name = p.Profile?.Nickname ?? p.name,
+                            profile_id = p.ProfileId,
+                            role = p.Profile?.Info?.Settings?.Role.ToString(),
+                            pos = new { x = Math.Round(pPos.x, 2), y = Math.Round(pPos.y, 2), z = Math.Round(pPos.z, 2) },
+                            distance_m = distM >= 0f ? Math.Round(distM, 2) : -1.0,
+                            hands_controller = handsCtrl,
+                            held_item = heldItem,
+                            arms_animator_enabled = armsAnimEnabled,
+                            weapon_rb_pos = weaponRbPos,
+                            weapon_joint_type = weaponJointType,
+                            weapon_to_pelvis_dist_m = weaponToPelvisM,
+                            max_angular_vel = Math.Round(maxAngVel, 2),
+                            last_aggressor = agg
+                        });
+                    }
+                    catch { }
                 }
                 else if (corpse == null && p.HealthController != null && !p.HealthController.IsAlive)
                 {
@@ -706,10 +894,15 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             }
         }
 
+        object[] recentDeathsCopy;
+        lock (_deathsLock) recentDeathsCopy = _recentDeaths.ToArray();
+
         return new
         {
             available = true,
             source = "bots_controller",
+            anomaly_count = anomalies.Count,
+            anomalies,
             spawner = new
             {
                 max_bots = spawner?.MaxBots ?? 0,
@@ -729,12 +922,16 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 total_listed = rows.Count,
                 alive = aliveCount,
                 active = activeCount,
+                dormant = dormantCount,
                 combat = combatCount,
                 visible = visibleCount,
                 stuck_dead = stuckDeadCount,
+                stale_vision = staleVisionCount,
                 dead_without_corpse = deadWithoutCorpse.Count,
                 ragdolls_active = ragdollsActive
             },
+            active_ragdolls = activeRagdolls,
+            recent_deaths = recentDeathsCopy,
             dead_without_corpse = deadWithoutCorpse,
             bots = rows
         };

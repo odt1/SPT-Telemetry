@@ -1338,6 +1338,42 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 }
             }
 
+            // Temporal / upscaler metadata for shader & TAA/NRD/XeGTAO diagnostics
+            double jitterX = 0.0, jitterY = 0.0;
+            bool hasSubpixelJitter = false;
+            try
+            {
+                var proj = cam.projectionMatrix;
+                var nonJit = cam.nonJitteredProjectionMatrix;
+                jitterX = Math.Round(proj.m02 - nonJit.m02, 6);
+                jitterY = Math.Round(proj.m12 - nonJit.m12, 6);
+                hasSubpixelJitter = Math.Abs(jitterX) > 1e-6 || Math.Abs(jitterY) > 1e-6;
+            }
+            catch { }
+
+            object ssaaInfo = null;
+            try
+            {
+                var ssaa = cam.GetComponent<SSAA>();
+                if (ssaa != null)
+                {
+                    ssaaInfo = new
+                    {
+                        enabled = ssaa.enabled,
+                        input_w = ssaa.GetInputWidth(),
+                        input_h = ssaa.GetInputHeight(),
+                        output_w = ssaa.GetOutputWidth(),
+                        output_h = ssaa.GetOutputHeight(),
+                        ss_ratio = Math.Round(ssaa.GetCurrentSSRatio(), 4),
+                        dlss_on = ssaa.UsesDLSSUpscaler(),
+                        fsr_on = ssaa.UsesFSRUpscaler(),
+                        fsr2_on = ssaa.UsesFSR2Upscaler(),
+                        fsr3_on = ssaa.UsesFSR3Upscaler()
+                    };
+                }
+            }
+            catch { }
+
             camList.Add(new
             {
                 name = cam.name,
@@ -1353,6 +1389,14 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 allow_hdr = cam.allowHDR,
                 allow_msaa = cam.allowMSAA,
                 depth_texture_mode = cam.depthTextureMode.ToString(),
+                temporal_state = new
+                {
+                    depth_texture_mode = cam.depthTextureMode.ToString(),
+                    has_subpixel_jitter = hasSubpixelJitter,
+                    jitter_x = jitterX,
+                    jitter_y = jitterY,
+                    ssaa = ssaaInfo
+                },
                 near_clip = cam.nearClipPlane,
                 far_clip = cam.farClipPlane,
                 fov = Math.Round(cam.fieldOfView, 2),
@@ -1532,6 +1576,8 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         long totalRtBytes = 0;
         int createdRtCount = 0;
         var rtRows = new List<(long Bytes, object Info)>(rts.Length);
+        var rtTuples = new List<(string Name, int Width, int Height, bool Created, long Bytes)>(rts.Length);
+        var sceneAnomalies = new List<string>();
         for (int i = 0; i < rts.Length; i++)
         {
             var rt = rts[i];
@@ -1540,14 +1586,23 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             if (created) createdRtCount++;
             long bytes = UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(rt);
             totalRtBytes += bytes;
+            string rtName = string.IsNullOrEmpty(rt.name) ? "(unnamed)" : rt.name;
+            string gf = rt.graphicsFormat.ToString();
+            if (created)
+            {
+                rtTuples.Add((rtName, rt.width, rt.height, true, bytes));
+            }
             rtRows.Add((bytes, new
             {
-                name = string.IsNullOrEmpty(rt.name) ? "(unnamed)" : rt.name,
+                name = rtName,
                 width = rt.width,
                 height = rt.height,
                 volume_depth = rt.volumeDepth,
                 format = rt.format.ToString(),
-                graphics_format = rt.graphicsFormat.ToString(),
+                graphics_format = gf,
+                srgb = rt.sRGB,
+                filter_mode = rt.filterMode.ToString(),
+                wrap_mode = rt.wrapMode.ToString(),
                 depth_bits = rt.depth,
                 anti_aliasing = rt.antiAliasing,
                 mip_map = rt.useMipMap,
@@ -1558,6 +1613,12 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             }));
         }
         rtRows.Sort((a, b) => b.Bytes.CompareTo(a.Bytes));
+        var dupRtGroups = OdtTelemetry.Shared.Analysis.DiagHeuristics.DetectDuplicateRenderTextures(rtTuples);
+        for (int i = 0; i < dupRtGroups.Count; i++)
+        {
+            var g = dupRtGroups[i];
+            sceneAnomalies.Add($"DUPLICATE_RENDER_TEXTURES:{g.Name}x{g.Count}({g.TotalMb:F1}MB)");
+        }
 
         // 5. Culling & camera-anchor diagnostics (occlusion culling, active terrains, DisablerCullingObject, cam-to-player distance)
         Camera mainCam = CameraManager.Exist && CameraManager.Instance != null ? CameraManager.Instance.Camera : Camera.main;
@@ -1740,6 +1801,8 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         return new
         {
             fast_mode = fastMode,
+            anomaly_count = sceneAnomalies.Count,
+            anomalies = sceneAnomalies,
             cameras = camList,
             culling = new
             {
@@ -1775,6 +1838,14 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 total_count = rts.Length,
                 created_count = createdRtCount,
                 total_mb = Math.Round(totalRtBytes / (1024.0 * 1024.0), 2),
+                duplicate_groups = dupRtGroups.Select(g => new
+                {
+                    name = g.Name,
+                    width = g.Width,
+                    height = g.Height,
+                    count = g.Count,
+                    total_mb = g.TotalMb
+                }).ToArray(),
                 top_20_largest = rtRows.Take(20).Select(x => x.Info).ToArray()
             },
             mod_gpu_footprint = modGpuNames.Keys

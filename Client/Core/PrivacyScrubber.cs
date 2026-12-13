@@ -24,6 +24,11 @@ internal static class PrivacyScrubber
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
+    private static readonly Regex LinuxHomePathRegex = new(
+        @"(?<drive>[A-Za-z]:)?(?<mid>(?:\\\\|\\|/)home(?:\\\\|\\|/))(?<user>[^\\/\r\n""'<>|(),;\[\]:*?\s]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
     private static readonly Regex PhpSessIdRegex = new(
         @"(?<prefix>\bPHPSESSID\s*[=:]\s*)(?<val>[A-Za-z0-9._\-]{6,})",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
@@ -259,7 +264,7 @@ internal static class PrivacyScrubber
             }
         }
 
-        // 2. Any remaining C:\Users\<name> and UNC \\HOST\Users\<name> paths
+        // 2. Any remaining C:\Users\<name>, UNC \\HOST\Users\<name>, and Linux/Wine /home/<name> paths
         s = SafeReplace(s, WindowsUserPathRegex, m =>
         {
             if (m.Groups["unchost"].Success)
@@ -268,6 +273,9 @@ internal static class PrivacyScrubber
             }
             return m.Groups["drive"].Value + m.Groups["mid"].Value + "<USER>";
         });
+
+        s = SafeReplace(s, LinuxHomePathRegex, m =>
+            m.Groups["drive"].Value + m.Groups["mid"].Value + "<USER>");
 
         // 3. Session cookies, tokens, auth headers, CLI tokens
         s = SafeReplace(s, PhpSessIdRegex, "${prefix}<REDACTED>");
@@ -406,6 +414,7 @@ internal static class PrivacyScrubber
             || relativePath.EndsWith(".log", StringComparison.OrdinalIgnoreCase)
             || relativePath.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
             || relativePath.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+            || relativePath.EndsWith(".html", StringComparison.OrdinalIgnoreCase)
             || relativePath.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase)
             || relativePath.EndsWith(".csv", StringComparison.OrdinalIgnoreCase);
     }

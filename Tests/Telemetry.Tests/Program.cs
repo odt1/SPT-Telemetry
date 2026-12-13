@@ -25,8 +25,8 @@ internal static class Program
         Console.WriteLine($"ODT-Telemetry offline self-check (root: {repoRoot})");
 
         Run("Preset JSON files parse and validate", () => TestPresets(repoRoot));
-        Run("Directory.Build.props Version maps to valid numeric BepInPlugin Version and matches Python packaging", () => TestBepInVersionNumeric(repoRoot));
-        Run("CSV header matches 66-column Python bundle schema", () => TestCsvHeaderMatch(repoRoot));
+        Run("Directory.Build.props Version maps to valid numeric BepInPlugin Version", () => TestBepInVersionNumeric(repoRoot));
+        Run("CSV header matches 70-column v2 Host CaptureStore schema", () => TestCsvHeaderMatch(repoRoot));
         Run("ETW provider GUID matches eft_cpu.wprp", () => TestEtwGuidMatch(repoRoot));
         Run("Bench phase interleaving expands flanking baselines", TestBenchExpansion);
         Run("BepInEx mutator key splitting handles colons", TestMutatorKeyParsing);
@@ -44,6 +44,7 @@ internal static class Program
         Run("DiagHeuristics behavioral tests: Culling gating, Memory thresholds, AssetBundle prefixes, RaidGc wait window, RuntimeGate", TestCullingAndMemoryHeuristics);
         Run("Telemetry review hardening invariants: non-blocking locks, job_in_flight, fastMode, exact reflection signatures", () => TestTelemetryReviewHardeningInvariants(repoRoot));
         Run("EngineFixes v0.21.4 escape-hatch compatibility + sustained low-FPS burst, NVML/VRAM, opt-in freeze dumps, and per-mod CPU/GPU attribution", () => TestV0214CompatAndDropDiagnostics(repoRoot));
+        SharedV2Tests.RunAll(repoRoot, Run, Assert);
 
         Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -95,23 +96,6 @@ internal static class Program
         string stripped = Regex.Replace(raw, @"[-+].*$", "");
         Assert(Version.TryParse(stripped, out _),
             $"Version '{raw}' strips to '{stripped}', which is not a valid System.Version for [BepInPlugin]");
-
-        // Verify parity with tools/telem/__init__.py (__version__) and pyproject.toml (PEP 440 version)
-        string pyInit = File.ReadAllText(Path.Combine(modRoot, "tools", "telem", "__init__.py"), Encoding.UTF8);
-        var mPy = Regex.Match(pyInit, @"__version__\s*=\s*""([^""]+)""");
-        Assert(mPy.Success, "Missing __version__ in tools/telem/__init__.py");
-        Assert(mPy.Groups[1].Value == raw,
-            $"Version mismatch: Directory.Build.props='{raw}' vs tools/telem/__init__.py='{mPy.Groups[1].Value}'");
-
-        string pyproject = File.ReadAllText(Path.Combine(modRoot, "pyproject.toml"), Encoding.UTF8);
-        var mToml = Regex.Match(pyproject, @"(?m)^version\s*=\s*""([^""]+)""");
-        Assert(mToml.Success, "Missing version in pyproject.toml");
-        string expectedPep440 = raw
-            .Replace("-alpha.", "a", StringComparison.OrdinalIgnoreCase)
-            .Replace("-beta.", "b", StringComparison.OrdinalIgnoreCase)
-            .Replace("-rc.", "rc", StringComparison.OrdinalIgnoreCase);
-        Assert(mToml.Groups[1].Value == expectedPep440,
-            $"Version mismatch: Directory.Build.props='{raw}' (PEP440 '{expectedPep440}') vs pyproject.toml='{mToml.Groups[1].Value}'");
     }
 
     private static void TestPresets(string modRoot)
@@ -208,27 +192,22 @@ internal static class Program
         }
         string header = string.Concat(parts);
         string[] cols = header.Split(',');
-        Assert(cols.Length == 66, $"Expected 66 CSV columns in RingRecorder.cs, found {cols.Length}");
+        Assert(cols.Length == OdtTelemetry.Shared.Contracts.TelemetrySchema.FramesColumnsV2,
+            $"Expected {OdtTelemetry.Shared.Contracts.TelemetrySchema.FramesColumnsV2} CSV columns in RingRecorder.cs, found {cols.Length}");
         Assert(cols[0] == "qpc_ticks", "First column must be qpc_ticks");
-        Assert(cols[cols.Length - 1] == "gpu_throttle_mask", "Last column must be gpu_throttle_mask");
+        Assert(cols[65] == "gpu_throttle_mask", "Column 65 must be gpu_throttle_mask (v1 boundary)");
+        Assert(cols[66] == "physics_bodies", "Column 66 must be physics_bodies");
+        Assert(cols[67] == "physics_sim_active", "Column 67 must be physics_sim_active");
+        Assert(cols[68] == "bots_dormant", "Column 68 must be bots_dormant");
+        Assert(cols[69] == "first_chance_exc_rate", "Column 69 must be first_chance_exc_rate");
 
-        // Also read tools/telem/bundle.py `_FRAMES_COLS` and verify all 57 columns match 1-to-1 in exact order.
-        string bundlePath = Path.Combine(modRoot, "tools", "telem", "bundle.py");
-        Assert(File.Exists(bundlePath), $"Missing {bundlePath}");
-        string bundleText = File.ReadAllText(bundlePath, Encoding.UTF8);
-        int pyStart = bundleText.IndexOf("_FRAMES_COLS = [", StringComparison.Ordinal);
-        Assert(pyStart >= 0, "_FRAMES_COLS definition not found in tools/telem/bundle.py");
-        int pyEnd = bundleText.IndexOf(']', pyStart);
-        Assert(pyEnd > pyStart, "Unterminated _FRAMES_COLS list in tools/telem/bundle.py");
-        string pyBlock = bundleText.Substring(pyStart, pyEnd - pyStart);
-        var pyMatches = Regex.Matches(pyBlock, @"\(\s*""([a-z0-9_]+)""\s*,\s*""[A-Z]+""\s*\)");
-        var pyCols = pyMatches.Cast<Match>().Select(m => m.Groups[1].Value).ToArray();
-        Assert(pyCols.Length == cols.Length,
-            $"bundle.py _FRAMES_COLS count ({pyCols.Length}) != RingRecorder.cs count ({cols.Length})");
-        for (int i = 0; i < cols.Length; i++)
+        // Verify Host CaptureStore.cs maps all 4 v2 columns too
+        string storePath = Path.Combine(modRoot, "Host", "Store", "CaptureStore.cs");
+        Assert(File.Exists(storePath), $"Missing {storePath}");
+        string storeText = File.ReadAllText(storePath, Encoding.UTF8);
+        foreach (string col in new[] { "physics_bodies", "physics_sim_active", "bots_dormant", "first_chance_exc_rate" })
         {
-            Assert(pyCols[i] == cols[i],
-                $"CSV schema mismatch at column {i}: RingRecorder.cs='{cols[i]}' vs bundle.py='{pyCols[i]}'");
+            Assert(storeText.Contains($"\"{col}\""), $"Host CaptureStore.cs missing v2 column mapping '{col}'.");
         }
     }
 
@@ -236,11 +215,9 @@ internal static class Program
     {
         string cs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "EtwEmitter.cs"), Encoding.UTF8);
         string wprp = File.ReadAllText(Path.Combine(modRoot, "tools", "eft_cpu.wprp"), Encoding.UTF8);
-        string py = File.ReadAllText(Path.Combine(modRoot, "tools", "telem", "__init__.py"), Encoding.UTF8);
         const string guid = "6B7E4F12-9C3A-4D88-B21E-0D77E1E00001";
         Assert(cs.IndexOf(guid, StringComparison.OrdinalIgnoreCase) >= 0, "GUID missing from EtwEmitter.cs");
         Assert(wprp.IndexOf(guid, StringComparison.OrdinalIgnoreCase) >= 0, "GUID missing from eft_cpu.wprp");
-        Assert(py.IndexOf(guid, StringComparison.OrdinalIgnoreCase) >= 0, "GUID missing from telem/__init__.py");
     }
 
     private static void TestBenchExpansion()
@@ -765,9 +742,9 @@ internal static class Program
         Assert(plugin.Contains("new CullingDiagDomain()") && plugin.Contains("new MemoryDiagDomain()"),
             "Plugin.cs must register CullingDiagDomain and MemoryDiagDomain.");
 
-        string cliPy = File.ReadAllText(Path.Combine(modRoot, "tools", "telem", "cli.py"), Encoding.UTF8);
-        Assert(cliPy.Contains("culling, memory"),
-            "tools/telem/cli.py snap domain help text must include culling and memory.");
+        string hostProg = File.ReadAllText(Path.Combine(modRoot, "Host", "Program.cs"), Encoding.UTF8);
+        Assert(hostProg.Contains("telem snap") && hostProg.Contains("memory") && hostProg.Contains("gpuprobe"),
+            "Host/Program.cs help text must cover snap, memory, and gpuprobe.");
     }
 
     private static void TestMipStreamingHeuristics()

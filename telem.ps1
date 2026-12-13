@@ -1,41 +1,30 @@
 <#
 .SYNOPSIS
-    Standalone launcher for the SPT-Telemetry host CLI (tools/telem/cli.py).
+    Standalone launcher for the ODT-Telemetry v2 native host CLI (telem.exe).
 
 .DESCRIPTION
-    Forwards all arguments directly to Python without re-quoting so JSON, SQL queries,
-    and comma-separated options survive Windows PowerShell 5.1 and PowerShell 7 cleanly.
-    Set SPT_PATH or TELEM_SPT_PATH if your SPT install is not at C:\Games\SPT (or extract
-    SPT-Telemetry-Host directly inside your SPT folder for automatic detection).
+    Forwards all arguments directly to the self-contained native telem.exe binary without
+    requiring Python or a .NET runtime. Set SPT_PATH or TELEM_SPT_PATH if your SPT install
+    is not at C:\Games\SPT (or drop any replay .zip directly onto telem.exe in Explorer).
 #>
 $ErrorActionPreference = 'Stop'
-$cli = Join-Path $PSScriptRoot 'tools\telem\cli.py'
-if (-not (Test-Path -LiteralPath $cli)) {
-    throw "SPT-Telemetry host CLI not found at $cli"
-}
 
-$pyCmd = $null
-$pyArgs = @()
-foreach ($candidate in @('python', 'python3')) {
-    $cmd = Get-Command -Name $candidate -CommandType Application -All -ErrorAction SilentlyContinue |
-        Where-Object { $_.Source -and ($_.Source -notlike '*\WindowsApps\python*.exe') } |
-        Select-Object -First 1
-    if ($cmd) {
-        $pyCmd = $cmd.Source
+$exeCandidates = @(
+    (Join-Path $PSScriptRoot 'telem.exe'),
+    (Join-Path $PSScriptRoot 'Host\bin\Release\net10.0\win-x64\publish\telem.exe'),
+    (Join-Path $PSScriptRoot 'Host\bin\Debug\net10.0\telem.exe')
+)
+
+$telemExe = $null
+foreach ($c in $exeCandidates) {
+    if (Test-Path -LiteralPath $c -PathType Leaf) {
+        $telemExe = $c
         break
     }
 }
-if (-not $pyCmd) {
-    $pyLauncher = Get-Command -Name 'py' -CommandType Application -All -ErrorAction SilentlyContinue |
-        Where-Object { $_.Source -and ($_.Source -notlike '*\WindowsApps\py*.exe') } |
-        Select-Object -First 1
-    if ($pyLauncher) {
-        $pyCmd = $pyLauncher.Source
-        $pyArgs = @('-3')
-    }
-}
-if (-not $pyCmd) {
-    throw "Python 3.10+ not found on PATH. Install Python (e.g. 'winget install Python.Python.3.13') and retry."
+
+if (-not $telemExe) {
+    throw "telem.exe not found under $PSScriptRoot. Build/publish Host\Telem.Cli.csproj first."
 }
 
 $wantsStdin = $false
@@ -48,8 +37,8 @@ foreach ($arg in $args) {
 }
 
 if ($wantsStdin -and $MyInvocation.ExpectingInput) {
-    $input | & $pyCmd @pyArgs $cli @args
+    $input | & $telemExe @args
 } else {
-    & $pyCmd @pyArgs $cli @args
+    & $telemExe @args
 }
 exit $LASTEXITCODE

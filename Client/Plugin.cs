@@ -46,8 +46,14 @@ public sealed class Plugin : BaseUnityPlugin
     private BenchRunner _bench;
     private SurgicalProbeRunner _probes;
     private AllocProfilerRunner _alloc;
+    private GpuProbeRunner _gpuProbe;
     private SessionRaidLedger _raidLedger;
+    private SessionHeartbeatRing _heartbeatRing;
+    private SessionHistoryStore _sessionHistory;
     private HangWatchdog _hangWatchdog;
+    private bool _sessionHistoryInitialized;
+    private bool _cleanExitMarked;
+    private string _previousSessionNote;
     private LoopbackServer _server;
     private HudBannerHost _hudBannerHost;
     private RenderShadowsDomain _renderShadows;
@@ -109,6 +115,7 @@ public sealed class Plugin : BaseUnityPlugin
 
         _probes = new SurgicalProbeRunner();
         _alloc = new AllocProfilerRunner();
+        _gpuProbe = new GpuProbeRunner();
         _bench = new BenchRunner(_registry, _recorder, _probes, () => _alloc != null && _alloc.IsRunning);
 
         _hudBannerHost = gameObject.AddComponent<HudBannerHost>();
@@ -118,8 +125,13 @@ public sealed class Plugin : BaseUnityPlugin
         _raidLedger.Initialize();
         _registry.RegisterSnapshot("session_raids", _ => _raidLedger.BuildSnapshot());
 
+        _heartbeatRing = new SessionHeartbeatRing();
+        _sessionHistory = new SessionHistoryStore(PluginDir);
+
         _hangWatchdog = new HangWatchdog();
         _hangWatchdog.Initialize(_recorder, CapturesDir);
+        HangWatchdog.InitCrashWatchdogFromPlugin(PluginDir, CapturesDir);
+        CheckAndPackagePriorCrashOnStartup();
         _registry.RegisterSnapshot("hangs", _ => _hangWatchdog.BuildSnapshot());
         _registry.RegisterAction("debug", "hang", _hangWatchdog.ActionDebugHang);
         _registry.RegisterAction("debug", "burst", _hangWatchdog.ActionDebugBurst);
@@ -136,7 +148,8 @@ public sealed class Plugin : BaseUnityPlugin
             CapturesDir,
             BuildStatus,
             () => _remoteControlEnabled,
-            _hangWatchdog);
+            _hangWatchdog,
+            _gpuProbe);
 
         TelemetryConfig.EnableHttpControlPlane.SettingChanged += OnControlPlaneSettingChanged;
         TelemetryConfig.ListenPort.SettingChanged += OnControlPlaneSettingChanged;
@@ -277,6 +290,10 @@ public sealed class Plugin : BaseUnityPlugin
                 {
                     try { _alloc.StopEarly(); } catch { }
                 }
+                if (_gpuProbe != null && _gpuProbe.IsRunning)
+                {
+                    try { _gpuProbe.StopEarly(); } catch { }
+                }
                 try { _uiDiag?.StopIfRunning(); } catch { }
                 try { _raidControl?.ClearFreezeCam(); } catch { }
                 try { _renderShadows?.ClearRemoteOverrides(); } catch { }
@@ -311,6 +328,9 @@ public sealed class Plugin : BaseUnityPlugin
         try { _alloc.Tick(); }
         catch (Exception ex) { LogUpdateError("AllocTick", ex); }
 
+        try { _gpuProbe?.Tick(); }
+        catch (Exception ex) { LogUpdateError("GpuProbeTick", ex); }
+
         try { _uiDiag?.TickUpdate(); }
         catch (Exception ex) { LogUpdateError("UiDiagTick", ex); }
 
@@ -327,10 +347,42 @@ public sealed class Plugin : BaseUnityPlugin
         if (now >= _nextLedgerTickAt)
         {
             _nextLedgerTickAt = now + 0.5f;
+            if (!_sessionHistoryInitialized)
+            {
+                _sessionHistoryInitialized = true;
+                try { _sessionHistory?.InitializeOnStartup(Application.version); } catch { }
+            }
             try
             {
                 var scalars = _recorder.LatestScalars;
                 _raidLedger?.Tick2Hz(ref scalars);
+                var rolling = _recorder.GetRollingStats();
+                double fpsP50 = 0.0, fpsP95 = 0.0;
+                if (rolling != null)
+                {
+                    try
+                    {
+                        var rt = rolling.GetType();
+                        object p50v = rt.GetProperty("p50_dt_ms")?.GetValue(rolling);
+                        object p95v = rt.GetProperty("p95_dt_ms")?.GetValue(rolling);
+                        if (p50v is double d50 && d50 > 0.01) fpsP50 = 1000.0 / d50;
+                        if (p95v is double d95 && d95 > 0.01) fpsP95 = 1000.0 / d95;
+                    }
+                    catch { }
+                }
+                _heartbeatRing?.Tick2Hz(ref scalars, fpsP50, fpsP95, LeakWatchdogDomain.RealErrorsTotal);
+
+                bool isLoading = !scalars.InRaid && !scalars.InHideout && UnityEngine.SceneManagement.SceneManager.sceneCount > 1;
+                HangWatchdog.SetGameplayContext(scalars.InRaid, isLoading, _lastScreenType ?? "Unknown");
+                ReplaySnapshotBundler.QueryProcessMemoryBytes(out _, out long privBytes);
+                float monoMb = (float)(UnityEngine.Profiling.Profiler.GetMonoUsedSizeLong() / (1024.0 * 1024.0));
+                HangWatchdog.UpdateBlackBoxVitals(
+                    Time.frameCount,
+                    QpcClock.Now(),
+                    (float)(privBytes / (1024.0 * 1024.0)),
+                    monoMb,
+                    scalars.VramLocalMb,
+                    scalars.VramNonlocalMb);
             }
             catch (Exception ex) { LogUpdateError("SessionRaidLedger", ex); }
         }
@@ -375,8 +427,87 @@ public sealed class Plugin : BaseUnityPlugin
         }
     }
 
+    private void CheckAndPackagePriorCrashOnStartup()
+    {
+        try
+        {
+            string prevBb = Path.Combine(PluginDir, "blackbox.bin.prev");
+            bool hasPrevBb = File.Exists(prevBb);
+            string latestCrashRaw = null;
+            if (Directory.Exists(CapturesDir))
+            {
+                var crashFiles = Directory.GetFiles(CapturesDir, "crash_raw*.json", SearchOption.TopDirectoryOnly);
+                if (crashFiles.Length > 0)
+                {
+                    Array.Sort(crashFiles, StringComparer.OrdinalIgnoreCase);
+                    latestCrashRaw = crashFiles[crashFiles.Length - 1];
+                }
+            }
+
+            if (!hasPrevBb && string.IsNullOrEmpty(latestCrashRaw)) return;
+
+            string priorBbJson = hasPrevBb ? HangWatchdog.TryReadPreviousBlackBoxJson(prevBb) : null;
+            if (hasPrevBb)
+            {
+                try
+                {
+                    string handled = prevBb + ".handled";
+                    if (File.Exists(handled)) File.Delete(handled);
+                    File.Move(prevBb, handled);
+                }
+                catch { }
+            }
+
+            _previousSessionNote = !string.IsNullOrEmpty(latestCrashRaw)
+                ? $"Prior session crashed (crash record: {Path.GetFileName(latestCrashRaw)})."
+                : "Prior session ended uncleanly (blackbox.bin was not marked clean).";
+
+            var scrubCtx = ReplaySnapshotBundler.BuildScrubContextOnMainThread();
+            bool scrubZip = TelemetryConfig.ScrubPersonalInfo?.Value ?? true;
+            string gameRoot = BepInEx.Paths.GameRootPath;
+            string bepLog = Path.Combine(BepInEx.Paths.BepInExRootPath, "LogOutput.log");
+            string playerPrev = null;
+            try
+            {
+                string pl = Application.consoleLogPath;
+                if (!string.IsNullOrWhiteSpace(pl))
+                    playerPrev = Path.Combine(Path.GetDirectoryName(pl) ?? string.Empty, "Player-prev.log");
+            }
+            catch { }
+
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                string zipPath = BundleSummaryBuilder.PackagePriorCrashReport(
+                    PluginDir, CapturesDir, gameRoot, playerPrev, bepLog, priorBbJson, latestCrashRaw, scrubCtx, scrubZip);
+                if (!string.IsNullOrEmpty(zipPath))
+                {
+                    Log?.LogWarning($"[ODT-Telemetry] Auto-packaged prior crash report -> {zipPath}");
+                    HudBanner.Flash($"Prior crash detected! Saved {Path.GetFileName(zipPath)}", 6.0f);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            Log?.LogWarning($"[ODT-Telemetry] Prior crash startup check error: {ex.Message}");
+        }
+    }
+
+    private void OnApplicationQuit()
+    {
+        MarkCleanExitOnce();
+    }
+
+    private void MarkCleanExitOnce()
+    {
+        if (_cleanExitMarked) return;
+        _cleanExitMarked = true;
+        try { HangWatchdog.MarkCleanExit(); } catch { }
+        try { _sessionHistory?.MarkCleanExit(null, LeakWatchdogDomain.RealErrorsTotal); } catch { }
+    }
+
     private void OnDestroy()
     {
+        MarkCleanExitOnce();
         if (TelemetryConfig.EnableHttpControlPlane != null)
             TelemetryConfig.EnableHttpControlPlane.SettingChanged -= OnControlPlaneSettingChanged;
         if (TelemetryConfig.ListenPort != null)
@@ -418,6 +549,7 @@ public sealed class Plugin : BaseUnityPlugin
         try { _bench?.Shutdown(); } catch { }
         try { _probes?.Shutdown(); } catch { }
         try { _alloc?.Shutdown(); } catch { }
+        try { _gpuProbe?.Shutdown(); } catch { }
         try { _recorder?.Shutdown(); } catch { }
         try { ReplaySnapshotBundler.WaitForPendingWrites(3000); } catch { }
         try { _registry?.ShutdownAll(); } catch { }
@@ -482,7 +614,10 @@ public sealed class Plugin : BaseUnityPlugin
                         includeDiag,
                         includeLogs,
                         archiveZip,
-                        scrubZip);
+                        scrubZip,
+                        _heartbeatRing?.SnapshotChronological(),
+                        _sessionHistory?.DeltaSinceLastClean,
+                        _previousSessionNote);
                 }
                 finally
                 {

@@ -42,6 +42,7 @@ internal static class ReflectionBridge
 
     // ORBIT
     private static Assembly _orbitAssembly;
+    private static Func<string, bool> _orbitIsBotDormant;
 
     internal static void EnsureScanned()
     {
@@ -112,6 +113,17 @@ internal static class ReflectionBridge
                          name.IndexOf("Orbit", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     _orbitAssembly ??= asm;
+                    if (_orbitIsBotDormant == null)
+                    {
+                        try
+                        {
+                            var otType = asm.GetType("Orbit.Api.OrbitTelemetry");
+                            var mi = otType?.GetMethod("IsBotDormant", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { typeof(string) }, null);
+                            if (mi != null && mi.ReturnType == typeof(bool))
+                                _orbitIsBotDormant = (Func<string, bool>)Delegate.CreateDelegate(typeof(Func<string, bool>), mi);
+                        }
+                        catch { }
+                    }
                 }
             }
         }
@@ -119,6 +131,24 @@ internal static class ReflectionBridge
         {
             Plugin.Log?.LogDebug($"[ODT-Telemetry] ReflectionBridge scan note: {ex.Message}");
         }
+    }
+
+    internal static bool HasOrbitLoaded
+    {
+        get { EnsureScanned(); return _orbitIsBotDormant != null || _orbitAssembly != null; }
+    }
+
+    internal static bool HasSainLoaded
+    {
+        get { EnsureScanned(); return _sainBotControllerType != null; }
+    }
+
+    internal static bool IsOrbitBotDormant(string profileId)
+    {
+        EnsureScanned();
+        if (_orbitIsBotDormant == null || string.IsNullOrEmpty(profileId)) return false;
+        try { return _orbitIsBotDormant(profileId); }
+        catch { return false; }
     }
 
     internal static int GetEngineFixesLodSkipped()

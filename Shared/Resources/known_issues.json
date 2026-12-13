@@ -1,0 +1,111 @@
+{
+  "schema_version": 2,
+  "rules": [
+    {
+      "id": "CONFLICT_SMOOTHIE_ENGINEFIXES",
+      "severity": "HIGH",
+      "category": "conflict",
+      "title": "Smoothie and EngineFixes are both installed",
+      "detail": "Both EngineFixes and Smoothie are loaded in the same client. EngineFixes supersedes Smoothie and running both causes duplicate native and Harmony patches.",
+      "recommendation": "Remove Smoothie (BepInEx/plugins/Smoothie) and keep EngineFixes.",
+      "require_all_mods": [
+        { "tokens": ["com.odt.enginefixes", "enginefixes"] },
+        { "tokens": ["smoothie"], "exclude_tokens": ["enginefixes"] }
+      ]
+    },
+    {
+      "id": "CONFLICT_ENGINEFIXES_MEMORY_OVERLAP",
+      "severity": "MEDIUM",
+      "category": "conflict",
+      "title": "Overlapping GC / RAM / Declutter / MipStreaming optimizer alongside EngineFixes",
+      "detail": "Multiple memory cleaners or mipstreaming optimizers fight over Unity budgets and trigger redundant GC/unload stalls. Note: SPTVRAMCleaner >= 1.1.0 is verified compatible and excluded.",
+      "recommendation": "Disable or remove overlapping RAM/declutter/mip optimizers when running EngineFixes.",
+      "require_all_mods": [
+        { "tokens": ["com.odt.enginefixes", "enginefixes"] },
+        {
+          "tokens": ["transitramcleaner", "ramcleaner", "ram cleaner", "memorycleaner", "memory cleaner", "raidmenucleanupfix", "gc.cleaner", "declutter", "grasscutter", "grass cutter", "mipstreaming", "mip streaming", "texturestreaming"],
+          "exclude_tokens": ["enginefixes", "sptvramcleaner", "vramcleaner", "vram cleaner"]
+        }
+      ]
+    },
+    {
+      "id": "CONFLICT_HOLLYWOODFX_RAGDOLLKINETICS_RAGDOLL",
+      "severity": "HIGH",
+      "category": "physics",
+      "title": "HollywoodFX Ragdoll Effects active alongside RagdollKinetics",
+      "detail": "Both HollywoodFX [08. Ragdoll Effects] and RagdollKinetics manipulate corpse ragdolls simultaneously, causing collapsing/goo ragdolls and conflicting physics impulses.",
+      "recommendation": "Disable HollywoodFX [08. Ragdoll Effects] in BepInEx F12 config when using RagdollKinetics.",
+      "require_all_mods": [
+        { "tokens": ["com.janky.hollywoodfx", "hollywoodfx"] },
+        { "tokens": ["com.hysocs.ragdollkinetics", "ragdollkinetics"] }
+      ],
+      "config_checks": [
+        { "guid_contains": "hollywoodfx", "key_contains": "Ragdoll Effects", "expected_value": "true", "match_if_missing": false }
+      ]
+    },
+    {
+      "id": "CONFLICT_HOLLYWOODFX_RAGDOLLKINETICS_GORE",
+      "severity": "MEDIUM",
+      "category": "physics",
+      "title": "HollywoodFX Gore Effects raw impulse bypasses RagdollKinetics",
+      "detail": "HollywoodFX [Enable Gore Effects] is enabled alongside RagdollKinetics. Even with Ragdoll Effects off, HollywoodFX.Patches.PlayerOnDeadPostfixPatch applies raw AddForceAtPosition impulses up to 200 N*s, bypassing RagdollKinetics.ScaleFatalImpulsePatch.",
+      "recommendation": "If corpses launch or spin violently on death, disable HollywoodFX Gore Effects or lower gore impulse settings.",
+      "require_all_mods": [
+        { "tokens": ["com.janky.hollywoodfx", "hollywoodfx"] },
+        { "tokens": ["com.hysocs.ragdollkinetics", "ragdollkinetics"] }
+      ],
+      "config_checks": [
+        { "guid_contains": "hollywoodfx", "key_contains": "Ragdoll Effects", "expected_value": "false", "match_if_missing": true },
+        { "guid_contains": "hollywoodfx", "key_contains": "Enable Gore Effects", "expected_value": "true", "match_if_missing": true }
+      ]
+    },
+    {
+      "id": "CONFLICT_BRIGHTER_INTERIORS_FRAME_ALLOCS",
+      "severity": "MEDIUM",
+      "category": "visuals",
+      "title": "Brighter Interiors + EngineFixes per-frame allocation optimization",
+      "detail": "Brighter Interiors is loaded alongside EngineFixes with 'Remove redundant per-frame memory allocations' active.",
+      "recommendation": "Disable EngineFixes 'Remove redundant per-frame memory allocations' if interior lighting or exposure flickers with Brighter Interiors.",
+      "require_all_mods": [
+        { "tokens": ["com.odt.enginefixes", "enginefixes"] },
+        { "tokens": ["brighterinteriors", "brighter interiors"] }
+      ],
+      "config_checks": [
+        { "guid_contains": "enginefixes", "key_contains": "per-frame memory allocations", "not_value": "false", "match_if_missing": true }
+      ]
+    },
+    {
+      "id": "HAZARD_PROFILER_ACTIVE",
+      "severity": "HIGH",
+      "category": "perf",
+      "title": "Continuous profiler mod left active during play",
+      "detail": "Raid Profiler or ModProfiler is loaded. Continuous profiling adds heavy Harmony wrapper overhead and causes ~30s periodic CSV flush hitches.",
+      "recommendation": "Disable Raid Profiler / ModProfiler during normal play.",
+      "require_all_mods": [
+        { "tokens": ["raidprofiler", "raid profiler", "modprofiler", "mod profiler"] }
+      ]
+    },
+    {
+      "id": "CONFLICT_F10_HOTKEY",
+      "severity": "MEDIUM",
+      "category": "conflict",
+      "title": "F10 hotkey collision risk with ODT-Telemetry",
+      "detail": "RealSoundSimulation (or another mod bound to F10) shares the default F10 replay flush key.",
+      "recommendation": "Rebind either ODT-Telemetry's Replay Flush hotkey or the colliding mod's F10 keybind in F12.",
+      "require_all_mods": [
+        { "tokens": ["realsoundsimulation", "real sound simulation"] }
+      ]
+    },
+    {
+      "id": "HAZARD_SVM_SERVER_MOD",
+      "severity": "MEDIUM",
+      "category": "conflict",
+      "title": "Server Value Modifier (SVM) detected",
+      "detail": "SVM presets unconditionally overwrite unrelated bot, loot, and economy settings globally.",
+      "recommendation": "Audit active SVM preset toggles if reproducing bot, loot, or economy issues.",
+      "require_all_mods": [
+        { "tokens": ["servervaluemodifier", "server value modifier", "ghostfenixx-svm", "kmyuhkyuk-svm"] }
+      ]
+    }
+  ]
+}

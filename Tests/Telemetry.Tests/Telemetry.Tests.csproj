@@ -14,6 +14,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\Shared\Telemetry.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Reference Include="$(SptRoot)EscapeFromTarkov_Data\Managed\Newtonsoft.Json.dll" />
   </ItemGroup>
 

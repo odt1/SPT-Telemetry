@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Security.Cryptography;
 using BepInEx;
 using BepInEx.Bootstrap;
 using BepInEx.Configuration;
@@ -37,6 +38,18 @@ internal sealed class CoreDomain : ITelemetryDomain
         "nvngx_dlss*.dll", "sl.*.dll"
     };
 
+    private static readonly string[] OverlayModulePatterns =
+    {
+        "RTSSHooks", "EOSOVH", "DiscordHook", "GameOverlayRenderer", "nvspcap",
+        "SpecialK", "ReShade", "Overwolf", "Medal", "Fraps", "graphics-hook",
+        "obs-vulkan", "mangohud", "vkbasalt", "dxvk", "winevulkan", "d3d11_vk",
+        "RivaTuner", "Nahimic", "SonicStudio", "A-Volute", "PresentMon"
+    };
+
+    private static string _cachedAssemblyCSharpHash;
+    private readonly List<(ConfigFile Config, EventHandler<SettingChangedEventArgs> Handler)> _globalConfigHooks = new();
+    private bool _globalConfigHooksInstalled;
+
     private static readonly (string Name, Type[] ParamTypes)[] ModProbeLifecycleMethods =
     {
         ("Update", Type.EmptyTypes),
@@ -59,6 +72,7 @@ internal sealed class CoreDomain : ITelemetryDomain
 
         registry.RegisterSnapshot("mods", SnapshotMods);
         registry.RegisterSnapshot("configs", SnapshotConfigs);
+        registry.RegisterSnapshot("player_state", _ => ReplaySnapshotBundler.BuildPlayerStateSnapshot());
 
         registry.RegisterAction("core", "set_config", ActionSetConfig);
         registry.RegisterAction("core", "inspect", ActionInspect);
@@ -70,6 +84,11 @@ internal sealed class CoreDomain : ITelemetryDomain
 
     public void OnTick2Hz(ref WorldScalars scalars)
     {
+        if (!_globalConfigHooksInstalled)
+        {
+            InstallGlobalConfigWatchers();
+        }
+
         // 2 Hz DXGI 1.4 local/non-local VRAM & optional NVML GPU telemetry (~15 us, zero admin).
         if (HangWatchdog.TryQueryVramInfo(out double localMb, out double budgetMb, out double nonlocalMb, out _))
         {
@@ -134,6 +153,61 @@ internal sealed class CoreDomain : ITelemetryDomain
 
     public void OnShutdown()
     {
+        UninstallGlobalConfigWatchers();
+    }
+
+    private void InstallGlobalConfigWatchers()
+    {
+        _globalConfigHooksInstalled = true;
+        try
+        {
+            var plugins = Chainloader.PluginInfos;
+            if (plugins == null) return;
+            foreach (var kv in plugins)
+            {
+                string guid = kv.Key;
+                var cfg = kv.Value?.Instance?.Config;
+                if (cfg == null) continue;
+                EventHandler<SettingChangedEventArgs> handler = (_, e) =>
+                {
+                    try
+                    {
+                        var entry = e?.ChangedSetting;
+                        if (entry == null) return;
+                        string sec = entry.Definition?.Section ?? string.Empty;
+                        string key = entry.Definition?.Key ?? string.Empty;
+                        object val = ToJsonSafeValue(entry.BoxedValue, entry.SettingType);
+                        bool scrub = TelemetryConfig.ScrubPersonalInfo != null && TelemetryConfig.ScrubPersonalInfo.Value;
+                        if (scrub)
+                        {
+                            bool sensitive = PrivacyScrubber.IsSensitiveConfigKey(key) || IsSensitiveConfigSection(sec);
+                            val = ScrubJsonSafeConfigValue(PrivacyScrubber.IsSensitiveConfigKey(key) ? key : sec, sensitive, val);
+                        }
+                        EventBus.Emit("config_changed", "core", new
+                        {
+                            guid,
+                            section = sec,
+                            key,
+                            value = val
+                        });
+                    }
+                    catch { }
+                };
+                cfg.SettingChanged += handler;
+                _globalConfigHooks.Add((cfg, handler));
+            }
+        }
+        catch { }
+    }
+
+    private void UninstallGlobalConfigWatchers()
+    {
+        for (int i = 0; i < _globalConfigHooks.Count; i++)
+        {
+            try { _globalConfigHooks[i].Config.SettingChanged -= _globalConfigHooks[i].Handler; } catch { }
+        }
+        _globalConfigHooks.Clear();
+        _globalConfigHooksInstalled = false;
     }
 
     // -------------------------------------------------------------------------
@@ -476,10 +550,13 @@ internal sealed class CoreDomain : ITelemetryDomain
         }
 
         // Background-safe inventory of BepInEx preloader patchers, non-plugin/native DLLs under plugins/,
-        // and graphics hook DLLs in the game root (ReShade, SpecialK, DXGI proxies, DLSS overrides).
+        // graphics hook DLLs in the game root (ReShade, SpecialK, DXGI proxies, DLSS overrides),
+        // injected overlay modules, and install hygiene checks.
         var patchers = ScanDllDirectory(BepInEx.Paths.PatcherPluginPath, excludePaths: null);
         var extraPluginDlls = ScanDllDirectory(BepInEx.Paths.PluginPath, excludePaths: knownPluginPaths);
         var rootGraphicsDlls = ScanRootGraphicsDlls(BepInEx.Paths.GameRootPath);
+        var nativeHooks = ScanNativeHooksAndOverlays(BepInEx.Paths.GameRootPath, rootGraphicsDlls);
+        var installHygiene = AuditInstallHygiene(BepInEx.Paths.GameRootPath, BepInEx.Paths.PluginPath);
 
         return new
         {
@@ -489,7 +566,147 @@ internal sealed class CoreDomain : ITelemetryDomain
             patchers,
             extra_plugin_dll_count = extraPluginDlls.Count,
             extra_plugin_dlls = extraPluginDlls,
-            root_graphics_dlls = rootGraphicsDlls
+            root_graphics_dlls = rootGraphicsDlls,
+            native_hooks = nativeHooks,
+            install_hygiene = installHygiene
+        };
+    }
+
+    private static object ScanNativeHooksAndOverlays(string gameRoot, List<object> rootGraphicsDlls)
+    {
+        string reshadePreset = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(gameRoot))
+            {
+                string iniPath = Path.Combine(gameRoot, "ReShade.ini");
+                if (File.Exists(iniPath))
+                {
+                    foreach (string line in File.ReadLines(iniPath))
+                    {
+                        if (line.StartsWith("CurrentPresetPath=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            reshadePreset = line.Substring("CurrentPresetPath=".Length).Trim();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        var injectedOverlays = new List<string>();
+        try
+        {
+            using var proc = Process.GetCurrentProcess();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ProcessModule m in proc.Modules)
+            {
+                string mn = m?.ModuleName;
+                if (string.IsNullOrEmpty(mn)) continue;
+                for (int i = 0; i < OverlayModulePatterns.Length; i++)
+                {
+                    if (mn.IndexOf(OverlayModulePatterns[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (seen.Add(mn)) injectedOverlays.Add(mn);
+                        break;
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return new
+        {
+            root_proxy_dlls = rootGraphicsDlls,
+            reshade_preset = reshadePreset,
+            injected_overlays = injectedOverlays
+        };
+    }
+
+    private static object AuditInstallHygiene(string gameRoot, string pluginPath)
+    {
+        var duplicateDlls = new List<object>();
+        var warnings = new List<string>();
+        double? freeDiskGb = null;
+        bool inOneDrive = false;
+        bool inProgramFiles = false;
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(gameRoot))
+            {
+                inOneDrive = gameRoot.IndexOf("OneDrive", StringComparison.OrdinalIgnoreCase) >= 0;
+                inProgramFiles = gameRoot.IndexOf("Program Files", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (inOneDrive) warnings.Add("INSTALL_IN_ONEDRIVE");
+                if (inProgramFiles) warnings.Add("INSTALL_IN_PROGRAM_FILES");
+
+                string root = Path.GetPathRoot(gameRoot);
+                if (!string.IsNullOrEmpty(root))
+                {
+                    var di = new DriveInfo(root);
+                    freeDiskGb = Math.Round(di.AvailableFreeSpace / (1024.0 * 1024.0 * 1024.0), 2);
+                    if (freeDiskGb < 5.0) warnings.Add($"LOW_DISK_SPACE:{freeDiskGb:F1}GB");
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(pluginPath) && Directory.Exists(pluginPath))
+            {
+                var byName = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                foreach (string file in Directory.EnumerateFiles(pluginPath, "*.dll", SearchOption.AllDirectories))
+                {
+                    string fn = Path.GetFileName(file);
+                    if (string.IsNullOrEmpty(fn)) continue;
+                    // Ignore well-known shared runtime helper DLLs bundled by multiple mods
+                    if (fn.Equals("Newtonsoft.Json.dll", StringComparison.OrdinalIgnoreCase) ||
+                        fn.Equals("0Harmony.dll", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!byName.TryGetValue(fn, out var list))
+                    {
+                        list = new List<string>();
+                        byName[fn] = list;
+                    }
+                    list.Add(file);
+                }
+                foreach (var kv in byName)
+                {
+                    if (kv.Value.Count > 1)
+                    {
+                        duplicateDlls.Add(new { name = kv.Key, count = kv.Value.Count, paths = kv.Value.Take(4).ToArray() });
+                        warnings.Add($"DUPLICATE_PLUGIN_DLL:{kv.Key}x{kv.Value.Count}");
+                    }
+                }
+            }
+        }
+        catch { }
+
+        if (_cachedAssemblyCSharpHash == null && !string.IsNullOrWhiteSpace(gameRoot))
+        {
+            try
+            {
+                string acPath = Path.Combine(gameRoot, "EscapeFromTarkov_Data", "Managed", "Assembly-CSharp.dll");
+                if (File.Exists(acPath))
+                {
+                    using var sha = SHA256.Create();
+                    using var fs = new FileStream(acPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    byte[] h = sha.ComputeHash(fs);
+                    _cachedAssemblyCSharpHash = BitConverter.ToString(h, 0, 8).Replace("-", "").ToLowerInvariant();
+                }
+            }
+            catch { _cachedAssemblyCSharpHash = string.Empty; }
+        }
+
+        return new
+        {
+            in_onedrive = inOneDrive,
+            in_program_files = inProgramFiles,
+            free_disk_gb = freeDiskGb,
+            assembly_csharp_sha256_prefix = string.IsNullOrEmpty(_cachedAssemblyCSharpHash) ? null : _cachedAssemblyCSharpHash,
+            duplicate_dlls = duplicateDlls,
+            warnings
         };
     }
 
@@ -802,6 +1019,7 @@ internal sealed class CoreDomain : ITelemetryDomain
                     value = safeVal,
                     default_value = safeDefVal,
                     changed,
+                    is_default = !changed,
                     target = $"bepinex:{guid}:{def.Section}:{def.Key}"
                 });
             }
@@ -935,306 +1153,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         };
     }
 
-    private object ActionInspect(JObject body)
-    {
-        string op = (body?.Value<string>("op") ?? "find_objects").Trim().ToLowerInvariant();
-        return op switch
-        {
-            "find_objects" => InspectFindObjects(body),
-            "get_member" => InspectGetMember(body),
-            "set_member" => InspectSetMember(body),
-            _ => throw new ArgumentException($"Unsupported core/inspect op '{op}'. Expected 'find_objects', 'get_member', or 'set_member'.")
-        };
-    }
-
-    private object InspectFindObjects(JObject body)
-    {
-        string typeName = body?.Value<string>("type");
-        string nameContains = body?.Value<string>("name_contains");
-        bool includeInactive = body?.Value<bool?>("include_inactive") ?? false;
-        int maxResults = Math.Clamp(body?.Value<int?>("max_results") ?? 100, 1, 500);
-
-        Type targetType = string.IsNullOrWhiteSpace(typeName)
-            ? typeof(GameObject)
-            : ResolveType(typeName) ?? throw new TypeLoadException($"Type '{typeName}' could not be resolved.");
-
-        if (!typeof(UnityEngine.Object).IsAssignableFrom(targetType))
-        {
-            throw new ArgumentException($"Type '{targetType.FullName}' is not a UnityEngine.Object.");
-        }
-
-        UnityEngine.Object[] found = UnityEngine.Object.FindObjectsByType(
-            targetType,
-            includeInactive ? FindObjectsInactive.Include : FindObjectsInactive.Exclude,
-            FindObjectsSortMode.None);
-        var results = new List<object>(Math.Min(found.Length, maxResults));
-        int totalMatched = 0;
-
-        for (int i = 0; i < found.Length; i++)
-        {
-            var obj = found[i];
-            if (obj == null) continue;
-
-            string objName = obj.name ?? string.Empty;
-            if (!string.IsNullOrEmpty(nameContains) &&
-                objName.IndexOf(nameContains, StringComparison.OrdinalIgnoreCase) < 0)
-            {
-                continue;
-            }
-
-            totalMatched++;
-            if (results.Count >= maxResults) continue;
-
-            GameObject go = obj as GameObject ?? (obj as Component)?.gameObject;
-            Behaviour beh = obj as Behaviour;
-            Renderer rend = obj as Renderer;
-
-            results.Add(new
-            {
-                name = objName,
-                type = obj.GetType().FullName,
-                path = go != null ? GetTransformPath(go.transform) : objName,
-                active = go != null && go.activeInHierarchy,
-                enabled = beh != null ? (bool?)beh.enabled : (rend != null ? (bool?)rend.enabled : null),
-                layer = go != null ? (int?)go.layer : null,
-                layer_name = go != null ? LayerMask.LayerToName(go.layer) : null,
-                scene = go != null && go.scene.IsValid() ? go.scene.name : null,
-                instance_id = obj.GetInstanceID()
-            });
-        }
-
-        return new
-        {
-            op = "find_objects",
-            type = targetType.FullName,
-            total_found = found.Length,
-            total_matched = totalMatched,
-            returned = results.Count,
-            objects = results
-        };
-    }
-
-    private object InspectGetMember(JObject body)
-    {
-        string typeName = body?.Value<string>("type");
-        string path = body?.Value<string>("path");
-        string memberPath = body?.Value<string>("member");
-
-        ResolveInspectRoot(typeName, path, out object rootInstance, out Type rootType, out string targetLabel);
-
-        if (string.IsNullOrWhiteSpace(memberPath))
-        {
-            return new
-            {
-                op = "get_member",
-                target = targetLabel,
-                target_type = rootType.FullName,
-                members = SummarizeObjectMembers(rootInstance, rootType)
-            };
-        }
-
-        object current = rootInstance;
-        Type currentType = rootType;
-        string[] parts = memberPath.Split(new[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
-        for (int i = 0; i < parts.Length; i++)
-        {
-            if (!TryReadMember(current, currentType, parts[i], out object next, out Type nextType, out _, out _))
-            {
-                throw new MissingMemberException($"Member '{parts[i]}' not found on '{currentType.FullName}' (path '{memberPath}').");
-            }
-            current = next;
-            if (IsUnityNull(current))
-            {
-                if (i < parts.Length - 1)
-                {
-                    return new
-                    {
-                        op = "get_member",
-                        target = targetLabel,
-                        member = memberPath,
-                        stopped_at = parts[i],
-                        value_type = nextType?.FullName,
-                        value = (object)null
-                    };
-                }
-                current = null;
-                currentType = nextType;
-                break;
-            }
-            currentType = current.GetType();
-        }
-
-        return new
-        {
-            op = "get_member",
-            target = targetLabel,
-            member = memberPath,
-            value_type = currentType?.FullName,
-            value = ToJsonSafeValue(current, currentType)
-        };
-    }
-
-    private struct MemberHop
-    {
-        public string Name;
-        public object Parent;
-        public PropertyInfo Property;
-        public FieldInfo Field;
-        public object Value;
-    }
-
-    private object InspectSetMember(JObject body)
-    {
-        string typeName = body?.Value<string>("type");
-        string path = body?.Value<string>("path");
-        string memberPath = body?.Value<string>("member");
-        JToken valueToken = body?["value"];
-
-        if (string.IsNullOrWhiteSpace(memberPath))
-        {
-            throw new ArgumentException("core/inspect set_member requires 'member'.");
-        }
-        if (valueToken == null)
-        {
-            throw new ArgumentException("core/inspect set_member requires 'value'.");
-        }
-
-        ResolveInspectRoot(typeName, path, out object rootInstance, out Type rootType, out string targetLabel);
-
-        string[] parts = memberPath.Split(new[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
-        object current = rootInstance;
-        Type currentType = rootType;
-        var chain = new List<MemberHop>(Math.Max(0, parts.Length - 1));
-
-        for (int i = 0; i < parts.Length - 1; i++)
-        {
-            if (!TryReadMember(current, currentType, parts[i], out object next, out _, out PropertyInfo hopProp, out FieldInfo hopField))
-            {
-                throw new MissingMemberException($"Member '{parts[i]}' not found on '{currentType.FullName}'.");
-            }
-            if (IsUnityNull(next))
-            {
-                throw new NullReferenceException($"Intermediate member '{parts[i]}' in '{memberPath}' is null.");
-            }
-            chain.Add(new MemberHop
-            {
-                Name = parts[i],
-                Parent = current,
-                Property = hopProp,
-                Field = hopField,
-                Value = next
-            });
-            current = next;
-            currentType = next.GetType();
-        }
-
-        string leaf = parts[parts.Length - 1];
-        bool isTargetValueType = current != null && currentType.IsValueType;
-        if (isTargetValueType)
-        {
-            ValidateValueTypeWriteBackChain(chain, currentType, leaf);
-        }
-
-        BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic |
-            (current == null ? BindingFlags.Static : BindingFlags.Instance | BindingFlags.Static);
-
-        var prop = FindPropertyInHierarchy(currentType, leaf, flags);
-        if (prop != null && prop.CanWrite && prop.GetIndexParameters().Length == 0)
-        {
-            object oldVal = prop.CanRead ? prop.GetValue(current) : null;
-            object converted = ConvertTokenToType(valueToken, prop.PropertyType);
-            prop.SetValue(current, converted);
-            if (isTargetValueType)
-            {
-                WriteBackValueTypeChain(chain, current);
-            }
-            object newVal = prop.CanRead ? prop.GetValue(current) : converted;
-            EventBus.Emit("inspect_set_member", "core", new { target = targetLabel, member = memberPath });
-            return new
-            {
-                op = "set_member",
-                target = targetLabel,
-                member = memberPath,
-                member_type = prop.PropertyType.FullName,
-                old_value = ToJsonSafeValue(oldVal, prop.PropertyType),
-                new_value = ToJsonSafeValue(newVal, prop.PropertyType)
-            };
-        }
-
-        var field = FindFieldInHierarchy(currentType, leaf, flags);
-        if (field != null && !field.IsInitOnly && !field.IsLiteral)
-        {
-            object oldVal = field.GetValue(current);
-            object converted = ConvertTokenToType(valueToken, field.FieldType);
-            field.SetValue(current, converted);
-            if (isTargetValueType)
-            {
-                WriteBackValueTypeChain(chain, current);
-            }
-            object newVal = field.GetValue(current);
-            EventBus.Emit("inspect_set_member", "core", new { target = targetLabel, member = memberPath });
-            return new
-            {
-                op = "set_member",
-                target = targetLabel,
-                member = memberPath,
-                member_type = field.FieldType.FullName,
-                old_value = ToJsonSafeValue(oldVal, field.FieldType),
-                new_value = ToJsonSafeValue(newVal, field.FieldType)
-            };
-        }
-
-        throw new MissingMemberException($"Writable field or property '{leaf}' not found on '{currentType.FullName}'.");
-    }
-
-    private static void ValidateValueTypeWriteBackChain(List<MemberHop> chain, Type leafOwnerType, string leafName)
-    {
-        if (chain.Count == 0)
-        {
-            throw new InvalidOperationException($"Cannot set '{leafName}' on value type '{leafOwnerType.FullName}' without a writable parent container.");
-        }
-
-        for (int k = chain.Count - 1; k >= 0; k--)
-        {
-            var hop = chain[k];
-            bool canWrite = (hop.Property != null && hop.Property.CanWrite && hop.Property.GetIndexParameters().Length == 0)
-                || (hop.Field != null && !hop.Field.IsInitOnly && !hop.Field.IsLiteral);
-            if (!canWrite)
-            {
-                throw new InvalidOperationException(
-                    $"Cannot set '{leafName}' on nested value type '{leafOwnerType.FullName}' because parent member '{hop.Name}' is read-only. Set the parent struct member directly if writable.");
-            }
-            if (hop.Parent == null || !hop.Parent.GetType().IsValueType)
-            {
-                return;
-            }
-        }
-
-        throw new InvalidOperationException($"Cannot propagate value-type mutation for '{leafName}' because the root target is a value type.");
-    }
-
-    private static void WriteBackValueTypeChain(List<MemberHop> chain, object mutatedLeafOwner)
-    {
-        object valToWrite = mutatedLeafOwner;
-        for (int k = chain.Count - 1; k >= 0; k--)
-        {
-            var hop = chain[k];
-            if (hop.Property != null)
-            {
-                hop.Property.SetValue(hop.Parent, valToWrite);
-            }
-            else if (hop.Field != null)
-            {
-                hop.Field.SetValue(hop.Parent, valToWrite);
-            }
-
-            if (hop.Parent == null || !hop.Parent.GetType().IsValueType)
-            {
-                break;
-            }
-            valToWrite = hop.Parent;
-        }
-    }
+    private object ActionInspect(JObject body) => LiveInspector.Execute(body);
 
     private object ActionScreenshot(JObject body)
     {

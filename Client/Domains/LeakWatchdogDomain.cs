@@ -8,8 +8,10 @@ using System.Linq;
 using System.Net.Http;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using BepInEx;
 using BepInEx.Bootstrap;
 using BepInEx.Configuration;
@@ -78,11 +80,24 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private readonly (string Signature, long Qpc, ErrorKey Key, bool Dropped)[] _recentNlogDefaultSigs = new (string, long, ErrorKey, bool)[RecentEchoRingSize];
     private int _recentNlogDefaultSigCursor;
     private long _totalErrors;
+    private long _realErrorsCount;
     private int _droppedDistinctKeys;
+
+    internal static long RealErrorsTotal => _instance != null ? Interlocked.Read(ref _instance._realErrorsCount) : 0L;
     private readonly List<object> _gcFlips = new();
     private readonly List<string> _gcFlipStacks = new();
     private readonly Dictionary<string, int> _gcFlipStackIndex = new(StringComparer.Ordinal);
     private readonly List<object> _playerLoopReplacements = new();
+
+    // Zero-alloc FirstChanceException counter + rate-limited hot-storm sampler (>10/s).
+    private long _firstChanceCount;
+    private long _prevFirstChanceCount;
+    private float _prevFirstChanceTickAt = -1f;
+    private float _lastFirstChanceRate;
+    private float _lastFirstChanceSampleAt = -10f;
+    private int _firstChanceSampleArmed;
+    private readonly List<object> _firstChanceSamples = new();
+    private const int MaxFirstChanceSamples = 16;
 
     private Harmony _watchdogHarmony;
     private TelemetryLogListener _logListener;
@@ -127,6 +142,28 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     public void OnTick2Hz(ref WorldScalars scalars)
     {
         _lastFrameCount = Time.frameCount;
+
+        // FirstChanceException rate calculation (zero alloc).
+        float nowFc = Time.realtimeSinceStartup;
+        long curFc = Interlocked.Read(ref _firstChanceCount);
+        if (_prevFirstChanceTickAt >= 0f)
+        {
+            float dt = nowFc - _prevFirstChanceTickAt;
+            if (dt >= 0.1f)
+            {
+                long delta = curFc - _prevFirstChanceCount;
+                float rate = delta > 0 ? (float)(delta / dt) : 0f;
+                _lastFirstChanceRate = rate;
+                scalars.FirstChanceExcRate = (int)Math.Round(rate);
+                if (rate > 10.0f && (nowFc - _lastFirstChanceSampleAt) >= 2.0f)
+                {
+                    _lastFirstChanceSampleAt = nowFc;
+                    Volatile.Write(ref _firstChanceSampleArmed, 1);
+                }
+            }
+        }
+        _prevFirstChanceCount = curFc;
+        _prevFirstChanceTickAt = nowFc;
 
         if (!_startupComplete)
         {
@@ -276,6 +313,24 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
         try
         {
+            TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+        }
+        catch { }
+
+        try
+        {
+            AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException;
+        }
+        catch { }
+
+        try
+        {
+            AppDomain.CurrentDomain.FirstChanceException += OnFirstChanceException;
+        }
+        catch { }
+
+        try
+        {
             var h = new Harmony(WatchdogHarmonyId);
             _watchdogHarmony = h;
 
@@ -308,6 +363,9 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
         try { Application.logMessageReceivedThreaded -= OnUnityLogMessage; } catch { }
         try { GarbageCollector.GCModeChanged -= OnGcModeChanged; } catch { }
+        try { TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException; } catch { }
+        try { AppDomain.CurrentDomain.UnhandledException -= OnAppDomainUnhandledException; } catch { }
+        try { AppDomain.CurrentDomain.FirstChanceException -= OnFirstChanceException; } catch { }
 
         var listener = _logListener;
         _logListener = null;
@@ -507,8 +565,89 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             bool isUnityMirrorLogger = string.Equals(loggerName, "Default", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(loggerName, "Unity", StringComparison.OrdinalIgnoreCase);
             EchoRole echoRole = isUnityMirrorLogger ? EchoRole.NlogUnityMirror : EchoRole.None;
-            string echoSig = isUnityMirrorLogger ? NormalizeEchoSignature(msg) : null;
+            string echoSourceText = logEvent.Exception != null
+                ? $"{logEvent.Exception.GetType().FullName}: {logEvent.Exception.Message}"
+                : msg;
+            string echoSig = isUnityMirrorLogger ? NormalizeEchoSignature(echoSourceText) : null;
             RecordError(source, typeOrPrefix, topFrame, fallbackAttributedAsm: loggerName, msg, stack, echoRole, echoSig);
+        }
+        catch { }
+        finally
+        {
+            _inLogHook = false;
+        }
+    }
+
+    private void OnUnobservedTaskException(object sender, UnobservedTaskExceptionEventArgs e)
+    {
+        if (_inLogHook || e?.Exception == null) return;
+        _inLogHook = true;
+        try
+        {
+            Exception ex = e.Exception.Flatten().InnerException ?? e.Exception;
+            string msg = $"{ex.GetType().FullName}: {ex.Message}";
+            string stack = ex.StackTrace ?? string.Empty;
+            string topFrame = ExtractTopFrameFromText(stack);
+            string sig = ExtractErrorSignature(msg);
+            RecordError("task:UnobservedTaskException", sig, topFrame, fallbackAttributedAsm: null, msg, stack);
+        }
+        catch { }
+        finally
+        {
+            _inLogHook = false;
+        }
+    }
+
+    private void OnAppDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        if (_inLogHook) return;
+        _inLogHook = true;
+        try
+        {
+            Exception ex = e?.ExceptionObject as Exception;
+            string msg = ex != null
+                ? $"{ex.GetType().FullName}: {ex.Message}"
+                : (e?.ExceptionObject?.ToString() ?? "UnhandledException");
+            string stack = ex?.StackTrace ?? string.Empty;
+            string topFrame = ExtractTopFrameFromText(stack);
+            string sig = ExtractErrorSignature(msg);
+            HangWatchdog.SetCrashBreadcrumb("unhandled_exc", $"{sig} @ {topFrame}");
+            RecordError("appdomain:UnhandledException", sig, topFrame, fallbackAttributedAsm: null, msg, stack);
+        }
+        catch { }
+        finally
+        {
+            _inLogHook = false;
+        }
+    }
+
+    private void OnFirstChanceException(object sender, FirstChanceExceptionEventArgs e)
+    {
+        Interlocked.Increment(ref _firstChanceCount);
+        if (Volatile.Read(ref _firstChanceSampleArmed) == 0) return;
+        if (Interlocked.CompareExchange(ref _firstChanceSampleArmed, 0, 1) != 1) return;
+        if (_inLogHook || e?.Exception == null) return;
+
+        _inLogHook = true;
+        try
+        {
+            var ex = e.Exception;
+            string msg = Truncate($"{ex.GetType().Name}: {ex.Message}", 200);
+            string topFrame = ExtractTopFrameFromText(ex.StackTrace ?? string.Empty);
+            lock (_errorLock)
+            {
+                if (_firstChanceSamples.Count >= MaxFirstChanceSamples)
+                    _firstChanceSamples.RemoveAt(0);
+                _firstChanceSamples.Add(new
+                {
+                    frame = GetSafeFrameCount(),
+                    qpc = QpcClock.Now(),
+                    rate_per_sec = Math.Round(_lastFirstChanceRate, 1),
+                    type = ex.GetType().FullName ?? ex.GetType().Name,
+                    message = msg,
+                    top_frame = topFrame
+                });
+            }
         }
         catch { }
         finally
@@ -550,6 +689,19 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     s = s.Substring(close + 1).TrimStart();
                 }
             }
+        }
+
+        // Strip common EFT NLog Unity-bridge prefixes ("EXCEPTION: ", "ERROR: ", "LogError: ").
+        if (s.StartsWith("EXCEPTION:", StringComparison.OrdinalIgnoreCase))
+            s = s.Substring(10).TrimStart();
+        else if (s.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase))
+            s = s.Substring(6).TrimStart();
+
+        // Strip trailing " | ExceptionType: ..." separator prefix if NLog prepended a short label.
+        int pipeIdx = s.IndexOf(" | ", StringComparison.Ordinal);
+        if (pipeIdx > 0 && pipeIdx + 3 < s.Length && s.IndexOf("Exception:", pipeIdx + 3, StringComparison.Ordinal) >= 0)
+        {
+            s = s.Substring(pipeIdx + 3).TrimStart();
         }
 
         // Strip namespace/enclosing prefix before the first ':' on exception type names
@@ -661,15 +813,23 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         }
 
         string preAttributedAsm = null;
-        string[] preHarmonyPatchers = null;
+        string[] preThrowingPatchers = null;
+        AncestorDmdPatcher[] preAncestorPatchers = null;
+        bool preIsNoise = false;
+        bool preKillsCoro = false;
+        string preCoroMethod = null;
         if (needsMetadata)
         {
-            preHarmonyPatchers = ResolveHarmonyPatchersForStack(topModFrame, stack);
-            preAttributedAsm = ComputeAttributedAssembly(topModFrame, fallbackAttributedAsm, out bool matchedPluginNamespace);
-            if (!matchedPluginNamespace && preHarmonyPatchers != null && preHarmonyPatchers.Length > 0)
+            ResolveHarmonyPatchersForStack(topModFrame, stack, out preThrowingPatchers, out preAncestorPatchers);
+            preAttributedAsm = ComputeAttributedAssembly(source, topModFrame, fallbackAttributedAsm, out bool matchedPluginNamespace);
+            // Only attribute to Harmony when a throwing-frame (depth <= 1) DMD patch exists;
+            // never blame an unrelated depth >= 2 ancestor Harmony wrapper!
+            if (!matchedPluginNamespace && preThrowingPatchers != null && preThrowingPatchers.Length > 0)
             {
-                preAttributedAsm = "Harmony:" + string.Join(",", preHarmonyPatchers);
+                preAttributedAsm = "Harmony:" + string.Join(",", preThrowingPatchers);
             }
+            preIsNoise = OdtTelemetry.Shared.Analysis.DiagHeuristics.IsBenignErrorNoise(source, message);
+            preKillsCoro = OdtTelemetry.Shared.Analysis.DiagHeuristics.IsCoroutineKillStack(stack, out preCoroMethod);
         }
 
         long qpc = QpcClock.Now();
@@ -677,6 +837,10 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         long emitCount = 0;
         string emitAttributedAsm = null;
         string[] emitHarmonyPatchers = null;
+        AncestorDmdPatcher[] emitAncestorPatchers = null;
+        bool emitIsNoise = false;
+        bool emitKillsCoro = false;
+        string emitCoroMethod = null;
 
         lock (_errorLock)
         {
@@ -697,6 +861,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             if (_errors.TryGetValue(key, out var bucket))
             {
                 bucket.Count++;
+                if (!bucket.IsNoise) Interlocked.Increment(ref _realErrorsCount);
                 bucket.LastFrame = frame;
                 bucket.LastQpc = qpc;
                 if (bucket.Count <= 3 || bucket.Count == 5 || bucket.Count == 10 ||
@@ -706,13 +871,21 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     shouldEmit = true;
                     emitCount = bucket.Count;
                     emitAttributedAsm = bucket.AttributedAssembly;
-                    emitHarmonyPatchers = bucket.HarmonyPatchers;
+                    emitHarmonyPatchers = bucket.ThrowingFramePatchers;
+                    emitAncestorPatchers = bucket.AncestorDmdPatchers;
+                    emitIsNoise = bucket.IsNoise;
+                    emitKillsCoro = bucket.KillsCoroutine;
+                    emitCoroMethod = bucket.CoroutineMethod;
                 }
             }
             else if (_errors.Count < MaxErrorKeys)
             {
-                string attributedAsm = preAttributedAsm ?? ComputeAttributedAssembly(topModFrame, fallbackAttributedAsm, out _);
-                string[] harmonyPatchers = preHarmonyPatchers;
+                string attributedAsm = preAttributedAsm ?? ComputeAttributedAssembly(source, topModFrame, fallbackAttributedAsm, out _);
+                string[] throwingPatchers = preThrowingPatchers;
+                AncestorDmdPatcher[] ancestorPatchers = preAncestorPatchers;
+                bool isNoise = preIsNoise;
+                bool killsCoro = preKillsCoro;
+                string coroMethod = preCoroMethod;
                 _errors[key] = new ErrorBucket
                 {
                     Count = 1,
@@ -722,14 +895,23 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     LastQpc = qpc,
                     LastEmitQpc = qpc,
                     SampleMessage = Truncate(message, 500),
-                    SampleStack = Truncate(stack, 1200),
+                    SampleStack = TruncateStackHeadTail(stack, 2400),
                     AttributedAssembly = attributedAsm,
-                    HarmonyPatchers = harmonyPatchers
+                    ThrowingFramePatchers = throwingPatchers,
+                    AncestorDmdPatchers = ancestorPatchers,
+                    IsNoise = isNoise,
+                    KillsCoroutine = killsCoro,
+                    CoroutineMethod = coroMethod
                 };
+                if (!isNoise) Interlocked.Increment(ref _realErrorsCount);
                 shouldEmit = true;
                 emitCount = 1;
                 emitAttributedAsm = attributedAsm;
-                emitHarmonyPatchers = harmonyPatchers;
+                emitHarmonyPatchers = throwingPatchers;
+                emitAncestorPatchers = ancestorPatchers;
+                emitIsNoise = isNoise;
+                emitKillsCoro = killsCoro;
+                emitCoroMethod = coroMethod;
             }
             else
             {
@@ -752,9 +934,14 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 top_mod_frame = topModFrame,
                 attributed_assembly = emitAttributedAsm,
                 harmony_patchers = emitHarmonyPatchers,
+                throwing_frame_patchers = emitHarmonyPatchers,
+                ancestor_dmd_patchers = FormatAncestorPatchers(emitAncestorPatchers),
+                is_noise = emitIsNoise,
+                kills_coroutine = emitKillsCoro,
+                coroutine_method = emitCoroMethod,
                 count = emitCount,
                 message = Truncate(message, 400),
-                stack = Truncate(stack, 800)
+                stack = TruncateStackHeadTail(stack, 1600)
             }, frame, mirrorEtw: true);
         }
     }
@@ -1024,6 +1211,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             var sampleTypes = new HashSet<string>(StringComparer.Ordinal);
             var eligibleStaticFields = new List<FieldInfo>(16);
 
+            // Phase 0 (immune to global node cap): targeted high-risk singleton & ServerAirDrop holder pre-pass.
+            var targetedLeakKeys = new HashSet<string>(StringComparer.Ordinal);
+            RunTargetedHighRiskLeakPrePass(
+                wanted, kindByObj, pluginAssemblies, loadedAsmNames, includeUninitialized,
+                leaks, targetedLeakKeys);
+
             // Phase 1: Walk already-live BaseUnityPlugin instance fields FIRST (zero .cctor risk).
             if (Chainloader.PluginInfos != null)
             {
@@ -1262,6 +1455,13 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         sw.Stop();
 
         bool scanTruncated = globalTruncated || truncatedAssemblies.Count > 0;
+        var scanAnomalies = new List<string>();
+        bool hasSurvivingServerAirDrop = survivingCountsByType.TryGetValue("ServerAirDrop", out int sadCount) && sadCount > 0;
+        if (hasSurvivingServerAirDrop)
+            scanAnomalies.Add($"UNION_CRASH_HAZARD_SERVER_AIRDROP:{sadCount}");
+        if (scanTruncated)
+            scanAnomalies.Add($"LEAK_SCAN_TRUNCATED:nodes={totalNodesVisited},asm_capped={truncatedAssemblies.Count},global_cap={globalTruncated}");
+
         Plugin.Log?.LogInfo(
             $"[ODT-Telemetry] LeakScan({reason}, map={_currentRaidMap}): {survivors.Count}/{trackedTotal} tracked objects surviving, " +
             $"{leaks.Count} holder(s) across {pluginsScanned}/{totalAssemblies} plugin assembly(ies) " +
@@ -1287,10 +1487,188 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             skipped_uninitialized_types = skippedUninitializedTypes,
             scan_truncated = scanTruncated,
             global_truncated = globalTruncated,
+            union_crash_hazard_server_airdrop = hasSurvivingServerAirDrop,
+            anomalies = scanAnomalies,
             leaks,
             resource_counts = capturedResources.ToDto(),
             resource_deltas = deltas
         };
+    }
+
+    private static void RunTargetedHighRiskLeakPrePass(
+        HashSet<object> wanted,
+        Dictionary<object, string> kindByObj,
+        HashSet<Assembly> pluginAssemblies,
+        HashSet<string> loadedAsmNames,
+        bool includeUninitialized,
+        List<object> leaks,
+        HashSet<string> seenHolderKeys)
+    {
+        const BindingFlags allDeclared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        var hitsBuf = new HashSet<string>(StringComparer.Ordinal);
+
+        void CheckRoot(string asmName, string scope, string typeName, string fieldName, object root)
+        {
+            if (root == null) return;
+            hitsBuf.Clear();
+            int hitCount = 0;
+
+            if (wanted.Contains(root))
+            {
+                hitCount++;
+                if (kindByObj.TryGetValue(root, out string k)) hitsBuf.Add(k);
+            }
+            else if (root is IDictionary dict)
+            {
+                try
+                {
+                    int n = 0;
+                    foreach (DictionaryEntry de in dict)
+                    {
+                        if (++n > 256) break;
+                        if (de.Key != null && wanted.Contains(de.Key))
+                        {
+                            hitCount++;
+                            if (kindByObj.TryGetValue(de.Key, out string kk)) hitsBuf.Add(kk);
+                        }
+                        if (de.Value != null && wanted.Contains(de.Value))
+                        {
+                            hitCount++;
+                            if (kindByObj.TryGetValue(de.Value, out string kv)) hitsBuf.Add(kv);
+                        }
+                    }
+                }
+                catch { }
+            }
+            else if (root is IEnumerable seq && !(root is string))
+            {
+                try
+                {
+                    int n = 0;
+                    foreach (object item in seq)
+                    {
+                        if (++n > 256) break;
+                        if (item != null && wanted.Contains(item))
+                        {
+                            hitCount++;
+                            if (kindByObj.TryGetValue(item, out string k)) hitsBuf.Add(k);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (hitCount > 0)
+            {
+                string hk = $"{asmName}|{scope}|{typeName}|{fieldName}";
+                if (seenHolderKeys.Add(hk))
+                {
+                    leaks.Add(new
+                    {
+                        plugin_assembly = asmName,
+                        scope = "targeted_" + scope,
+                        type = typeName,
+                        field = fieldName,
+                        hit_count = hitCount,
+                        sample_target_types = hitsBuf.OrderBy(s => s, StringComparer.Ordinal).ToArray()
+                    });
+                }
+            }
+        }
+
+        static bool IsHighRiskFieldType(Type ft)
+        {
+            if (ft == null || ShouldSkipFieldType(ft)) return false;
+            if (ft == typeof(GameWorld) || typeof(GameWorld).IsAssignableFrom(ft) ||
+                ft == typeof(Player) || typeof(Player).IsAssignableFrom(ft) ||
+                ft == typeof(BotOwner) || typeof(BotOwner).IsAssignableFrom(ft) ||
+                ft == typeof(ServerAirDrop) || typeof(ServerAirDrop).IsAssignableFrom(ft) ||
+                ft == typeof(ClientAirDrop) || typeof(ClientAirDrop).IsAssignableFrom(ft) ||
+                ft == typeof(AirdropSynchronizableObject) || typeof(AirdropSynchronizableObject).IsAssignableFrom(ft) ||
+                ft == typeof(SynchronizableObject) || typeof(SynchronizableObject).IsAssignableFrom(ft))
+                return true;
+            if (ft.IsGenericType && ft.Namespace != null && ft.Namespace.StartsWith("System.Collections", StringComparison.Ordinal))
+            {
+                foreach (var ga in ft.GetGenericArguments())
+                {
+                    if (ga == typeof(GameWorld) || typeof(GameWorld).IsAssignableFrom(ga) ||
+                        ga == typeof(Player) || typeof(Player).IsAssignableFrom(ga) ||
+                        ga == typeof(BotOwner) || typeof(BotOwner).IsAssignableFrom(ga) ||
+                        ga == typeof(ServerAirDrop) || ga == typeof(ClientAirDrop) ||
+                        ga == typeof(AirdropSynchronizableObject) || ga == typeof(SynchronizableObject))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        if (Chainloader.PluginInfos != null)
+        {
+            foreach (var info in Chainloader.PluginInfos.Values)
+            {
+                var inst = info?.Instance;
+                if (inst == null) continue;
+                Type pt = inst.GetType();
+                Assembly asm = pt.Assembly;
+                if (asm == null || asm == OwnAssembly) continue;
+                string asmName = asm.GetName().Name;
+                for (Type w = pt; w != null && w != typeof(BaseUnityPlugin) && w != typeof(MonoBehaviour) && w != typeof(object); w = w.BaseType)
+                {
+                    FieldInfo[] fields;
+                    try { fields = w.GetFields(allDeclared | BindingFlags.Instance); }
+                    catch { break; }
+                    for (int i = 0; i < fields.Length; i++)
+                    {
+                        Type ft;
+                        try { ft = fields[i].FieldType; }
+                        catch { continue; }
+                        if (!IsHighRiskFieldType(ft)) continue;
+                        object v;
+                        try { v = fields[i].GetValue(inst); }
+                        catch { continue; }
+                        CheckRoot(asmName, "plugin_instance", w.FullName ?? w.Name, fields[i].Name, v);
+                    }
+                }
+            }
+        }
+
+        foreach (var asm in pluginAssemblies)
+        {
+            string asmName = asm.GetName().Name;
+            Type[] types;
+            try { types = asm.GetTypes(); }
+            catch (ReflectionTypeLoadException rtle) { types = rtle.Types; }
+            catch { continue; }
+            if (types == null) continue;
+
+            for (int ti = 0; ti < types.Length; ti++)
+            {
+                var type = types[ti];
+                if (type == null || type.ContainsGenericParameters || type.IsInterface) continue;
+                if (IsUnloadedOptionalInteropType(type, asmName, loadedAsmNames)) continue;
+                if (!includeUninitialized &&
+                    (type.Attributes & TypeAttributes.BeforeFieldInit) == 0 &&
+                    type.TypeInitializer != null)
+                    continue;
+
+                FieldInfo[] sFields;
+                try { sFields = type.GetFields(allDeclared | BindingFlags.Static); }
+                catch { continue; }
+                for (int fi = 0; fi < sFields.Length; fi++)
+                {
+                    var field = sFields[fi];
+                    if (field.IsLiteral) continue;
+                    Type ft;
+                    try { ft = field.FieldType; }
+                    catch { continue; }
+                    if (!IsHighRiskFieldType(ft)) continue;
+                    object v;
+                    try { v = field.GetValue(null); }
+                    catch { continue; }
+                    CheckRoot(asmName, "static", type.FullName ?? type.Name, field.Name, v);
+                }
+            }
+        }
     }
 
     private static int WalkGraphForLeaks(
@@ -1896,6 +2274,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         object[] gcFlips;
         string[] gcFlipStacks;
         object[] loopReplacements;
+        object[] fcSamples;
         long totalErrors;
         int droppedKeys;
 
@@ -1912,7 +2291,12 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     type_or_prefix = kv.Key.TypeOrPrefix,
                     top_mod_frame = kv.Key.TopModFrame,
                     attributed_assembly = kv.Value.AttributedAssembly,
-                    harmony_patchers = kv.Value.HarmonyPatchers,
+                    harmony_patchers = kv.Value.ThrowingFramePatchers,
+                    throwing_frame_patchers = kv.Value.ThrowingFramePatchers,
+                    ancestor_dmd_patchers = FormatAncestorPatchers(kv.Value.AncestorDmdPatchers),
+                    is_noise = kv.Value.IsNoise,
+                    kills_coroutine = kv.Value.KillsCoroutine,
+                    coroutine_method = kv.Value.CoroutineMethod,
                     count = kv.Value.Count,
                     first_frame = kv.Value.FirstFrame,
                     last_frame = kv.Value.LastFrame,
@@ -1925,6 +2309,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             gcFlips = _gcFlips.ToArray();
             gcFlipStacks = _gcFlipStacks.ToArray();
             loopReplacements = _playerLoopReplacements.ToArray();
+            fcSamples = _firstChanceSamples.ToArray();
         }
 
         return new
@@ -1933,6 +2318,9 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             total_errors = totalErrors,
             distinct_error_keys = errors.Length,
             dropped_distinct_keys = droppedKeys,
+            first_chance_exception_total = Interlocked.Read(ref _firstChanceCount),
+            first_chance_exception_rate_per_sec = Math.Round(_lastFirstChanceRate, 2),
+            first_chance_samples = fcSamples,
             errors,
             gc_mode_flip_count = gcFlips.Length,
             gc_mode_flips = gcFlips,
@@ -1952,11 +2340,13 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             Array.Clear(_recentNlogDefaultSigs, 0, _recentNlogDefaultSigs.Length);
             _recentNlogDefaultSigCursor = 0;
             _totalErrors = 0;
+            Interlocked.Exchange(ref _realErrorsCount, 0L);
             _droppedDistinctKeys = 0;
             _gcFlips.Clear();
             _gcFlipStacks.Clear();
             _gcFlipStackIndex.Clear();
             _playerLoopReplacements.Clear();
+            _firstChanceSamples.Clear();
         }
         return new { cleared = true };
     }
@@ -2193,56 +2583,127 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         return true;
     }
 
-    private static string[] ResolveHarmonyPatchersForStack(string topModFrame, string stack)
+    internal sealed class AncestorDmdPatcher
     {
-        string declType = null;
-        string methodName = null;
+        public string Method;
+        public int Depth;
+        public string[] Owners;
+    }
 
-        if (!TryParseDmdFrame(topModFrame, out declType, out methodName, out _))
+    private static object[] FormatAncestorPatchers(AncestorDmdPatcher[] list)
+    {
+        if (list == null || list.Length == 0) return null;
+        var res = new object[list.Length];
+        for (int i = 0; i < list.Length; i++)
         {
-            if (!string.IsNullOrEmpty(stack))
+            res[i] = new
             {
-                TryParseDmdFrame(stack, out declType, out methodName, out _);
-            }
+                method = list[i].Method,
+                depth = list[i].Depth,
+                owners = list[i].Owners
+            };
         }
+        return res;
+    }
 
-        if (string.IsNullOrEmpty(declType) || string.IsNullOrEmpty(methodName))
+    private static void ResolveHarmonyPatchersForStack(
+        string topModFrame,
+        string stack,
+        out string[] throwingFramePatchers,
+        out AncestorDmdPatcher[] ancestorDmdPatchers)
+    {
+        throwingFramePatchers = null;
+        ancestorDmdPatchers = null;
+
+        var candidates = new List<(string DeclType, string MethodName, string Normalized, int Depth)>();
+        if (!string.IsNullOrEmpty(stack))
         {
-            return null;
-        }
-
-        try
-        {
-            var patched = Harmony.GetAllPatchedMethods();
-            if (patched == null) return null;
-
-            var owners = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var m in patched)
+            string[] lines = stack.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            int depth = 0;
+            for (int i = 0; i < lines.Length; i++)
             {
-                if (m == null || !string.Equals(m.Name, methodName, StringComparison.Ordinal)) continue;
-                string mDecl = m.DeclaringType?.FullName ?? m.DeclaringType?.Name;
-                if (string.IsNullOrEmpty(mDecl)) continue;
-                if (!string.Equals(mDecl, declType, StringComparison.Ordinal) &&
-                    !mDecl.EndsWith("." + declType, StringComparison.Ordinal) &&
-                    !mDecl.EndsWith("+" + declType, StringComparison.Ordinal))
+                string line = lines[i].Trim();
+                if (line.Length == 0) continue;
+                if (line.StartsWith("at ", StringComparison.Ordinal)) line = line.Substring(3).Trim();
+
+                if (TryParseDmdFrame(line, out string dDecl, out string dMethod, out string dNorm))
                 {
+                    if (IsLoggingWrapperFrame(dDecl)) continue;
+                    candidates.Add((dDecl, dMethod, dNorm, depth));
+                    depth++;
                     continue;
                 }
 
-                var pInfo = Harmony.GetPatchInfo(m);
-                if (pInfo?.Owners == null) continue;
-                foreach (var o in pInfo.Owners)
+                int paren = line.IndexOf('(');
+                string head = paren > 0 ? line.Substring(0, paren).Trim() : line;
+                if (head.Length == 0 || IsLoggingWrapperFrame(head)) continue;
+                depth++;
+            }
+        }
+
+        if (candidates.Count == 0 && TryParseDmdFrame(topModFrame, out string topDecl, out string topMethod, out string topNorm))
+        {
+            candidates.Add((topDecl, topMethod, topNorm, 0));
+        }
+
+        if (candidates.Count == 0) return;
+
+        try
+        {
+            var patched = Harmony.GetAllPatchedMethods()?.ToList();
+            if (patched == null || patched.Count == 0) return;
+
+            var throwingOwners = new HashSet<string>(StringComparer.Ordinal);
+            var ancestors = new List<AncestorDmdPatcher>();
+            var seenAncestorMethods = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var cand in candidates)
+            {
+                var owners = new HashSet<string>(StringComparer.Ordinal);
+                for (int pi = 0; pi < patched.Count; pi++)
                 {
-                    if (!string.IsNullOrEmpty(o)) owners.Add(o);
+                    var m = patched[pi];
+                    if (m == null || !string.Equals(m.Name, cand.MethodName, StringComparison.Ordinal)) continue;
+                    string mDecl = m.DeclaringType?.FullName ?? m.DeclaringType?.Name;
+                    if (string.IsNullOrEmpty(mDecl)) continue;
+                    if (!string.Equals(mDecl, cand.DeclType, StringComparison.Ordinal) &&
+                        !mDecl.EndsWith("." + cand.DeclType, StringComparison.Ordinal) &&
+                        !mDecl.EndsWith("+" + cand.DeclType, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    var pInfo = Harmony.GetPatchInfo(m);
+                    if (pInfo?.Owners == null) continue;
+                    foreach (var o in pInfo.Owners)
+                    {
+                        if (!string.IsNullOrEmpty(o)) owners.Add(o);
+                    }
+                }
+
+                if (owners.Count == 0) continue;
+
+                if (cand.Depth <= 1)
+                {
+                    foreach (var o in owners) throwingOwners.Add(o);
+                }
+                else if (seenAncestorMethods.Add(cand.Normalized))
+                {
+                    ancestors.Add(new AncestorDmdPatcher
+                    {
+                        Method = cand.Normalized,
+                        Depth = cand.Depth,
+                        Owners = owners.OrderBy(o => o, StringComparer.Ordinal).ToArray()
+                    });
                 }
             }
 
-            return owners.Count > 0 ? owners.OrderBy(o => o, StringComparer.Ordinal).ToArray() : null;
+            if (throwingOwners.Count > 0)
+                throwingFramePatchers = throwingOwners.OrderBy(o => o, StringComparer.Ordinal).ToArray();
+            if (ancestors.Count > 0)
+                ancestorDmdPatchers = ancestors.ToArray();
         }
-        catch
-        {
-            return null;
-        }
+        catch { }
     }
 
     private static bool IsLoggingWrapperFrame(string head)
@@ -2305,18 +2766,26 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         return "(no-stack)";
     }
 
-    private static string ComputeAttributedAssembly(string topModFrame, string fallbackAttributedAsm, out bool matchedPluginNamespace)
+    private static string ComputeAttributedAssembly(string source, string topModFrame, string fallbackAttributedAsm, out bool matchedPluginNamespace)
     {
         matchedPluginNamespace = false;
         if (!string.IsNullOrEmpty(topModFrame) &&
             topModFrame != "(no-stack)" &&
-            topModFrame != "(bepinex-log)")
+            topModFrame != "(bepinex-log)" &&
+            topModFrame != "(nlog)")
         {
             string guessed = GuessAssemblyFromFrame(topModFrame, out matchedPluginNamespace);
             if (!string.IsNullOrEmpty(guessed) && guessed != "(unknown)")
             {
                 return guessed;
             }
+        }
+        if (string.IsNullOrEmpty(fallbackAttributedAsm) &&
+            !string.IsNullOrEmpty(source) &&
+            source.StartsWith("unity:", StringComparison.OrdinalIgnoreCase) &&
+            (string.IsNullOrEmpty(topModFrame) || topModFrame == "(no-stack)"))
+        {
+            return "UnityEngine (native)";
         }
         return string.IsNullOrEmpty(fallbackAttributedAsm) ? "(unknown)" : fallbackAttributedAsm;
     }
@@ -2388,6 +2857,42 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     {
         if (string.IsNullOrEmpty(text) || text.Length <= maxLen) return text ?? string.Empty;
         return text.Substring(0, maxLen) + "...";
+    }
+
+    internal static string TruncateStackHeadTail(string stack, int maxLen)
+    {
+        if (string.IsNullOrEmpty(stack)) return string.Empty;
+        if (stack.Length <= maxLen) return stack;
+
+        string[] lines = stack.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length > 16)
+        {
+            var sb = new StringBuilder(Math.Min(maxLen, stack.Length));
+            for (int i = 0; i < 10; i++)
+            {
+                if (i > 0) sb.Append('\n');
+                sb.Append(lines[i]);
+            }
+            sb.Append("\n  ... (").Append(lines.Length - 16).Append(" frames omitted) ...");
+            for (int i = lines.Length - 6; i < lines.Length; i++)
+            {
+                sb.Append('\n').Append(lines[i]);
+            }
+            string combined = sb.ToString();
+            if (combined.Length <= maxLen) return combined;
+            // Preserve tail even when lines are very long
+            int headBudget = (int)(maxLen * 0.65);
+            int tailBudget = Math.Max(128, maxLen - headBudget - 24);
+            return combined.Substring(0, Math.Min(headBudget, combined.Length))
+                + "\n  ... (truncated) ...\n"
+                + combined.Substring(Math.Max(0, combined.Length - tailBudget));
+        }
+
+        int hb = (int)(maxLen * 0.65);
+        int tb = Math.Max(128, maxLen - hb - 24);
+        return stack.Substring(0, Math.Min(hb, stack.Length))
+            + "\n  ... (truncated) ...\n"
+            + stack.Substring(Math.Max(0, stack.Length - tb));
     }
 
     private static bool IsTruthy(Dictionary<string, string> query, string key)
@@ -2480,7 +2985,11 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         public string SampleMessage;
         public string SampleStack;
         public string AttributedAssembly;
-        public string[] HarmonyPatchers;
+        public string[] ThrowingFramePatchers;
+        public AncestorDmdPatcher[] AncestorDmdPatchers;
+        public bool IsNoise;
+        public bool KillsCoroutine;
+        public string CoroutineMethod;
     }
 
     private readonly struct TrackedRef

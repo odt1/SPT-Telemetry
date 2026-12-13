@@ -1,0 +1,902 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Reflection;
+using BepInEx.Bootstrap;
+using HarmonyLib;
+using Newtonsoft.Json.Linq;
+using OdtTelemetry.Core;
+using UnityEngine;
+using UnityEngine.Rendering.PostProcessing;
+using UnityEngine.SceneManagement;
+
+namespace OdtTelemetry.Domains;
+
+/// <summary>
+/// Hardened live runtime object/member inspector for `core/inspect`:
+/// - Supports batched `queries[]` (up to 64 in one HTTP round-trip with per-item `{ ok, value, error, suggestions }`)
+/// - `include_non_public` member dumping (private/internal fields &amp; properties)
+/// - `max_items` structured previews for IList / HashSet / IDictionary / IEnumerable
+/// - Bracket indexing in member paths (`Enemies[0].Name`, `Pools["key"].Count`)
+/// - Distinguishes Unity fake-null (`&lt;destroyed Type&gt;`) vs true `null`
+/// - `instance_id` and `scene` targeting alongside `type` + `path`
+/// - Helpful fuzzy `suggestions` on missing member names
+/// </summary>
+internal static class LiveInspector
+{
+    private const int MaxBatchQueries = 64;
+
+    private struct MemberHop
+    {
+        public string Name;
+        public object Parent;
+        public PropertyInfo Property;
+        public FieldInfo Field;
+        public object Value;
+    }
+
+    internal static object Execute(JObject body)
+    {
+        if (body?["queries"] is JArray batch && batch.Count > 0)
+        {
+            return ExecuteBatch(batch);
+        }
+        return ExecuteSingle(body);
+    }
+
+    private static object ExecuteBatch(JArray batch)
+    {
+        int count = Math.Min(batch.Count, MaxBatchQueries);
+        var results = new List<object>(count);
+        for (int i = 0; i < count; i++)
+        {
+            if (batch[i] is not JObject q)
+            {
+                results.Add(new { index = i, ok = false, error = "Query entry must be a JSON object." });
+                continue;
+            }
+            string id = q.Value<string>("id");
+            try
+            {
+                object val = ExecuteSingle(q);
+                results.Add(new { index = i, id, ok = true, result = val });
+            }
+            catch (MemberNotFoundWithSuggestionsException mex)
+            {
+                results.Add(new { index = i, id, ok = false, error = mex.Message, suggestions = mex.Suggestions });
+            }
+            catch (Exception ex)
+            {
+                results.Add(new { index = i, id, ok = false, error = ex.Message });
+            }
+        }
+        return new
+        {
+            op = "batch",
+            count = results.Count,
+            truncated = batch.Count > MaxBatchQueries,
+            results
+        };
+    }
+
+    private static object ExecuteSingle(JObject body)
+    {
+        string op = (body?.Value<string>("op") ?? "find_objects").Trim().ToLowerInvariant();
+        return op switch
+        {
+            "find_objects" => InspectFindObjects(body),
+            "get_member" => InspectGetMember(body),
+            "set_member" => InspectSetMember(body),
+            _ => throw new ArgumentException($"Unsupported core/inspect op '{op}'. Expected 'find_objects', 'get_member', or 'set_member'.")
+        };
+    }
+
+    private sealed class MemberNotFoundWithSuggestionsException : MissingMemberException
+    {
+        public string[] Suggestions { get; }
+        public MemberNotFoundWithSuggestionsException(string message, string[] suggestions) : base(message)
+        {
+            Suggestions = suggestions ?? Array.Empty<string>();
+        }
+    }
+
+    private static object InspectFindObjects(JObject body)
+    {
+        string typeName = body?.Value<string>("type");
+        string nameContains = body?.Value<string>("name_contains");
+        string sceneFilter = body?.Value<string>("scene");
+        bool includeInactive = body?.Value<bool?>("include_inactive") ?? false;
+        int maxResults = Math.Clamp(body?.Value<int?>("max_results") ?? 100, 1, 500);
+
+        Type targetType = string.IsNullOrWhiteSpace(typeName)
+            ? typeof(GameObject)
+            : CoreDomain.ResolveType(typeName) ?? throw new TypeLoadException($"Type '{typeName}' could not be resolved.");
+
+        if (!typeof(UnityEngine.Object).IsAssignableFrom(targetType))
+        {
+            throw new ArgumentException($"Type '{targetType.FullName}' is not a UnityEngine.Object.");
+        }
+
+        UnityEngine.Object[] found = UnityEngine.Object.FindObjectsByType(
+            targetType,
+            includeInactive ? FindObjectsInactive.Include : FindObjectsInactive.Exclude,
+            FindObjectsSortMode.None);
+        var results = new List<object>(Math.Min(found.Length, maxResults));
+        int totalMatched = 0;
+
+        for (int i = 0; i < found.Length; i++)
+        {
+            var obj = found[i];
+            if (obj == null) continue;
+
+            string objName = obj.name ?? string.Empty;
+            if (!string.IsNullOrEmpty(nameContains) &&
+                objName.IndexOf(nameContains, StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                continue;
+            }
+
+            GameObject go = obj as GameObject ?? (obj as Component)?.gameObject;
+            string objScene = go != null && go.scene.IsValid() ? go.scene.name : null;
+            if (!string.IsNullOrEmpty(sceneFilter) &&
+                (string.IsNullOrEmpty(objScene) || objScene.IndexOf(sceneFilter, StringComparison.OrdinalIgnoreCase) < 0))
+            {
+                continue;
+            }
+
+            totalMatched++;
+            if (results.Count >= maxResults) continue;
+
+            Behaviour beh = obj as Behaviour;
+            Renderer rend = obj as Renderer;
+
+            results.Add(new
+            {
+                name = objName,
+                type = obj.GetType().FullName,
+                path = go != null ? CoreDomain.GetTransformPath(go.transform) : objName,
+                active = go != null && go.activeInHierarchy,
+                enabled = beh != null ? (bool?)beh.enabled : (rend != null ? (bool?)rend.enabled : null),
+                layer = go != null ? (int?)go.layer : null,
+                layer_name = go != null ? LayerMask.LayerToName(go.layer) : null,
+                scene = objScene,
+                instance_id = obj.GetInstanceID()
+            });
+        }
+
+        return new
+        {
+            op = "find_objects",
+            type = targetType.FullName,
+            total_found = found.Length,
+            total_matched = totalMatched,
+            returned = results.Count,
+            objects = results
+        };
+    }
+
+    private static object InspectGetMember(JObject body)
+    {
+        string typeName = body?.Value<string>("type");
+        string path = body?.Value<string>("path");
+        string sceneFilter = body?.Value<string>("scene");
+        int? instanceId = body?.Value<int?>("instance_id");
+        string memberPath = body?.Value<string>("member");
+        bool includeNonPublic = body?.Value<bool?>("include_non_public") ?? false;
+        int maxItems = Math.Clamp(body?.Value<int?>("max_items") ?? 16, 0, 128);
+
+        ResolveInspectRoot(typeName, path, sceneFilter, instanceId, out object rootInstance, out Type rootType, out string targetLabel);
+
+        if (string.IsNullOrWhiteSpace(memberPath))
+        {
+            return new
+            {
+                op = "get_member",
+                target = targetLabel,
+                target_type = rootType.FullName,
+                include_non_public = includeNonPublic,
+                members = SummarizeObjectMembers(rootInstance, rootType, includeNonPublic, maxItems)
+            };
+        }
+
+        object current = rootInstance;
+        Type currentType = rootType;
+        var tokens = ParseMemberPath(memberPath);
+
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            var tok = tokens[i];
+            object next;
+            Type nextType;
+
+            if (tok.IsIndex)
+            {
+                if (!TryReadIndex(current, tok.IndexText, out next, out nextType))
+                {
+                    throw new MissingMemberException($"Index '[{tok.IndexText}]' failed on '{currentType?.FullName ?? "null"}' (path '{memberPath}').");
+                }
+            }
+            else
+            {
+                if (!TryReadMember(current, currentType, tok.Name, out next, out nextType, out _, out _))
+                {
+                    string[] sugg = SuggestMembers(currentType, tok.Name, current == null);
+                    throw new MemberNotFoundWithSuggestionsException(
+                        $"Member '{tok.Name}' not found on '{currentType.FullName}' (path '{memberPath}').",
+                        sugg);
+                }
+            }
+
+            current = next;
+            bool isDestroyed = IsDestroyedUnityObject(current, out string destroyedLabel);
+            if (current == null || isDestroyed)
+            {
+                if (i < tokens.Count - 1)
+                {
+                    return new
+                    {
+                        op = "get_member",
+                        target = targetLabel,
+                        member = memberPath,
+                        stopped_at = tok.Raw,
+                        value_type = nextType?.FullName,
+                        is_destroyed = isDestroyed,
+                        value = isDestroyed ? (object)destroyedLabel : null
+                    };
+                }
+                return new
+                {
+                    op = "get_member",
+                    target = targetLabel,
+                    member = memberPath,
+                    value_type = nextType?.FullName,
+                    is_destroyed = isDestroyed,
+                    value = isDestroyed ? (object)destroyedLabel : null
+                };
+            }
+            currentType = current.GetType();
+        }
+
+        return new
+        {
+            op = "get_member",
+            target = targetLabel,
+            member = memberPath,
+            value_type = currentType?.FullName,
+            value = ToInspectValue(current, currentType, maxItems, depth: 0)
+        };
+    }
+
+    private static object InspectSetMember(JObject body)
+    {
+        string typeName = body?.Value<string>("type");
+        string path = body?.Value<string>("path");
+        string sceneFilter = body?.Value<string>("scene");
+        int? instanceId = body?.Value<int?>("instance_id");
+        string memberPath = body?.Value<string>("member");
+        JToken valueToken = body?["value"];
+
+        if (string.IsNullOrWhiteSpace(memberPath))
+            throw new ArgumentException("core/inspect set_member requires 'member'.");
+        if (valueToken == null)
+            throw new ArgumentException("core/inspect set_member requires 'value'.");
+
+        ResolveInspectRoot(typeName, path, sceneFilter, instanceId, out object rootInstance, out Type rootType, out string targetLabel);
+
+        var tokens = ParseMemberPath(memberPath);
+        if (tokens.Count == 0 || tokens[tokens.Count - 1].IsIndex)
+            throw new ArgumentException("core/inspect set_member leaf segment must be a field or property name.");
+
+        object current = rootInstance;
+        Type currentType = rootType;
+        var chain = new List<MemberHop>(Math.Max(0, tokens.Count - 1));
+
+        for (int i = 0; i < tokens.Count - 1; i++)
+        {
+            var tok = tokens[i];
+            object next;
+            PropertyInfo hopProp = null;
+            FieldInfo hopField = null;
+            if (tok.IsIndex)
+            {
+                if (!TryReadIndex(current, tok.IndexText, out next, out _))
+                    throw new MissingMemberException($"Index '[{tok.IndexText}]' failed on '{currentType.FullName}'.");
+            }
+            else if (!TryReadMember(current, currentType, tok.Name, out next, out _, out hopProp, out hopField))
+            {
+                throw new MemberNotFoundWithSuggestionsException(
+                    $"Member '{tok.Name}' not found on '{currentType.FullName}'.",
+                    SuggestMembers(currentType, tok.Name, current == null));
+            }
+
+            if (next == null || IsDestroyedUnityObject(next, out _))
+                throw new NullReferenceException($"Intermediate member '{tok.Raw}' in '{memberPath}' is null or destroyed.");
+
+            chain.Add(new MemberHop
+            {
+                Name = tok.Raw,
+                Parent = current,
+                Property = hopProp,
+                Field = hopField,
+                Value = next
+            });
+            current = next;
+            currentType = next.GetType();
+        }
+
+        string leaf = tokens[tokens.Count - 1].Name;
+        bool isTargetValueType = current != null && currentType.IsValueType;
+        if (isTargetValueType) ValidateValueTypeWriteBackChain(chain, currentType, leaf);
+
+        BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic |
+            (current == null ? BindingFlags.Static : BindingFlags.Instance | BindingFlags.Static);
+
+        var prop = FindPropertyInHierarchy(currentType, leaf, flags);
+        if (prop != null && prop.CanWrite && prop.GetIndexParameters().Length == 0)
+        {
+            object oldVal = prop.CanRead ? prop.GetValue(current) : null;
+            object converted = CoreDomain.ConvertTokenToType(valueToken, prop.PropertyType);
+            prop.SetValue(current, converted);
+            if (isTargetValueType) WriteBackValueTypeChain(chain, current);
+            object newVal = prop.CanRead ? prop.GetValue(current) : converted;
+            EventBus.Emit("inspect_set_member", "core", new { target = targetLabel, member = memberPath });
+            return new
+            {
+                op = "set_member",
+                target = targetLabel,
+                member = memberPath,
+                member_type = prop.PropertyType.FullName,
+                old_value = ToInspectValue(oldVal, prop.PropertyType, 8, 0),
+                new_value = ToInspectValue(newVal, prop.PropertyType, 8, 0)
+            };
+        }
+
+        var field = FindFieldInHierarchy(currentType, leaf, flags);
+        if (field != null && !field.IsInitOnly && !field.IsLiteral)
+        {
+            object oldVal = field.GetValue(current);
+            object converted = CoreDomain.ConvertTokenToType(valueToken, field.FieldType);
+            field.SetValue(current, converted);
+            if (isTargetValueType) WriteBackValueTypeChain(chain, current);
+            object newVal = field.GetValue(current);
+            EventBus.Emit("inspect_set_member", "core", new { target = targetLabel, member = memberPath });
+            return new
+            {
+                op = "set_member",
+                target = targetLabel,
+                member = memberPath,
+                member_type = field.FieldType.FullName,
+                old_value = ToInspectValue(oldVal, field.FieldType, 8, 0),
+                new_value = ToInspectValue(newVal, field.FieldType, 8, 0)
+            };
+        }
+
+        throw new MemberNotFoundWithSuggestionsException(
+            $"Writable field or property '{leaf}' not found on '{currentType.FullName}'.",
+            SuggestMembers(currentType, leaf, current == null));
+    }
+
+    // --- Path Parsing & Indexing ---
+
+    private struct PathToken
+    {
+        public bool IsIndex;
+        public string Name;
+        public string IndexText;
+        public string Raw;
+    }
+
+    private static List<PathToken> ParseMemberPath(string path)
+    {
+        var list = new List<PathToken>();
+        if (string.IsNullOrWhiteSpace(path)) return list;
+        int i = 0;
+        int n = path.Length;
+        while (i < n)
+        {
+            while (i < n && (path[i] == '.' || char.IsWhiteSpace(path[i]))) i++;
+            if (i >= n) break;
+
+            if (path[i] == '[')
+            {
+                int close = path.IndexOf(']', i + 1);
+                if (close < 0)
+                {
+                    string rem = path.Substring(i + 1).Trim();
+                    list.Add(new PathToken { IsIndex = true, IndexText = rem, Raw = "[" + rem + "]" });
+                    break;
+                }
+                string inner = path.Substring(i + 1, close - i - 1).Trim();
+                list.Add(new PathToken { IsIndex = true, IndexText = inner, Raw = "[" + inner + "]" });
+                i = close + 1;
+            }
+            else
+            {
+                int start = i;
+                while (i < n && path[i] != '.' && path[i] != '[') i++;
+                string seg = path.Substring(start, i - start).Trim();
+                if (seg.Length > 0)
+                    list.Add(new PathToken { IsIndex = false, Name = seg, Raw = seg });
+            }
+        }
+        return list;
+    }
+
+    private static bool TryReadIndex(object target, string rawIndex, out object value, out Type valueType)
+    {
+        value = null;
+        valueType = null;
+        if (target == null || string.IsNullOrWhiteSpace(rawIndex)) return false;
+
+        string idx = rawIndex.Trim();
+        bool quoted = (idx.Length >= 2 && ((idx[0] == '"' && idx[idx.Length - 1] == '"') || (idx[0] == '\'' && idx[idx.Length - 1] == '\'')));
+        string unquoted = quoted ? idx.Substring(1, idx.Length - 2) : idx;
+
+        if (target is IDictionary dict)
+        {
+            if (dict.Contains(unquoted))
+            {
+                value = dict[unquoted];
+                valueType = value?.GetType() ?? typeof(object);
+                return true;
+            }
+            if (!quoted && int.TryParse(unquoted, NumberStyles.Integer, CultureInfo.InvariantCulture, out int intKey) && dict.Contains(intKey))
+            {
+                value = dict[intKey];
+                valueType = value?.GetType() ?? typeof(object);
+                return true;
+            }
+            // Fallback: match key by ToString()
+            foreach (DictionaryEntry de in dict)
+            {
+                if (de.Key != null && string.Equals(de.Key.ToString(), unquoted, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = de.Value;
+                    valueType = value?.GetType() ?? typeof(object);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (!quoted && int.TryParse(unquoted, NumberStyles.Integer, CultureInfo.InvariantCulture, out int elemIdx) && elemIdx >= 0)
+        {
+            if (target is IList list)
+            {
+                if (elemIdx >= list.Count) return false;
+                value = list[elemIdx];
+                valueType = value?.GetType() ?? typeof(object);
+                return true;
+            }
+            if (target is IEnumerable seq && !(target is string))
+            {
+                int cur = 0;
+                foreach (var item in seq)
+                {
+                    if (cur == elemIdx)
+                    {
+                        value = item;
+                        valueType = value?.GetType() ?? typeof(object);
+                        return true;
+                    }
+                    cur++;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // --- Root Resolution ---
+
+    private static void ResolveInspectRoot(
+        string typeName,
+        string path,
+        string sceneFilter,
+        int? instanceId,
+        out object instance,
+        out Type type,
+        out string label)
+    {
+        Type resolvedType = !string.IsNullOrWhiteSpace(typeName) ? CoreDomain.ResolveType(typeName) : null;
+        if (!string.IsNullOrWhiteSpace(typeName) && resolvedType == null)
+            throw new TypeLoadException($"Type '{typeName}' could not be resolved.");
+
+        if (instanceId.HasValue)
+        {
+            Type searchType = (resolvedType != null && typeof(UnityEngine.Object).IsAssignableFrom(resolvedType))
+                ? resolvedType
+                : typeof(UnityEngine.Object);
+            UnityEngine.Object hit = null;
+            foreach (var obj in Resources.FindObjectsOfTypeAll(searchType))
+            {
+                if (obj != null && obj.GetInstanceID() == instanceId.Value)
+                {
+                    hit = obj;
+                    break;
+                }
+            }
+            if (hit == null)
+                throw new KeyNotFoundException($"UnityEngine.Object with instance_id {instanceId.Value} not found.");
+            instance = hit;
+            type = hit.GetType();
+            label = $"{type.Name}#{instanceId.Value}({hit.name})";
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            if (resolvedType == null)
+                throw new ArgumentException("core/inspect requires 'type', 'path', or 'instance_id'.");
+            instance = null;
+            type = resolvedType;
+            label = resolvedType.FullName;
+            return;
+        }
+
+        GameObject go = FindGameObjectByPath(path, sceneFilter);
+        if (go == null)
+            throw new KeyNotFoundException($"GameObject at path '{path}' not found" + (!string.IsNullOrEmpty(sceneFilter) ? $" in scene '{sceneFilter}'." : "."));
+
+        if (resolvedType == null || resolvedType == typeof(GameObject))
+        {
+            instance = go;
+            type = typeof(GameObject);
+            label = CoreDomain.GetTransformPath(go.transform);
+            return;
+        }
+
+        if (typeof(Component).IsAssignableFrom(resolvedType))
+        {
+            var comp = go.GetComponent(resolvedType);
+            if (comp == null)
+                throw new KeyNotFoundException($"Component '{resolvedType.FullName}' not found on GameObject '{path}'.");
+            instance = comp;
+            type = comp.GetType();
+            label = $"{CoreDomain.GetTransformPath(go.transform)}::{type.Name}";
+            return;
+        }
+
+        throw new ArgumentException($"Type '{resolvedType.FullName}' is not a Component or GameObject (cannot look up on path '{path}').");
+    }
+
+    private static GameObject FindGameObjectByPath(string path, string sceneFilter)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+
+        if (string.IsNullOrEmpty(sceneFilter))
+        {
+            var direct = GameObject.Find(path);
+            if (direct != null) return direct;
+        }
+
+        string normalized = path.Trim('/');
+        if (normalized.Length == 0) return null;
+
+        int slashIdx = normalized.IndexOf('/');
+        string rootName = slashIdx >= 0 ? normalized.Substring(0, slashIdx) : normalized;
+        string childPath = slashIdx >= 0 ? normalized.Substring(slashIdx + 1) : null;
+
+        var roots = new List<GameObject>(64);
+        int sceneCount = SceneManager.sceneCount;
+        for (int i = 0; i < sceneCount; i++)
+        {
+            Scene scene = SceneManager.GetSceneAt(i);
+            if (!string.IsNullOrEmpty(sceneFilter) &&
+                scene.name.IndexOf(sceneFilter, StringComparison.OrdinalIgnoreCase) < 0)
+                continue;
+            var hit = FindInSceneByPath(scene, rootName, childPath, roots);
+            if (hit != null) return hit;
+        }
+
+        if (string.IsNullOrEmpty(sceneFilter) ||
+            "DontDestroyOnLoad".IndexOf(sceneFilter, StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            var mgr = Chainloader.ManagerObject;
+            if (mgr != null && mgr.scene.IsValid())
+            {
+                var ddolHit = FindInSceneByPath(mgr.scene, rootName, childPath, roots);
+                if (ddolHit != null) return ddolHit;
+            }
+        }
+
+        return null;
+    }
+
+    private static GameObject FindInSceneByPath(Scene scene, string rootName, string childPath, List<GameObject> rootsBuffer)
+    {
+        if (!scene.IsValid() || !scene.isLoaded) return null;
+        rootsBuffer.Clear();
+        scene.GetRootGameObjects(rootsBuffer);
+
+        for (int i = 0; i < rootsBuffer.Count; i++)
+        {
+            var root = rootsBuffer[i];
+            if (root == null || !string.Equals(root.name, rootName, StringComparison.Ordinal)) continue;
+            if (childPath == null) return root;
+            Transform child = root.transform.Find(childPath);
+            if (child != null) return child.gameObject;
+        }
+
+        string[] segments = childPath != null ? childPath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries) : null;
+        for (int i = 0; i < rootsBuffer.Count; i++)
+        {
+            var root = rootsBuffer[i];
+            if (root == null || !string.Equals(root.name, rootName, StringComparison.OrdinalIgnoreCase)) continue;
+            if (segments == null || segments.Length == 0) return root;
+
+            Transform cur = root.transform;
+            for (int s = 0; s < segments.Length && cur != null; s++)
+            {
+                Transform next = cur.Find(segments[s]);
+                if (next == null)
+                {
+                    int childCount = cur.childCount;
+                    for (int c = 0; c < childCount; c++)
+                    {
+                        var candidate = cur.GetChild(c);
+                        if (string.Equals(candidate.name, segments[s], StringComparison.OrdinalIgnoreCase))
+                        {
+                            next = candidate;
+                            break;
+                        }
+                    }
+                }
+                cur = next;
+            }
+            if (cur != null) return cur.gameObject;
+        }
+        return null;
+    }
+
+    // --- Reflection & Formatting Helpers ---
+
+    private static bool IsDestroyedUnityObject(object o, out string label)
+    {
+        label = null;
+        if (o is UnityEngine.Object uo && !ReferenceEquals(uo, null) && uo == null)
+        {
+            label = $"<destroyed {o.GetType().Name}>";
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryReadMember(
+        object instance,
+        Type type,
+        string name,
+        out object value,
+        out Type valueType,
+        out PropertyInfo matchedProperty,
+        out FieldInfo matchedField)
+    {
+        value = null;
+        valueType = null;
+        matchedProperty = null;
+        matchedField = null;
+        if (type == null || string.IsNullOrEmpty(name)) return false;
+
+        BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic |
+            (instance == null ? BindingFlags.Static : BindingFlags.Instance | BindingFlags.Static);
+
+        var prop = FindPropertyInHierarchy(type, name, flags);
+        if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0)
+        {
+            matchedProperty = prop;
+            valueType = prop.PropertyType;
+            value = prop.GetValue(instance);
+            return true;
+        }
+
+        var field = FindFieldInHierarchy(type, name, flags);
+        if (field != null)
+        {
+            matchedField = field;
+            valueType = field.FieldType;
+            value = field.GetValue(instance);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static PropertyInfo FindPropertyInHierarchy(Type type, string name, BindingFlags flags)
+    {
+        for (Type cur = type; cur != null; cur = cur.BaseType)
+        {
+            var props = cur.GetProperties(flags | BindingFlags.DeclaredOnly);
+            for (int i = 0; i < props.Length; i++)
+            {
+                var p = props[i];
+                if (p.Name == name && p.GetIndexParameters().Length == 0) return p;
+            }
+        }
+        return null;
+    }
+
+    private static FieldInfo FindFieldInHierarchy(Type type, string name, BindingFlags flags)
+    {
+        for (Type cur = type; cur != null; cur = cur.BaseType)
+        {
+            var field = cur.GetField(name, flags | BindingFlags.DeclaredOnly);
+            if (field != null) return field;
+        }
+        return null;
+    }
+
+    private static string[] SuggestMembers(Type type, string query, bool staticOnly)
+    {
+        if (type == null) return Array.Empty<string>();
+        BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic |
+            (staticOnly ? BindingFlags.Static : BindingFlags.Instance | BindingFlags.Static);
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            for (Type cur = type; cur != null && cur != typeof(object); cur = cur.BaseType)
+            {
+                foreach (var f in cur.GetFields(flags | BindingFlags.DeclaredOnly))
+                    if (!f.Name.StartsWith("<", StringComparison.Ordinal)) names.Add(f.Name);
+                foreach (var p in cur.GetProperties(flags | BindingFlags.DeclaredOnly))
+                    if (p.GetIndexParameters().Length == 0) names.Add(p.Name);
+            }
+        }
+        catch { }
+
+        string q = (query ?? string.Empty).TrimStart('_').ToLowerInvariant();
+        return names
+            .OrderByDescending(n =>
+            {
+                string nl = n.TrimStart('_').ToLowerInvariant();
+                if (nl == q) return 100;
+                if (nl.StartsWith(q, StringComparison.Ordinal)) return 50;
+                if (q.Length >= 2 && nl.IndexOf(q, StringComparison.Ordinal) >= 0) return 25;
+                return 0;
+            })
+            .ThenBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .Take(8)
+            .ToArray();
+    }
+
+    private static bool IsCloningUnityAssetProperty(object instance, string propName)
+    {
+        if (instance == null) return false;
+        if (instance is Renderer && (propName == "material" || propName == "materials")) return true;
+        if (instance is MeshFilter && propName == "mesh") return true;
+        if (instance is PostProcessVolume && propName == "profile") return true;
+        return false;
+    }
+
+    private static Dictionary<string, object> SummarizeObjectMembers(object instance, Type type, bool includeNonPublic, int maxItems)
+    {
+        var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+        BindingFlags flags = BindingFlags.Public | (includeNonPublic ? BindingFlags.NonPublic : 0) |
+            (instance == null ? BindingFlags.Static : BindingFlags.Instance);
+        int fieldCap = includeNonPublic ? 128 : 64;
+        int totalCap = includeNonPublic ? 192 : 96;
+
+        for (Type cur = type; cur != null && cur != typeof(object) && cur != typeof(MonoBehaviour); cur = cur.BaseType)
+        {
+            foreach (var f in cur.GetFields(flags | BindingFlags.DeclaredOnly))
+            {
+                if (dict.Count >= fieldCap) break;
+                if (f.Name.StartsWith("<", StringComparison.Ordinal) || dict.ContainsKey(f.Name)) continue;
+                try { dict[f.Name] = ToInspectValue(f.GetValue(instance), f.FieldType, maxItems, 1); }
+                catch (Exception ex) { dict[f.Name] = $"<error: {ex.Message}>"; }
+            }
+        }
+
+        for (Type cur = type; cur != null && cur != typeof(object) && cur != typeof(MonoBehaviour); cur = cur.BaseType)
+        {
+            foreach (var p in cur.GetProperties(flags | BindingFlags.DeclaredOnly))
+            {
+                if (dict.Count >= totalCap) break;
+                if (!p.CanRead || p.GetIndexParameters().Length != 0 || dict.ContainsKey(p.Name)) continue;
+                if (IsCloningUnityAssetProperty(instance, p.Name))
+                {
+                    dict[p.Name] = "<skipped: clones asset; inspect shared*>";
+                    continue;
+                }
+                try { dict[p.Name] = ToInspectValue(p.GetValue(instance), p.PropertyType, maxItems, 1); }
+                catch (Exception ex) { dict[p.Name] = $"<error: {ex.Message}>"; }
+            }
+        }
+        return dict;
+    }
+
+    private static object ToInspectValue(object val, Type declaredType, int maxItems, int depth)
+    {
+        if (val == null) return null;
+        if (IsDestroyedUnityObject(val, out string destroyedLabel)) return destroyedLabel;
+
+        Type t = val.GetType();
+        if (t.IsPrimitive || val is string || val is decimal || t.IsEnum ||
+            val is Vector2 || val is Vector3 || val is Vector4 || val is Quaternion ||
+            val is Color || val is Bounds || val is LayerMask || val is UnityEngine.Object)
+        {
+            return CoreDomain.ToJsonSafeValue(val, declaredType);
+        }
+
+        if (depth <= 1 && maxItems > 0)
+        {
+            if (val is IDictionary dict)
+            {
+                var items = new List<object>();
+                int n = 0;
+                foreach (DictionaryEntry de in dict)
+                {
+                    if (n >= maxItems) break;
+                    items.Add(new
+                    {
+                        key = ToInspectValue(de.Key, de.Key?.GetType(), 0, depth + 1),
+                        value = ToInspectValue(de.Value, de.Value?.GetType(), 0, depth + 1)
+                    });
+                    n++;
+                }
+                return new { type = t.Name, count = dict.Count, items };
+            }
+            if (val is IEnumerable seq)
+            {
+                int? knownCount = val is ICollection col ? col.Count : TryGetEnumerableCount(val);
+                var items = new List<object>();
+                int n = 0;
+                try
+                {
+                    foreach (var item in seq)
+                    {
+                        if (n >= maxItems) break;
+                        items.Add(ToInspectValue(item, item?.GetType(), 0, depth + 1));
+                        n++;
+                    }
+                }
+                catch { }
+                return new { type = t.Name, count = knownCount ?? items.Count, truncated = knownCount.HasValue && knownCount.Value > items.Count, items };
+            }
+        }
+
+        return CoreDomain.ToJsonSafeValue(val, declaredType);
+    }
+
+    private static int? TryGetEnumerableCount(object val)
+    {
+        try
+        {
+            var prop = val.GetType().GetProperty("Count", BindingFlags.Public | BindingFlags.Instance);
+            if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0 && prop.PropertyType == typeof(int))
+                return (int)prop.GetValue(val);
+        }
+        catch { }
+        return null;
+    }
+
+    private static void ValidateValueTypeWriteBackChain(List<MemberHop> chain, Type leafOwnerType, string leafName)
+    {
+        if (chain.Count == 0)
+            throw new InvalidOperationException($"Cannot set '{leafName}' on value type '{leafOwnerType.FullName}' without a writable parent container.");
+        for (int k = chain.Count - 1; k >= 0; k--)
+        {
+            var hop = chain[k];
+            bool canWrite = (hop.Property != null && hop.Property.CanWrite && hop.Property.GetIndexParameters().Length == 0)
+                || (hop.Field != null && !hop.Field.IsInitOnly && !hop.Field.IsLiteral);
+            if (!canWrite)
+                throw new InvalidOperationException($"Cannot set '{leafName}' on nested value type '{leafOwnerType.FullName}' because parent member '{hop.Name}' is read-only.");
+            if (hop.Parent == null || !hop.Parent.GetType().IsValueType) return;
+        }
+        throw new InvalidOperationException($"Cannot propagate value-type mutation for '{leafName}' because the root target is a value type.");
+    }
+
+    private static void WriteBackValueTypeChain(List<MemberHop> chain, object mutatedLeafOwner)
+    {
+        object valToWrite = mutatedLeafOwner;
+        for (int k = chain.Count - 1; k >= 0; k--)
+        {
+            var hop = chain[k];
+            if (hop.Property != null) hop.Property.SetValue(hop.Parent, valToWrite);
+            else if (hop.Field != null) hop.Field.SetValue(hop.Parent, valToWrite);
+            if (hop.Parent == null || !hop.Parent.GetType().IsValueType) break;
+            valToWrite = hop.Parent;
+        }
+    }
+}

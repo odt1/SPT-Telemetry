@@ -51,6 +51,7 @@ internal sealed class LoopbackServer
     private readonly BenchRunner _bench;
     private readonly SurgicalProbeRunner _probes;
     private readonly AllocProfilerRunner _alloc;
+    private readonly GpuProbeRunner _gpuProbe;
     private readonly string _capturesRoot;
     private readonly Func<object> _statusProvider;
     private readonly Func<bool> _isRemoteControlEnabled;
@@ -90,7 +91,8 @@ internal sealed class LoopbackServer
         string capturesRoot,
         Func<object> statusProvider,
         Func<bool> isRemoteControlEnabled = null,
-        HangWatchdog hangWatchdog = null)
+        HangWatchdog hangWatchdog = null,
+        GpuProbeRunner gpuProbe = null)
     {
         _port = port;
         _mainThread = mainThread;
@@ -99,6 +101,7 @@ internal sealed class LoopbackServer
         _bench = bench;
         _probes = probes;
         _alloc = alloc;
+        _gpuProbe = gpuProbe;
         _capturesRoot = capturesRoot;
         _statusProvider = statusProvider;
         _isRemoteControlEnabled = isRemoteControlEnabled;
@@ -515,6 +518,54 @@ internal sealed class LoopbackServer
                     else if (method == "GET" && path == "/probe/status")
                     {
                         payload = await _mainThread.RunAsync(() => _probes.GetStatus()).ConfigureAwait(false);
+                    }
+                    else if (method == "POST" && path == "/gpuprobe/run")
+                    {
+                        if (!remoteEnabled)
+                        {
+                            statusCode = 403;
+                            payload = BuildRemoteControlDisabledPayload(method, path);
+                        }
+                        else if (_gpuProbe == null)
+                        {
+                            statusCode = 503;
+                            payload = new { error = "GPU probe runner not initialized." };
+                        }
+                        else
+                        {
+                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            float dur = body?.Value<float?>("duration_sec") ?? 3.0f;
+                            bool trackBuffers = body?.Value<bool?>("track_compute_buffers") ?? true;
+                            bool hookD3d = body?.Value<bool?>("hook_d3d_context") ?? true;
+                            string camFilter = body?.Value<string>("camera");
+                            payload = await _mainThread.RunAsync(() =>
+                            {
+                                EnsureRemoteControlEnabled(method, path);
+                                return _gpuProbe.Start(dur, trackBuffers, hookD3d, camFilter);
+                            }).ConfigureAwait(false);
+                        }
+                    }
+                    else if (method == "POST" && path == "/gpuprobe/stop")
+                    {
+                        if (_gpuProbe == null)
+                        {
+                            statusCode = 503;
+                            payload = new { error = "GPU probe runner not initialized." };
+                        }
+                        else
+                        {
+                            payload = await _mainThread.RunAsync(() =>
+                            {
+                                _gpuProbe.StopEarly();
+                                return _gpuProbe.GetStatus();
+                            }).ConfigureAwait(false);
+                        }
+                    }
+                    else if (method == "GET" && path == "/gpuprobe/status")
+                    {
+                        payload = _gpuProbe != null
+                            ? await _mainThread.RunAsync(() => _gpuProbe.GetStatus()).ConfigureAwait(false)
+                            : new { running = false, native_ready = false };
                     }
                     else if (method == "POST" && path == "/alloc/run")
                     {

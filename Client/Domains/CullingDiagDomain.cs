@@ -80,6 +80,7 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         object perfectCulling = InspectPerfectCulling(inRaid, isHeadless, qualityLodBias, anomalies);
         object screenSwitchers = InspectScreenDistanceSwitchers(inRaid, isHeadless, refPos, topN, anomalies);
         object lodGroups = InspectLodGroups(mainCam, qualityLodBias, fastMode, anomalies);
+        object disablerCulling = InspectDisablerCullingObjects(inRaid, isHeadless, mainCam, gw?.MainPlayer, fastMode, topN, anomalies);
         object engineFixes = InspectEngineFixesCulling(infoNotes);
 
         return new
@@ -96,7 +97,96 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
             perfect_culling = perfectCulling,
             screen_distance_switchers = screenSwitchers,
             lod_groups = lodGroups,
+            disabler_culling_objects = disablerCulling,
             enginefixes = engineFixes
+        };
+    }
+
+    private static FieldInfo _dcoComponentsField;
+    private static bool _dcoComponentsFieldResolved;
+
+    private static object InspectDisablerCullingObjects(
+        bool inRaid,
+        bool isHeadless,
+        Camera mainCam,
+        Player mainPlayer,
+        bool fastMode,
+        int topN,
+        List<string> anomalies)
+    {
+        int total = 0, enabledCount = 0, hasEnteredCount = 0, lockedCount = 0;
+        var activeRows = new List<object>();
+        double? camToPlayerDistM = null;
+        try
+        {
+            if (mainCam != null && mainPlayer != null && mainPlayer.Transform != null)
+                camToPlayerDistM = Math.Round(Vector3.Distance(mainCam.transform.position, mainPlayer.Position), 2);
+        }
+        catch { }
+
+        try
+        {
+            IList<DisablerCullingObjectBase> list = null;
+            if (Singleton<IComponentSystem<DisablerCullingObjectBase>>.Instantiated)
+            {
+                var dcoSys = Singleton<IComponentSystem<DisablerCullingObjectBase>>.Instance;
+                if (dcoSys != null && !(dcoSys is UnityEngine.Object uo && uo == null))
+                {
+                    if (!_dcoComponentsFieldResolved)
+                    {
+                        _dcoComponentsFieldResolved = true;
+                        for (Type t = dcoSys.GetType(); t != null; t = t.BaseType)
+                        {
+                            var fi = t.GetField("Components", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
+                            if (fi != null) { _dcoComponentsField = fi; break; }
+                        }
+                    }
+                    list = _dcoComponentsField?.GetValue(dcoSys) as IList<DisablerCullingObjectBase>;
+                }
+            }
+
+            IEnumerable<DisablerCullingObject> seq = list != null
+                ? list.OfType<DisablerCullingObject>()
+                : (!fastMode ? UnityEngine.Object.FindObjectsByType<DisablerCullingObject>(FindObjectsInactive.Exclude, FindObjectsSortMode.None) : Array.Empty<DisablerCullingObject>());
+
+            foreach (var dco in seq)
+            {
+                if (dco == null) continue;
+                total++;
+                if (dco.enabled) enabledCount++;
+                bool hasEntered = dco.HasEntered;
+                bool locked = dco._lockState;
+                if (hasEntered) hasEnteredCount++;
+                if (locked) lockedCount++;
+                if ((hasEntered || locked) && activeRows.Count < topN)
+                {
+                    activeRows.Add(new
+                    {
+                        name = dco.name,
+                        enabled = dco.enabled,
+                        has_entered = hasEntered,
+                        locked,
+                        entered_colliders = dco._enteredColliders?.Count ?? 0,
+                        components_to_turn_off = dco._componentsToTurnOff?.Count ?? 0
+                    });
+                }
+            }
+        }
+        catch { }
+
+        if (inRaid && !isHeadless && lockedCount > 0 && camToPlayerDistM.HasValue && camToPlayerDistM.Value > 5.0)
+        {
+            anomalies.Add($"DISABLER_CULLING_LOCKED_MISMATCH:locked={lockedCount},cam_to_player={camToPlayerDistM.Value:F1}m");
+        }
+
+        return new
+        {
+            total,
+            enabled_count = enabledCount,
+            has_entered_count = hasEnteredCount,
+            locked_count = lockedCount,
+            cam_to_player_dist_m = camToPlayerDistM,
+            active_or_locked = activeRows
         };
     }
 

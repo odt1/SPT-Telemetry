@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ODT-Telemetry Interactive Report</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--crit:#f85149;--high:#ff7b72;--med:#d29922;--low:#58a6ff;--ok:#3fb950;--mono:ui-monospace,SFMono-Regular,Consolas,monospace;}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+h1,h2,h3{margin:0 0 10px;font-weight:600}
+h1{font-size:20px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+h2{font-size:15px;color:var(--accent);border-bottom:1px solid var(--border);padding-bottom:6px;margin-top:20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:14px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px}
+.kv{display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:2px 0;border-bottom:1px dashed #21262d}
+.kv:last-child{border-bottom:none}
+.k{color:var(--muted)}
+.v{font-family:var(--mono);text-align:right;word-break:break-word}
+.badge{display:inline-block;padding:2px 7px;border-radius:12px;font-size:11px;font-weight:700;font-family:var(--mono)}
+.b-CRITICAL{background:#490202;color:#ff7b72;border:1px solid var(--crit)}
+.b-HIGH{background:#3c1618;color:var(--high);border:1px solid var(--high)}
+.b-MEDIUM{background:#342608;color:var(--med);border:1px solid var(--med)}
+.b-LOW,.b-INFO{background:#122338;color:var(--low);border:1px solid var(--low)}
+.b-OK{background:#122d1b;color:var(--ok);border:1px solid var(--ok)}
+.bar{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 14px}
+button.tab{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 11px;cursor:pointer;font-size:12px}
+button.tab.active{background:#1f6feb;border-color:#388bfd;color:#fff}
+input.search{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:13px;min-width:220px}
+table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:6px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+th{color:var(--muted);font-weight:600;position:sticky;top:0;background:var(--panel)}
+.mono{font-family:var(--mono);font-size:12px}
+.scroll{max-height:360px;overflow:auto;border:1px solid var(--border);border-radius:6px;background:var(--panel)}
+canvas{width:100%;height:190px;display:block;background:#090c10;border:1px solid var(--border);border-radius:6px}
+.finding{padding:8px 10px;border-left:3px solid var(--border);background:var(--panel);border-radius:4px;margin-bottom:8px}
+.f-CRITICAL{border-left-color:var(--crit)}
+.f-HIGH{border-left-color:var(--high)}
+.f-MEDIUM{border-left-color:var(--med)}
+.f-LOW,.f-INFO{border-left-color:var(--low)}
+details{margin-top:4px}
+pre{background:#090c10;border:1px solid var(--border);padding:8px;border-radius:6px;overflow:auto;font:11.5px/1.4 var(--mono);max-height:240px;white-space:pre-wrap}
+.warn-banner{background:#3c1618;border:1px solid var(--crit);padding:10px 12px;border-radius:6px;margin-bottom:12px}
+.muted{color:var(--muted)}
+</style>
+</head>
+<body>
+<div id="app">Loading ODT-Telemetry report...</div>
+<script id="telem-data" type="application/json">__TELEM_JSON__</script>
+<script>
+(function(){
+const D = JSON.parse(document.getElementById("telem-data").textContent || "{}");
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = (v, d=1) => (v == null || isNaN(v)) ? "-" : Number(v).toFixed(d);
+const SYMPTOMS = [
+  {id:"all", label:"All", cats:null, subs:null},
+  {id:"crash", label:"Crash / Freeze", cats:["crash","hang"], subs:["Memory","Player","Backend"]},
+  {id:"perf", label:"Stutters / Low FPS", cats:["perf","memory"], subs:["Camera","Culling","Memory","Physics","Bot AI"]},
+  {id:"physics", label:"Ragdolls / Physics", cats:["physics"], subs:["Ragdoll","Physics","Player"]},
+  {id:"bots", label:"Bot AI / Vision", cats:["bots","crash"], subs:["Bot AI"]},
+  {id:"visuals", label:"Visuals / Shaders / Culling", cats:["visuals"], subs:["Camera","Culling","Textures"]},
+  {id:"conflict", label:"Mod Conflicts", cats:["conflict","config"], subs:null}
+];
+let activeSym = "all", hideNoise = true, changedOnly = false, searchQ = "";
+
+function matchSym(cat, subText){
+  if(activeSym === "all") return true;
+  const s = SYMPTOMS.find(x => x.id === activeSym);
+  if(!s) return true;
+  if(cat && s.cats && s.cats.includes(String(cat).toLowerCase())) return true;
+  if(subText && s.subs && s.subs.some(k => String(subText).toLowerCase().includes(k.toLowerCase()))) return true;
+  return !s.cats && !s.subs;
+}
+
+function drawChart(canvasId, xs, ys, ys2, events, labelY){
+  const c = document.getElementById(canvasId);
+  if(!c || !xs || xs.length < 2) return;
+  const ctx = c.getContext("2d");
+  const w = c.width = c.clientWidth * (window.devicePixelRatio || 1);
+  const h = c.height = 190 * (window.devicePixelRatio || 1);
+  const pad = {l:48,r:14,t:16,b:24};
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  const minX = xs[0], maxX = Math.max(xs[xs.length-1], minX + 0.1);
+  let maxY = 1;
+  for(const v of ys) if(v > maxY) maxY = v;
+  maxY = Math.min(Math.max(maxY * 1.12, 16), 250);
+
+  ctx.clearRect(0,0,w,h);
+  ctx.strokeStyle = "#21262d"; ctx.lineWidth = 1;
+  ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
+  for(let i=0;i<=4;i++){
+    const gy = pad.t + ph * (1 - i/4);
+    ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(w - pad.r, gy); ctx.stroke();
+    ctx.fillText((maxY * i / 4).toFixed(0) + labelY, 4, gy + 4);
+  }
+  const toX = x => pad.l + ((x - minX) / (maxX - minX)) * pw;
+  const toY = y => pad.t + ph * (1 - Math.min(y, maxY) / maxY);
+
+  if(ys2 && ys2.length === xs.length){
+    ctx.strokeStyle = "#d29922"; ctx.lineWidth = 1.2; ctx.beginPath();
+    xs.forEach((x,i) => i ? ctx.lineTo(toX(x), toY(ys2[i])) : ctx.moveTo(toX(x), toY(ys2[i])));
+    ctx.stroke();
+  }
+  ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 1.6; ctx.beginPath();
+  xs.forEach((x,i) => i ? ctx.lineTo(toX(x), toY(ys[i])) : ctx.moveTo(toX(x), toY(ys[i])));
+  ctx.stroke();
+
+  if(events && events.length){
+    for(const ev of events){
+      if(ev.time_s == null || ev.time_s < minX || ev.time_s > maxX) continue;
+      const ex = toX(ev.time_s);
+      ctx.strokeStyle = ev.kind === "error" || ev.kind === "hang" ? "#f85149" : "#3fb950";
+      ctx.beginPath(); ctx.moveTo(ex, pad.t); ctx.lineTo(ex, pad.t + ph); ctx.stroke();
+    }
+  }
+  ctx.fillStyle = "#8b949e";
+  ctx.fillText(minX.toFixed(0)+"s", pad.l, h - 6);
+  ctx.fillText(maxX.toFixed(0)+"s", w - pad.r - 36, h - 6);
+}
+
+function render(){
+  const sys = D.system || {}, fr = D.frames || {}, mem = D.memory || {};
+  const findings = (D.findings || []).filter(f => matchSym(f.category, f.title + " " + f.domain));
+  const errs = (D.top_errors || []).filter(e => (!hideNoise || !e.is_noise) && (!searchQ || JSON.stringify(e).toLowerCase().includes(searchQ)));
+  const subs = (D.subsystem_suspects || []).filter(s => matchSym(null, s.subsystem));
+  const colls = (D.harmony_collisions || []).filter(c => matchSym(null, c.subsystem) && (!searchQ || JSON.stringify(c).toLowerCase().includes(searchQ)));
+  const cfgs = (D.configs || []).filter(c => (!changedOnly || !c.is_default) && (!searchQ || JSON.stringify(c).toLowerCase().includes(searchQ)));
+
+  let html = `<h1>ODT-Telemetry Report <span class="badge b-INFO">${esc(sys.capture_id || "capture")}</span> <span class="badge b-OK">${esc(D.source_kind || "replay")}</span></h1>`;
+  if(sys.engine_fixes_disabled_all){
+    html += `<div class="warn-banner"><strong>WARNING:</strong> EngineFixes 'Disable all fixes (A/B test)' is currently ON (disabled_all=true).</div>`;
+  }
+  if(D.session_delta && (D.session_delta.added_mods?.length || D.session_delta.updated_mods?.length || D.session_delta.changed_config_files?.length)){
+    const sd = D.session_delta;
+    html += `<div class="card" style="margin-bottom:12px"><h3>Changes Since Last ${sd.baseline_was_clean?"Clean ":""}Session (${esc(sd.baseline_utc)})</h3>
+      ${sd.added_mods?.length?`<div><strong>Added:</strong> ${esc(sd.added_mods.join(", "))}</div>`:""}
+      ${sd.updated_mods?.length?`<div><strong>Updated:</strong> ${esc(sd.updated_mods.join(", "))}</div>`:""}
+      ${sd.removed_mods?.length?`<div><strong>Removed:</strong> ${esc(sd.removed_mods.join(", "))}</div>`:""}
+      ${sd.changed_config_files?.length?`<div><strong>Changed Configs:</strong> ${esc(sd.changed_config_files.join(", "))}</div>`:""}
+    </div>`;
+  }
+
+  html += `<div class="grid">
+    <div class="card"><h3>System & Runtime</h3>
+      <div class="kv"><span class="k">Map / Raid</span><span class="v">${esc(sys.map||"?")} (${sys.in_raid?"in_raid":"menu"})</span></div>
+      <div class="kv"><span class="k">CPU</span><span class="v">${esc(sys.cpu||"?")} (${sys.active_logical_cores||sys.cpu_logical_cores||"?"}/${sys.cpu_logical_cores||"?"})</span></div>
+      <div class="kv"><span class="k">GPU</span><span class="v">${esc(sys.gpu||"?")} (${sys.gpu_vram_mb||"?"} MB)</span></div>
+      <div class="kv"><span class="k">RAM / OS</span><span class="v">${sys.system_ram_mb||"?"} MB | ${esc(sys.wine_proton||sys.os_version||"?")}</span></div>
+      <div class="kv"><span class="k">Mods</span><span class="v">${sys.client_mods_count||0} client${sys.server_mods_count!=null?", "+sys.server_mods_count+" server":""}</span></div>
+    </div>
+    <div class="card"><h3>Performance</h3>
+      <div class="kv"><span class="k">FPS p50 / p95</span><span class="v">${fmt(fr.fps_p50)} / ${fmt(fr.fps_p95)} FPS</span></div>
+      <div class="kv"><span class="k">dt p50 / p95 / max</span><span class="v">${fmt(fr.p50_dt_ms,2)} / ${fmt(fr.p95_dt_ms,2)} / ${fmt(fr.max_dt_ms,1)} ms</span></div>
+      <div class="kv"><span class="k">Stages U/Pre/Post/PW</span><span class="v">${fmt(fr.stage_update_mean_ms,2)} / ${fmt(fr.stage_prelate_mean_ms,2)} / ${fmt(fr.stage_postlate_mean_ms,2)} / ${fmt(fr.stage_present_wait_mean_ms,2)}</span></div>
+      <div class="kv"><span class="k">GC / Freezes / Hitches</span><span class="v">${fr.gc_gen0_frames||0} / ${D.gameplay_freezes||0} (+${D.loading_stalls||0} load) / ${D.sampled_hitches||0}</span></div>
+      <div class="kv"><span class="k">Real / Noise Errors</span><span class="v">${D.real_errors||0} / ${D.noise_errors||0}</span></div>
+    </div>
+    <div class="card"><h3>Memory & Pools</h3>
+      <div class="kv"><span class="k">Private / Mono</span><span class="v">${fmt(mem.process_private_mb)} / ${fmt(mem.mono_used_mb)} MB</span></div>
+      <div class="kv"><span class="k">DXGI Local / NonLocal</span><span class="v">${fmt(mem.dxgi_local_mb)} / ${fmt(mem.dxgi_nonlocal_mb)} MB</span></div>
+      <div class="kv"><span class="k">GC Mode / Bundles</span><span class="v">${esc(mem.gc_mode||"?")} / ${mem.asset_bundles_loaded??"-"}</span></div>
+      <div class="kv"><span class="k">Pools (Stale / Zombie)</span><span class="v">${mem.objects_factory_pools_total??"-"} (${mem.objects_factory_stale_cross_raid??"-"} / ${mem.objects_factory_zombies??"-"})</span></div>
+      <div class="kv"><span class="k">Mip 10s / Dormant</span><span class="v">${fmt(mem.mip_upload_rate10s)}/s / ${fmt(mem.mip_dormant_nonstream_mb)} MB</span></div>
+    </div>
+  </div>`;
+
+  html += `<div class="bar">${SYMPTOMS.map(s => `<button class="tab ${activeSym===s.id?"active":""}" data-sym="${s.id}">${esc(s.label)}</button>`).join("")}
+    <input class="search" id="q" placeholder="Filter errors / Harmony / configs..." value="${esc(searchQ)}"></div>`;
+
+  html += `<h2>Findings (${findings.length})</h2>`;
+  if(!findings.length) html += `<div class="card muted">No findings matched this filter.</div>`;
+  for(const f of findings){
+    html += `<div class="finding f-${esc(f.severity)}"><span class="badge b-${esc(f.severity)}">${esc(f.severity)}</span> <strong>${esc(f.id)}</strong> - ${esc(f.title)}<div class="muted">${esc(f.detail)}</div>${f.recommendation?`<div><em>Action:</em> ${esc(f.recommendation)}</div>`:""}</div>`;
+  }
+
+  if(D.crash){
+    const cr = D.crash;
+    html += `<h2>Native Crash Forensics</h2><div class="card">
+      <div class="mono"><strong>${esc(cr.exception_code_hex)}</strong> (${esc(cr.exception_name)}) fault=${esc(cr.fault_address_hex)} (${esc(cr.access_kind)}) | phase=${esc(cr.phase)} | plugin=${esc(cr.active_plugin)} | region=${esc(cr.rip_region_kind)}</div>
+      ${cr.mono_gc_descriptor_match?`<div style="margin-top:6px"><strong>Mono GC Match:</strong> ${esc(cr.mono_gc_descriptor_match)}</div>`:""}
+      ${cr.disassembly?`<details open><summary>Disassembly around RIP</summary><pre>${esc(cr.disassembly)}</pre></details>`:""}
+      <details open><summary>Stack Trace (${(cr.stack||[]).length} frames)</summary><pre>${(cr.stack||[]).map(f=>`#${f.index} ${f.symbol || (f.module+"+"+f.rva_hex)} (${f.ip_hex})`).join("\n")}</pre></details>
+    </div>`;
+  }
+
+  if((D.chart_time_s||[]).length > 1){
+    html += `<h2>Frametime & Update Stage Timeline <span class="muted" style="font-size:12px">(blue=dt_ms, yellow=Update, red pins=errors/hangs, green pins=events)</span></h2><canvas id="dtChart"></canvas>`;
+  }
+  if((D.session_heartbeat||[]).length > 1){
+    html += `<h2>Full-Session Health History (10s Heartbeat: FPS & RAM)</h2><canvas id="hbChart"></canvas>`;
+  }
+
+  if(D.gpu_probe && (D.gpu_probe.passes||[]).length){
+    html += `<h2>Per-Stage CPU + RenderThread + GPU & ComputeBuffer Probe</h2><div class="scroll"><table><thead><tr><th>Camera</th><th>Stage</th><th>Pass</th><th>Main CPU</th><th>RT CPU</th><th>GPU p50</th><th>GPU p95</th><th>Dispatches</th><th>Buf Upload KB</th><th>UAV Hazards</th></tr></thead><tbody>` +
+      D.gpu_probe.passes.map(p=>`<tr><td>${esc(p.camera)}</td><td>${esc(p.stage)}</td><td class="mono">${esc(p.pass_name)}</td><td>${fmt(p.main_cpu_p50_ms,2)}</td><td>${fmt(p.rt_cpu_p50_ms,2)}</td><td><strong>${fmt(p.gpu_p50_ms,2)}</strong></td><td>${fmt(p.gpu_p95_ms,2)}</td><td>${p.dispatches}</td><td>${fmt(p.buffer_upload_kb,1)}</td><td>${p.uav_hazards}</td></tr>`).join("") +
+      `</tbody></table></div>`;
+  }
+
+  html += `<h2>Subsystem Suspects (${subs.length})</h2><div class="scroll"><table><thead><tr><th>Subsystem</th><th>Mods Touching It</th><th>Patches</th><th>Method Collisions</th><th>Type Overlaps</th><th>API Touches</th></tr></thead><tbody>` +
+    subs.map(s=>`<tr><td><strong>${esc(s.subsystem)}</strong></td><td>${esc((s.mods||[]).join(", "))}</td><td>${s.patched_method_count}</td><td>${s.same_method_collisions}</td><td>${s.same_type_overlaps}</td><td class="mono">${esc((s.api_touches||[]).join(", "))}</td></tr>`).join("") +
+    `</tbody></table></div>`;
+
+  html += `<h2>Errors (${errs.length}) <label style="font-size:12px;margin-left:12px;color:var(--muted)"><input type="checkbox" id="chkNoise" ${hideNoise?"checked":""}> Hide benign noise</label></h2><div class="scroll"><table><thead><tr><th>Count</th><th>Attributed</th><th>Details</th></tr></thead><tbody>` +
+    errs.slice(0,100).map(e=>`<tr><td class="mono">${e.count}x</td><td><strong>${esc(e.attributed_assembly||"?")}</strong>${e.kills_coroutine?` <span class="badge b-HIGH">COROUTINE_KILLED</span>`:""}</td><td>${esc(e.message)}${e.sample_stack?`<details><summary>Stack</summary><pre>${esc(e.sample_stack)}</pre></details>`:""}</td></tr>`).join("") +
+    `</tbody></table></div>`;
+
+  if(colls.length){
+    html += `<h2>Harmony Overlaps (${colls.length})</h2><div class="scroll"><table><thead><tr><th>Kind</th><th>Subsystem</th><th>Target</th><th>Owners</th><th>Flags</th></tr></thead><tbody>` +
+      colls.slice(0,120).map(c=>`<tr><td>${esc(c.kind)}</td><td>${esc(c.subsystem)}</td><td class="mono">${esc(c.target)}</td><td>${esc((c.owners||[]).join(", "))}</td><td>${esc((c.risk_flags||[]).join(", "))}</td></tr>`).join("") +
+      `</tbody></table></div>`;
+  }
+
+  if((D.configs||[]).length){
+    html += `<h2>Plugin Configs (${cfgs.length} / ${D.configs.length}) <label style="font-size:12px;margin-left:12px;color:var(--muted)"><input type="checkbox" id="chkChanged" ${changedOnly?"checked":""}> Changed from default only</label></h2><div class="scroll"><table><thead><tr><th>Plugin</th><th>Section</th><th>Key</th><th>Value</th><th>Default</th></tr></thead><tbody>` +
+      cfgs.slice(0,300).map(c=>`<tr><td>${esc(c.plugin_name||c.guid)}</td><td>${esc(c.section)}</td><td class="mono">${esc(c.key)}</td><td class="mono">${esc(c.value)}</td><td class="mono muted">${esc(c.default_value)}</td></tr>`).join("") +
+      `</tbody></table></div>`;
+  }
+
+  document.getElementById("app").innerHTML = html;
+  document.querySelectorAll("button[data-sym]").forEach(b => b.onclick = () => { activeSym = b.dataset.sym; render(); });
+  const qEl = document.getElementById("q");
+  if(qEl){ qEl.oninput = () => { searchQ = qEl.value.toLowerCase(); render(); }; }
+  const nEl = document.getElementById("chkNoise");
+  if(nEl){ nEl.onchange = () => { hideNoise = nEl.checked; render(); }; }
+  const cEl = document.getElementById("chkChanged");
+  if(cEl){ cEl.onchange = () => { changedOnly = cEl.checked; render(); }; }
+
+  if((D.chart_time_s||[]).length > 1) drawChart("dtChart", D.chart_time_s, D.chart_dt_ms, D.chart_update_ms, D.timeline, "ms");
+  if((D.session_heartbeat||[]).length > 1){
+    const hb = D.session_heartbeat;
+    drawChart("hbChart", hb.map(x=>x.uptime_s), hb.map(x=>x.fps_p50), null, [], "fps");
+  }
+}
+render();
+})();
+</script>
+</body>
+</html>

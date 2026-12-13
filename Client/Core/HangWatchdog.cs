@@ -102,6 +102,127 @@ internal sealed class HangWatchdog
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern int OdtHang_QueryGpuInfo(out NativeGpuInfo outInfo);
 
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int OdtCrash_Init(string capturesDir, string blackboxPath, uint flags);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void OdtCrash_RechainHandlers();
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void OdtCrash_SetBreadcrumb(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string phase,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string detail);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void OdtCrash_AppendLog(
+        ulong qpcTicks,
+        int frame,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string line);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void OdtCrash_UpdateVitals(
+        int frame, ulong qpcTicks, float ramMb, float monoMb, float vramLocalMb, float vramNonlocalMb);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void OdtCrash_MarkCleanExit();
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int OdtCrash_GetWineProton(byte[] outBuf, int outCap);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int OdtCrash_ReadBlackBoxJson(string bbPath, out IntPtr outJson);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void OdtHang_SetGameplayContext(
+        int inRaid,
+        int isLoading,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string screen);
+
+    internal static void InitCrashWatchdogFromPlugin(string pluginDir, string capturesDir)
+    {
+        if (!_nativeLoaded) return;
+        try
+        {
+            OdtCrash_Init(capturesDir, Path.Combine(pluginDir, "blackbox.bin"), 0u);
+            OdtCrash_RechainHandlers();
+            OdtCrash_SetBreadcrumb("telemetry_awake", "ODT-Telemetry initialized");
+        }
+        catch { }
+    }
+
+    internal static void SetGameplayContext(bool inRaid, bool isLoading, string screenType)
+    {
+        if (!_nativeLoaded) return;
+        try { OdtHang_SetGameplayContext(inRaid ? 1 : 0, isLoading ? 1 : 0, screenType ?? string.Empty); }
+        catch { }
+    }
+
+    internal static void SetCrashBreadcrumb(string phase, string detail)
+    {
+        if (!_nativeLoaded) return;
+        try { OdtCrash_SetBreadcrumb(phase ?? string.Empty, detail ?? string.Empty); }
+        catch { }
+    }
+
+    internal static void AppendBlackBoxLog(long qpc, int frame, string line)
+    {
+        if (!_nativeLoaded || string.IsNullOrEmpty(line)) return;
+        try { OdtCrash_AppendLog((ulong)Math.Max(0L, qpc), frame, line); }
+        catch { }
+    }
+
+    internal static void UpdateBlackBoxVitals(int frame, long qpc, float ramMb, float monoMb, float vramLocalMb, float vramNonlocalMb)
+    {
+        if (!_nativeLoaded) return;
+        try { OdtCrash_UpdateVitals(frame, (ulong)Math.Max(0L, qpc), ramMb, monoMb, vramLocalMb, vramNonlocalMb); }
+        catch { }
+    }
+
+    internal static void MarkCleanExit()
+    {
+        if (!_nativeLoaded) return;
+        try { OdtCrash_MarkCleanExit(); }
+        catch { }
+    }
+
+    internal static string QueryWineProtonString()
+    {
+        if (!_nativeLoaded) return string.Empty;
+        try
+        {
+            byte[] buf = new byte[128];
+            int rc = OdtCrash_GetWineProton(buf, buf.Length);
+            if (rc > 0)
+            {
+                int nul = Array.IndexOf(buf, (byte)0);
+                return Encoding.UTF8.GetString(buf, 0, nul >= 0 ? nul : buf.Length);
+            }
+        }
+        catch { }
+        return string.Empty;
+    }
+
+    internal static string TryReadPreviousBlackBoxJson(string prevBlackBoxPath)
+    {
+        if (!_nativeLoaded || string.IsNullOrEmpty(prevBlackBoxPath) || !File.Exists(prevBlackBoxPath))
+            return null;
+        IntPtr ptr = IntPtr.Zero;
+        try
+        {
+            if (OdtCrash_ReadBlackBoxJson(prevBlackBoxPath, out ptr) == 0 && ptr != IntPtr.Zero)
+                return Marshal.PtrToStringUTF8(ptr);
+        }
+        catch { }
+        finally
+        {
+            if (ptr != IntPtr.Zero)
+            {
+                try { OdtHang_FreeString(ptr); } catch { }
+            }
+        }
+        return null;
+    }
+
     internal struct GpuLiveInfo
     {
         public bool HasUtil;

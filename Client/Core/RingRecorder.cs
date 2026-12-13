@@ -93,6 +93,10 @@ internal struct FrameSample
     public short GpuClockMhz;
     public short GpuTempC;
     public ulong GpuThrottleMask;
+    public short PhysicsBodies;
+    public sbyte PhysicsSimActive;
+    public short BotsDormant;
+    public int FirstChanceExcRate;
 }
 
 internal sealed class CaptureHandle
@@ -401,7 +405,11 @@ internal sealed class RingRecorder
             GpuUtilPct = _scalars.GpuUtilPct,
             GpuClockMhz = _scalars.GpuClockMhz,
             GpuTempC = _scalars.GpuTempC,
-            GpuThrottleMask = _scalars.GpuThrottleMask
+            GpuThrottleMask = _scalars.GpuThrottleMask,
+            PhysicsBodies = _scalars.PhysicsBodies,
+            PhysicsSimActive = _scalars.PhysicsSimActive,
+            BotsDormant = _scalars.BotsDormant,
+            FirstChanceExcRate = _scalars.FirstChanceExcRate
         };
 
         lock (_sync)
@@ -1269,7 +1277,8 @@ internal sealed class RingRecorder
                     "pos_x,pos_y,pos_z,yaw,pitch," +
                     "sun_alt,clouds,fog,rain,sun_intensity,sun_shadows,shadow_cascades,shadow_dist,lod_bias,indoor," +
                     "bots_alive,bots_active,bots_combat,bots_visible,bots_30m,bots_80m,bots_loading,bots_delayed,ragdolls_active,animators_active,smoothie_lod_skipped,distant_shadow_rem," +
-                    "render_thread_ms,stage_present_wait_ms,vram_local_mb,vram_nonlocal_mb,vram_budget_mb,gpu_util_pct,gpu_clock_mhz,gpu_temp_c,gpu_throttle_mask");
+                    "render_thread_ms,stage_present_wait_ms,vram_local_mb,vram_nonlocal_mb,vram_budget_mb,gpu_util_pct,gpu_clock_mhz,gpu_temp_c,gpu_throttle_mask," +
+                    "physics_bodies,physics_sim_active,bots_dormant,first_chance_exc_rate");
 
                 var ic = CultureInfo.InvariantCulture;
                 var sb = new StringBuilder(512);
@@ -1342,7 +1351,11 @@ internal sealed class RingRecorder
                       .Append(s.GpuUtilPct).Append(',')
                       .Append(s.GpuClockMhz).Append(',')
                       .Append(s.GpuTempC).Append(',')
-                      .Append(s.GpuThrottleMask);
+                      .Append(s.GpuThrottleMask).Append(',')
+                      .Append(s.PhysicsBodies).Append(',')
+                      .Append(s.PhysicsSimActive).Append(',')
+                      .Append(s.BotsDormant).Append(',')
+                      .Append(s.FirstChanceExcRate);
                     sw.WriteLine(sb.ToString());
                 }
             }

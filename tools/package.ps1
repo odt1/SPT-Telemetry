@@ -1,11 +1,13 @@
 <#
 .SYNOPSIS
-    Builds SPT-Telemetry in Release and packages dist/SPT-Telemetry-<Version>.zip.
+    Builds ODT-Telemetry v2 (Client + Preloader + NativeAOT Host telem.exe) in Release
+    and packages dist/SPT-Telemetry-<Version>.zip.
 
 .DESCRIPTION
     Produces a self-contained release archive containing:
-      - BepInEx/plugins/ODT-Telemetry/   (drop into your SPT folder)
-      - SPT-Telemetry-Host/              (standalone host CLI, WPR profile, docs, LLM skill, and examples)
+      - BepInEx/patchers/ODT-Telemetry.Preloader.dll   (early crash watchdog loader)
+      - BepInEx/plugins/ODT-Telemetry/                 (plugin, Shared DLL, native DLLs, presets)
+      - SPT-Telemetry-Host/                            (self-contained native telem.exe, WPR profile, docs, skill)
 
     Pass -SptPath when SPT is not in C:\Games\SPT (or set SPT_PATH, or create Spt.User.props).
 #>
@@ -14,7 +16,9 @@ param([string] $SptPath)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$project = Join-Path $root 'Client\Telemetry.Client.csproj'
+$clientProj = Join-Path $root 'Client\Telemetry.Client.csproj'
+$preloaderProj = Join-Path $root 'Preloader\Telemetry.Preloader.csproj'
+$hostProj = Join-Path $root 'Host\Telem.Cli.csproj'
 $extra = @()
 if ($SptPath) {
     $SptPath = $SptPath.TrimEnd('\', '/')
@@ -27,14 +31,26 @@ if (Test-Path -LiteralPath $releaseBin) { Remove-Item -LiteralPath $releaseBin -
 $stage = Join-Path $root 'bin\package'
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 
-dotnet build $project -c Release -nologo -v minimal @extra
-if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
+dotnet build $clientProj -c Release -nologo -v minimal @extra
+if ($LASTEXITCODE -ne 0) { throw 'Client Release build failed.' }
 
-$propsRaw = dotnet msbuild $project -nologo -p:Configuration=Release @extra -getProperty:ModName -getProperty:Version -getProperty:SptPackageSubDir
+dotnet build $preloaderProj -c Release -nologo -v minimal @extra
+if ($LASTEXITCODE -ne 0) { throw 'Preloader Release build failed.' }
+
+dotnet publish $hostProj -c Release -r win-x64 -nologo -v minimal
+if ($LASTEXITCODE -ne 0) { throw 'Host NativeAOT publish failed. Run inside an MSVC devshell if cl/link are not on PATH.' }
+
+$propsRaw = dotnet msbuild $clientProj -nologo -p:Configuration=Release @extra -getProperty:ModName -getProperty:Version -getProperty:SptPackageSubDir
 if ($LASTEXITCODE -ne 0) { throw "MSBuild property query failed (exit code $LASTEXITCODE)." }
 $props = ($propsRaw -join "`n") | ConvertFrom-Json
 $version = $props.Properties.Version
 $pluginStage = Join-Path $stage $props.Properties.SptPackageSubDir
+
+# Stage BepInEx preloader patcher DLL
+$patcherStage = Join-Path $stage 'BepInEx\patchers'
+New-Item -ItemType Directory -Force -Path $patcherStage | Out-Null
+$preloaderDll = Join-Path $root 'Preloader\bin\Release\netstandard2.1\ODT-Telemetry.Preloader.dll'
+Copy-Item -LiteralPath $preloaderDll -Destination $patcherStage -Force
 
 # Include README + LICENSE inside the plugin folder as well.
 foreach ($doc in @('README.md', 'LICENSE')) {
@@ -42,11 +58,14 @@ foreach ($doc in @('README.md', 'LICENSE')) {
     if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $pluginStage -Force }
 }
 
-# Stage the self-contained host CLI, WPR profile, docs, LLM skill, and examples under SPT-Telemetry-Host/.
+# Stage the self-contained native telem.exe host CLI, WPR profile, docs, LLM skill, and examples under SPT-Telemetry-Host/.
 $hostStage = Join-Path $stage 'SPT-Telemetry-Host'
 New-Item -ItemType Directory -Force -Path $hostStage | Out-Null
 
-foreach ($file in @('telem.ps1', 'pyproject.toml', 'README.md', 'AGENTS.md', 'LICENSE')) {
+$telemExe = Join-Path $root 'Host\bin\Release\net10.0\win-x64\publish\telem.exe'
+Copy-Item -LiteralPath $telemExe -Destination $hostStage -Force
+
+foreach ($file in @('telem.ps1', 'README.md', 'AGENTS.md', 'LICENSE')) {
     $src = Join-Path $root $file
     if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $hostStage -Force }
 }
@@ -55,11 +74,6 @@ $toolsStage = Join-Path $hostStage 'tools'
 New-Item -ItemType Directory -Force -Path $toolsStage | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'tools\eft_cpu.wprp') -Destination $toolsStage -Force
 
-$telemSrc = Join-Path $root 'tools\telem'
-$telemDst = Join-Path $toolsStage 'telem'
-New-Item -ItemType Directory -Force -Path $telemDst | Out-Null
-Get-ChildItem -LiteralPath $telemSrc -Filter '*.py' -File | Copy-Item -Destination $telemDst -Force
-
 foreach ($dirName in @('docs', 'skills', 'examples')) {
     $srcDir = Join-Path $root $dirName
     if (Test-Path -LiteralPath $srcDir) {
@@ -67,17 +81,15 @@ foreach ($dirName in @('docs', 'skills', 'examples')) {
     }
 }
 
-# Remove any stray __pycache__ directories from staging.
-Get-ChildItem -LiteralPath $stage -Directory -Recurse -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
-
-# Assert all required plugin, native, preset, and host files were staged before zipping.
+# Assert all required plugin, preloader, native, preset, and host files were staged before zipping.
 $requiredFiles = @(
+    (Join-Path $patcherStage 'ODT-Telemetry.Preloader.dll'),
     (Join-Path $pluginStage 'ODT-Telemetry.dll'),
+    (Join-Path $pluginStage 'ODT-Telemetry.Shared.dll'),
     (Join-Path $pluginStage 'OdtAllocProf.dll'),
     (Join-Path $pluginStage 'OdtHangWatch.dll'),
-    (Join-Path $hostStage 'tools\eft_cpu.wprp'),
-    (Join-Path $hostStage 'tools\telem\cli.py'),
-    (Join-Path $hostStage 'tools\telem\triage.py')
+    (Join-Path $hostStage 'telem.exe'),
+    (Join-Path $hostStage 'tools\eft_cpu.wprp')
 )
 $missing = @($requiredFiles | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
 if ($missing.Count -gt 0) {
@@ -94,7 +106,6 @@ New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $zip = Join-Path $dist ('SPT-Telemetry-{0}.zip' -f $version)
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 
-# Build ZIP via ZipArchive with explicit '/' entry separators so both PS 5.1 (.NET 4.8) and PS 7 emit spec-compliant paths.
 Add-Type -AssemblyName System.IO.Compression
 $stageFull = [IO.Path]::GetFullPath($stage).TrimEnd('\', '/')
 $stagePrefix = $stageFull + [IO.Path]::DirectorySeparatorChar

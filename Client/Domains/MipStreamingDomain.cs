@@ -37,6 +37,12 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
     private static ulong _prevUploadCount;
     private static float _prevUploadSampleAt = -1f;
     private static string _prevUploadSceneKey;
+    private const int UploadRingCapacity = 120; // 60 s at 2 Hz, zero per-frame cost
+    private static readonly OdtTelemetry.Shared.Analysis.MipUploadRingSample[] _uploadRing = new OdtTelemetry.Shared.Analysis.MipUploadRingSample[UploadRingCapacity];
+    private static int _uploadRingWrite;
+    private static int _uploadRingCount;
+    private static string _lastRingSceneKey;
+    private static bool _lastRingLoading;
 
     private struct EngineFixesMipState
     {
@@ -58,12 +64,30 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 
     public void Register(TelemetryRegistry registry)
     {
-        registry.RegisterSnapshot("mipstreaming", SnapshotMipStreaming);
+        registry.RegisterSnapshot("mipstreaming", SnapshotMipStreaming, "top", "include_all_1p", "fast");
     }
 
     public void OnTick2Hz(ref WorldScalars scalars)
     {
-        // Purely on-demand snapshot; zero per-frame or 2 Hz overhead.
+        // One static ulong read + 1 struct write every 0.5 s (zero allocations).
+        string sceneKey = BuildUploadSceneKey(scalars.InRaid, scalars.InHideout);
+        bool isLoading = !scalars.InRaid && !scalars.InHideout && UnityEngine.SceneManagement.SceneManager.sceneCount > 1;
+        if (!string.Equals(sceneKey, _lastRingSceneKey, StringComparison.Ordinal) || isLoading != _lastRingLoading)
+        {
+            _uploadRingWrite = 0;
+            _uploadRingCount = 0;
+            _lastRingSceneKey = sceneKey;
+            _lastRingLoading = isLoading;
+        }
+        _uploadRing[_uploadRingWrite] = new OdtTelemetry.Shared.Analysis.MipUploadRingSample
+        {
+            RealtimeSec = Time.realtimeSinceStartup,
+            UploadCount = Texture.streamingMipmapUploadCount,
+            SceneKey = sceneKey,
+            IsLoading = isLoading
+        };
+        _uploadRingWrite = (_uploadRingWrite + 1) % UploadRingCapacity;
+        if (_uploadRingCount < UploadRingCapacity) _uploadRingCount++;
     }
 
     public void OnShutdown()
@@ -71,6 +95,9 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         _prevUploadCount = 0;
         _prevUploadSampleAt = -1f;
         _prevUploadSceneKey = null;
+        _uploadRingWrite = 0;
+        _uploadRingCount = 0;
+        _lastRingSceneKey = null;
     }
 
     private static Func<Texture2D, bool> BuildLoadAllMipsGetter()
@@ -306,11 +333,35 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             ? computedUploadRate
             : (double?)null;
 
-        if (DiagHeuristics.IsHighUploadChurn(streamingActive, isLoading, isHeadless, uploadRatePerSec, pendingCount))
+        double? uploadRate10s = null;
+        double? uploadRate60s = null;
+        ulong? uploadDelta60s = null;
+        if (_uploadRingCount >= 2)
         {
-            string rateText = uploadRatePerSec.HasValue ? $"{uploadRatePerSec.Value:F1}/s" : "n/a";
+            var ordered = new List<OdtTelemetry.Shared.Analysis.MipUploadRingSample>(_uploadRingCount);
+            int start = _uploadRingCount < UploadRingCapacity ? 0 : _uploadRingWrite;
+            for (int i = 0; i < _uploadRingCount; i++)
+                ordered.Add(_uploadRing[(start + i) % UploadRingCapacity]);
+            if (OdtTelemetry.Shared.Analysis.DiagHeuristics.TryComputeRollingUploadRate(ordered, nowRt, sceneKey, 10.0, out double r10, out _))
+                uploadRate10s = r10;
+            if (OdtTelemetry.Shared.Analysis.DiagHeuristics.TryComputeRollingUploadRate(ordered, nowRt, sceneKey, 60.0, out double r60, out ulong d60))
+            {
+                uploadRate60s = r60;
+                uploadDelta60s = d60;
+            }
+        }
+
+        double? effectiveChurnRate = uploadRatePerSec ?? uploadRate10s ?? uploadRate60s;
+        if (DiagHeuristics.IsHighUploadChurn(streamingActive, isLoading, isHeadless, effectiveChurnRate, pendingCount))
+        {
+            string rateText = effectiveChurnRate.HasValue ? $"{effectiveChurnRate.Value:F1}/s" : "n/a";
             anomalies.Add($"HIGH_UPLOAD_CHURN:rate={rateText},pending={pendingCount}");
         }
+
+        double? dormantNonstreamMb = null;
+        if (HangWatchdog.TryQueryVramInfo(out double localVramMb, out _, out _, out _))
+            dormantNonstreamMb = Math.Round(Math.Max(0.0, currentTexMb - localVramMb), 2);
+        double budgetMinusDesiredMb = Math.Round(budgetMb - desiredTexMb, 2);
 
         return new
         {
@@ -353,6 +404,11 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 non_streaming_texture_count = Texture.nonStreamingTextureCount,
                 upload_count = uploadCount,
                 upload_rate_per_sec = uploadRatePerSec.HasValue ? Math.Round(uploadRatePerSec.Value, 2) : (double?)null,
+                upload_rate_10s_per_sec = uploadRate10s.HasValue ? Math.Round(uploadRate10s.Value, 2) : (double?)null,
+                upload_rate_60s_per_sec = uploadRate60s.HasValue ? Math.Round(uploadRate60s.Value, 2) : (double?)null,
+                upload_count_60s_delta = uploadDelta60s,
+                dormant_nonstream_mb = dormantNonstreamMb,
+                budget_minus_desired_mb = budgetMinusDesiredMb,
                 pending_load_count = pendingCount,
                 loading_count = Texture.streamingTextureLoadingCount
             },
@@ -512,7 +568,15 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             float? lastBiasMainOffset = ReadStatic<float?>(fixType, "_lastBiasMainOffset");
             float? lastBiasOpticOffset = ReadStatic<float?>(fixType, "_lastBiasOpticOffset");
             int? managedGpuDrivenCount = ReadStatic<int?>(fixType, "ManagedGpuDrivenCount");
+            float? lastDxgiLocalUsageMb = ReadStatic<float?>(fixType, "_lastDxgiLocalUsageMb");
             float? lastDxgiLocalBudgetMb = ReadStatic<float?>(fixType, "_lastDxgiLocalBudgetMb");
+            float? lastDxgiNonLocalUsageMb = ReadStatic<float?>(fixType, "_lastDxgiNonLocalUsageMb");
+            float? lastStreamingHeadroomMb = ReadStatic<float?>(fixType, "_lastStreamingHeadroomMb");
+            float? lastAppliedBudgetMb = ReadStatic<float?>(fixType, "_lastAppliedBudgetMb");
+            bool? hasAppliedBudget = ReadStatic<bool?>(fixType, "_hasAppliedBudget");
+            bool? lastDxgiBudgetRejected = ReadStatic<bool?>(fixType, "_lastDxgiBudgetRejected");
+            bool? mipLimitOwned = ReadStatic<bool?>(fixType, "_mipLimitOwned");
+            int? ownedMipLimit = ReadStatic<int?>(fixType, "_ownedMipLimit");
             bool? isLowHeadroom = ReadStatic<bool?>(fixType, "_isLowHeadroom");
 
             int pinnedTotal = ReadStaticCollectionCount(fixType, "PinnedTextures");
@@ -648,7 +712,15 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 has_active_map_budgets = hasMapBudgets,
                 vanilla_budget_mb = vanillaBudgetMb.HasValue ? Math.Round(vanillaBudgetMb.Value, 2) : (double?)null,
                 target_upload_buffer_mb = targetUploadBufMb,
+                last_dxgi_local_usage_mb = lastDxgiLocalUsageMb.HasValue ? Math.Round(lastDxgiLocalUsageMb.Value, 2) : (double?)null,
                 last_dxgi_local_budget_mb = lastDxgiLocalBudgetMb.HasValue ? Math.Round(lastDxgiLocalBudgetMb.Value, 2) : (double?)null,
+                last_dxgi_nonlocal_usage_mb = lastDxgiNonLocalUsageMb.HasValue ? Math.Round(lastDxgiNonLocalUsageMb.Value, 2) : (double?)null,
+                last_streaming_headroom_mb = lastStreamingHeadroomMb.HasValue ? Math.Round(lastStreamingHeadroomMb.Value, 2) : (double?)null,
+                last_applied_budget_mb = lastAppliedBudgetMb.HasValue ? Math.Round(lastAppliedBudgetMb.Value, 2) : (double?)null,
+                has_applied_budget = hasAppliedBudget,
+                last_dxgi_budget_rejected = lastDxgiBudgetRejected,
+                mip_limit_owned = mipLimitOwned,
+                owned_mip_limit = ownedMipLimit,
                 is_low_headroom = isLowHeadroom,
                 managed_gpu_driven_count = managedGpuDrivenCount,
                 has_applied_camera_bias = hasAppliedCameraBias,

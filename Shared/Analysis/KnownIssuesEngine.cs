@@ -1,0 +1,415 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text.RegularExpressions;
+using OdtTelemetry.Shared.Contracts;
+
+namespace OdtTelemetry.Shared.Analysis;
+
+public sealed class KnownIssuesCatalog
+{
+    public int SchemaVersion { get; set; } = 2;
+    public List<KnownIssueRule> Rules { get; set; } = new();
+}
+
+public sealed class KnownIssueRule
+{
+    public string Id { get; set; } = string.Empty;
+    public string Severity { get; set; } = FindingSeverity.Medium;
+    public string Category { get; set; } = "conflict";
+    public string Title { get; set; } = string.Empty;
+    public string Detail { get; set; } = string.Empty;
+    public string Recommendation { get; set; } = string.Empty;
+    public List<ModRequirement> RequireAllMods { get; set; } = new();
+    public List<ConfigPredicate> ConfigChecks { get; set; } = new();
+}
+
+public sealed class ModRequirement
+{
+    public List<string> Tokens { get; set; } = new();
+    public List<string> ExcludeTokens { get; set; } = new();
+    public string MinVersion { get; set; }
+    public string MaxVersion { get; set; }
+}
+
+public sealed class ConfigPredicate
+{
+    public string GuidContains { get; set; } = string.Empty;
+    public string KeyContains { get; set; } = string.Empty;
+    public string ExpectedValue { get; set; }
+    public string NotValue { get; set; }
+    public bool MatchIfMissing { get; set; }
+}
+
+/// <summary>
+/// Declarative version-aware rules engine + universal hardware/OS/interop hazard evaluator.
+/// Runs identically in ODT-Telemetry.dll and telem.exe.
+/// </summary>
+public static class KnownIssuesEngine
+{
+    private static readonly Regex InteropFailRx = new(
+        @"(MissingMethodException|TypeLoadException|Could not find method|Method not found)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex D3dShaderErrorRx = new(
+        @"(ComputeShader|Shader error in|DXGI_ERROR_DEVICE_REMOVED|DXGI_ERROR_DEVICE_HUNG|d3d11:\s*failed|CreateBuffer|UnorderedAccessView)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    public static string ReadEmbeddedCatalogJson()
+    {
+        var asm = typeof(KnownIssuesEngine).Assembly;
+        using var stream = asm.GetManifestResourceStream("OdtTelemetry.Shared.Resources.known_issues.json");
+        if (stream == null) return string.Empty;
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+#if NET10_0_OR_GREATER
+    public static KnownIssuesCatalog LoadEmbeddedCatalog()
+    {
+        string raw = ReadEmbeddedCatalogJson();
+        if (string.IsNullOrWhiteSpace(raw)) return new KnownIssuesCatalog();
+        return System.Text.Json.JsonSerializer.Deserialize(raw, Serialization.TelemetryJsonContext.Default.KnownIssuesCatalog)
+            ?? new KnownIssuesCatalog();
+    }
+#endif
+
+    public static void EvaluateInto(BundleSummary summary, KnownIssuesCatalog catalog, IEnumerable<ModEntryDto> serverMods = null)
+    {
+        if (summary == null) return;
+        var seen = new HashSet<string>(summary.Findings.Select(f => f.Id ?? string.Empty), StringComparer.OrdinalIgnoreCase);
+
+        void AddUnique(Finding f)
+        {
+            if (string.IsNullOrEmpty(f.Id) || !seen.Add(f.Id)) return;
+            summary.Findings.Add(f);
+        }
+
+        // 1. Hardware & OS hazards (universal, mod-agnostic)
+        EvaluateSystemHazards(summary.System, AddUnique);
+
+        // 2. Universal signal & pacing findings
+        EvaluateSignalFindings(summary, AddUnique);
+
+        // 3. Universal error / coroutine / interop / shader findings
+        EvaluateErrorFindings(summary, AddUnique);
+
+        // 4. Universal Harmony same-method & same-type conflict findings
+        EvaluateHarmonyFindings(summary, AddUnique);
+
+        // 5. Declarative mod/config catalog rules (version-aware)
+        if (catalog != null && catalog.Rules != null)
+        {
+            var allMods = new List<ModEntryDto>(summary.Mods ?? new List<ModEntryDto>());
+            if (serverMods != null) allMods.AddRange(serverMods);
+            var configs = summary.Configs ?? new List<ConfigEntryDto>();
+
+            foreach (var rule in catalog.Rules)
+            {
+                if (rule == null || string.IsNullOrEmpty(rule.Id)) continue;
+                var matchedMods = new List<string>();
+                if (!MatchesModRequirements(rule.RequireAllMods, allMods, matchedMods))
+                    continue;
+                if (!MatchesConfigPredicates(rule.ConfigChecks, configs))
+                    continue;
+
+                string detail = rule.Detail;
+                if (matchedMods.Count > 0)
+                    detail = $"{detail} Matched: {string.Join(", ", matchedMods.Distinct().Take(6))}.";
+
+                AddUnique(new Finding
+                {
+                    Id = rule.Id,
+                    Severity = rule.Severity,
+                    Category = rule.Category,
+                    Domain = "rules",
+                    Title = rule.Title,
+                    Detail = detail,
+                    Recommendation = rule.Recommendation
+                });
+            }
+        }
+
+        // 6. Universal F10 hotkey collision check across all configs
+        var f10Hits = (summary.Configs ?? new List<ConfigEntryDto>())
+            .Where(c => !string.IsNullOrEmpty(c.Value)
+                && (c.Guid ?? string.Empty).IndexOf("odt.telemetry", StringComparison.OrdinalIgnoreCase) < 0
+                && Regex.IsMatch(c.Value, @"\bF10\b", RegexOptions.IgnoreCase)
+                && ((c.Key ?? string.Empty).IndexOf("key", StringComparison.OrdinalIgnoreCase) >= 0
+                    || (c.Key ?? string.Empty).IndexOf("bind", StringComparison.OrdinalIgnoreCase) >= 0
+                    || (c.Key ?? string.Empty).IndexOf("shortcut", StringComparison.OrdinalIgnoreCase) >= 0
+                    || string.Equals(c.Value.Trim(), "F10", StringComparison.OrdinalIgnoreCase)))
+            .Select(c => $"{c.PluginName} ({c.Section}:{c.Key}={c.Value})")
+            .Distinct()
+            .Take(5)
+            .ToList();
+
+        if (f10Hits.Count > 0)
+        {
+            AddUnique(new Finding
+            {
+                Id = "CONFLICT_F10_HOTKEY",
+                Severity = FindingSeverity.Medium,
+                Category = "conflict",
+                Domain = "configs",
+                Title = "F10 hotkey collision detected in plugin configs",
+                Detail = $"Other plugin config(s) are bound to F10: {string.Join("; ", f10Hits)}.",
+                Recommendation = "Rebind either ODT-Telemetry's Replay Flush hotkey or the colliding mod's F10 keybind."
+            });
+        }
+
+        summary.Findings.Sort((a, b) =>
+        {
+            int cmp = FindingSeverity.Rank(a.Severity).CompareTo(FindingSeverity.Rank(b.Severity));
+            return cmp != 0 ? cmp : string.Compare(a.Id, b.Id, StringComparison.Ordinal);
+        });
+    }
+
+    private static void EvaluateSystemHazards(SystemSummaryDto sys, Action<Finding> add)
+    {
+        if (sys == null) return;
+
+        if (sys.EngineFixesDisabledAll)
+        {
+            add(new Finding
+            {
+                Id = "ENGINEFIXES_DISABLED_ALL",
+                Severity = FindingSeverity.High,
+                Category = "config",
+                Domain = "memory",
+                Title = "EngineFixes 'Disable all fixes (A/B test)' is currently ON",
+                Detail = "EngineFixes has disabled_all=true, so all EngineFixes optimizations are bypassed in this capture.",
+                Recommendation = "Turn OFF 'Disable all fixes (A/B test)' in BepInEx F12 unless intentionally running an A/B comparison."
+            });
+        }
+
+        if (sys.ActiveLogicalCores > 0 && sys.CpuLogicalCores > 0 && sys.ActiveLogicalCores < sys.CpuLogicalCores)
+        {
+            bool lowCores = sys.ActiveLogicalCores <= 6 || (sys.OnlyPhysicalCoresSetting == true && sys.CpuLogicalCores <= 12);
+            if (lowCores)
+            {
+                add(new Finding
+                {
+                    Id = "HAZARD_LOW_CORE_AFFINITY",
+                    Severity = FindingSeverity.Medium,
+                    Category = "perf",
+                    Domain = "system",
+                    Title = $"Process restricted to {sys.ActiveLogicalCores}/{sys.CpuLogicalCores} logical CPU cores",
+                    Detail = $"Process affinity mask {sys.ProcessAffinityMask} limits EFT to {sys.ActiveLogicalCores} threads (Use only physical cores = {sys.OnlyPhysicalCoresSetting?.ToString() ?? "unknown"}). On 4-6 core CPUs this starves Unity job workers, audio, and local AI mods.",
+                    Recommendation = "Disable 'Use only physical cores' in EFT Game settings (and remove restrictive Process Lasso core pins)."
+                });
+            }
+        }
+
+        if (sys.AutoEmptyWorkingSet == true && sys.SystemRamMb >= 28000)
+        {
+            add(new Finding
+            {
+                Id = "ADVISORY_AUTOMATIC_RAM_CLEANER",
+                Severity = FindingSeverity.Low,
+                Category = "perf",
+                Domain = "system",
+                Title = "EFT Automatic RAM Cleaner (AutoEmptyWorkingSet) is ON with >= 28 GB RAM",
+                Detail = $"System has {sys.SystemRamMb} MB RAM, yet EFT's Automatic RAM Cleaner trims working-set pages on Esc/menu transitions, causing hard page-fault stutters.",
+                Recommendation = "Disable 'Automatic RAM Cleaner' in EFT Game settings on systems with 32+ GB RAM."
+            });
+        }
+    }
+
+    private static void EvaluateSignalFindings(BundleSummary summary, Action<Finding> add)
+    {
+        foreach (var w in summary.PeriodicWaves ?? new List<PeriodicWaveDto>())
+        {
+            add(new Finding
+            {
+                Id = $"PERIODIC_FRAMETIME_WAVE_{w.Metric.ToUpperInvariant()}",
+                Severity = FindingSeverity.Medium,
+                Category = "perf",
+                Domain = "frames",
+                Title = $"Continuous periodic frame-time wave ({w.PeriodMs:F1} ms / {w.FrequencyHz:F2} Hz)",
+                Detail = $"{w.Metric} exhibits a persistent {w.PeakToPeakMs:F2} ms peak-to-peak wave (autocorr={w.AutocorrScore:F2}, dominant stage={w.DominantStage}).",
+                Recommendation = "Inspect timers, overlays, or background utilities polling at this frequency (or compare with a fresh client launch)."
+            });
+        }
+
+        foreach (var c in summary.PeriodicSpikes ?? new List<PeriodicSpikeChainDto>())
+        {
+            string id = c.Band == "micro" ? "PERIODIC_MICRO_STUTTER" : "PERIODIC_HITCH_CHAIN";
+            add(new Finding
+            {
+                Id = id,
+                Severity = c.Band == "micro" ? FindingSeverity.Medium : FindingSeverity.High,
+                Category = "perf",
+                Domain = "frames",
+                Title = $"Repeating {(c.Band == "micro" ? "micro-stutter" : "hitch")} every ~{c.PeriodSec:F1} s ({c.Count} spikes, median {c.MedianSpikeMs:F1} ms)",
+                Detail = $"Detected {c.Count} regular spikes >= {c.ThresholdMs:F0} ms at {c.PeriodSec:F2} s intervals (CV {c.CvPct:F1}%).",
+                Recommendation = "Check timer-driven mods (e.g. 30 s profiler flushes, 10 s scanners) or run 'telem explain' / 'telem waits' on the spike frames."
+            });
+        }
+
+        if (summary.StepTransitions != null && summary.StepTransitions.Count > 0)
+        {
+            var top = summary.StepTransitions.OrderByDescending(s => Math.Abs(s.DeltaMs)).First();
+            string corr = string.IsNullOrEmpty(top.CorrelatedChanges) ? string.Empty : $" Correlated: {top.CorrelatedChanges}.";
+            add(new Finding
+            {
+                Id = "STAGE_REGIME_STEP_CHANGE",
+                Severity = FindingSeverity.Medium,
+                Category = "perf",
+                Domain = "frames",
+                Title = $"Mid-capture performance step shift at t={top.TimeS:F1}s ({top.Metric} {top.DeltaMs:+0.00;-0.00} ms)",
+                Detail = $"{top.Metric} shifted from {top.BeforeMedianMs:F2} ms to {top.AfterMedianMs:F2} ms at frame {top.Frame}.{corr}",
+                Recommendation = "Inspect events, physics bodies, bot awakening, or config flips around this timestamp via 'telem timeline'."
+            });
+        }
+    }
+
+    private static void EvaluateErrorFindings(BundleSummary summary, Action<Finding> add)
+    {
+        foreach (var err in summary.TopErrors ?? new List<ErrorSummaryItemDto>())
+        {
+            if (err.KillsCoroutine)
+            {
+                add(new Finding
+                {
+                    Id = $"COROUTINE_KILLED_{SanitizeId(err.CoroutineMethod)}",
+                    Severity = FindingSeverity.High,
+                    Category = "crash",
+                    Domain = "errors",
+                    Title = $"Unity coroutine permanently terminated: {err.CoroutineMethod}",
+                    Detail = $"An uncaught exception ({err.Count}x, attributed to {err.AttributedAssembly}) crossed SetupCoroutine.InvokeMoveNext and permanently stopped {err.CoroutineMethod}: {err.Message}",
+                    Recommendation = "Even a single occurrence permanently kills this background loop for the rest of the raid. Check the throwing assembly and stack."
+                });
+            }
+
+            if (InteropFailRx.IsMatch(err.Message ?? string.Empty))
+            {
+                add(new Finding
+                {
+                    Id = "MOD_INTEROP_PATCH_FAILED",
+                    Severity = FindingSeverity.Medium,
+                    Category = "conflict",
+                    Domain = "errors",
+                    Title = $"Plugin Harmony/interop target mismatch ({err.AttributedAssembly})",
+                    Detail = $"{err.Count}x {err.Message}",
+                    Recommendation = "Verify mod version compatibility between the failing plugin and its dependency."
+                });
+            }
+
+            if (D3dShaderErrorRx.IsMatch(err.Message ?? string.Empty))
+            {
+                add(new Finding
+                {
+                    Id = "D3D11_SHADER_OR_DEVICE_ERROR",
+                    Severity = FindingSeverity.High,
+                    Category = "visuals",
+                    Domain = "errors",
+                    Title = "D3D11 shader, ComputeShader, or GPU device error detected",
+                    Detail = $"{err.Count}x {err.Message}",
+                    Recommendation = "Check Player.log and recent shader/post-FX mod changes; inspect DXGI device-removed / TDR Event 4101 status."
+                });
+            }
+        }
+    }
+
+    private static void EvaluateHarmonyFindings(BundleSummary summary, Action<Finding> add)
+    {
+        var contested = (summary.SubsystemSuspects ?? new List<SubsystemSuspectsDto>())
+            .Where(s => s.SameMethodCollisions > 0 && s.Mods.Count >= 2)
+            .OrderByDescending(s => s.SameMethodCollisions)
+            .Take(3)
+            .ToList();
+
+        if (contested.Count > 0)
+        {
+            string desc = string.Join("; ", contested.Select(c => $"{c.Subsystem} ({c.SameMethodCollisions} method collision(s): {string.Join(", ", c.Mods.Take(4))})"));
+            add(new Finding
+            {
+                Id = "HARMONY_SUBSYSTEM_CONTESTED",
+                Severity = FindingSeverity.Info,
+                Category = "conflict",
+                Domain = "harmony",
+                Title = $"Multiple mods patch overlapping subsystems ({contested.Count} hotspot(s))",
+                Detail = desc,
+                Recommendation = "Use the Subsystem Suspects table or 'telem harmony' to inspect exact patch order and active configs."
+            });
+        }
+    }
+
+    private static bool MatchesModRequirements(List<ModRequirement> reqs, List<ModEntryDto> mods, List<string> matchedOut)
+    {
+        if (reqs == null || reqs.Count == 0) return true;
+        foreach (var req in reqs)
+        {
+            ModEntryDto hit = null;
+            for (int i = 0; i < mods.Count; i++)
+            {
+                var m = mods[i];
+                string hay = $"{m.Guid} {m.Name} {m.AssemblyName}".ToLowerInvariant();
+                if (req.ExcludeTokens != null && req.ExcludeTokens.Any(ex => !string.IsNullOrEmpty(ex) && hay.IndexOf(ex, StringComparison.OrdinalIgnoreCase) >= 0))
+                    continue;
+                if (req.Tokens != null && req.Tokens.Any(tok => !string.IsNullOrEmpty(tok) && hay.IndexOf(tok, StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    if (!VersionInRange(m.Version, req.MinVersion, req.MaxVersion))
+                        continue;
+                    hit = m;
+                    break;
+                }
+            }
+            if (hit == null) return false;
+            matchedOut.Add(string.IsNullOrEmpty(hit.Version) ? hit.Name : $"{hit.Name} {hit.Version}");
+        }
+        return true;
+    }
+
+    private static bool MatchesConfigPredicates(List<ConfigPredicate> checks, List<ConfigEntryDto> configs)
+    {
+        if (checks == null || checks.Count == 0) return true;
+        foreach (var chk in checks)
+        {
+            var entry = configs.FirstOrDefault(c =>
+                (string.IsNullOrEmpty(chk.GuidContains) || (c.Guid ?? string.Empty).IndexOf(chk.GuidContains, StringComparison.OrdinalIgnoreCase) >= 0 || (c.PluginName ?? string.Empty).IndexOf(chk.GuidContains, StringComparison.OrdinalIgnoreCase) >= 0)
+                && (string.IsNullOrEmpty(chk.KeyContains) || (c.Key ?? string.Empty).IndexOf(chk.KeyContains, StringComparison.OrdinalIgnoreCase) >= 0 || (c.Section ?? string.Empty).IndexOf(chk.KeyContains, StringComparison.OrdinalIgnoreCase) >= 0));
+
+            if (entry == null)
+            {
+                if (!chk.MatchIfMissing) return false;
+                continue;
+            }
+
+            string val = (entry.Value ?? string.Empty).Trim();
+            if (!string.IsNullOrEmpty(chk.ExpectedValue) && !string.Equals(val, chk.ExpectedValue, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (!string.IsNullOrEmpty(chk.NotValue) && string.Equals(val, chk.NotValue, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        return true;
+    }
+
+    public static bool VersionInRange(string versionStr, string minVer, string maxVer)
+    {
+        if (string.IsNullOrEmpty(minVer) && string.IsNullOrEmpty(maxVer)) return true;
+        if (!TryParseSemver(versionStr, out var v)) return true;
+        if (!string.IsNullOrEmpty(minVer) && TryParseSemver(minVer, out var lo) && v < lo) return false;
+        if (!string.IsNullOrEmpty(maxVer) && TryParseSemver(maxVer, out var hi) && v > hi) return false;
+        return true;
+    }
+
+    private static bool TryParseSemver(string raw, out Version parsed)
+    {
+        parsed = null;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        int cut = raw.IndexOfAny(new[] { '+', '-' });
+        string core = cut >= 0 ? raw.Substring(0, cut) : raw;
+        return Version.TryParse(core.Trim(), out parsed);
+    }
+
+    private static string SanitizeId(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "UNKNOWN";
+        var chars = text.Where(c => char.IsLetterOrDigit(c) || c == '_').Take(32).ToArray();
+        return chars.Length > 0 ? new string(chars).ToUpperInvariant() : "UNKNOWN";
+    }
+}

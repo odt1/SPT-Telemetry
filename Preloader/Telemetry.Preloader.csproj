@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <AssemblyName>ODT-Telemetry.Preloader</AssemblyName>
+    <RootNamespace>OdtTelemetry.Preloader</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <Deterministic>true</Deterministic>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="$(SptRoot)BepInEx\core\BepInEx.dll" Private="false" />
+    <Reference Include="$(SptRoot)BepInEx\core\Mono.Cecil.dll" Private="false" />
+  </ItemGroup>
+</Project>

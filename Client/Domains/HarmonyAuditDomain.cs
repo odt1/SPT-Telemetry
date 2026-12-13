@@ -13,11 +13,13 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
 {
     private const int InlineSuspectIlBytes = 48;
 
+    private static readonly Dictionary<MethodBase, string[]> PatchApiTouchCache = new();
+
     public string Name => "harmony";
 
     public void Register(TelemetryRegistry registry)
     {
-        registry.RegisterSnapshot("harmony", SnapshotHarmony);
+        registry.RegisterSnapshot("harmony", SnapshotHarmony, "collisions_only", "all", "include_targets");
     }
 
     public void OnTick2Hz(ref WorldScalars scalars)
@@ -32,12 +34,16 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
     {
         bool collisionsOnly = IsTruthy(query, "collisions_only");
         bool includeAll = IsTruthy(query, "all") && !collisionsOnly;
+        bool includeTargets = !collisionsOnly && (!query.TryGetValue("include_targets", out string itRaw) || !string.Equals(itRaw, "false", StringComparison.OrdinalIgnoreCase));
 
         var patchedMethods = Harmony.GetAllPatchedMethods()?.ToList() ?? new List<MethodBase>();
         var perOwnerCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         var collisions = new List<(int OwnerCount, string Target, object Entry)>();
         var inlineSuspects = new List<(int IlSize, string Target, object Entry)>();
         var asyncTranspilerHazards = new List<object>();
+        var allTargets = includeTargets ? new Dictionary<string, string[]>(StringComparer.Ordinal) : null;
+        var typeOwners = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var subAgg = new Dictionary<string, (HashSet<string> Mods, int Methods, int Colls, int TypeOverlaps, HashSet<string> Apis)>(StringComparer.OrdinalIgnoreCase);
         var genericTypeGroups = new Dictionary<(string OpenTypeDef, string TypeCanonShape, string MethodName, string ParamSig), GenericTypeGroup>();
         var genericMethodGroups = new Dictionary<(string OpenTypeDef, string TypeCanonShape, string MethodName, string MethodCanonShape, string ParamSig), GenericMethodGroup>();
         var allMethods = includeAll ? new List<object>(patchedMethods.Count) : null;
@@ -209,6 +215,32 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                 }));
             }
 
+            if (allTargets != null)
+            {
+                allTargets[target] = owners;
+            }
+
+            // Universal 3-level subsystem ownership & IL side-effect map (zero mod cooperation needed)
+            string declName = decl?.FullName ?? decl?.Name ?? string.Empty;
+            string subsystem = OdtTelemetry.Shared.Analysis.DiagHeuristics.ClassifyHarmonySubsystem(declName, method.Name);
+            if (!subAgg.TryGetValue(subsystem, out var srec))
+                srec = (new HashSet<string>(StringComparer.OrdinalIgnoreCase), 0, 0, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            srec.Methods++;
+            if (owners.Length >= 2) srec.Colls++;
+            for (int o = 0; o < owners.Length; o++) srec.Mods.Add(owners[o]);
+            foreach (string api in ScanPatchesApiTouches(info)) srec.Apis.Add(api);
+            subAgg[subsystem] = srec;
+
+            if (!string.IsNullOrEmpty(declName))
+            {
+                if (!typeOwners.TryGetValue(declName, out var tset))
+                {
+                    tset = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    typeOwners[declName] = tset;
+                }
+                for (int o = 0; o < owners.Length; o++) tset.Add(owners[o]);
+            }
+
             if (allMethods != null)
             {
                 allMethods.Add(new
@@ -298,6 +330,36 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             };
         }
 
+        var sameTypeOverlaps = new List<object>();
+        foreach (var kv in typeOwners.Where(x => x.Value.Count >= 2).OrderByDescending(x => x.Value.Count).ThenBy(x => x.Key, StringComparer.Ordinal))
+        {
+            string sub = OdtTelemetry.Shared.Analysis.DiagHeuristics.ClassifyHarmonySubsystem(kv.Key, string.Empty);
+            if (subAgg.TryGetValue(sub, out var sr))
+            {
+                sr.TypeOverlaps++;
+                subAgg[sub] = sr;
+            }
+            sameTypeOverlaps.Add(new
+            {
+                declaring_type = kv.Key,
+                subsystem = sub,
+                owners = kv.Value.OrderBy(o => o, StringComparer.OrdinalIgnoreCase).ToArray()
+            });
+        }
+
+        var subsystemSuspects = subAgg
+            .OrderByDescending(kv => kv.Value.Colls * 10 + kv.Value.TypeOverlaps * 3 + kv.Value.Mods.Count)
+            .Select(kv => new
+            {
+                subsystem = kv.Key,
+                mods = kv.Value.Mods.OrderBy(m => m, StringComparer.OrdinalIgnoreCase).ToArray(),
+                patched_method_count = kv.Value.Methods,
+                same_method_collisions = kv.Value.Colls,
+                same_type_overlaps = kv.Value.TypeOverlaps,
+                api_touches = kv.Value.Apis.OrderBy(a => a, StringComparer.OrdinalIgnoreCase).ToArray()
+            })
+            .ToArray();
+
         if (includeAll)
         {
             return new
@@ -310,6 +372,9 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                 per_owner_counts = orderedOwners,
                 chainloader_dependency_errors = depErrors,
                 collisions = orderedCollisions,
+                same_type_overlaps = sameTypeOverlaps,
+                subsystem_suspects = subsystemSuspects,
+                all_targets = allTargets,
                 gshared_hazards = gsharedHazards,
                 async_transpiler_hazards = asyncTranspilerHazards,
                 inline_suspects = orderedInline,
@@ -327,10 +392,79 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             per_owner_counts = orderedOwners,
             chainloader_dependency_errors = depErrors,
             collisions = orderedCollisions,
+            same_type_overlaps = sameTypeOverlaps,
+            subsystem_suspects = subsystemSuspects,
+            all_targets = allTargets,
             gshared_hazards = gsharedHazards,
             async_transpiler_hazards = asyncTranspilerHazards,
             inline_suspects = orderedInline
         };
+    }
+
+    private static IEnumerable<string> ScanPatchesApiTouches(Patches info)
+    {
+        var allPatches = (info.Prefixes ?? Enumerable.Empty<Patch>())
+            .Concat(info.Postfixes ?? Enumerable.Empty<Patch>())
+            .Concat(info.Finalizers ?? Enumerable.Empty<Patch>());
+
+        foreach (var p in allPatches)
+        {
+            var m = p?.PatchMethod;
+            if (m == null) continue;
+            string[] cached;
+            lock (PatchApiTouchCache)
+            {
+                if (!PatchApiTouchCache.TryGetValue(m, out cached))
+                {
+                    cached = ScanMethodIlApiTouches(m);
+                    PatchApiTouchCache[m] = cached;
+                }
+            }
+            for (int i = 0; i < cached.Length; i++) yield return cached[i];
+        }
+    }
+
+    private static string[] ScanMethodIlApiTouches(MethodBase method)
+    {
+        var hits = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            var body = method.GetMethodBody();
+            byte[] il = body?.GetILAsByteArray();
+            Module mod = method.Module;
+            if (il == null || mod == null || il.Length < 5) return Array.Empty<string>();
+
+            for (int i = 0; i < il.Length - 4; i++)
+            {
+                byte op = il[i];
+                // call (0x28), callvirt (0x6F), newobj (0x73), stfld (0x7D), stsfld (0x80)
+                if (op != 0x28 && op != 0x6F && op != 0x73 && op != 0x7D && op != 0x80) continue;
+                int token = BitConverter.ToInt32(il, i + 1);
+                MemberInfo resolved = null;
+                try { resolved = mod.ResolveMember(token); } catch { continue; }
+                if (resolved == null) continue;
+                string full = $"{resolved.DeclaringType?.Name}.{resolved.Name}";
+                if (full.StartsWith("Rigidbody.AddForce", StringComparison.Ordinal) || full.StartsWith("Rigidbody.AddTorque", StringComparison.Ordinal))
+                    hits.Add("Rigidbody.AddForce");
+                else if (full == "Physics.Simulate" || full == "Physics.SyncTransforms")
+                    hits.Add(full);
+                else if (full.StartsWith("GarbageCollector.set_GCMode", StringComparison.Ordinal))
+                    hits.Add("GarbageCollector.GCMode");
+                else if (full.StartsWith("QualitySettings.set_", StringComparison.Ordinal))
+                    hits.Add("QualitySettings.*");
+                else if (full.StartsWith("Camera.set_cullingMask", StringComparison.Ordinal))
+                    hits.Add("Camera.cullingMask");
+                else if (full == "Object.Destroy" || full == "Object.DestroyImmediate")
+                    hits.Add("Object.Destroy");
+                else if (full == "Behaviour.set_enabled" || full == "Animator.set_enabled")
+                    hits.Add("Behaviour.enabled");
+                else if (full == "Time.set_fixedDeltaTime")
+                    hits.Add("Time.fixedDeltaTime");
+                i += 4;
+            }
+        }
+        catch { }
+        return hits.Count > 0 ? hits.ToArray() : Array.Empty<string>();
     }
 
     private static bool HasReferenceGenericArg(Type[] args)

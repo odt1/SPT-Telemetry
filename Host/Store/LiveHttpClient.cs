@@ -1,0 +1,101 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using OdtTelemetry.Host.Commands;
+
+namespace OdtTelemetry.Host.Store;
+
+internal sealed class LiveHttpClient : IDisposable
+{
+    private readonly HttpClient _http;
+    public string BaseUrl { get; }
+
+    public LiveHttpClient(string host = HostPaths.DefaultHost, int port = HostPaths.DefaultPort, double timeoutSec = 10.0)
+    {
+        BaseUrl = $"http://{host}:{port}";
+        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(timeoutSec) };
+    }
+
+    public string GetRaw(string path)
+    {
+        using var resp = _http.GetAsync(BaseUrl + path).GetAwaiter().GetResult();
+        string body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"HTTP {(int)resp.StatusCode} from GET {path}: {body}");
+        return body;
+    }
+
+    public string PostJsonRaw(string path, string jsonBody)
+    {
+        using var content = new StringContent(jsonBody ?? "{}", Encoding.UTF8, "application/json");
+        using var resp = _http.PostAsync(BaseUrl + path, content).GetAwaiter().GetResult();
+        string body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"HTTP {(int)resp.StatusCode} from POST {path}: {body}");
+        return body;
+    }
+
+    /// <summary>
+    /// LoopbackServer wraps all HTTP JSON responses in {"ok":true,"qpc_ticks":...,"data":{...},"error":null}.
+    /// Unwraps the inner data object when present, or returns root unchanged.
+    /// </summary>
+    public static JsonElement UnwrapData(JsonElement root)
+    {
+        if (root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty("ok", out _)
+            && root.TryGetProperty("data", out var data)
+            && data.ValueKind == JsonValueKind.Object)
+            return data;
+        return root;
+    }
+
+    public bool TryCheckHealth(out bool remoteControlEnabled, out string version)
+    {
+        remoteControlEnabled = false;
+        version = string.Empty;
+        try
+        {
+            string raw = GetRaw("/status");
+            using var doc = JsonDocument.Parse(raw);
+            var r = UnwrapData(doc.RootElement);
+            if (r.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String)
+                version = v.GetString() ?? string.Empty;
+            if (r.TryGetProperty("control_plane", out var cp) && cp.ValueKind == JsonValueKind.Object &&
+                cp.TryGetProperty("remote_control_enabled", out var rc) && rc.ValueKind == JsonValueKind.True)
+                remoteControlEnabled = true;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Preflight check warning if EngineFixes 'Disable all fixes (A/B test)' is left ON before a capture/bench.
+    /// </summary>
+    public bool CheckEngineFixesDisabledAllWarning()
+    {
+        try
+        {
+            string raw = GetRaw("/snapshot/memory");
+            using var doc = JsonDocument.Parse(raw);
+            var r = UnwrapData(doc.RootElement);
+            if ((r.TryGetProperty("enginefixes_health", out var ef) || r.TryGetProperty("enginefixes", out ef))
+                && ef.ValueKind == JsonValueKind.Object
+                && ef.TryGetProperty("disabled_all", out var da)
+                && da.ValueKind == JsonValueKind.True)
+            {
+                Console.Error.WriteLine("[WARN] EngineFixes 'Disable all fixes (A/B test)' is currently ON (disabled_all=true)!");
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    public void Dispose() => _http.Dispose();
+}

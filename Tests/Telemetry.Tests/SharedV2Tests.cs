@@ -32,7 +32,7 @@ internal static class SharedV2Tests
         run("Shared v2: Newtonsoft.Json <-> System.Text.Json SnakeCaseLower wire round-trip", () => TestWireRoundTrip(assert));
         run("Shared v2: DiagHeuristics (pools, rolling mip ring, dup RTs, physics, ragdolls, coroutine kill, subsystems)", () => TestV2Heuristics(assert));
         run("Shared v2: SignalAnalyzer (203ms wave vs noise, 2s step change, high-FPS micro-stutters, covariate diff)", () => TestSignalAnalyzer(assert));
-        run("Shared v2: KnownIssuesEngine (HollywoodFX+RagdollKinetics, SPTVRAMCleaner exempt, low-core affinity, COROUTINE_KILLED)", () => TestKnownIssuesEngine(assert));
+        run("Shared v2: KnownIssuesEngine (HollywoodFX+RagdollKinetics, SPTVRAMCleaner+RaidMenuCleanupFix exempt, low-core affinity, COROUTINE_KILLED)", () => TestKnownIssuesEngine(assert));
         run("Shared v2: SummaryMarkdownRenderer and ReportHtmlRenderer self-contained XSS-safe rendering", () => TestRenderers(assert));
         run("Shared v2: PrivacyScrubber canary test across ALL artifact types (Windows + Linux/Wine + REPORT.html + crash_raw.json)", () => TestPrivacyCanaryAllArtifacts(assert));
         run("Shared v2: Client/Preloader/Native/GpuProbe/LiveInspector v2 invariants", () => TestV2ArchitectureInvariants(modRoot, assert));
@@ -336,6 +336,7 @@ internal static class SharedV2Tests
             {
                 new() { Guid = "com.odt.enginefixes", Name = "EngineFixes", Version = "0.30.0" },
                 new() { Guid = "com.sptvramcleaner", Name = "SPTVRAMCleaner", Version = "1.1.0" },
+                new() { Guid = "com.maschine.RaidMenuCleanupFix", Name = "maschine-RaidMenuCleanupFix", Version = "2.0.0" },
                 new() { Guid = "com.janky.hollywoodfx", Name = "HollywoodFX", Version = "3.0.0" },
                 new() { Guid = "com.hysocs.ragdollkinetics", Name = "RagdollKinetics", Version = "1.2.0" }
             },
@@ -358,7 +359,7 @@ internal static class SharedV2Tests
         };
 
         KnownIssuesEngine.EvaluateInto(summary, catalog);
-        assert(!summary.Findings.Any(f => f.Id == "CONFLICT_ENGINEFIXES_MEMORY_OVERLAP"), "SPTVRAMCleaner must NOT false-positive");
+        assert(!summary.Findings.Any(f => f.Id == "CONFLICT_ENGINEFIXES_MEMORY_OVERLAP"), "SPTVRAMCleaner and RaidMenuCleanupFix must NOT false-positive");
         assert(summary.Findings.Any(f => f.Id == "CONFLICT_HOLLYWOODFX_RAGDOLLKINETICS_GORE"), "Expected HollywoodFX Gore advisory when Ragdoll=false & Gore=true");
         assert(summary.Findings.Any(f => f.Id == "HAZARD_LOW_CORE_AFFINITY"), "Expected HAZARD_LOW_CORE_AFFINITY");
         assert(summary.Findings.Any(f => f.Id == "ADVISORY_AUTOMATIC_RAM_CLEANER"), "Expected ADVISORY_AUTOMATIC_RAM_CLEANER");

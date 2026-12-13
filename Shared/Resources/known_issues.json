@@ -18,13 +18,13 @@
       "severity": "MEDIUM",
       "category": "conflict",
       "title": "Overlapping GC / RAM / Declutter / MipStreaming optimizer alongside EngineFixes",
-      "detail": "Multiple memory cleaners or mipstreaming optimizers fight over Unity budgets and trigger redundant GC/unload stalls. Note: SPTVRAMCleaner >= 1.1.0 is verified compatible and excluded.",
+      "detail": "Multiple memory cleaners or mipstreaming optimizers fight over Unity budgets and trigger redundant GC/unload stalls. Note: SPTVRAMCleaner >= 1.1.0 and RaidMenuCleanupFix are verified compatible and excluded.",
       "recommendation": "Disable or remove overlapping RAM/declutter/mip optimizers when running EngineFixes.",
       "require_all_mods": [
         { "tokens": ["com.odt.enginefixes", "enginefixes"] },
         {
-          "tokens": ["transitramcleaner", "ramcleaner", "ram cleaner", "memorycleaner", "memory cleaner", "raidmenucleanupfix", "gc.cleaner", "declutter", "grasscutter", "grass cutter", "mipstreaming", "mip streaming", "texturestreaming"],
-          "exclude_tokens": ["enginefixes", "sptvramcleaner", "vramcleaner", "vram cleaner"]
+          "tokens": ["transitramcleaner", "ramcleaner", "ram cleaner", "memorycleaner", "memory cleaner", "gc.cleaner", "declutter", "grasscutter", "grass cutter", "mipstreaming", "mip streaming", "texturestreaming"],
+          "exclude_tokens": ["enginefixes", "sptvramcleaner", "vramcleaner", "vram cleaner", "raidmenucleanupfix"]
         }
       ]
     },

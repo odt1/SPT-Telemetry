@@ -331,10 +331,11 @@ internal static class Program
         double minGap = GetDoubleOpt(args, "--min-gap-ms", 5.0);
         int topN = GetIntOpt(args, "--top", 15);
         int? frame = GetOptIntNullable(args, "--frame");
+        double windowSec = GetDoubleOpt(args, "--window-sec", 5.0);
         string outPath = GetOpt(args, "--out", "-o");
 
         using var cap = CaptureHandle.Open(target);
-        WriteOutput(WaitsAndExplainEngine.RenderWaitsReport(cap, tid, minGap, frame, topN), outPath);
+        WriteOutput(WaitsAndExplainEngine.RenderWaitsReport(cap, tid, minGap, frame, topN, windowSec), outPath);
         return 0;
     }
 
@@ -910,7 +911,7 @@ internal static class Program
         var optsWithVal = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "--limit", "--out", "-o", "--window", "--filter", "--only", "--domains", "--guid", "--top",
-            "--min-ms", "--frame", "--tid", "--min-gap-ms", "--symbol", "--module", "--file", "--grep",
+            "--min-ms", "--frame", "--tid", "--min-gap-ms", "--window-sec", "--symbol", "--module", "--file", "--grep",
             "--around-frame", "--around-time", "--last-sec", "--since-frame", "--target", "--owner",
             "--from", "--section", "--param", "--symbols", "--seconds", "--tag", "--duration",
             "--max-items", "--instance-id", "--scene", "--camera", "--probe", "--map", "--raids", "--raid-sec",

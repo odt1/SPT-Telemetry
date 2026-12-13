@@ -167,6 +167,52 @@ internal static class LiveOrchestrator
                 SaveLiveEndpoint(client, "/probe/status", Path.Combine(snapsDir, $"probe_{probePreset}.json"));
             }
 
+            if (wprStarted)
+            {
+                string etlPath = Path.Combine(capDir, "trace.etl");
+                if (File.Exists(etlPath) && !string.IsNullOrEmpty(HostPaths.FindXperfExe()))
+                {
+                    try
+                    {
+                        int pid = 0, mainTid = 0;
+                        string statusPath = Path.Combine(capDir, "status.json");
+                        if (File.Exists(statusPath))
+                        {
+                            using var sdoc = JsonDocument.Parse(File.ReadAllText(statusPath, Encoding.UTF8));
+                            var sr = sdoc.RootElement;
+                            pid = TryGetIntCi(sr, "pid", "Pid") ?? 0;
+                            mainTid = TryGetIntCi(sr, "main_tid", "MainTid") ?? 0;
+                            if ((pid == 0 || mainTid == 0) && sr.TryGetProperty("status", out var stObj) && stObj.ValueKind == JsonValueKind.Object)
+                            {
+                                if (pid == 0) pid = TryGetIntCi(stObj, "pid", "Pid") ?? 0;
+                                if (mainTid == 0) mainTid = TryGetIntCi(stObj, "main_tid", "MainTid") ?? 0;
+                            }
+                        }
+
+                        string bfPath = Path.Combine(capDir, "etw_butterfly.json");
+                        if (WaitsAndExplainEngine.GenerateEtwButterflyJson(
+                                etlPath,
+                                bfPath,
+                                pid,
+                                mainTid,
+                                durationSec,
+                                addrs => ResolveJitBatchLive(client, addrs),
+                                out string bfNote))
+                        {
+                            Console.Error.WriteLine($"[capture] Generated etw_butterfly.json ({bfNote})");
+                        }
+                        else if (!string.IsNullOrEmpty(bfNote))
+                        {
+                            Console.Error.WriteLine($"[WARN] etw_butterfly.json skipped: {bfNote}");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[WARN] Auto-generating etw_butterfly.json failed: {ex.Message}");
+                    }
+                }
+            }
+
             using var handle = CaptureHandle.Open(capDir);
             var sum = handle.BuildSummary();
             string md = SummaryMarkdownRenderer.Render(sum);
@@ -715,6 +761,59 @@ internal static class LiveOrchestrator
             File.WriteAllText(destPath, raw, Utf8NoBom);
         }
         catch { }
+    }
+
+    internal static (Dictionary<string, string> Resolved, Dictionary<string, string> Assemblies) ResolveJitBatchLive(
+        LiveHttpClient client,
+        List<string> addresses)
+    {
+        var resolved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var assemblies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (client == null || addresses == null || addresses.Count == 0)
+            return (resolved, assemblies);
+
+        using var ms = new MemoryStream();
+        using (var w = new Utf8JsonWriter(ms))
+        {
+            w.WriteStartObject();
+            w.WritePropertyName("addresses");
+            w.WriteStartArray();
+            foreach (string a in addresses) w.WriteStringValue(a);
+            w.WriteEndArray();
+            w.WriteBoolean("signature", false);
+            w.WriteEndObject();
+        }
+
+        string body = Encoding.UTF8.GetString(ms.ToArray());
+        string respRaw = client.PostJsonRaw("/jit/resolve", body);
+        ParseJitResolveResponse(respRaw, resolved, assemblies);
+        return (resolved, assemblies);
+    }
+
+    internal static void ParseJitResolveResponse(
+        string respRaw,
+        Dictionary<string, string> resolved,
+        Dictionary<string, string> assemblies)
+    {
+        if (string.IsNullOrWhiteSpace(respRaw)) return;
+        using var doc = JsonDocument.Parse(respRaw);
+        var data = LiveHttpClient.UnwrapData(doc.RootElement);
+        if (data.ValueKind != JsonValueKind.Object) return;
+
+        if ((data.TryGetProperty("Resolved", out var resObj) || data.TryGetProperty("resolved", out resObj))
+            && resObj.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var p in resObj.EnumerateObject())
+                if (p.Value.ValueKind == JsonValueKind.String)
+                    resolved[p.Name] = p.Value.GetString() ?? "?";
+        }
+        if ((data.TryGetProperty("Assemblies", out var asmObj) || data.TryGetProperty("assemblies", out asmObj))
+            && asmObj.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var p in asmObj.EnumerateObject())
+                if (p.Value.ValueKind == JsonValueKind.String)
+                    assemblies[p.Name] = p.Value.GetString() ?? string.Empty;
+        }
     }
 
     private static void WaitUntilNotRunning(LiveHttpClient client, string statusRoute, double maxWaitSec)

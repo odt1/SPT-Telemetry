@@ -76,7 +76,6 @@ internal static class JitResolver
         public int Requested { get; set; }
         public int Found { get; set; }
         public Dictionary<string, string> Resolved { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-        [Newtonsoft.Json.JsonIgnore]
         public Dictionary<string, string> Assemblies { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 

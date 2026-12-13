@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -25,7 +26,49 @@ public sealed class Plugin : BaseUnityPlugin
     internal static string PluginDir { get; private set; }
     internal static string CapturesDir { get; private set; }
 
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern uint GetCurrentThreadId();
+
     private static readonly int CurrentPid = ResolveCurrentPid();
+    private static int _mainWin32Tid;
+    private static volatile string _cachedAppVersion;
+
+    internal static string GetAppVersion()
+    {
+        string cached = _cachedAppVersion;
+        if (!string.IsNullOrEmpty(cached)) return cached;
+
+        string resolved = null;
+        try
+        {
+            using var proc = Process.GetCurrentProcess();
+            string exePath = proc.MainModule?.FileName;
+            if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+            {
+                var fvi = FileVersionInfo.GetVersionInfo(exePath);
+                if (!string.IsNullOrWhiteSpace(fvi.FileVersion))
+                    resolved = fvi.FileVersion.Trim();
+                else if (!string.IsNullOrWhiteSpace(fvi.ProductVersion))
+                    resolved = fvi.ProductVersion.Trim();
+            }
+        }
+        catch { }
+
+        if (string.IsNullOrEmpty(resolved))
+        {
+            try
+            {
+                string unityVer = Application.version;
+                if (!string.IsNullOrWhiteSpace(unityVer))
+                    resolved = unityVer.Trim();
+            }
+            catch { }
+        }
+
+        resolved = string.IsNullOrEmpty(resolved) ? "unknown" : resolved;
+        _cachedAppVersion = resolved;
+        return resolved;
+    }
 
     private static int ResolveCurrentPid()
     {
@@ -85,6 +128,7 @@ public sealed class Plugin : BaseUnityPlugin
 
         _mainThread = new MainThreadQueue();
         _mainThread.BindMainThread();
+        try { _mainWin32Tid = unchecked((int)GetCurrentThreadId()); } catch { }
 
         EtwEmitter.Initialize();
         EtwEmitter.SetFrame(Time.frameCount);
@@ -353,7 +397,7 @@ public sealed class Plugin : BaseUnityPlugin
             if (!_sessionHistoryInitialized)
             {
                 _sessionHistoryInitialized = true;
-                try { _sessionHistory?.InitializeOnStartup(Application.version); } catch { }
+                try { _sessionHistory?.InitializeOnStartup(GetAppVersion()); } catch { }
             }
             try
             {
@@ -715,18 +759,30 @@ public sealed class Plugin : BaseUnityPlugin
         }
         catch { }
 
+        int mainTid = _mainWin32Tid;
+        if (mainTid == 0)
+        {
+            try
+            {
+                mainTid = unchecked((int)GetCurrentThreadId());
+                _mainWin32Tid = mainTid;
+            }
+            catch { }
+        }
+
         return new
         {
             captured_at_utc = DateTime.UtcNow.ToString("O"),
             version = ModInfo.DisplayVersion,
             pid = CurrentPid,
+            main_tid = mainTid,
             frame = Time.frameCount,
             qpc_ticks = QpcClock.Now(),
             qpc_freq = QpcClock.Frequency,
             etw_registered = EtwEmitter.IsRegistered,
             system = new
             {
-                app_version = Application.version,
+                app_version = GetAppVersion(),
                 unity_version = Application.unityVersion,
                 os = SystemInfo.operatingSystem,
                 cpu = SystemInfo.processorType,

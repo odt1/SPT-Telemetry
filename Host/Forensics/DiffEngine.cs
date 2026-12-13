@@ -34,26 +34,46 @@ internal static class DiffEngine
         sb.Append("# ODT-Telemetry Diff: `").Append(capA.CaptureId).Append("` -> `").Append(capB.CaptureId).Append("`\n\n");
 
         // 1. Performance & Covariate-Matched Diff
-        if (Want("perf") && (framesA.Count > 0 || framesB.Count > 0))
+        if (Want("perf") && (framesA.Count > 0 || framesB.Count > 0 || sumA.PresentMon != null || sumB.PresentMon != null))
         {
             sb.Append("## Performance & Stage Comparison\n\n");
             sb.Append("| Metric | A (`").Append(capA.CaptureId).Append("`) | B (`").Append(capB.CaptureId).Append("`) | Delta (B - A) |\n");
             sb.Append("|---|---:|---:|---:|\n");
-            AppendRow(sb, "FPS p50", sumA.Frames.FpsP50, sumB.Frames.FpsP50, "F1");
-            AppendRow(sb, "dt p50 (ms)", sumA.Frames.P50DtMs, sumB.Frames.P50DtMs, "F3");
-            AppendRow(sb, "dt p95 (ms)", sumA.Frames.P95DtMs, sumB.Frames.P95DtMs, "F3");
-            AppendRow(sb, "dt max (ms)", sumA.Frames.MaxDtMs, sumB.Frames.MaxDtMs, "F2");
-            AppendOptRow(sb, "Main Thread p50 (ms)", sumA.Frames.MainThreadP50Ms, sumB.Frames.MainThreadP50Ms, "F3");
-            AppendOptRow(sb, "Render Thread p50 (ms)", sumA.Frames.RenderThreadP50Ms, sumB.Frames.RenderThreadP50Ms, "F3");
-            AppendOptRow(sb, "Stage Update (ms)", sumA.Frames.StageUpdateMeanMs, sumB.Frames.StageUpdateMeanMs, "F3");
-            AppendOptRow(sb, "Stage PreLate (ms)", sumA.Frames.StagePrelateMeanMs, sumB.Frames.StagePrelateMeanMs, "F3");
-            AppendOptRow(sb, "Stage PostLate (ms)", sumA.Frames.StagePostlateMeanMs, sumB.Frames.StagePostlateMeanMs, "F3");
-            AppendOptRow(sb, "Stage PresentWait (ms)", sumA.Frames.StagePresentWaitMeanMs, sumB.Frames.StagePresentWaitMeanMs, "F3");
-            AppendOptRow(sb, "Draw Calls (mean)", sumA.Frames.DrawCallsMean, sumB.Frames.DrawCallsMean, "F1");
-            AppendOptRow(sb, "Shadow Casters (mean)", sumA.Frames.ShadowCastersMean, sumB.Frames.ShadowCastersMean, "F1");
-            AppendOptRow(sb, "Bots Alive (mean)", sumA.Frames.BotsAliveMean, sumB.Frames.BotsAliveMean, "F1");
-            AppendOptRow(sb, "GPU Util (%)", sumA.Frames.GpuUtilMeanPct, sumB.Frames.GpuUtilMeanPct, "F1");
-            AppendOptRow(sb, "GPU Clock median (MHz)", sumA.Frames.GpuClockMedianMhz, sumB.Frames.GpuClockMedianMhz, "F0");
+            if (framesA.Count > 0 || framesB.Count > 0)
+            {
+                AppendRow(sb, "FPS p50", sumA.Frames.FpsP50, sumB.Frames.FpsP50, "F1");
+                AppendRow(sb, "dt p50 (ms)", sumA.Frames.P50DtMs, sumB.Frames.P50DtMs, "F3");
+                AppendRow(sb, "dt p95 (ms)", sumA.Frames.P95DtMs, sumB.Frames.P95DtMs, "F3");
+                AppendRow(sb, "dt max (ms)", sumA.Frames.MaxDtMs, sumB.Frames.MaxDtMs, "F2");
+                AppendOptRow(sb, "Main Thread p50 (ms)", sumA.Frames.MainThreadP50Ms, sumB.Frames.MainThreadP50Ms, "F3");
+                AppendOptRow(sb, "Render Thread p50 (ms)", sumA.Frames.RenderThreadP50Ms, sumB.Frames.RenderThreadP50Ms, "F3");
+                AppendOptRow(sb, "Stage Update (ms)", sumA.Frames.StageUpdateMeanMs, sumB.Frames.StageUpdateMeanMs, "F3");
+                AppendOptRow(sb, "Stage PreLate (ms)", sumA.Frames.StagePrelateMeanMs, sumB.Frames.StagePrelateMeanMs, "F3");
+                AppendOptRow(sb, "Stage PostLate (ms)", sumA.Frames.StagePostlateMeanMs, sumB.Frames.StagePostlateMeanMs, "F3");
+                AppendOptRow(sb, "Stage PresentWait (ms)", sumA.Frames.StagePresentWaitMeanMs, sumB.Frames.StagePresentWaitMeanMs, "F3");
+                AppendOptRow(sb, "Draw Calls (mean)", sumA.Frames.DrawCallsMean, sumB.Frames.DrawCallsMean, "F1");
+                AppendOptRow(sb, "Shadow Casters (mean)", sumA.Frames.ShadowCastersMean, sumB.Frames.ShadowCastersMean, "F1");
+                AppendOptRow(sb, "Bots Alive (mean)", sumA.Frames.BotsAliveMean, sumB.Frames.BotsAliveMean, "F1");
+                AppendOptRow(sb, "GPU Util (%)", sumA.Frames.GpuUtilMeanPct, sumB.Frames.GpuUtilMeanPct, "F1");
+                AppendOptRow(sb, "GPU Clock median (MHz)", sumA.Frames.GpuClockMedianMhz, sumB.Frames.GpuClockMedianMhz, "F0");
+            }
+            if (sumA.PresentMon != null || sumB.PresentMon != null)
+            {
+                AppendOptRow(sb, "PresentMon Present p50 (ms)", sumA.PresentMon?.PresentP50Ms, sumB.PresentMon?.PresentP50Ms, "F3");
+                AppendOptRow(sb, "PresentMon Present p95 (ms)", sumA.PresentMon?.PresentP95Ms, sumB.PresentMon?.PresentP95Ms, "F3");
+                AppendOptRow(sb, "PresentMon CPUBusy p50 (ms)", sumA.PresentMon?.CpuBusyP50Ms, sumB.PresentMon?.CpuBusyP50Ms, "F3");
+                AppendOptRow(sb, "PresentMon CPUWait p50 (ms)", sumA.PresentMon?.CpuWaitP50Ms, sumB.PresentMon?.CpuWaitP50Ms, "F3");
+                AppendOptRow(sb, "PresentMon GPUBusy p50 (ms)", sumA.PresentMon?.GpuBusyP50Ms, sumB.PresentMon?.GpuBusyP50Ms, "F3");
+                AppendOptRow(sb, "PresentMon GPUWait p50 (ms)", sumA.PresentMon?.GpuWaitP50Ms, sumB.PresentMon?.GpuWaitP50Ms, "F3");
+                AppendOptRow(sb, "PresentMon GPUTime p50 (ms)", sumA.PresentMon?.GpuTimeP50Ms, sumB.PresentMon?.GpuTimeP50Ms, "F3");
+            }
+
+            if (sumA.PresentMon != null || sumB.PresentMon != null)
+            {
+                string hintA = !string.IsNullOrEmpty(sumA.PresentMon?.BottleneckHint) ? sumA.PresentMon.BottleneckHint : "-";
+                string hintB = !string.IsNullOrEmpty(sumB.PresentMon?.BottleneckHint) ? sumB.PresentMon.BottleneckHint : "-";
+                sb.Append("\n- **PresentMon Bottleneck**: A=`").Append(hintA).Append("` | B=`").Append(hintB).Append("`\n");
+            }
 
             if (sumA.Frames.GpuClockMedianMhz.HasValue && sumB.Frames.GpuClockMedianMhz.HasValue
                 && DiagHeuristics.IsGpuClockDrift(sumA.Frames.GpuClockMedianMhz.Value, sumB.Frames.GpuClockMedianMhz.Value, out double dClk))

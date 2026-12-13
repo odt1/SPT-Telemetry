@@ -152,6 +152,23 @@ public static class SummaryMarkdownRenderer
             sb.Append("- **Frametime**: 0 frames recorded (logs-only or crash capture).\n");
         }
 
+        if (s.PresentMon != null && s.PresentMon.Frames > 0)
+        {
+            var pm = s.PresentMon;
+            sb.Append("- **PresentMon (").Append(pm.Frames).Append(" presents)**: Present p50=")
+                .Append(pm.PresentP50Ms.ToString("F2", ic)).Append(" ms (").Append(pm.FpsP50.ToString("F1", ic))
+                .Append(" FPS, p95=").Append(pm.PresentP95Ms.ToString("F2", ic))
+                .Append("), CPUBusy=").Append(pm.CpuBusyP50Ms.ToString("F2", ic))
+                .Append(" ms, CPUWait=").Append(pm.CpuWaitP50Ms.ToString("F2", ic))
+                .Append(" ms, GPUBusy=").Append(pm.GpuBusyP50Ms.ToString("F2", ic))
+                .Append(" ms, GPUWait=").Append(pm.GpuWaitP50Ms.ToString("F2", ic))
+                .Append(" ms, GPUTime=").Append(pm.GpuTimeP50Ms.ToString("F2", ic))
+                .Append(" ms");
+            if (!string.IsNullOrEmpty(pm.BottleneckHint))
+                sb.Append(" [").Append(pm.BottleneckHint).Append(']');
+            sb.Append('\n');
+        }
+
         if (mem.ProcessPrivateMb.HasValue || mem.DxgiLocalMb.HasValue)
         {
             sb.Append("- **Memory / VRAM**: Private=").Append(FmtOpt(mem.ProcessPrivateMb)).Append(" MB, Mono=").Append(FmtOpt(mem.MonoUsedMb))

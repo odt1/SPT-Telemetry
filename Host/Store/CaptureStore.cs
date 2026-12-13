@@ -299,6 +299,114 @@ internal sealed class CaptureHandle : IDisposable
         return list;
     }
 
+    public PresentMonSummaryDto ReadPresentMonSummary()
+    {
+        string raw = ReadText("presentmon.csv", 64L * 1024L * 1024L)
+            ?? ReadText("presentmon_norm.csv", 64L * 1024L * 1024L);
+        return ParsePresentMonCsv(raw);
+    }
+
+    internal static PresentMonSummaryDto ParsePresentMonCsv(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        if (raw[0] == '\uFEFF') raw = raw.Substring(1);
+
+        using var sr = new StringReader(raw);
+        string header = sr.ReadLine();
+        if (string.IsNullOrWhiteSpace(header)) return null;
+        if (header[0] == '\uFEFF') header = header.Substring(1);
+
+        string[] hdrParts = header.Split(',');
+        var cols = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < hdrParts.Length; i++)
+            cols[hdrParts[i].Trim()] = i;
+
+        int FindCol(params string[] names)
+        {
+            foreach (string n in names)
+                if (cols.TryGetValue(n, out int idx)) return idx;
+            return -1;
+        }
+
+        int cPres = FindCol("MsBetweenPresents", "ms_between_presents");
+        int cCpuBusy = FindCol("MsCPUBusy", "ms_cpu_busy");
+        int cCpuWait = FindCol("MsCPUWait", "ms_cpu_wait");
+        int cGpuBusy = FindCol("MsGPUBusy", "ms_gpu_busy");
+        int cGpuWait = FindCol("MsGPUWait", "ms_gpu_wait");
+        int cGpuTime = FindCol("MsGPUTime", "ms_gpu_time");
+        if (cPres < 0 && cCpuBusy < 0 && cGpuBusy < 0) return null;
+
+        static bool TryReadNonNeg(string[] parts, int idx, out double val)
+        {
+            val = 0;
+            if (idx < 0 || idx >= parts.Length) return false;
+            string s = parts[idx].Trim();
+            if (s.Length == 0 || s.Equals("NA", StringComparison.OrdinalIgnoreCase) || s.Equals("NaN", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out val)
+                && double.IsFinite(val) && val >= 0.0;
+        }
+
+        var presents = new List<double>(1024);
+        var cpuBusy = new List<double>(1024);
+        var cpuWait = new List<double>(1024);
+        var gpuBusy = new List<double>(1024);
+        var gpuWait = new List<double>(1024);
+        var gpuTime = new List<double>(1024);
+
+        string line;
+        while ((line = sr.ReadLine()) != null)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            string[] p = line.Split(',');
+            if (cPres >= 0)
+            {
+                if (!TryReadNonNeg(p, cPres, out double pv) || pv <= 0.0) continue;
+                presents.Add(pv);
+            }
+            if (TryReadNonNeg(p, cCpuBusy, out double cb)) cpuBusy.Add(cb);
+            if (TryReadNonNeg(p, cCpuWait, out double cw)) cpuWait.Add(cw);
+            if (TryReadNonNeg(p, cGpuBusy, out double gb)) gpuBusy.Add(gb);
+            if (TryReadNonNeg(p, cGpuWait, out double gw)) gpuWait.Add(gw);
+            if (TryReadNonNeg(p, cGpuTime, out double gt)) gpuTime.Add(gt);
+        }
+
+        int count = Math.Max(presents.Count, Math.Max(cpuBusy.Count, gpuBusy.Count));
+        if (count == 0) return null;
+
+        presents.Sort();
+        double p50 = presents.Count > 0 ? SignalAnalyzer.PercentileSorted(presents, 0.50) : 0.0;
+        double p95 = presents.Count > 0 ? SignalAnalyzer.PercentileSorted(presents, 0.95) : 0.0;
+        double cb50 = cpuBusy.Count > 0 ? SignalAnalyzer.Median(cpuBusy) : 0.0;
+        double cw50 = cpuWait.Count > 0 ? SignalAnalyzer.Median(cpuWait) : 0.0;
+        double gb50 = gpuBusy.Count > 0 ? SignalAnalyzer.Median(gpuBusy) : 0.0;
+        double gw50 = gpuWait.Count > 0 ? SignalAnalyzer.Median(gpuWait) : 0.0;
+        double gt50 = gpuTime.Count > 0 ? SignalAnalyzer.Median(gpuTime) : 0.0;
+
+        string hint;
+        if (cb50 <= 0.0 && gb50 <= 0.0) hint = string.Empty;
+        else if (cb50 > gb50 * 1.15 && gw50 > 0.5) hint = "CPU-bound";
+        else if (gb50 > cb50 * 1.15 && cw50 > 0.5) hint = "GPU-bound";
+        else if (cw50 > 1.0 && gw50 > 1.0) hint = "Paced / Capped";
+        else if (cb50 > gb50 * 1.15) hint = "CPU-bound";
+        else if (gb50 > cb50 * 1.15) hint = "GPU-bound";
+        else hint = "Balanced (CPU/GPU)";
+
+        return new PresentMonSummaryDto
+        {
+            Frames = count,
+            PresentP50Ms = Math.Round(p50, 3),
+            PresentP95Ms = Math.Round(p95, 3),
+            FpsP50 = p50 > 0.001 ? Math.Round(1000.0 / p50, 1) : 0.0,
+            CpuBusyP50Ms = Math.Round(cb50, 3),
+            CpuWaitP50Ms = Math.Round(cw50, 3),
+            GpuBusyP50Ms = Math.Round(gb50, 3),
+            GpuWaitP50Ms = Math.Round(gw50, 3),
+            GpuTimeP50Ms = Math.Round(gt50, 3),
+            BottleneckHint = hint
+        };
+    }
+
     public List<TimelineEvent> ReadEvents()
     {
         var list = new List<TimelineEvent>();
@@ -420,6 +528,7 @@ internal sealed class CaptureHandle : IDisposable
         }
 
         summary.SessionHeartbeat = ReadHeartbeat();
+        summary.PresentMon = ReadPresentMonSummary();
 
         // 3. Snapshots (gracefully skipping missing ones)
         using (var modsDoc = ReadSnapshot("mods"))

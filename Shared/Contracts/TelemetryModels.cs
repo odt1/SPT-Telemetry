@@ -542,6 +542,20 @@ public sealed class CrashRawRecord
     public string MonoGcDescriptorMatch { get; set; } = string.Empty;
 }
 
+public sealed class PresentMonSummaryDto
+{
+    public int Frames { get; set; }
+    public double PresentP50Ms { get; set; }
+    public double PresentP95Ms { get; set; }
+    public double FpsP50 { get; set; }
+    public double CpuBusyP50Ms { get; set; }
+    public double CpuWaitP50Ms { get; set; }
+    public double GpuBusyP50Ms { get; set; }
+    public double GpuWaitP50Ms { get; set; }
+    public double GpuTimeP50Ms { get; set; }
+    public string BottleneckHint { get; set; } = string.Empty;
+}
+
 public sealed class BundleSummary
 {
     public int SchemaVersion { get; set; } = TelemetrySchema.CurrentVersion;
@@ -549,6 +563,7 @@ public sealed class BundleSummary
     public SystemSummaryDto System { get; set; } = new();
     public SessionDeltaSummary SessionDelta { get; set; }
     public FrameSummaryDto Frames { get; set; } = new();
+    public PresentMonSummaryDto PresentMon { get; set; }
     public MemorySummaryDto Memory { get; set; } = new();
     public List<Finding> Findings { get; set; } = new();
     public List<StepTransitionDto> StepTransitions { get; set; } = new();

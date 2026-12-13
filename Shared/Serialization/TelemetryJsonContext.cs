@@ -26,6 +26,7 @@ public partial class TelemetryCompactJsonContext : JsonSerializerContext
     WriteIndented = true)]
 [JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(BundleSummary))]
+[JsonSerializable(typeof(PresentMonSummaryDto))]
 [JsonSerializable(typeof(CrashRawRecord))]
 [JsonSerializable(typeof(GpuProbeResultDto))]
 [JsonSerializable(typeof(KnownIssuesCatalog))]

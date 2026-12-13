@@ -1067,7 +1067,7 @@ internal static class ReplaySnapshotBundler
             gpu_live = gpuLive,
             uptime_sec = Math.Round(Time.realtimeSinceStartup, 2),
             frame = Time.frameCount,
-            app_version = Application.version,
+            app_version = Plugin.GetAppVersion(),
             unity_version = Application.unityVersion,
             os = SystemInfo.operatingSystem,
             cpu = SystemInfo.processorType,

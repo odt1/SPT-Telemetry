@@ -26,6 +26,7 @@ internal static class HostV2Tests
         run("Host v2: CliHelp covers every command, all 15 domains, all 19 actions, mutators, and env", () => TestCliHelpCoverage(assert));
         run("Host v2: Core-review regression invariants across Client, Native, Preloader, and Packaging", () => TestCoreReviewInvariants(modRoot, assert));
         run("Host v2: v2.0.1 live-capture regressions (WPR profile, gpuprobe 160/idempotency/callers, CaptureStore Private MB/status, ledger, leaks)", () => TestLiveCaptureRegressions(modRoot, assert));
+        run("Host v2: v2.0.2 waits ReadyThread/wakers, PresentMon SUMMARY/diff/sql, ETW butterfly+JIT, app_version, watchdog fast-path, explain fallback", () => TestV202ForensicsAndClientFixes(modRoot, assert));
     }
 
     private static void TestHtmlEscapeAndKnownIssues(Action<bool, string> assert)
@@ -519,5 +520,205 @@ internal static class HostV2Tests
         {
             try { Directory.Delete(tmp, recursive: true); } catch { }
         }
+    }
+
+    private static void TestV202ForensicsAndClientFixes(string modRoot, Action<bool, string> assert)
+    {
+        // 1. Waits: streaming CSwitch + ReadyThread parsing, sub-ms lock storm Top Wakers, cswitch -thread, window math
+        var dumperLines = new List<string>
+        {
+            "CSwitch, TimeStamp, New Process Name ( PID), New TID, NPri, NQnt, TmSinceLast, WaitTime, Old Process Name ( PID), Old TID, OPri, OQnt, OldState, Wait Reason"
+        };
+        long ts = 5_000_000;
+        for (int i = 0; i < 50; i++)
+        {
+            // 50x 100us sub-ms waits woken by TID 18140 -> 5.0 ms total, zero individual gaps >= 5ms
+            dumperLines.Add($"CSwitch, {ts}, Idle (0), 0, 0, -1, 0, 0, EscapeFromTarkov.exe (30220), 30688, 15, -1, Waiting, UserRequest");
+            dumperLines.Add($"ReadyThread, {ts + 80}, EscapeFromTarkov.exe (30220), 18140, EscapeFromTarkov.exe (30220), 30688, Unwait, 1, 2,");
+            dumperLines.Add($"CSwitch, {ts + 100}, EscapeFromTarkov.exe (30220), 30688, 15, -1, 0, 100, Idle (0), 0, 0, -1, Running, Executive");
+            ts += 1000;
+        }
+        // One 12.5 ms gap woken by TID 408
+        dumperLines.Add($"CSwitch, {ts}, Idle (0), 0, 0, -1, 0, 0, EscapeFromTarkov.exe (30220), 30688, 15, -1, Waiting, UserRequest");
+        dumperLines.Add($"ReadyThread, {ts + 12400}, EscapeFromTarkov.exe (30220), 408, EscapeFromTarkov.exe (30220), 30688, Unwait, 1, 2,");
+        dumperLines.Add($"CSwitch, {ts + 12500}, EscapeFromTarkov.exe (30220), 30688, 15, -1, 0, 12500, Idle (0), 0, 0, -1, Running, Executive");
+
+        var waitRes = WaitsAndExplainEngine.ParseWaitDumperLines(dumperLines, targetTid: 30688, minGapMs: 5.0, topN: 10);
+        assert(waitRes.TotalIntervals == 51, $"Expected 51 off-CPU intervals, got {waitRes.TotalIntervals}");
+        assert(waitRes.TopGaps.Count == 1 && Math.Abs(waitRes.TopGaps[0].DurationMs - 12.5) < 0.05 && waitRes.TopGaps[0].BlockingTid == 408,
+            $"Expected 1 gap >= 5ms (12.5ms woken by TID 408), got {waitRes.TopGaps.Count}");
+        var w18140 = waitRes.Wakers.FirstOrDefault(w => w.Tid == 18140);
+        assert(w18140 != null && w18140.WakeCount == 50 && Math.Abs(w18140.TotalOffCpuMs - 5.0) < 0.05 && Math.Abs(w18140.AvgWaitUs - 100.0) < 1.0,
+            "Sub-ms ReadyThread waker storm (50x 100us by TID 18140) must be aggregated in Top Wakers");
+
+        var cswThreads = WaitsAndExplainEngine.ParseCswitchThreadLines(new[]
+        {
+            "     Time (us),     Process Name ( PID),   ThreadID",
+            "     183868052,             Idle (   0),          0",
+            "       3840865, EscapeFromTarkov.exe (30220),      18140",
+            "      13385460, EscapeFromTarkov.exe (30220),      30688",
+            "       9999999, EscapeFromTarkov.exe (99999),      55555"
+        }, "EscapeFromTarkov", pidFilter: 30220);
+        assert(cswThreads.Count == 2 && cswThreads[0].Tid == 30688 && cswThreads[1].Tid == 18140,
+            $"ParseCswitchThreadLines should filter PID=30220 and rank TID 30688 first, got count={cswThreads.Count}");
+
+        var winCentered = WaitsAndExplainEngine.ComputeSteadyStateWindow(15.0, 5.0);
+        assert(winCentered.StartUs == 5_000_000 && winCentered.EndUs == 10_000_000, "Centered 5s window on 15s capture mismatch");
+        var winFull = WaitsAndExplainEngine.ComputeSteadyStateWindow(15.0, 0.0);
+        assert(!winFull.StartUs.HasValue && !winFull.EndUs.HasValue, "--window-sec 0 must select full trace");
+        var winFallback = WaitsAndExplainEngine.ComputeSteadyStateWindow(0.0, 5.0);
+        assert(winFallback.StartUs == 3_000_000 && winFallback.EndUs == 8_000_000, "Zero-duration fallback window must be 3000000..8000000 us");
+
+        string waitsSrc = File.ReadAllText(Path.Combine(modRoot, "Host", "Forensics", "WaitsAndExplainEngine.cs"), Encoding.UTF8);
+        assert(!waitsSrc.Contains("-symbols -a dumper", StringComparison.Ordinal),
+            "xperf -a dumper must NOT pass -symbols (stalls >60s on large ETLs)");
+
+        // 2 & 6. PresentMon CSV (with UTF-8 BOM + NA rows) in SUMMARY.md, diff, sql, and Explain empty-body fallback
+        string tmp = Path.Combine(Path.GetTempPath(), "odt_telem_v202_" + Guid.NewGuid().ToString("N"));
+        string dirA = Path.Combine(tmp, "capA");
+        string dirB = Path.Combine(tmp, "capB");
+        Directory.CreateDirectory(dirA);
+        Directory.CreateDirectory(dirB);
+        try
+        {
+            File.WriteAllText(Path.Combine(dirA, "status.json"), "{\"pid\":30220,\"main_tid\":30688,\"map\":\"TarkovStreets\"}", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(dirA, "frames.csv"),
+                "qpc_ticks,frame,time_s,is_settle,dt_ms,stage_update_ms,stage_prelate_ms,stage_postlate_ms,stage_present_wait_ms,draw_calls,bots_alive,physics_bodies,gc_gen0_delta\n"
+                + "100000,90654,688.70,0,8.50,1.0,1.0,5.5,1.2,3900,1,0,0\n"
+                + "560900,90655,688.75,0,46.09,1.0,1.1,43.4,1.8,3905,1,0,0\n",
+                Encoding.UTF8);
+            // Dummy trace.etl so Explain points to `telem waits`
+            File.WriteAllBytes(Path.Combine(dirA, "trace.etl"), new byte[] { 1, 2, 3, 4 });
+            // UTF-8 WITH BOM + PresentMode with colon + NA row + CPU-bound timings
+            string pmCsvA = "Application,PresentMode,MsBetweenPresents,MsCPUBusy,MsCPUWait,MsGPUBusy,MsGPUWait,MsGPUTime\n"
+                + "EscapeFromTarkov.exe,Hardware: Independent Flip,NA,NA,NA,NA,NA,NA\n"
+                + "EscapeFromTarkov.exe,Hardware: Independent Flip,8.50,8.40,0.08,6.30,2.20,8.50\n"
+                + "EscapeFromTarkov.exe,Hardware: Independent Flip,9.00,8.90,0.09,6.40,2.60,9.00\n"
+                + "EscapeFromTarkov.exe,Hardware: Independent Flip,10.00,9.80,0.10,6.50,3.50,10.00\n";
+            File.WriteAllText(Path.Combine(dirA, "presentmon.csv"), pmCsvA, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+            File.WriteAllText(Path.Combine(dirB, "status.json"), "{\"pid\":30220,\"main_tid\":30688,\"map\":\"TarkovStreets\"}", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(dirB, "frames.csv"),
+                "qpc_ticks,frame,time_s,is_settle,dt_ms\n100000,1,0.0,0,6.5\n200000,2,0.1,0,6.5\n",
+                Encoding.UTF8);
+            string pmCsvB = "Application,MsBetweenPresents,MsCPUBusy,MsCPUWait,MsGPUBusy,MsGPUWait,MsGPUTime\n"
+                + "EscapeFromTarkov.exe,6.50,6.40,0.05,6.20,0.30,6.50\n"
+                + "EscapeFromTarkov.exe,6.60,6.50,0.05,6.30,0.30,6.60\n";
+            File.WriteAllText(Path.Combine(dirB, "presentmon.csv"), pmCsvB, new UTF8Encoding(false));
+
+            using var capA = CaptureHandle.Open(dirA);
+            using var capB = CaptureHandle.Open(dirB);
+
+            var align = WaitsAndExplainEngine.ReadEtwAlignment(capA);
+            assert(align.MainTid == 30688, $"ReadEtwAlignment should read status.json main_tid=30688, got {align.MainTid}");
+            assert(WaitsAndExplainEngine.ReadCapturePid(capA) == 30220, "ReadCapturePid should read status.json pid=30220");
+
+            var sumA = capA.BuildSummary();
+            assert(sumA.PresentMon != null && sumA.PresentMon.Frames == 3, $"Expected 3 valid PresentMon rows (NA skipped), got {sumA.PresentMon?.Frames}");
+            assert(Math.Abs(sumA.PresentMon.CpuBusyP50Ms - 8.9) < 0.05 && sumA.PresentMon.BottleneckHint == "CPU-bound",
+                $"Unexpected PresentMon summary: CPUBusy={sumA.PresentMon.CpuBusyP50Ms}, Hint='{sumA.PresentMon.BottleneckHint}'");
+
+            string summaryMd = SummaryMarkdownRenderer.Render(sumA);
+            assert(summaryMd.Contains("**PresentMon (3 presents)**", StringComparison.Ordinal) && summaryMd.Contains("CPUBusy=8.90 ms", StringComparison.Ordinal) && summaryMd.Contains("[CPU-bound]", StringComparison.Ordinal),
+                $"SUMMARY.md missing PresentMon line:\n{summaryMd}");
+
+            string diffMd = DiffEngine.RenderMarkdownDiff(capA, capB, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "perf" });
+            assert(diffMd.Contains("PresentMon Present p50 (ms)", StringComparison.Ordinal) && diffMd.Contains("PresentMon CPUBusy p50 (ms)", StringComparison.Ordinal) && diffMd.Contains("PresentMon GPUBusy p50 (ms)", StringComparison.Ordinal),
+                $"DiffEngine missing PresentMon rows:\n{diffMd}");
+
+            if (!string.IsNullOrEmpty(HostPaths.FindDuckDbExe()))
+            {
+                string sqlOut = WaitsAndExplainEngine.RunSql(capA, "SELECT COUNT(MsCPUBusy) AS n, ROUND(MEDIAN(MsCPUBusy), 2) AS med_cpu FROM presentmon", showSchema: false, asJson: true);
+                assert(sqlOut.Contains("8.9", StringComparison.Ordinal) && sqlOut.Contains("\"n\":3", StringComparison.Ordinal),
+                    $"telem sql failed to query numeric presentmon columns:\n{sqlOut}");
+            }
+
+            string explainMd = WaitsAndExplainEngine.ExplainSpikes(capA, topN: 3, minMs: 30.0);
+            assert(explainMd.Contains("| PostLate |", StringComparison.Ordinal), $"Explain table should classify PostLate spike:\n{explainMd}");
+            assert(explainMd.Contains("No concurrent event", StringComparison.Ordinal) && explainMd.Contains("telem waits capA --frame 90655", StringComparison.Ordinal) && explainMd.Contains("PresentMon Capture Median", StringComparison.Ordinal),
+                $"Explain empty-body fallback missing pointer/PresentMon:\n{explainMd}");
+
+            // 3. ETW Butterfly HTML parsing, live /jit/resolve parsing, writer + QueryButterfly threads & JIT sections
+            string sampleHtml = """
+            <html><body>
+            <a id='TblME'><h2>Modules by Exclusive Hits</h2></a><table><tbody>
+            <tr><td><p><a id='ME1'>UnityPlayer.dll</a></p></td><td>600</td><td>60.00%</td></tr>
+            <tr><td><p><a id='ME2'>***unknown***</a></p></td><td>400</td><td>40.00%</td></tr>
+            </tbody></table>
+            <a id='TblMI'><h2>Modules by UniInclusive Hits</h2></a><table><tbody>
+            <tr><td><p>UnityPlayer.dll</p></td><td>900</td><td>90.00%</td></tr>
+            </tbody></table>
+            <a id='TblSI'><h2>Functions by UniInclusive Hits</h2></a><table><tbody>
+            <tr><td><a>UnityPlayer.dll</a>!<a>PlayerLoop</a></td><td>900</td><td>90.00%</td><td>5</td></tr>
+            </tbody></table>
+            <a id='TblSN'><h2>Functions by Multi-Inclusive Hits with Callers and Callees</h2></a><table><tbody>
+            <tr><td><a>UnityPlayer.dll</a>!PlayerLoop</td><td>900</td><td>90.00%</td><td></td><td>5</td></tr>
+            <tr class='fi'><td>&nbsp;***itself***</td><td>5</td><td>0.50%</td><td>0.55%</td><td></td></tr>
+            <tr class='fd'><td>&nbsp;--&gt; <a>UnityPlayer.dll</a>!<a>ExecutePlayerLoop</a></td><td>895</td><td>89.50%</td><td>99.44%</td><td></td></tr>
+            <tr class='fu'><td>&nbsp;&lt;-- <a>UnityPlayer.dll</a>!<a>PerformMainLoop</a></td><td>900</td><td>90.00%</td><td>100.00%</td><td></td></tr>
+            </tbody></table>
+            </body></html>
+            """;
+            var parsedBf = WaitsAndExplainEngine.ParseXperfButterflyHtml(sampleHtml);
+            assert(parsedBf.ModulesExcl.Count == 2 && Math.Abs(parsedBf.TotalSamples - 1000) < 0.1, "ParseXperfButterflyHtml failed TblME");
+            assert(parsedBf.Functions.Count == 1 && parsedBf.Functions[0].Callers.Count == 1 && parsedBf.Functions[0].Callees.Count == 1,
+                "ParseXperfButterflyHtml failed TblSI/TblSN callers+callees merge");
+            assert(parsedBf.Functions[0].Callers[0].Name == "UnityPlayer.dll!PerformMainLoop" && parsedBf.Functions[0].Callees[0].Name == "UnityPlayer.dll!ExecutePlayerLoop",
+                "ParseXperfButterflyHtml stripped <-- / --> incorrectly");
+
+            var jitResMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var jitAsmMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LiveOrchestrator.ParseJitResolveResponse(
+                "{\"ok\":true,\"data\":{\"Requested\":2,\"Found\":2,\"Resolved\":{\"0x1\":\"EFT.Player:Tick\",\"0x2\":\"NativeCave!EngineFixes:CaveA\"},\"Assemblies\":{\"0x1\":\"Assembly-CSharp\",\"0x2\":\"ODT-EngineFixes\"}}}",
+                jitResMap,
+                jitAsmMap);
+            assert(jitResMap["0x1"] == "EFT.Player:Tick" && jitAsmMap["0x2"] == "ODT-EngineFixes",
+                "ParseJitResolveResponse must parse PascalCase Resolved & Assemblies inside data envelope");
+
+            string bfPath = Path.Combine(dirA, "etw_butterfly.json");
+            WaitsAndExplainEngine.WriteButterflyJson(
+                bfPath,
+                pid: 30220,
+                mainTid: 30688,
+                totalMainSamples: 1000,
+                jitResolvedCount: 2,
+                jitRequestedCount: 2,
+                threads: cswThreads,
+                modulesExcl: parsedBf.ModulesExcl,
+                modulesIncl: parsedBf.ModulesIncl,
+                topInclusive: parsedBf.Functions,
+                topJitExclusive: new List<ButterflyFunctionEntry>
+                {
+                    new() { Name = "NativeCave:ODT-EngineFixes!EngineFixes:CaveA", Module = "NativeCave:ODT-EngineFixes", Symbol = "EngineFixes:CaveA", Exclusive = 120, Inclusive = 120, Pct = 12.0 }
+                });
+            string bfMd = WaitsAndExplainEngine.QueryButterfly(capA, null, null, callers: true, callees: true);
+            assert(bfMd.Contains("Top Process Threads (CSwitch CPU)", StringComparison.Ordinal) && bfMd.Contains("30688", StringComparison.Ordinal) && bfMd.Contains("MainThread", StringComparison.Ordinal),
+                $"QueryButterfly missing threads section:\n{bfMd}");
+            assert(bfMd.Contains("EngineFixes:CaveA", StringComparison.Ordinal) && bfMd.Contains("PerformMainLoop (900", StringComparison.Ordinal),
+                $"QueryButterfly missing JIT/cave hotspots or callers:\n{bfMd}");
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+
+        // 4 & 5. Client source invariants: real app_version via FileVersionInfo, main_tid in status, JitResolver Assemblies exposed, LeakWatchdog 1-slot fast path
+        string pluginCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
+        assert(pluginCs.Contains("GetCurrentThreadId", StringComparison.Ordinal) && pluginCs.Contains("main_tid = mainTid", StringComparison.Ordinal),
+            "Plugin.cs must cache Win32 GetCurrentThreadId and emit main_tid in BuildStatus()");
+        assert(pluginCs.Contains("FileVersionInfo.GetVersionInfo", StringComparison.Ordinal) && !pluginCs.Contains("app_version = Application.version", StringComparison.Ordinal),
+            "Plugin.cs must resolve real exe version via FileVersionInfo instead of raw Application.version");
+
+        string bundlerCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "ReplaySnapshotBundler.cs"), Encoding.UTF8);
+        assert(bundlerCs.Contains("app_version = Plugin.GetAppVersion()", StringComparison.Ordinal) && !bundlerCs.Contains("app_version = Application.version", StringComparison.Ordinal),
+            "ReplaySnapshotBundler.cs must use Plugin.GetAppVersion() for app_version");
+
+        string jitCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "JitResolver.cs"), Encoding.UTF8);
+        assert(!jitCs.Contains("[Newtonsoft.Json.JsonIgnore]", StringComparison.Ordinal),
+            "JitResolver.ResolveResult.Assemblies must be serialized over /jit/resolve");
+
+        string leakCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
+        assert(leakCs.Contains("LastMsgSigCache", StringComparison.Ordinal) && leakCs.Contains("GetOrComputeMessageSigs", StringComparison.Ordinal) && leakCs.Contains("_lastUnityMsgCache", StringComparison.Ordinal) && leakCs.Contains("_lastBepInExMsgCache", StringComparison.Ordinal),
+            "LeakWatchdogDomain must include thread-safe 1-slot fast path for OnUnityLogMessage and OnBepInExLogEvent");
     }
 }

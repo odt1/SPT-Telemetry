@@ -71,8 +71,27 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     [ThreadStatic] private static bool _inGcHook;
     [ThreadStatic] private static bool _inLoopHook;
 
+    private sealed class LastMsgSigCache
+    {
+        public readonly string RawMessage;
+        public readonly string TypeOrPrefix;
+        public readonly string EchoSig;
+
+        public LastMsgSigCache(string rawMessage, string typeOrPrefix, string echoSig)
+        {
+            RawMessage = rawMessage;
+            TypeOrPrefix = typeOrPrefix;
+            EchoSig = echoSig;
+        }
+    }
+
+    private static readonly char[] CrLfChars = { '\r', '\n' };
+    private static readonly char[] TypeSepChars = { '.', '+' };
+
     private const int RecentEchoRingSize = 8;
     private static readonly long UnityNlogDedupeWindowTicks = QpcClock.Frequency / 4; // 250 ms
+    private LastMsgSigCache _lastUnityMsgCache;
+    private LastMsgSigCache _lastBepInExMsgCache;
     private readonly object _errorLock = new();
     private readonly object _firstChanceLock = new();
     private readonly object _nlogLock = new();
@@ -394,6 +413,29 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
 
     // --- Unity & BepInEx Error Aggregation ---
 
+    private static void GetOrComputeMessageSigs(
+        ref LastMsgSigCache slot,
+        string msg,
+        bool computeEchoSig,
+        out string typeOrPrefix,
+        out string echoSig)
+    {
+        var cached = Volatile.Read(ref slot);
+        if (cached != null && string.Equals(cached.RawMessage, msg, StringComparison.Ordinal))
+        {
+            typeOrPrefix = cached.TypeOrPrefix;
+            echoSig = computeEchoSig ? (cached.EchoSig ?? NormalizeEchoSignature(msg)) : null;
+            return;
+        }
+
+        typeOrPrefix = ExtractErrorSignature(msg);
+        echoSig = computeEchoSig ? NormalizeEchoSignature(msg) : null;
+        if (msg.Length <= 2048)
+        {
+            Volatile.Write(ref slot, new LastMsgSigCache(msg, typeOrPrefix, echoSig));
+        }
+    }
+
     private void OnUnityLogMessage(string condition, string stackTrace, LogType type)
     {
         if (_inLogHook) return;
@@ -402,12 +444,17 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         _inLogHook = true;
         try
         {
-            string source = "unity:" + type;
+            string source = type switch
+            {
+                LogType.Error => "unity:Error",
+                LogType.Exception => "unity:Exception",
+                LogType.Assert => "unity:Assert",
+                _ => "unity:" + type
+            };
             string msg = condition ?? string.Empty;
             string stack = stackTrace ?? string.Empty;
 
-            string typeOrPrefix = ExtractErrorSignature(msg);
-            string echoSig = NormalizeEchoSignature(msg);
+            GetOrComputeMessageSigs(ref _lastUnityMsgCache, msg, computeEchoSig: true, out string typeOrPrefix, out string echoSig);
             string topModFrame = ExtractTopFrameFromText(stack);
             RecordError(source, typeOrPrefix, topModFrame, fallbackAttributedAsm: null, msg, stack, EchoRole.Unity, echoSig);
         }
@@ -447,7 +494,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 msg = args.Data?.ToString() ?? string.Empty;
             }
 
-            string typeOrPrefix = ExtractErrorSignature(msg);
+            GetOrComputeMessageSigs(ref _lastBepInExMsgCache, msg, computeEchoSig: false, out string typeOrPrefix, out _);
             RecordError(source, typeOrPrefix, topFrame, fallbackAttributedAsm: sourceName, msg, stack);
         }
         catch { }
@@ -696,7 +743,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private static string NormalizeEchoSignature(string sig)
     {
         if (string.IsNullOrWhiteSpace(sig)) return string.Empty;
-        int nl = sig.IndexOfAny(new[] { '\r', '\n' });
+        int nl = sig.IndexOfAny(CrLfChars);
         string s = (nl >= 0 ? sig.Substring(0, nl) : sig).Trim();
 
         // Strip leading "[<digits>] " frame prefixes emitted by EFT AbstractLogger on Debug.LogError.
@@ -751,7 +798,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             }
             if (!hasWhitespace)
             {
-                int sep = head.LastIndexOfAny(new[] { '.', '+' });
+                int sep = head.LastIndexOfAny(TypeSepChars);
                 if (sep >= 0 && sep + 1 < head.Length)
                 {
                     s = head.Substring(sep + 1) + s.Substring(colon);
@@ -2567,7 +2614,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
     private static string ExtractErrorSignature(string message)
     {
         if (string.IsNullOrWhiteSpace(message)) return "(empty)";
-        int nl = message.IndexOfAny(new[] { '\r', '\n' });
+        int nl = message.IndexOfAny(CrLfChars);
         string firstLine = nl >= 0 ? message.Substring(0, nl).Trim() : message.Trim();
         return Truncate(firstLine, 96);
     }

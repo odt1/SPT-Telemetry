@@ -25,6 +25,7 @@ internal static class HostV2Tests
         run("Host v2: WaitsAndExplainEngine CSV quoting and Butterfly schema parsing", () => TestWaitsAndButterfly(assert));
         run("Host v2: CliHelp covers every command, all 15 domains, all 19 actions, mutators, and env", () => TestCliHelpCoverage(assert));
         run("Host v2: Core-review regression invariants across Client, Native, Preloader, and Packaging", () => TestCoreReviewInvariants(modRoot, assert));
+        run("Host v2: v2.0.1 live-capture regressions (WPR profile, gpuprobe 160/idempotency/callers, CaptureStore Private MB/status, ledger, leaks)", () => TestLiveCaptureRegressions(modRoot, assert));
     }
 
     private static void TestHtmlEscapeAndKnownIssues(Action<bool, string> assert)
@@ -441,5 +442,82 @@ internal static class HostV2Tests
         string hbCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SessionHeartbeat.cs"), Encoding.UTF8);
         assert(hbCs.Contains("utc,qpc_ticks,uptime_s,map,phase,fps_p50,fps_p95,ram_private_mb,mono_used_mb,vram_local_mb,vram_nonlocal_mb,asset_bundles,objects_factory_pools,mip_uploads_total,bots_alive,physics_bodies,errors_real_total", StringComparison.Ordinal),
             "SessionHeartbeat CSV header drifted from 17-column CaptureStore schema");
+    }
+
+    private static void TestLiveCaptureRegressions(string modRoot, Action<bool, string> assert)
+    {
+        // 1. LiveOrchestrator WPR profile name must match tools/eft_cpu.wprp Profile Name
+        string wprp = File.ReadAllText(Path.Combine(modRoot, "tools", "eft_cpu.wprp"), Encoding.UTF8);
+        string orchCs = File.ReadAllText(Path.Combine(modRoot, "Host", "Orchestration", "LiveOrchestrator.cs"), Encoding.UTF8);
+        assert(wprp.Contains("Name=\"ODT_EFT_CPU\"", StringComparison.Ordinal), "eft_cpu.wprp must declare Profile Name=\"ODT_EFT_CPU\"");
+        assert(orchCs.Contains("!ODT_EFT_CPU\\\"", StringComparison.Ordinal) && !orchCs.Contains("!EftCpuProfile", StringComparison.Ordinal),
+            "LiveOrchestrator must invoke WPR with !ODT_EFT_CPU matching eft_cpu.wprp");
+        assert(orchCs.Contains("\"mods\"", StringComparison.Ordinal) && orchCs.Contains("\"harmony\"", StringComparison.Ordinal) && orchCs.Contains("\"configs\"", StringComparison.Ordinal),
+            "LiveOrchestrator.RunCapture must collect mods, harmony, and configs snapshots alongside perf domains");
+
+        // 2. GpuProbeRunner & hangwatch_gpu.c MaxPasses parity (160) + idempotent buffer patching + MonoMod caller skip
+        string gpuC = File.ReadAllText(Path.Combine(modRoot, "Native", "hangwatch_gpu.c"), Encoding.UTF8);
+        string gpuCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "GpuProbeRunner.cs"), Encoding.UTF8);
+        assert(gpuC.Contains("#define GPU_MAX_PASSES        160", StringComparison.Ordinal), "hangwatch_gpu.c GPU_MAX_PASSES must be 160");
+        assert(gpuCs.Contains("MaxPasses = 160", StringComparison.Ordinal), "GpuProbeRunner.MaxPasses must match native 160");
+        assert(gpuCs.Contains("PatchedBufferMethods", StringComparison.Ordinal) && gpuCs.Contains("HasOwnHarmonyPatch", StringComparison.Ordinal),
+            "GpuProbeRunner must guard InternalCall buffer hooks against multi-run Harmony detour stacking");
+        assert(gpuCs.Contains("ShouldSkipManagedCallerFrame", StringComparison.Ordinal) && gpuCs.Contains("MonoMod", StringComparison.Ordinal) && gpuCs.Contains("DynamicMethodDefinition", StringComparison.Ordinal),
+            "GpuProbeRunner must skip MonoMod/DynamicMethodDefinition wrapper frames when attributing ComputeBuffer callers");
+
+        // 3. SessionRaidLedger gates load timer on actual raid loading screens (never menu/stash idle time)
+        string ledgerCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SessionRaidLedger.cs"), Encoding.UTF8);
+        assert(ledgerCs.Contains("IsRaidLoadingScreen", StringComparison.Ordinal) && ledgerCs.Contains("IsIdleMenuOrHideoutScreen", StringComparison.Ordinal) && ledgerCs.Contains("_inRaidLoadPhase", StringComparison.Ordinal),
+            "SessionRaidLedger must gate load_sec on raid loading screens rather than menu backdrop scenes");
+
+        // 4. LeakWatchdogDomain skips sealed pure-string/primitive graphs while preserving UnityEngine.Object / unsealed ref types
+        string leakCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
+        assert(leakCs.Contains("t.IsSealed", StringComparison.Ordinal) && leakCs.Contains("BindingFlags.DeclaredOnly", StringComparison.Ordinal),
+            "LeakWatchdogDomain.CanContainManagedRefCore must walk declared+inherited fields of sealed non-Unity classes");
+
+        // 5. CaptureStore reads process_private_bytes_mb from MemoryDiagDomain AND flat /status system + captured_at_utc
+        string tmp = Path.Combine(Path.GetTempPath(), "odt_telem_capreg_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(tmp, "snapshots"));
+        try
+        {
+            File.WriteAllText(Path.Combine(tmp, "status.json"), """
+            {
+              "captured_at_utc": "2026-12-13T17:14:21Z",
+              "version": "2.0.0",
+              "map": "TarkovStreets",
+              "in_raid": true,
+              "system": {
+                "app_version": "0.16.9.40743",
+                "unity_version": "2022.3.43f1",
+                "cpu": "Ryzen 7 9800X3D",
+                "cpu_cores": 16,
+                "gpu": "RTX 4080 SUPER",
+                "gpu_vram_mb": 16045,
+                "system_ram_mb": 65536
+              }
+            }
+            """, Encoding.UTF8);
+            File.WriteAllText(Path.Combine(tmp, "snapshots", "memory.json"), """
+            {
+              "managed_and_native": {
+                "process_private_bytes_mb": 37222.5,
+                "process_working_set_mb": 23468.9,
+                "mono_used_mb": 5052.1
+              },
+              "gc": { "mode": "Disabled" }
+            }
+            """, Encoding.UTF8);
+            using var cap = CaptureHandle.Open(tmp);
+            var sum = cap.BuildSummary();
+            assert(sum.System.CapturedUtc == "2026-12-13T17:14:21Z", $"Expected captured_at_utc from flat /status, got '{sum.System.CapturedUtc}'");
+            assert(sum.System.EftVersion == "0.16.9.40743" && sum.System.UnityVersion == "2022.3.43f1", "Expected EFT/Unity version from flat /status.system");
+            assert(sum.System.Cpu == "Ryzen 7 9800X3D" && sum.System.GpuVramMb == 16045 && sum.System.SystemRamMb == 65536, "Expected hardware fields from flat /status.system");
+            assert(sum.Memory.ProcessPrivateMb.HasValue && Math.Abs(sum.Memory.ProcessPrivateMb.Value - 37222.5) < 0.1,
+                $"Expected process_private_bytes_mb=37222.5, got {sum.Memory.ProcessPrivateMb}");
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
     }
 }

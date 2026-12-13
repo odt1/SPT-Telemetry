@@ -2020,17 +2020,17 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         return names;
     }
 
-    private static bool CanContainManagedRef(Type t)
+    internal static bool CanContainManagedRef(Type t)
     {
         if (t == null) return false;
         if (CanContainRefCache.TryGetValue(t, out bool cached)) return cached;
         var visiting = new HashSet<Type>();
         bool sawCycle = false;
         bool result = CanContainManagedRefCore(t, visiting, ref sawCycle);
-        if (!sawCycle || result)
-        {
-            CanContainRefCache[t] = result;
-        }
+        // At root exit (visiting is empty), the entire reachable type graph from `t` has been
+        // explored: even if an internal cycle existed (e.g., sealed recursive AST/key types with
+        // only string/primitive leaves), `result == false` proves no external ref type is reachable.
+        CanContainRefCache[t] = result;
         return result;
     }
 
@@ -2089,29 +2089,41 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     }
                 }
             }
-            else if (t.IsValueType)
+            else if (t.IsValueType ||
+                     (t.IsSealed &&
+                      t != typeof(object) &&
+                      !t.IsInterface &&
+                      !typeof(UnityEngine.Object).IsAssignableFrom(t) &&
+                      !typeof(Delegate).IsAssignableFrom(t) &&
+                      !typeof(IEnumerable).IsAssignableFrom(t)))
             {
                 result = false;
-                FieldInfo[] fields;
-                try
+                const BindingFlags declaredInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+                for (Type walk = t; walk != null && walk != typeof(object) && walk != typeof(ValueType); walk = walk.BaseType)
                 {
-                    fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                }
-                catch
-                {
-                    return false;
-                }
-
-                for (int i = 0; i < fields.Length; i++)
-                {
-                    Type ft;
-                    try { ft = fields[i].FieldType; }
-                    catch { continue; }
-                    if (CanContainManagedRefCore(ft, visiting, ref localCycle))
+                    FieldInfo[] fields;
+                    try
+                    {
+                        fields = walk.GetFields(declaredInst);
+                    }
+                    catch
                     {
                         result = true;
                         break;
                     }
+
+                    for (int i = 0; i < fields.Length; i++)
+                    {
+                        Type ft;
+                        try { ft = fields[i].FieldType; }
+                        catch { result = true; break; }
+                        if (CanContainManagedRefCore(ft, visiting, ref localCycle))
+                        {
+                            result = true;
+                            break;
+                        }
+                    }
+                    if (result) break;
                 }
             }
             else

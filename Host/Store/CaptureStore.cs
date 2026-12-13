@@ -660,7 +660,7 @@ internal sealed class CaptureHandle : IDisposable
         var mn = Obj(root, "managed_and_native");
         if (mn.HasValue)
         {
-            s.Memory.ProcessPrivateMb = Dbl(mn.Value, "process_private_mb") ?? s.Memory.ProcessPrivateMb;
+            s.Memory.ProcessPrivateMb = Dbl(mn.Value, "process_private_bytes_mb") ?? Dbl(mn.Value, "process_private_mb") ?? s.Memory.ProcessPrivateMb;
             s.Memory.ProcessWorkingSetMb = Dbl(mn.Value, "process_working_set_mb") ?? s.Memory.ProcessWorkingSetMb;
             s.Memory.MonoUsedMb = Dbl(mn.Value, "mono_used_mb") ?? s.Memory.MonoUsedMb;
             // Fix v1 report.py key mismatch: check nested dxgi_vram.nonlocal_usage_mb first!

@@ -84,11 +84,16 @@ internal static class LiveOrchestrator
             if (useWpr && !string.IsNullOrEmpty(wprExe))
             {
                 wprProfilePath = HostPaths.ExtractEmbeddedWprp();
-                if (!string.IsNullOrEmpty(wprProfilePath))
+                if (string.IsNullOrEmpty(wprProfilePath))
                 {
-                    int rc = RunProcess(wprExe, $"-start \"{wprProfilePath}!EftCpuProfile\" -filemode", 15000);
+                    Console.Error.WriteLine("[WARN] Embedded eft_cpu.wprp resource not found; continuing without WPR.");
+                }
+                else
+                {
+                    int rc = RunProcess(wprExe, $"-start \"{wprProfilePath}!ODT_EFT_CPU\" -filemode", 15000, out string wprOut);
                     wprStarted = rc == 0;
-                    if (!wprStarted) Console.Error.WriteLine($"[WARN] wpr -start failed (rc={rc}).");
+                    if (!wprStarted)
+                        Console.Error.WriteLine($"[WARN] wpr -start failed (rc={rc}){(string.IsNullOrWhiteSpace(wprOut) ? "" : $": {wprOut}")}");
                 }
             }
 
@@ -127,13 +132,13 @@ internal static class LiveOrchestrator
                 if (!string.IsNullOrEmpty(capDir))
                 {
                     string etlPath = Path.Combine(capDir, "trace.etl");
-                    int rc = RunProcess(wprExe, $"-stop \"{etlPath}\"", 60000);
+                    int rc = RunProcess(wprExe, $"-stop \"{etlPath}\"", 60000, out string stopOut);
                     if (rc == 0) Console.Error.WriteLine($"[capture] Saved ETW trace -> {etlPath}");
-                    else Console.Error.WriteLine($"[WARN] wpr -stop returned {rc}");
+                    else Console.Error.WriteLine($"[WARN] wpr -stop returned {rc}{(string.IsNullOrWhiteSpace(stopOut) ? "" : $": {stopOut}")}");
                 }
                 else
                 {
-                    int rc = RunProcess(wprExe, "-cancel", 15000);
+                    int rc = RunProcess(wprExe, "-cancel", 15000, out _);
                     Console.Error.WriteLine($"[WARN] Capture directory unknown; cancelled WPR session (rc={rc}).");
                 }
             }
@@ -141,11 +146,14 @@ internal static class LiveOrchestrator
 
         if (!string.IsNullOrEmpty(capDir) && Directory.Exists(capDir))
         {
-            // Grab companion snapshots & status cleanly
+            // Grab companion snapshots & status cleanly (including mods/harmony/configs/shadows/session_raids/ui
+            // so SUMMARY.md, REPORT.html, and offline CLI commands have full parity with F10 replays).
             string snapsDir = Path.Combine(capDir, "snapshots");
             Directory.CreateDirectory(snapsDir);
             SaveLiveEndpoint(client, "/status", Path.Combine(capDir, "status.json"));
-            foreach (string dom in new[] { "errors", "memory", "hangs", "bots", "scene", "mipstreaming", "culling" })
+            foreach (string dom in new[] { "mods", "configs", "harmony", "errors", "memory", "hangs", "bots", "session_raids", "ui" })
+                SaveLiveEndpoint(client, $"/snapshot/{dom}", Path.Combine(snapsDir, $"{dom}.json"));
+            foreach (string dom in new[] { "scene", "mipstreaming", "culling", "shadows" })
                 SaveLiveEndpoint(client, $"/snapshot/{dom}?fast=true", Path.Combine(snapsDir, $"{dom}.json"));
 
             if (runGpuProbe)
@@ -218,9 +226,14 @@ internal static class LiveOrchestrator
         var dto = JsonSerializer.Deserialize(lr.GetRawText(), TelemetryJsonContext.Default.GpuProbeResultDto);
         if (dto == null) { WriteOut(raw, outPath); return 0; }
 
+        double passesSum = dto.MeasuredPassesGpuP50Ms > 0 ? dto.MeasuredPassesGpuP50Ms : dto.Passes.Sum(p => p.GpuP50Ms);
         var sb = new StringBuilder();
         sb.AppendLine($"# GPU & ComputeBuffer Probe ({dto.DurationSec:F2}s, {dto.FramesSampled} frames, disjoint drops: {dto.DisjointDrops})");
-        sb.AppendLine($"- **Total GPU p50**: {dto.TotalGpuP50Ms:F3} ms | **Median GPU Clock**: {(dto.GpuClockMedianMhz > 0 ? $"{dto.GpuClockMedianMhz:F0} MHz" : "n/a")}");
+        sb.AppendLine($"- **Frame Span GPU p50**: {dto.TotalGpuP50Ms:F3} ms | **Measured Passes GPU Sum**: {passesSum:F3} ms | **Median GPU Clock**: {(dto.GpuClockMedianMhz > 0 ? $"{dto.GpuClockMedianMhz:F0} MHz" : "n/a")}");
+        if (dto.TotalGpuP50Ms > passesSum * 1.5 && passesSum > 0.25)
+            sb.AppendLine("- *Note*: Frame Span includes geometry/GBuffer work outside CommandBuffers plus any CPU-bound GPU idle wait between passes.");
+        if (dto.PassesClipped > 0)
+            sb.AppendLine($"- **[WARN]**: {dto.PassesClipped} CommandBuffer pass(es) exceeded the native pass limit and were not individually timed; filter with `--camera` to isolate one camera.");
         sb.AppendLine();
 
         if (dto.Passes.Count > 0)
@@ -740,8 +753,9 @@ internal static class LiveOrchestrator
         return null;
     }
 
-    private static int RunProcess(string exe, string args, int timeoutMs)
+    private static int RunProcess(string exe, string args, int timeoutMs, out string combinedOutput)
     {
+        var sb = new StringBuilder();
         try
         {
             using var p = Process.Start(new ProcessStartInfo
@@ -753,19 +767,38 @@ internal static class LiveOrchestrator
                 RedirectStandardError = true,
                 CreateNoWindow = true
             });
-            if (p == null) return -1;
-            p.OutputDataReceived += (_, _) => { };
-            p.ErrorDataReceived += (_, _) => { };
+            if (p == null) { combinedOutput = string.Empty; return -1; }
+            void AppendLine(string line)
+            {
+                if (string.IsNullOrWhiteSpace(line)) return;
+                lock (sb)
+                {
+                    if (sb.Length < 2048)
+                    {
+                        if (sb.Length > 0) sb.Append(" | ");
+                        sb.Append(line.Trim());
+                    }
+                }
+            }
+            p.OutputDataReceived += (_, e) => AppendLine(e.Data);
+            p.ErrorDataReceived += (_, e) => AppendLine(e.Data);
             p.BeginOutputReadLine();
             p.BeginErrorReadLine();
             if (!p.WaitForExit(timeoutMs))
             {
                 try { p.Kill(entireProcessTree: true); } catch { }
+                combinedOutput = sb.ToString();
                 return -2;
             }
+            p.WaitForExit();
+            combinedOutput = sb.ToString();
             return p.ExitCode;
         }
-        catch { return -3; }
+        catch (Exception ex)
+        {
+            combinedOutput = ex.Message;
+            return -3;
+        }
     }
 
     private static Process StartBackgroundProcess(string exe, string args)

@@ -485,6 +485,8 @@ public sealed class GpuProbeResultDto
     public int FramesSampled { get; set; }
     public int DisjointDrops { get; set; }
     public double TotalGpuP50Ms { get; set; }
+    public double MeasuredPassesGpuP50Ms { get; set; }
+    public int PassesClipped { get; set; }
     public double GpuClockMedianMhz { get; set; }
     public List<GpuPassTimingDto> Passes { get; set; } = new();
     public List<ComputeBufferCallerDto> ManagedBufferCallers { get; set; } = new();

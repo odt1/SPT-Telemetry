@@ -97,10 +97,65 @@ internal sealed class SessionRaidLedger
     private SessionRaidEntry _currentRaid;
     private int _nextRaidIndex = 1;
     private bool _wasInRaid;
+    private bool _inRaidLoadPhase;
     private float _loadSignalAt = -1f;
     private float _exfilEndedAt = -1f;
     private SessionRaidEntry _pendingExfilEntry;
     private bool _sceneHooked;
+
+    internal static bool IsRaidLoadingScreen(string screenType)
+    {
+        if (string.IsNullOrEmpty(screenType)) return false;
+        return string.Equals(screenType, "TimeHasCome", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "FinalCountdown", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "Reconnect", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsIdleMenuOrHideoutScreen(string screenType)
+    {
+        if (string.IsNullOrEmpty(screenType)) return false;
+        return string.Equals(screenType, "MainMenu", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "Inventory", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "Traders", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "Trader", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "FleaMarket", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "Hideout", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "HideoutAreaItemsTransfer", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "HideoutAreaMannequinEquipment", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "HideoutCircleOfCultists", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "SelectRaidSide", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "SelectLocation", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "KeyAccess", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "MapPoints", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "MatchMakerAccept", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "Insurance", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "OfflineRaid", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "Handbook", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "WeaponModding", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "EditBuild", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "EquipmentBuilds", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "Settings", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "ProfileLoading", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "ExitStatus", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "KillList", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "SessionStatistics", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "SessionExperience", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "HealthTreatment", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "ScavInventory", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(screenType, "TransferItems", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsNonRaidBackgroundScene(string sceneName)
+    {
+        if (string.IsNullOrEmpty(sceneName)) return true;
+        return sceneName.IndexOf("Menu", StringComparison.OrdinalIgnoreCase) >= 0
+            || sceneName.IndexOf("CommonUI", StringComparison.OrdinalIgnoreCase) >= 0
+            || sceneName.IndexOf("EnvironmentUI", StringComparison.OrdinalIgnoreCase) >= 0
+            || sceneName.IndexOf("Preloader", StringComparison.OrdinalIgnoreCase) >= 0
+            || sceneName.IndexOf("EmptyScene", StringComparison.OrdinalIgnoreCase) >= 0
+            || sceneName.IndexOf("bunker_2", StringComparison.OrdinalIgnoreCase) >= 0
+            || sceneName.IndexOf("Hideout", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
 
     internal void Initialize()
     {
@@ -127,20 +182,17 @@ internal sealed class SessionRaidLedger
         if (string.IsNullOrEmpty(scene.name)) return;
         string name = scene.name;
 
-        // First non-menu/non-hideout additive/single map scene starts load timer.
         bool isMenu = name.IndexOf("Menu", StringComparison.OrdinalIgnoreCase) >= 0
             || name.IndexOf("CommonUI", StringComparison.OrdinalIgnoreCase) >= 0
             || name.IndexOf("EnvironmentUI", StringComparison.OrdinalIgnoreCase) >= 0
             || name.IndexOf("Preloader", StringComparison.OrdinalIgnoreCase) >= 0;
 
-        bool isHideout = name.IndexOf("bunker_2", StringComparison.OrdinalIgnoreCase) >= 0
-            || name.IndexOf("Hideout", StringComparison.OrdinalIgnoreCase) >= 0;
-
         if (isMenu)
         {
             _loadSignalAt = -1f;
+            _inRaidLoadPhase = false;
         }
-        else if (!isHideout && !_wasInRaid && _loadSignalAt < 0f)
+        else if (!IsNonRaidBackgroundScene(name) && !_wasInRaid && _inRaidLoadPhase && _loadSignalAt < 0f)
         {
             _loadSignalAt = Time.realtimeSinceStartup;
         }
@@ -178,12 +230,30 @@ internal sealed class SessionRaidLedger
         }
     }
 
-    internal void Tick2Hz(ref WorldScalars scalars)
+    internal void Tick2Hz(ref WorldScalars scalars, string screenType = null)
     {
         bool inRaid = scalars.InRaid;
+        if (!inRaid && !_wasInRaid)
+        {
+            if (IsRaidLoadingScreen(screenType))
+            {
+                if (!_inRaidLoadPhase)
+                {
+                    _inRaidLoadPhase = true;
+                    _loadSignalAt = Time.realtimeSinceStartup;
+                }
+            }
+            else if (IsIdleMenuOrHideoutScreen(screenType))
+            {
+                _inRaidLoadPhase = false;
+                _loadSignalAt = -1f;
+            }
+        }
+
         if (inRaid && !_wasInRaid)
         {
             _wasInRaid = true;
+            _inRaidLoadPhase = false;
             float now = Time.realtimeSinceStartup;
             double? loadSec = _loadSignalAt >= 0f ? Math.Max(0.0, now - _loadSignalAt) : (double?)null;
             _loadSignalAt = -1f;

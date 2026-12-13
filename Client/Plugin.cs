@@ -358,7 +358,7 @@ public sealed class Plugin : BaseUnityPlugin
             try
             {
                 var scalars = _recorder.LatestScalars;
-                _raidLedger?.Tick2Hz(ref scalars);
+                _raidLedger?.Tick2Hz(ref scalars, _lastScreenType);
                 _heartbeatRing?.Tick2Hz(ref scalars, _recorder, LeakWatchdogDomain.RealErrorsTotal);
 
                 bool isLoading = !scalars.InRaid && !scalars.InHideout && UnityEngine.SceneManagement.SceneManager.sceneCount > 1;
@@ -717,12 +717,26 @@ public sealed class Plugin : BaseUnityPlugin
 
         return new
         {
+            captured_at_utc = DateTime.UtcNow.ToString("O"),
             version = ModInfo.DisplayVersion,
             pid = CurrentPid,
             frame = Time.frameCount,
             qpc_ticks = QpcClock.Now(),
             qpc_freq = QpcClock.Frequency,
             etw_registered = EtwEmitter.IsRegistered,
+            system = new
+            {
+                app_version = Application.version,
+                unity_version = Application.unityVersion,
+                os = SystemInfo.operatingSystem,
+                cpu = SystemInfo.processorType,
+                cpu_cores = SystemInfo.processorCount,
+                gpu = SystemInfo.graphicsDeviceName,
+                gpu_vram_mb = SystemInfo.graphicsMemorySize,
+                gpu_api = SystemInfo.graphicsDeviceType.ToString(),
+                system_ram_mb = SystemInfo.systemMemorySize,
+                is_headless = RaidControlDomain.IsHeadlessRuntime()
+            },
             control_plane = new
             {
                 http_enabled = _server?.IsRunning ?? false,

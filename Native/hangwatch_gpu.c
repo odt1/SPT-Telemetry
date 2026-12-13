@@ -8,7 +8,7 @@
 //   * Acquires ID3D11Device + ImmediateContext once from a Unity Texture2D native ptr.
 //   * Uses a 4-frame non-stalling D3D11_QUERY_TIMESTAMP + TIMESTAMP_DISJOINT ring.
 //   * Unity CommandBuffers call CommandBuffer.IssuePluginEvent(OdtGpu_GetRenderEventCallback(), id)
-//     to bracket frame begin/end and up to 64 named camera/CommandBuffer stages on the Render Thread.
+//     to bracket frame begin/end and up to 160 named camera/CommandBuffer stages on the Render Thread.
 //   * Records both GPU hardware timestamps AND Render-Thread QPC duration per pass.
 //   * Optionally wraps ID3D11DeviceContext vtable entries ONLY for the probe window to count
 //     Dispatch/DispatchIndirect (with threadgroup dims), Draw*, Map/UpdateSubresource/Copy*
@@ -19,7 +19,7 @@
 #include <d3d11.h>
 
 #define GPU_RING_FRAMES       4
-#define GPU_MAX_PASSES        64
+#define GPU_MAX_PASSES        160
 #define GPU_MAX_SAMPLES       512
 #define GPU_MAX_TRACKED_UAVS  16
 

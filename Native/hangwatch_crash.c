@@ -3,7 +3,9 @@
 //
 // Invariants:
 // - NEVER installs a first-chance VEH (Mono uses first-chance 0xC0000005 for managed NREs).
-// - Uses chained SetUnhandledExceptionFilter + AddVectoredContinueHandler (last-chance only).
+// - Uses ONLY chained SetUnhandledExceptionFilter (re-chained after Unity/Mono init).
+//   NEVER installs VEH or VCH because Mono's VEH catches managed NullReferenceException
+//   signals and returns EXCEPTION_CONTINUE_EXECUTION, which triggers VCH on handled NREs.
 // - Zero malloc, zero Mono calls, zero loader-lock APIs inside the crash handler path.
 // - Strictly standard Win32 APIs (100% Wine/Proton compatible; zero msvcrt.dll imports).
 
@@ -61,7 +63,6 @@ static HANDLE        g_bb_file           = INVALID_HANDLE_VALUE;
 static HANDLE        g_bb_mapping        = NULL;
 static OdtBlackBox  *g_bb_view           = NULL;
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prev_uef = NULL;
-static PVOID         g_vch_handle        = NULL;
 static char          g_wine_info[128];
 
 static SRWLOCK       g_crash_mod_lock    = SRWLOCK_INIT;
@@ -440,11 +441,6 @@ static LONG WINAPI odt_unhandled_exception_filter(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static LONG CALLBACK odt_vectored_continue_handler(EXCEPTION_POINTERS *ep) {
-    handle_fatal_exception_once(ep);
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-
 ODT_EXPORT int32_t OdtCrash_Init(const wchar_t *captures_dir, const wchar_t *blackbox_path, uint32_t flags) {
     (void)flags;
     char kill_env[8];
@@ -514,8 +510,10 @@ ODT_EXPORT int32_t OdtCrash_Init(const wchar_t *captures_dir, const wchar_t *bla
     }
 
     OdtCrash_RefreshModules();
+    // Use ONLY chained SetUnhandledExceptionFilter (re-chained after Unity/Mono init via OdtCrash_RechainHandlers).
+    // NEVER install VEH or VCH: Mono's VEH catches managed NullReferenceException signals
+    // and returns EXCEPTION_CONTINUE_EXECUTION, which triggers VCH on every normal handled NRE.
     g_prev_uef = SetUnhandledExceptionFilter(odt_unhandled_exception_filter);
-    g_vch_handle = AddVectoredContinueHandler(1u, odt_vectored_continue_handler);
     return 0;
 }
 

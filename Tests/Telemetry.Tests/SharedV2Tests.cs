@@ -465,8 +465,10 @@ internal static class SharedV2Tests
             "OdtHangWatch.c must include both hangwatch_crash.c and hangwatch_gpu.c.");
 
         string crashC = File.ReadAllText(Path.Combine(modRoot, "Native", "hangwatch_crash.c"), Encoding.UTF8);
-        assert(crashC.Contains("AddVectoredContinueHandler") && !crashC.Contains("AddVectoredExceptionHandler"),
-            "hangwatch_crash.c must use AddVectoredContinueHandler (NEVER first-chance VEH) to avoid breaking Mono NRE signals.");
+        assert(crashC.Contains("SetUnhandledExceptionFilter")
+            && !crashC.Contains("AddVectoredExceptionHandler")
+            && !crashC.Contains("AddVectoredContinueHandler"),
+            "hangwatch_crash.c must use ONLY chained SetUnhandledExceptionFilter (NEVER VEH or VCH, which fire on Mono NRE signals).");
 
         string gpuC = File.ReadAllText(Path.Combine(modRoot, "Native", "hangwatch_gpu.c"), Encoding.UTF8);
         foreach (string exp in new[] { "OdtGpu_InitFromTexture", "OdtGpu_StartProbe", "OdtGpu_StopProbe", "OdtGpu_PollResultsJson", "OdtGpu_GetDeviceRemovedReason" })

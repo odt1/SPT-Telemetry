@@ -117,11 +117,11 @@ internal static class CrashSymbolizer
         if (OperatingSystem.IsWindows() && crash.Stack.Count > 0 && crash.Modules.Count > 0)
             SymbolizeStackWithDbgHelp(crash, symPath, root);
 
-        // 3. Optional Mono GC bitmap descriptor lookup when mono_add_process_object / mono_traverse_objects is on stack
-        bool isMonoGcCrash = crash.Stack.Any(f =>
+        // 3. Optional Mono GC bitmap descriptor lookup ONLY when a BDWGC mark/traverse function is near top of stack
+        bool isMonoGcCrash = crash.Stack.Take(6).Any(f =>
             (f.Symbol ?? "").IndexOf("mono_add_process_object", StringComparison.OrdinalIgnoreCase) >= 0
             || (f.Symbol ?? "").IndexOf("mono_traverse_objects", StringComparison.OrdinalIgnoreCase) >= 0
-            || (f.Module ?? "").IndexOf("mono-2.0-bdwgc", StringComparison.OrdinalIgnoreCase) >= 0);
+            || (f.Symbol ?? "").IndexOf("GC_mark_from", StringComparison.OrdinalIgnoreCase) >= 0);
 
         if (isMonoGcCrash && crash.Registers.TryGetValue("r14", out string r14Hex) && !string.IsNullOrWhiteSpace(r14Hex))
             TryLookupMonoGcDescriptor(crash, r14Hex, root);
@@ -271,8 +271,9 @@ internal static class CrashSymbolizer
         try
         {
             string outText = WaitsAndExplainEngine.RunProcessUtf8Safe(gcdescr, $"\"{managedDir}\" {r14Hex}");
-            if (!string.IsNullOrWhiteSpace(outText))
-                crash.MonoGcDescriptorMatch = outText.Split('\n').FirstOrDefault(l => !string.IsNullOrWhiteSpace(l))?.Trim() ?? string.Empty;
+            string first = outText?.Split('\n').FirstOrDefault(l => !string.IsNullOrWhiteSpace(l))?.Trim() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(first) && !first.StartsWith("usage:", StringComparison.OrdinalIgnoreCase))
+                crash.MonoGcDescriptorMatch = first;
         }
         catch { }
     }

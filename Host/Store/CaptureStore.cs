@@ -833,6 +833,59 @@ internal sealed class CaptureHandle : IDisposable
 
     private static void PopulateHarmony(BundleSummary s, JsonElement root)
     {
+        // Build friendly Mod Name resolver from summary.Mods + any mod_name/method metadata in collisions.
+        var ownerMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var modTokens = new List<(string Key, string Name)>();
+        foreach (var m in s.Mods)
+        {
+            string display = !string.IsNullOrWhiteSpace(m.Name) ? m.Name : m.Guid;
+            if (string.IsNullOrWhiteSpace(display)) continue;
+            if (!string.IsNullOrWhiteSpace(m.Guid)) ownerMap[m.Guid] = display;
+            if (!string.IsNullOrWhiteSpace(m.AssemblyName)) ownerMap[m.AssemblyName] = display;
+            string compactName = new string(display.Where(char.IsLetterOrDigit).ToArray());
+            if (compactName.Length >= 4) modTokens.Add((compactName, display));
+            if (!string.IsNullOrWhiteSpace(m.AssemblyName))
+            {
+                string compactAsm = new string(m.AssemblyName.Where(char.IsLetterOrDigit).ToArray());
+                if (compactAsm.Length >= 4 && !string.Equals(compactAsm, compactName, StringComparison.OrdinalIgnoreCase))
+                    modTokens.Add((compactAsm, display));
+            }
+        }
+
+        string ResolveOwner(string rawOwner, string patchMethod = null)
+        {
+            if (string.IsNullOrWhiteSpace(rawOwner)) return string.Empty;
+            if (ownerMap.TryGetValue(rawOwner, out string exact)) return exact;
+
+            // Prefix match on GUID (e.g. "com.odt.enginefixes.mipstreaming.active" -> "EngineFixes")
+            foreach (var m in s.Mods)
+            {
+                if (!string.IsNullOrWhiteSpace(m.Guid) && m.Guid.Length >= 6 &&
+                    rawOwner.StartsWith(m.Guid + ".", StringComparison.OrdinalIgnoreCase))
+                    return !string.IsNullOrWhiteSpace(m.Name) ? m.Name : m.Guid;
+            }
+
+            // Try matching declaring namespace from patch method (e.g. "HollywoodFX.Patches.PlayerOnDeadPostfixPatch.Patch")
+            if (!string.IsNullOrWhiteSpace(patchMethod))
+            {
+                int firstDot = patchMethod.IndexOf('.');
+                string rootNs = firstDot > 0 ? patchMethod.Substring(0, firstDot) : patchMethod;
+                if (ownerMap.TryGetValue(rootNs, out string nsExact)) return nsExact;
+                string compactNs = new string(rootNs.Where(char.IsLetterOrDigit).ToArray());
+                if (compactNs.Length >= 4)
+                {
+                    foreach (var (key, name) in modTokens)
+                    {
+                        if (key.Equals(compactNs, StringComparison.OrdinalIgnoreCase)
+                            || key.EndsWith(compactNs, StringComparison.OrdinalIgnoreCase)
+                            || compactNs.EndsWith(key, StringComparison.OrdinalIgnoreCase))
+                            return name;
+                    }
+                }
+            }
+            return rawOwner;
+        }
+
         var subMap = new Dictionary<string, (HashSet<string> Mods, int Methods, int Colls, int TypeOverlaps, HashSet<string> Apis)>(StringComparer.OrdinalIgnoreCase);
         var typeOwners = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
@@ -846,27 +899,41 @@ internal sealed class CaptureHandle : IDisposable
             subMap[sub] = rec;
         }
 
-        // v2 precomputed subsystem_suspects
+        // Preserve api_touches per subsystem from precomputed subsystem_suspects (and fallback if all_targets absent)
+        var precomputedApis = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var precomputedSubs = new List<SubsystemSuspectsDto>();
         if (root.TryGetProperty("subsystem_suspects", out var subArr) && subArr.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in subArr.EnumerateArray())
             {
+                string subName = Str(item, "subsystem") ?? "Other";
                 var dto = new SubsystemSuspectsDto
                 {
-                    Subsystem = Str(item, "subsystem") ?? "Other",
+                    Subsystem = subName,
                     PatchedMethodCount = Int(item, "patched_method_count") ?? 0,
                     SameMethodCollisions = Int(item, "same_method_collisions") ?? 0,
                     SameTypeOverlaps = Int(item, "same_type_overlaps") ?? 0
                 };
                 if (item.TryGetProperty("mods", out var ma) && ma.ValueKind == JsonValueKind.Array)
-                    foreach (var m in ma.EnumerateArray()) if (m.ValueKind == JsonValueKind.String) dto.Mods.Add(m.GetString());
+                    foreach (var m in ma.EnumerateArray()) if (m.ValueKind == JsonValueKind.String) dto.Mods.Add(ResolveOwner(m.GetString()));
                 if (item.TryGetProperty("api_touches", out var aa) && aa.ValueKind == JsonValueKind.Array)
-                    foreach (var a in aa.EnumerateArray()) if (a.ValueKind == JsonValueKind.String) dto.ApiTouches.Add(a.GetString());
-                s.SubsystemSuspects.Add(dto);
+                {
+                    foreach (var a in aa.EnumerateArray())
+                    {
+                        if (a.ValueKind != JsonValueKind.String) continue;
+                        string api = a.GetString();
+                        dto.ApiTouches.Add(api);
+                        if (!precomputedApis.TryGetValue(subName, out var list)) { list = new List<string>(); precomputedApis[subName] = list; }
+                        if (!list.Contains(api)) list.Add(api);
+                    }
+                }
+                dto.Mods = dto.Mods.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+                precomputedSubs.Add(dto);
             }
         }
 
-        // Collisions (both v1 and v2)
+        // Collisions (both v1 and v2): resolve raw Harmony owner IDs to friendly Mod Names using patch method metadata + mods.json
+        var colDtos = new List<HarmonyCollisionSummaryDto>();
         if (root.TryGetProperty("collisions", out var colArr) && colArr.ValueKind == JsonValueKind.Array)
         {
             foreach (var c in colArr.EnumerateArray())
@@ -875,47 +942,82 @@ internal sealed class CaptureHandle : IDisposable
                 SplitTarget(tgt, out string decl, out string meth);
                 string sub = DiagHeuristics.ClassifyHarmonySubsystem(decl, meth);
                 var dto = new HarmonyCollisionSummaryDto { Kind = "same_method", Target = tgt, Subsystem = sub };
+
+                var perCollisionOwnerToMod = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string pListKey in new[] { "prefixes", "postfixes", "transpilers", "finalizers", "il_manipulators" })
+                {
+                    if (!c.TryGetProperty(pListKey, out var parr) || parr.ValueKind != JsonValueKind.Array) continue;
+                    foreach (var pItem in parr.EnumerateArray())
+                    {
+                        string rawOw = Str(pItem, "owner");
+                        if (string.IsNullOrWhiteSpace(rawOw)) continue;
+                        string explicitMod = Str(pItem, "mod_name");
+                        string resolved = !string.IsNullOrWhiteSpace(explicitMod)
+                            ? explicitMod
+                            : ResolveOwner(rawOw, Str(pItem, "method"));
+                        perCollisionOwnerToMod[rawOw] = resolved;
+                        if (!ownerMap.ContainsKey(rawOw) && !string.Equals(resolved, rawOw, StringComparison.OrdinalIgnoreCase))
+                            ownerMap[rawOw] = resolved;
+                    }
+                }
+
+                var friendlySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 if (c.TryGetProperty("owners", out var oa) && oa.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var o in oa.EnumerateArray())
                     {
                         if (o.ValueKind != JsonValueKind.String) continue;
                         string ow = o.GetString();
-                        dto.Owners.Add(ow);
-                        Touch(sub, ow, false, false);
+                        string friendly = perCollisionOwnerToMod.TryGetValue(ow, out string mHit) ? mHit : ResolveOwner(ow);
+                        if (!string.IsNullOrWhiteSpace(friendly) && friendlySet.Add(friendly))
+                        {
+                            dto.Owners.Add(friendly);
+                            Touch(sub, friendly, false, false);
+                        }
                     }
                 }
                 Touch(sub, null, true, true);
                 if (c.TryGetProperty("risk_flags", out var rf) && rf.ValueKind == JsonValueKind.Array)
                     foreach (var f in rf.EnumerateArray()) if (f.ValueKind == JsonValueKind.String) dto.RiskFlags.Add(f.GetString());
-                s.HarmonyCollisions.Add(dto);
+                colDtos.Add(dto);
             }
         }
+        colDtos.Sort((a, b) =>
+        {
+            int r = b.RiskFlags.Count.CompareTo(a.RiskFlags.Count);
+            if (r != 0) return r;
+            return b.Owners.Count.CompareTo(a.Owners.Count);
+        });
+        s.HarmonyCollisions.AddRange(colDtos);
 
-        // v2 all_targets map -> automatically builds same-type overlaps & subsystem suspects!
+        // v2 all_targets map -> re-classifies with latest DiagHeuristics (slashing "Other" even on older zips!)
+        bool hasAllTargets = false;
         if (root.TryGetProperty("all_targets", out var at) && at.ValueKind == JsonValueKind.Object)
         {
+            hasAllTargets = true;
             foreach (var prop in at.EnumerateObject())
             {
                 SplitTarget(prop.Name, out string decl, out string meth);
                 string sub = DiagHeuristics.ClassifyHarmonySubsystem(decl, meth);
                 if (!typeOwners.TryGetValue(decl, out var set)) { set = new HashSet<string>(StringComparer.OrdinalIgnoreCase); typeOwners[decl] = set; }
-                int ownersHere = 0;
+                var distinctOwners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 if (prop.Value.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var o in prop.Value.EnumerateArray())
                     {
                         if (o.ValueKind != JsonValueKind.String) continue;
-                        string ow = o.GetString();
-                        set.Add(ow);
-                        Touch(sub, ow, false, false);
-                        ownersHere++;
+                        string friendly = ResolveOwner(o.GetString());
+                        if (string.IsNullOrWhiteSpace(friendly)) continue;
+                        set.Add(friendly);
+                        distinctOwners.Add(friendly);
+                        Touch(sub, friendly, false, false);
                     }
                 }
-                if (ownersHere == 1) Touch(sub, null, true, false);
+                if (distinctOwners.Count == 1) Touch(sub, null, true, false);
             }
 
-            foreach (var kv in typeOwners.Where(x => x.Value.Count >= 2 && !string.IsNullOrEmpty(x.Key)))
+            foreach (var kv in typeOwners.Where(x => x.Value.Count >= 2 && !string.IsNullOrEmpty(x.Key))
+                .OrderByDescending(x => x.Value.Count))
             {
                 string sub = DiagHeuristics.ClassifyHarmonySubsystem(kv.Key, string.Empty);
                 if (subMap.TryGetValue(sub, out var rec)) { rec.TypeOverlaps++; subMap[sub] = rec; }
@@ -929,9 +1031,35 @@ internal sealed class CaptureHandle : IDisposable
             }
         }
 
-        if (s.SubsystemSuspects.Count == 0 && subMap.Count > 0)
+        if (hasAllTargets && subMap.Count > 0)
         {
-            foreach (var kv in subMap.OrderByDescending(x => x.Value.Colls * 10 + x.Value.TypeOverlaps * 3 + x.Value.Mods.Count))
+            foreach (var kv in subMap
+                .OrderBy(x => string.Equals(x.Key, "Other", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                .ThenByDescending(x => x.Value.Colls * 10 + x.Value.TypeOverlaps * 3 + x.Value.Mods.Count))
+            {
+                var apis = precomputedApis.TryGetValue(kv.Key, out var apiList) ? apiList : kv.Value.Apis.ToList();
+                s.SubsystemSuspects.Add(new SubsystemSuspectsDto
+                {
+                    Subsystem = kv.Key,
+                    Mods = kv.Value.Mods.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
+                    PatchedMethodCount = kv.Value.Methods,
+                    SameMethodCollisions = kv.Value.Colls,
+                    SameTypeOverlaps = kv.Value.TypeOverlaps,
+                    ApiTouches = apis
+                });
+            }
+        }
+        else if (precomputedSubs.Count > 0)
+        {
+            s.SubsystemSuspects.AddRange(precomputedSubs
+                .OrderBy(x => string.Equals(x.Subsystem, "Other", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                .ThenByDescending(x => x.SameMethodCollisions * 10 + x.SameTypeOverlaps * 3 + x.Mods.Count));
+        }
+        else if (subMap.Count > 0)
+        {
+            foreach (var kv in subMap
+                .OrderBy(x => string.Equals(x.Key, "Other", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                .ThenByDescending(x => x.Value.Colls * 10 + x.Value.TypeOverlaps * 3 + x.Value.Mods.Count))
             {
                 s.SubsystemSuspects.Add(new SubsystemSuspectsDto
                 {

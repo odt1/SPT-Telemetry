@@ -689,18 +689,25 @@ public static class DiagHeuristics
     public static string ClassifyHarmonySubsystem(string declaringTypeFullName, string methodName)
     {
         string combined = $"{declaringTypeFullName ?? string.Empty}.{methodName ?? string.Empty}";
+        // Specific high-priority systems first
         if (ContainsAny(combined, "Corpse", "Ragdoll", "OnDead", "Kill", "Death")) return "Ragdoll / Corpse / Death";
-        if (ContainsAny(combined, "Physics", "Rigidbody", "Collider", "Joint", "Cloth", "Tripwire", "BTR")) return "Physics / Colliders";
-        if (ContainsAny(combined, "BotOwner", "BotWeapon", "BotMover", "BotAim", "LookSensor", "SAIN", "BigBrain", "AICore", "NavMesh", "EnemyVision")) return "Bot AI / Vision / Aim";
-        if (ContainsAny(combined, "Camera", "Shadow", "PostProcess", "SSAA", "DLSS", "HBAO", "GTAO", "NRD", "Prism", "Light", "Weather", "TOD_", "Volumetric", "CommandBuffer", "OnRenderImage", "Optic")) return "Camera / Shaders / Shadows";
+        if (ContainsAny(combined, "BotOwner", "BotsController", "BotsGroup", "BotBrain", "BotAgent", "BotWeapon", "BotMover", "BotAim", "BotReload", "BotDoor", "BotZone", "BotSpawner", "BotMemory", "BotGroup", "BotDifficulty", "LookSensor", "SAIN", "BigBrain", "ORBIT", "AICore", "NavMesh", "EnemyVision", "EnemyInfo", "Boss")) return "Bot AI / Vision / Aim";
+        if (ContainsAny(combined, "Camera", "Shadow", "PostProcess", "SSAA", "DLSS", "HBAO", "GTAO", "NRD", "Prism", "Light", "Weather", "TOD_", "Volumetric", "CommandBuffer", "OnRenderImage", "Optic", "BloodOnScreen", "NVG", "Thermal")) return "Camera / Shaders / Shadows";
         if (ContainsAny(combined, "Culling", "LODGroup", "GPUInstancer", "ScreenDistanceSwitcher", "Occlusion")) return "Culling / LOD";
         if (ContainsAny(combined, "Mip", "Texture", "RenderTexture", "Shader", "Material")) return "Textures / MipStreaming";
-        if (ContainsAny(combined, "ObjectsFactory", "AssetPool", "AssetBundle", "EasyAssets", "DependencyGraph", "GarbageCollector", "UnloadUnusedAssets", "Resources", "SceneManager")) return "Memory / GC / Pools / Loading";
         if (ContainsAny(combined, "Audio", "Sound", "BetterAudio", "SpatialAudio", "FMOD", "Acoustic")) return "Audio";
-        if (ContainsAny(combined, "Canvas", "RectTransform", "Layout", "UI.", "ScreenManager", "InventoryScreen", "TradingScreen")) return "UI / Menus";
-        if (ContainsAny(combined, "HandsController", "FirearmController", "MedsController", "WeaponPrefab", "Player.", "MovementContext", "ProceduralWeaponAnimation")) return "Player / Hands / Weapons";
+        if (ContainsAny(combined, "Physics", "Rigidbody", "Collider", "Joint", "Cloth", "Tripwire", "BTR")) return "Physics / Colliders";
+        if (ContainsAny(combined, "Hideout", "AreaData", "ProductionController", "GeneratorBehaviour")) return "Hideout";
+        if (ContainsAny(combined, "Canvas", "RectTransform", "Layout", "EFT.UI", ".UI.", "ScreenManager", "InventoryScreen", "TradingScreen", "MenuTaskBar", "Tooltip", "GridView")) return "UI / Menus";
+        if (ContainsAny(combined, "InventoryLogic", "HandBook", "WishlistManager", "Trader", "RagFair", "Flea", "LootItem", "Lootable", "Stash", "ItemFactory", "CompoundItem", "Slot", "StackSlot", "SearchableItem", "Container", "MagazineItem", "AmmoTemplate")) return "Inventory / Items / Traders";
+        if (ContainsAny(combined, "HealthSystem", "HealthController", "DamageInfo", "Stamina", "Physical", "Bleeding", "Fracture", "Pain", "Concussion", "MedKit", "ActiveHealth")) return "Health / Damage / Stamina";
+        if (ContainsAny(combined, "Quest", "Profile", "Skill", "Achievement", "Prestige", "TaskCondition")) return "Quests / Profile / Skills";
+        if (ContainsAny(combined, "EFT.Interactive", "WorldInteractiveObject", "Door", "Exfiltration", "InteractionContext", "Airdrop", "Keycard", "Lockable", "Switch", "LampController")) return "World / Doors / Exfils / Airdrops";
+        if (ContainsAny(combined, "ObjectsFactory", "AssetPool", "AssetBundle", "EasyAssets", "DependencyGraph", "GarbageCollector", "UnloadUnusedAssets", "Resources", "SceneManager", "AssetsManager", "GameWorld", "TarkovApplication", "AbstractGame", "LocalGame", "LoadScenes", "ScenesPreset", "PoolManager")) return "Raid Lifecycle / Pools / Loading";
+        if (ContainsAny(combined, "HandsController", "FirearmController", "MedsController", "WeaponPrefab", "EFT.Player", "Player.", "MovementContext", "ProceduralWeaponAnimation", "EFT.Animations", "FirearmsAnimator", "WeaponMounting", "Vaulting", "EFT.Firearms", "Ballistics", "Bullet", "Recoil", "Hands")) return "Player / Hands / Weapons";
         if (ContainsAny(combined, "RequestHandler", "Backend", "Session", "Network", "Fika", "ObservedPlayer", "Synchronizable")) return "Backend / Network / Sync";
-        if (ContainsAny(combined, "Input", "KeyCode", "Hotkey")) return "Input / Controls";
+        if (ContainsAny(combined, "Input", "KeyCode", "Hotkey", "Translator", "GamePlayerOwner", "TranslateCommand")) return "Input / Controls";
+        if (ContainsAny(combined, "EFT.Settings", "PlayerPrefs", "SharedGameSettings")) return "Settings / Config";
         return "Other";
     }
 

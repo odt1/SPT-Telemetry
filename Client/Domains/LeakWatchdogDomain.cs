@@ -886,6 +886,20 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                 bool isNoise = preIsNoise;
                 bool killsCoro = preKillsCoro;
                 string coroMethod = preCoroMethod;
+                string storeMessage = message ?? string.Empty;
+                string storeStack = stack ?? string.Empty;
+                // BepInEx plugin logs often embed the managed stack trace inside the message string.
+                // Split at the first "\n  at " so the error headline stays clean and the full stack isn't truncated!
+                if (string.IsNullOrEmpty(storeStack) && !string.IsNullOrEmpty(storeMessage))
+                {
+                    int atIdx = storeMessage.IndexOf("\n  at ", StringComparison.Ordinal);
+                    if (atIdx < 0) atIdx = storeMessage.IndexOf("\r\n  at ", StringComparison.Ordinal);
+                    if (atIdx > 0)
+                    {
+                        storeStack = storeMessage.Substring(atIdx).TrimStart('\r', '\n');
+                        storeMessage = storeMessage.Substring(0, atIdx).TrimEnd('\r', '\n');
+                    }
+                }
                 _errors[key] = new ErrorBucket
                 {
                     Count = 1,
@@ -894,8 +908,8 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     FirstQpc = qpc,
                     LastQpc = qpc,
                     LastEmitQpc = qpc,
-                    SampleMessage = Truncate(message, 500),
-                    SampleStack = TruncateStackHeadTail(stack, 2400),
+                    SampleMessage = Truncate(storeMessage, 2048),
+                    SampleStack = TruncateStackHeadTail(storeStack, 4096),
                     AttributedAssembly = attributedAsm,
                     ThrowingFramePatchers = throwingPatchers,
                     AncestorDmdPatchers = ancestorPatchers,

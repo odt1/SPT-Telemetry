@@ -176,7 +176,12 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                 }
             }
 
-            bool isCollision = owners.Length >= 2;
+            // Resolve SPT ModulePatch class-name Harmony IDs back to friendly plugin / assembly names via ModOwnership.
+            string[] friendlyMods = ResolveFriendlyPatchMods(info, owners);
+            string declName = decl?.FullName ?? decl?.Name ?? string.Empty;
+            string subsystem = OdtTelemetry.Shared.Analysis.DiagHeuristics.ClassifyHarmonySubsystem(declName, method.Name);
+
+            bool isCollision = friendlyMods.Length >= 2 || owners.Length >= 2;
             if (isCollision)
             {
                 var prefixes = FormatPrefixes(info.Prefixes);
@@ -202,10 +207,12 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                 int ilTransformCount = (info.Transpilers?.Count ?? 0) + (info.ILManipulators?.Count ?? 0);
                 if (ilTransformCount >= 2) riskFlags.Add("multi_transpiler");
 
-                collisions.Add((owners.Length, target, new
+                collisions.Add((friendlyMods.Length, target, new
                 {
                     target,
-                    owners,
+                    subsystem,
+                    owners = friendlyMods,
+                    raw_owners = owners,
                     prefixes,
                     postfixes,
                     transpilers,
@@ -217,14 +224,10 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
 
             if (allTargets != null)
             {
-                allTargets[target] = owners;
+                allTargets[target] = friendlyMods;
             }
 
             // Universal 3-level subsystem ownership & IL side-effect map (zero mod cooperation needed)
-            // Resolve SPT ModulePatch class-name Harmony IDs back to friendly plugin / assembly names via ModOwnership.
-            string[] friendlyMods = ResolveFriendlyPatchMods(info, owners);
-            string declName = decl?.FullName ?? decl?.Name ?? string.Empty;
-            string subsystem = OdtTelemetry.Shared.Analysis.DiagHeuristics.ClassifyHarmonySubsystem(declName, method.Name);
             if (!subAgg.TryGetValue(subsystem, out var srec))
                 srec = (new HashSet<string>(StringComparer.OrdinalIgnoreCase), 0, 0, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
             srec.Methods++;
@@ -350,7 +353,8 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
         }
 
         var subsystemSuspects = subAgg
-            .OrderByDescending(kv => kv.Value.Colls * 10 + kv.Value.TypeOverlaps * 3 + kv.Value.Mods.Count)
+            .OrderBy(kv => string.Equals(kv.Key, "Other", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+            .ThenByDescending(kv => kv.Value.Colls * 10 + kv.Value.TypeOverlaps * 3 + kv.Value.Mods.Count)
             .Select(kv => new
             {
                 subsystem = kv.Key,
@@ -579,6 +583,19 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
         return $"{asmName}:{typeName}.{methodPart}({sig})";
     }
 
+    private static string ResolveSinglePatchMod(Patch p)
+    {
+        if (p == null) return string.Empty;
+        if (p.PatchMethod?.DeclaringType != null)
+        {
+            var mo = ModOwnership.ResolveType(p.PatchMethod.DeclaringType);
+            if (mo.IsPlugin && !string.IsNullOrEmpty(mo.ModName)) return mo.ModName;
+            if (mo.IsPlugin && !string.IsNullOrEmpty(mo.ModGuid)) return mo.ModGuid;
+            if (!string.IsNullOrEmpty(mo.AssemblyName)) return mo.AssemblyName;
+        }
+        return p.owner ?? string.Empty;
+    }
+
     private static object[] FormatPrefixes(IReadOnlyCollection<Patch> patches)
     {
         if (patches == null || patches.Count == 0) return Array.Empty<object>();
@@ -589,6 +606,7 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             .Select(p => (object)new
             {
                 owner = p.owner,
+                mod_name = ResolveSinglePatchMod(p),
                 method = FormatPatchMethod(p.PatchMethod),
                 priority = p.priority,
                 index = p.index,
@@ -607,6 +625,7 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             .Select(p => (object)new
             {
                 owner = p.owner,
+                mod_name = ResolveSinglePatchMod(p),
                 method = FormatPatchMethod(p.PatchMethod),
                 priority = p.priority,
                 index = p.index

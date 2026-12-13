@@ -266,10 +266,19 @@ public static class KnownIssuesEngine
         }
     }
 
+    private static string FirstLineClean(string s, int maxLen = 220)
+    {
+        if (string.IsNullOrEmpty(s)) return string.Empty;
+        int nl = s.IndexOfAny(new[] { '\r', '\n' });
+        string first = (nl >= 0 ? s.Substring(0, nl) : s).Trim();
+        return first.Length <= maxLen ? first : first.Substring(0, maxLen - 3) + "...";
+    }
+
     private static void EvaluateErrorFindings(BundleSummary summary, Action<Finding> add)
     {
         foreach (var err in summary.TopErrors ?? new List<ErrorSummaryItemDto>())
         {
+            string headline = FirstLineClean(err.Message);
             if (err.KillsCoroutine)
             {
                 add(new Finding
@@ -279,8 +288,8 @@ public static class KnownIssuesEngine
                     Category = "crash",
                     Domain = "errors",
                     Title = $"Unity coroutine permanently terminated: {err.CoroutineMethod}",
-                    Detail = $"An uncaught exception ({err.Count}x, attributed to {err.AttributedAssembly}) crossed SetupCoroutine.InvokeMoveNext and permanently stopped {err.CoroutineMethod}: {err.Message}",
-                    Recommendation = "Even a single occurrence permanently kills this background loop for the rest of the raid. Check the throwing assembly and stack."
+                    Detail = $"An uncaught exception ({err.Count}x, attributed to {err.AttributedAssembly}) crossed SetupCoroutine.InvokeMoveNext and stopped {err.CoroutineMethod}: {headline}",
+                    Recommendation = "Even a single occurrence permanently kills this background loop for the rest of the raid. Check the full error & stack trace in the Errors section."
                 });
             }
 
@@ -293,8 +302,8 @@ public static class KnownIssuesEngine
                     Category = "conflict",
                     Domain = "errors",
                     Title = $"Plugin Harmony/interop target mismatch ({err.AttributedAssembly})",
-                    Detail = $"{err.Count}x {err.Message}",
-                    Recommendation = "Verify mod version compatibility between the failing plugin and its dependency."
+                    Detail = $"{err.Count}x {headline}",
+                    Recommendation = "Verify mod version compatibility between the failing plugin and its dependency (see Errors section for full stack trace)."
                 });
             }
 
@@ -307,7 +316,7 @@ public static class KnownIssuesEngine
                     Category = "visuals",
                     Domain = "errors",
                     Title = "D3D11 shader, ComputeShader, or GPU device error detected",
-                    Detail = $"{err.Count}x {err.Message}",
+                    Detail = $"{err.Count}x {headline}",
                     Recommendation = "Check Player.log and recent shader/post-FX mod changes; inspect DXGI device-removed / TDR Event 4101 status."
                 });
             }
@@ -317,7 +326,8 @@ public static class KnownIssuesEngine
     private static void EvaluateHarmonyFindings(BundleSummary summary, Action<Finding> add)
     {
         var contested = (summary.SubsystemSuspects ?? new List<SubsystemSuspectsDto>())
-            .Where(s => s.SameMethodCollisions > 0 && s.Mods.Count >= 2)
+            .Where(s => !string.Equals(s.Subsystem, "Other", StringComparison.OrdinalIgnoreCase)
+                && s.SameMethodCollisions > 0 && s.Mods.Count >= 2)
             .OrderByDescending(s => s.SameMethodCollisions)
             .Take(3)
             .ToList();

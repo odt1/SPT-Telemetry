@@ -199,6 +199,11 @@ internal static class SharedV2Tests
 
         assert(DiagHeuristics.ClassifyHarmonySubsystem("EFT.Interactive.CorpseRagdoll", "ApplyImpulse") == "Ragdoll / Corpse / Death", "Subsystem classification failed");
         assert(DiagHeuristics.ClassifyHarmonySubsystem("EFT.Player", "OnDead") == "Ragdoll / Corpse / Death", "OnDead should map to Ragdoll/Death subsystem");
+        assert(DiagHeuristics.ClassifyHarmonySubsystem("EFT.InventoryLogic.Item", "Clone") == "Inventory / Items / Traders", "InventoryLogic should map to Inventory / Items / Traders");
+        assert(DiagHeuristics.ClassifyHarmonySubsystem("EFT.Hideout.HideoutController", "Init") == "Hideout", "Hideout should map to Hideout");
+        assert(DiagHeuristics.ClassifyHarmonySubsystem("EFT.HealthSystem.ActiveHealthController", "DoPain") == "Health / Damage / Stamina", "HealthSystem should map to Health / Damage / Stamina");
+        assert(DiagHeuristics.ClassifyHarmonySubsystem("EFT.Interactive.Door", "Interact") == "World / Doors / Exfils / Airdrops", "Door should map to World / Doors / Exfils / Airdrops");
+        assert(DiagHeuristics.ClassifyHarmonySubsystem("EFT.GameWorld", "OnGameStarted") == "Raid Lifecycle / Pools / Loading", "GameWorld should map to Raid Lifecycle / Pools / Loading");
     }
 
     private static void TestSignalAnalyzer(Action<bool, string> assert)

@@ -5,233 +5,933 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ODT-Telemetry Interactive Report</title>
 <style>
-:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--crit:#f85149;--high:#ff7b72;--med:#d29922;--low:#58a6ff;--ok:#3fb950;--mono:ui-monospace,SFMono-Regular,Consolas,monospace;}
+:root{
+  --bg:#0d1117;--panel:#161b22;--panel2:#1c2128;--border:#30363d;--border2:#21262d;
+  --text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--accent-bg:#122338;
+  --crit:#f85149;--high:#ff7b72;--med:#d29922;--low:#58a6ff;--ok:#3fb950;--purp:#bc8cff;
+  --mono:ui-monospace,SFMono-Regular,Consolas,"Cascadia Mono",monospace;
+}
 *{box-sizing:border-box}
-body{margin:0;padding:18px;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-h1,h2,h3{margin:0 0 10px;font-weight:600}
-h1{font-size:20px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-h2{font-size:15px;color:var(--accent);border-bottom:1px solid var(--border);padding-bottom:6px;margin-top:20px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:14px}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px}
-.kv{display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:2px 0;border-bottom:1px dashed #21262d}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1440px;margin:0 auto;padding:14px 18px 40px}
+
+/* Sticky Top Header & Nav */
+.topbar{position:sticky;top:0;z-index:30;background:rgba(13,17,23,0.95);backdrop-filter:blur(6px);border-bottom:1px solid var(--border);padding:10px 18px}
+.topbar-inner{max-width:1440px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.brand{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.brand h1{margin:0;font-size:17px;font-weight:700;letter-spacing:-0.01em}
+.navlinks{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.navlinks a{color:var(--muted);text-decoration:none;font-size:12px;padding:4px 8px;border-radius:6px;border:1px solid transparent}
+.navlinks a:hover{color:var(--text);background:var(--panel);border-color:var(--border)}
+.btn{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 11px;cursor:pointer;font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:5px}
+.btn:hover{border-color:var(--accent);color:#fff}
+.btn-primary{background:#1f6feb;border-color:#388bfd;color:#fff}
+.btn-primary:hover{background:#388bfd}
+.btn-xs{padding:2px 7px;font-size:11px;border-radius:4px}
+
+/* Verdict Banner */
+.verdict{border-radius:10px;padding:14px 16px;margin:14px 0;border:1px solid var(--border);background:var(--panel);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.v-CRIT{border-color:var(--crit);background:linear-gradient(90deg,#2b1113,var(--panel) 55%)}
+.v-WARN{border-color:var(--med);background:linear-gradient(90deg,#29210b,var(--panel) 55%)}
+.v-OK{border-color:var(--ok);background:linear-gradient(90deg,#0f2416,var(--panel) 55%)}
+.verdict-title{font-size:16px;font-weight:700;display:flex;align-items:center;gap:8px;margin-bottom:4px}
+.verdict-sub{color:var(--muted);font-size:13px}
+
+/* Filter Bar (stays mounted so search never loses focus!) */
+.filterbar{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin:12px 0 16px;display:flex;flex-direction:column;gap:8px}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.tab{background:var(--bg);color:var(--muted);border:1px solid var(--border);border-radius:16px;padding:4px 11px;cursor:pointer;font-size:12px;font-weight:500}
+.tab:hover{color:var(--text);border-color:var(--accent)}
+.tab.active{background:#1f6feb;border-color:#388bfd;color:#fff}
+.tab .cnt{opacity:0.8;margin-left:3px;font-family:var(--mono);font-size:11px}
+.searchrow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+input.search{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:13px;min-width:260px;flex:1;max-width:440px}
+input.search:focus{outline:none;border-color:var(--accent)}
+.active-chip{background:#1f3b5c;border:1px solid var(--accent);color:#cae4ff;border-radius:14px;padding:3px 9px;font-size:12px;display:inline-flex;align-items:center;gap:6px}
+.active-chip button{background:none;border:none;color:#fff;cursor:pointer;font-weight:700;padding:0 2px;font-size:13px}
+
+/* Cards & Metrics */
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(275px,1fr));gap:12px;margin-bottom:16px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px 14px}
+.card h3{margin:0 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:0.04em;color:var(--muted);display:flex;align-items:center;justify-content:space-between}
+.kv{display:flex;justify-content:space-between;align-items:baseline;gap:10px;font-size:12.5px;padding:4px 0;border-bottom:1px dashed var(--border2)}
 .kv:last-child{border-bottom:none}
-.k{color:var(--muted)}
-.v{font-family:var(--mono);text-align:right;word-break:break-word}
-.badge{display:inline-block;padding:2px 7px;border-radius:12px;font-size:11px;font-weight:700;font-family:var(--mono)}
+.k{color:var(--muted);white-space:nowrap}
+.k[title]{cursor:help;text-decoration:underline dotted #484f58}
+.v{font-family:var(--mono);text-align:right;overflow-wrap:anywhere}
+.v-ok{color:var(--ok)}
+.v-warn{color:var(--med)}
+.v-bad{color:var(--high)}
+.meter{height:6px;background:var(--bg);border:1px solid var(--border2);border-radius:4px;overflow:hidden;margin:4px 0 2px}
+.meter-fill{height:100%;background:var(--accent);border-radius:3px}
+.meter-warn{background:var(--med)}
+.meter-bad{background:var(--crit)}
+
+/* Section Headings */
+section{margin-top:22px;scroll-margin-top:64px}
+.sec-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid var(--border);padding-bottom:6px;margin-bottom:10px}
+.sec-head h2{margin:0;font-size:15px;color:var(--accent);display:flex;align-items:center;gap:8px}
+.sec-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:12px;color:var(--muted)}
+.sec-controls label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+
+/* Badges & Clickable Pills */
+.badge{display:inline-block;padding:2px 7px;border-radius:12px;font-size:11px;font-weight:700;font-family:var(--mono);white-space:nowrap}
 .b-CRITICAL{background:#490202;color:#ff7b72;border:1px solid var(--crit)}
 .b-HIGH{background:#3c1618;color:var(--high);border:1px solid var(--high)}
 .b-MEDIUM{background:#342608;color:var(--med);border:1px solid var(--med)}
-.b-LOW,.b-INFO{background:#122338;color:var(--low);border:1px solid var(--low)}
-.b-OK{background:#122d1b;color:var(--ok);border:1px solid var(--ok)}
-.bar{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 14px}
-button.tab{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 11px;cursor:pointer;font-size:12px}
-button.tab.active{background:#1f6feb;border-color:#388bfd;color:#fff}
-input.search{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:13px;min-width:220px}
-table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:6px}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--border);vertical-align:top}
-th{color:var(--muted);font-weight:600;position:sticky;top:0;background:var(--panel)}
-.mono{font-family:var(--mono);font-size:12px}
-.scroll{max-height:360px;overflow:auto;border:1px solid var(--border);border-radius:6px;background:var(--panel)}
-canvas{width:100%;height:190px;display:block;background:#090c10;border:1px solid var(--border);border-radius:6px}
-.finding{padding:8px 10px;border-left:3px solid var(--border);background:var(--panel);border-radius:4px;margin-bottom:8px}
+.b-LOW,.b-INFO{background:var(--accent-bg);color:var(--low);border:1px solid #2b4c73}
+.b-OK{background:#122d1b;color:var(--ok);border:1px solid #238636}
+.b-MUTED{background:var(--panel2);color:var(--muted);border:1px solid var(--border)}
+
+.pill{display:inline-block;background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:12px;padding:1px 8px;font-size:11.5px;margin:2px 4px 2px 0;cursor:pointer;text-decoration:none;white-space:nowrap}
+.pill:hover{border-color:var(--accent);background:#1b2838;color:#fff}
+.pill-more{background:transparent;color:var(--accent);border-style:dashed}
+.pill-sub{color:var(--accent);font-weight:600}
+.pill-api{font-family:var(--mono);font-size:11px;color:var(--purp);border-color:#3b2d54;background:#1b1526;cursor:default}
+
+/* Findings */
+.finding{padding:10px 13px;border:1px solid var(--border);border-left:4px solid var(--border);background:var(--panel);border-radius:6px;margin-bottom:9px}
 .f-CRITICAL{border-left-color:var(--crit)}
 .f-HIGH{border-left-color:var(--high)}
 .f-MEDIUM{border-left-color:var(--med)}
 .f-LOW,.f-INFO{border-left-color:var(--low)}
-details{margin-top:4px}
-pre{background:#090c10;border:1px solid var(--border);padding:8px;border-radius:6px;overflow:auto;font:11.5px/1.4 var(--mono);max-height:240px;white-space:pre-wrap}
-.warn-banner{background:#3c1618;border:1px solid var(--crit);padding:10px 12px;border-radius:6px;margin-bottom:12px}
+.finding-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px}
+.finding-title{font-weight:600;font-size:13.5px}
+.finding-detail{color:var(--muted);font-size:12.5px;overflow-wrap:anywhere;margin-bottom:5px}
+.finding-action{background:rgba(88,166,255,0.08);border:1px solid rgba(88,166,255,0.22);border-radius:5px;padding:5px 9px;font-size:12.5px;color:#c9e1ff}
+
+/* Tables */
+.scroll{max-height:460px;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--panel)}
+.scroll-tall{max-height:600px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--border2);vertical-align:top}
+th{color:var(--muted);font-weight:600;position:sticky;top:0;background:var(--panel2);z-index:2;border-bottom:1px solid var(--border)}
+tr:hover td{background:rgba(255,255,255,0.02)}
+tr.row-muted td{opacity:0.72}
+.num{text-align:right;font-family:var(--mono);white-space:nowrap}
+.mono{font-family:var(--mono);font-size:12px}
+.wrap-cell{overflow-wrap:anywhere;word-break:break-word;white-space:pre-wrap}
+.err-msg{font-family:var(--mono);font-size:12px;line-height:1.45;overflow-wrap:anywhere;word-break:break-word;white-space:pre-wrap}
+.err-meta{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px;align-items:center}
+
+/* Charts */
+.chart-box{position:relative;background:#090c10;border:1px solid var(--border);border-radius:8px;padding:6px}
+.chart-legend{display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:var(--muted);padding:2px 6px 6px;align-items:center}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px;vertical-align:middle}
+canvas{width:100%;height:210px;display:block;cursor:crosshair}
+.chart-tip{position:absolute;pointer-events:none;background:rgba(22,27,34,0.96);border:1px solid var(--accent);color:var(--text);border-radius:6px;padding:6px 9px;font:11.5px/1.4 var(--mono);display:none;z-index:10;box-shadow:0 4px 16px rgba(0,0,0,0.5);white-space:nowrap}
+
+/* Details / Code */
+details{margin-top:5px}
+summary{cursor:pointer;color:var(--accent);font-size:12px;user-select:none}
+pre{background:#090c10;border:1px solid var(--border);padding:9px;border-radius:6px;overflow:auto;font:11.5px/1.45 var(--mono);max-height:320px;white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0}
 .muted{color:var(--muted)}
+.warn-banner{background:#3c1618;border:1px solid var(--crit);padding:10px 14px;border-radius:8px;margin-bottom:12px;font-size:13px}
+.show-more-bar{padding:8px 12px;text-align:center;background:var(--panel2);border-top:1px solid var(--border)}
+.cpu-bar{display:inline-block;height:7px;background:var(--accent);border-radius:3px;vertical-align:middle;margin-right:6px}
+.toast{position:fixed;bottom:18px;right:18px;background:#1f6feb;color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;box-shadow:0 6px 24px rgba(0,0,0,0.5);opacity:0;transition:opacity 0.2s;pointer-events:none;z-index:50}
+.toast.show{opacity:1}
 </style>
 </head>
 <body>
-<div id="app">Loading ODT-Telemetry report...</div>
+<div class="topbar" id="topbar"></div>
+<div class="wrap">
+  <div id="verdictBox"></div>
+  <div class="filterbar" id="filterbar">
+    <div class="tabs" id="symTabs"></div>
+    <div class="searchrow">
+      <input class="search" id="searchInput" type="search" placeholder="Search mod, error, config key, Harmony target...">
+      <div id="activeChips"></div>
+    </div>
+  </div>
+  <div id="content">Loading ODT-Telemetry report...</div>
+</div>
+<div class="toast" id="toast">Copied to clipboard</div>
+
 <script id="telem-data" type="application/json">__TELEM_JSON__</script>
 <script>
 (function(){
 const D = JSON.parse(document.getElementById("telem-data").textContent || "{}");
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt = (v, d=1) => (v == null || isNaN(v)) ? "-" : Number(v).toFixed(d);
-const SYMPTOMS = [
-  {id:"all", label:"All", cats:null, subs:null},
-  {id:"crash", label:"Crash / Freeze", cats:["crash","hang"], subs:["Memory","Player","Backend"]},
-  {id:"perf", label:"Stutters / Low FPS", cats:["perf","memory"], subs:["Camera","Culling","Memory","Physics","Bot AI"]},
-  {id:"physics", label:"Ragdolls / Physics", cats:["physics"], subs:["Ragdoll","Physics","Player"]},
-  {id:"bots", label:"Bot AI / Vision", cats:["bots","crash"], subs:["Bot AI"]},
-  {id:"visuals", label:"Visuals / Shaders / Culling", cats:["visuals"], subs:["Camera","Culling","Textures"]},
-  {id:"conflict", label:"Mod Conflicts", cats:["conflict","config"], subs:null}
-];
-let activeSym = "all", hideNoise = true, changedOnly = false, searchQ = "";
+const fmtGb = mb => (mb == null || isNaN(mb)) ? "-" : (mb >= 1024 ? (mb/1024).toFixed(1) + " GB" : Number(mb).toFixed(0) + " MB");
 
-function matchSym(cat, subText){
-  if(activeSym === "all") return true;
-  const s = SYMPTOMS.find(x => x.id === activeSym);
+const SYMPTOMS = [
+  {id:"all",      label:"All",                cats:null, subs:null},
+  {id:"crash",    label:"Crash / Freeze",     cats:["crash","hang"], subs:["Raid Lifecycle","Backend"]},
+  {id:"perf",     label:"Stutters / Low FPS", cats:["perf","memory"], subs:["Camera","Culling","Raid Lifecycle","Physics","Bot AI"]},
+  {id:"errors",   label:"Errors / Broken",    cats:["crash","errors"], subs:null, focusErrors:true},
+  {id:"conflict", label:"Mod Conflicts",      cats:["conflict","config","hygiene"], subs:null},
+  {id:"visuals",  label:"Visuals / GPU",      cats:["visuals","gpu"], subs:["Camera","Culling","Textures"]},
+  {id:"bots",     label:"Bot AI",             cats:["bots"], subs:["Bot AI"]},
+  {id:"physics",  label:"Physics / Ragdolls", cats:["physics"], subs:["Ragdoll","Physics","Player"]},
+  {id:"gameplay", label:"Inventory / UI / Hideout", cats:[], subs:["Inventory","UI","Hideout","Quests","Health","World"]}
+];
+
+const state = {
+  sym: "all",
+  q: "",
+  modFilter: "",
+  subFilter: "",
+  hideNoise: true,
+  showAllErrors: false,
+  changedOnly: true,
+  showAllConfigs: false,
+  riskyOnly: false,
+  overlapKind: "all",
+  showAllOverlaps: false,
+  chartAutoScale: true,
+  hbMetric: "fps_p50",
+  expandedSubs: {}
+};
+
+// Build friendly mod lookup from D.mods so even older captures resolve GUIDs/assemblies nicely
+const modLookup = new Map();
+for(const m of (D.mods || [])){
+  const name = m.name || m.guid || "";
+  if(!name) continue;
+  if(m.guid) modLookup.set(m.guid.toLowerCase(), name);
+  if(m.assembly_name) modLookup.set(m.assembly_name.toLowerCase(), name);
+  modLookup.set(name.toLowerCase(), name);
+}
+function friendlyMod(raw){
+  if(!raw) return "?";
+  const lo = String(raw).toLowerCase();
+  if(modLookup.has(lo)) return modLookup.get(lo);
+  for(const m of (D.mods || [])){
+    if(m.guid && m.guid.length >= 6 && lo.startsWith(m.guid.toLowerCase() + ".")) return m.name || m.guid;
+  }
+  return raw;
+}
+
+function showToast(msg){
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(t._tm);
+  t._tm = setTimeout(() => t.classList.remove("show"), 1800);
+}
+
+function copyText(text, label){
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(() => showToast(label || "Copied!")).catch(() => fallbackCopy(text, label));
+  } else fallbackCopy(text, label);
+}
+function fallbackCopy(text, label){
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand("copy"); showToast(label || "Copied!"); } catch {}
+  document.body.removeChild(ta);
+}
+
+function splitErrorMessageAndStack(msg, existingStack){
+  const m = String(msg || "");
+  let stack = String(existingStack || "");
+  if(!stack){
+    const idx = m.search(/\r?\n\s+at\s+/);
+    if(idx > 0){
+      return { head: m.slice(0, idx).trim(), stack: m.slice(idx).trim() };
+    }
+  }
+  return { head: m.trim(), stack: stack.trim() };
+}
+
+function formatTargetShort(tgt){
+  if(!tgt) return { short: "?", full: "" };
+  const colon = tgt.indexOf(":");
+  const rest = colon >= 0 ? tgt.slice(colon + 1) : tgt;
+  const paren = rest.indexOf("(");
+  const noSig = paren >= 0 ? rest.slice(0, paren) : rest;
+  const sig = paren >= 0 ? rest.slice(paren) : "";
+  return { short: noSig, sig, full: tgt };
+}
+
+function matchSym(symId, cat, subText){
+  if(symId === "all") return true;
+  const s = SYMPTOMS.find(x => x.id === symId);
   if(!s) return true;
   if(cat && s.cats && s.cats.includes(String(cat).toLowerCase())) return true;
   if(subText && s.subs && s.subs.some(k => String(subText).toLowerCase().includes(k.toLowerCase()))) return true;
-  return !s.cats && !s.subs;
+  return false;
 }
 
-function drawChart(canvasId, xs, ys, ys2, events, labelY){
-  const c = document.getElementById(canvasId);
-  if(!c || !xs || xs.length < 2) return;
-  const ctx = c.getContext("2d");
-  const w = c.width = c.clientWidth * (window.devicePixelRatio || 1);
-  const h = c.height = 190 * (window.devicePixelRatio || 1);
-  const pad = {l:48,r:14,t:16,b:24};
-  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
-  const minX = xs[0], maxX = Math.max(xs[xs.length-1], minX + 0.1);
-  let maxY = 1;
-  for(const v of ys) if(v > maxY) maxY = v;
-  maxY = Math.min(Math.max(maxY * 1.12, 16), 250);
+function matchText(blob){
+  const s = String(blob || "").toLowerCase();
+  if(state.modFilter && !s.includes(state.modFilter.toLowerCase())) return false;
+  if(state.q && !s.includes(state.q.toLowerCase())) return false;
+  return true;
+}
 
-  ctx.clearRect(0,0,w,h);
-  ctx.strokeStyle = "#21262d"; ctx.lineWidth = 1;
-  ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
-  for(let i=0;i<=4;i++){
-    const gy = pad.t + ph * (1 - i/4);
-    ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(w - pad.r, gy); ctx.stroke();
-    ctx.fillText((maxY * i / 4).toFixed(0) + labelY, 4, gy + 4);
+function buildDiscordSummary(){
+  const sys = D.system || {}, fr = D.frames || {}, mem = D.memory || {};
+  const lines = [];
+  lines.push(`**ODT-Telemetry Report**: \`${sys.capture_id || "capture"}\` (${D.source_kind || "replay"})`);
+  lines.push(`- **Map / State**: \`${sys.map || "?"}\` (${sys.in_raid ? "In Raid" : "Menu"}) | **Mods**: ${sys.client_mods_count || 0} client${sys.server_mods_count != null ? ", " + sys.server_mods_count + " server" : ""}`);
+  lines.push(`- **Hardware**: ${sys.cpu || "?"} | ${sys.gpu || "?"} (${sys.gpu_vram_mb || "?"} MB) | ${fmtGb(sys.system_ram_mb)} RAM`);
+  if(sys.engine_fixes_banner) lines.push(`- **EngineFixes**: ${sys.engine_fixes_banner}`);
+  if(fr.count > 0) lines.push(`- **Performance**: p50=${fmt(fr.p50_dt_ms,2)} ms (${fmt(fr.fps_p50)} FPS), p95=${fmt(fr.p95_dt_ms,2)} ms, max=${fmt(fr.max_dt_ms,1)} ms, GC=${fr.gc_gen0_frames||0}, Freezes=${D.gameplay_freezes||0}, Hitches=${D.sampled_hitches||0}`);
+  if(mem.process_private_mb != null) lines.push(`- **Memory / VRAM**: Private=${fmtGb(mem.process_private_mb)}, Mono=${fmtGb(mem.mono_used_mb)}, DXGI=${fmtGb(mem.dxgi_local_mb)}/${fmtGb(mem.dxgi_budget_mb)} (NonLocal=${fmtGb(mem.dxgi_nonlocal_mb)}), GC=${mem.gc_mode||"?"}, Bundles=${mem.asset_bundles_loaded??"-"}`);
+  const topF = (D.findings || []).filter(f => f.severity !== "INFO").slice(0, 6);
+  if(topF.length){
+    lines.push("**Key Findings**:");
+    for(const f of topF) lines.push(`- [${f.severity}] **${f.title}** - ${f.recommendation || f.detail || ""}`);
   }
-  const toX = x => pad.l + ((x - minX) / (maxX - minX)) * pw;
-  const toY = y => pad.t + ph * (1 - Math.min(y, maxY) / maxY);
-
-  if(ys2 && ys2.length === xs.length){
-    ctx.strokeStyle = "#d29922"; ctx.lineWidth = 1.2; ctx.beginPath();
-    xs.forEach((x,i) => i ? ctx.lineTo(toX(x), toY(ys2[i])) : ctx.moveTo(toX(x), toY(ys2[i])));
-    ctx.stroke();
-  }
-  ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 1.6; ctx.beginPath();
-  xs.forEach((x,i) => i ? ctx.lineTo(toX(x), toY(ys[i])) : ctx.moveTo(toX(x), toY(ys[i])));
-  ctx.stroke();
-
-  if(events && events.length){
-    for(const ev of events){
-      if(ev.time_s == null || ev.time_s < minX || ev.time_s > maxX) continue;
-      const ex = toX(ev.time_s);
-      ctx.strokeStyle = ev.kind === "error" || ev.kind === "hang" ? "#f85149" : "#3fb950";
-      ctx.beginPath(); ctx.moveTo(ex, pad.t); ctx.lineTo(ex, pad.t + ph); ctx.stroke();
+  const topE = (D.top_errors || []).filter(e => !e.is_noise).slice(0, 5);
+  if(topE.length){
+    lines.push(`**Top Real Errors (${D.real_errors || 0} total)**:`);
+    for(const e of topE){
+      const sp = splitErrorMessageAndStack(e.message, e.sample_stack);
+      lines.push(`- ${e.count}x **${e.attributed_assembly || "?"}**${e.kills_coroutine ? " [COROUTINE_KILLED]" : ""}: ${sp.head.slice(0, 140)}`);
     }
   }
-  ctx.fillStyle = "#8b949e";
-  ctx.fillText(minX.toFixed(0)+"s", pad.l, h - 6);
-  ctx.fillText(maxX.toFixed(0)+"s", w - pad.r - 36, h - 6);
+  return lines.join("\n");
 }
 
-function render(){
-  const sys = D.system || {}, fr = D.frames || {}, mem = D.memory || {};
-  const findings = (D.findings || []).filter(f => matchSym(f.category, f.title + " " + f.domain));
-  const errs = (D.top_errors || []).filter(e => (!hideNoise || !e.is_noise) && (!searchQ || JSON.stringify(e).toLowerCase().includes(searchQ)));
-  const subs = (D.subsystem_suspects || []).filter(s => matchSym(null, s.subsystem));
-  const colls = (D.harmony_collisions || []).filter(c => matchSym(null, c.subsystem) && (!searchQ || JSON.stringify(c).toLowerCase().includes(searchQ)));
-  const cfgs = (D.configs || []).filter(c => (!changedOnly || !c.is_default) && (!searchQ || JSON.stringify(c).toLowerCase().includes(searchQ)));
+function renderStaticChrome(){
+  const sys = D.system || {};
+  const hasCharts = (D.chart_time_s||[]).length > 1 || (D.session_heartbeat||[]).length > 1;
+  const nav = [
+    ["#overview", "Overview"],
+    ["#findings", "Findings"],
+    D.crash ? ["#crash", "Crash"] : null,
+    hasCharts ? ["#charts", "Charts"] : null,
+    D.gpu_probe && (D.gpu_probe.passes||[]).length ? ["#gpuprobe", "GPU Probe"] : null,
+    ["#errors", "Errors"],
+    ["#subsystems", "Subsystems"],
+    ["#harmony", "Harmony"],
+    (D.configs||[]).length ? ["#configs", "Configs"] : null,
+    (D.mods||[]).length ? ["#mods", "Mods"] : null,
+    (D.timeline||[]).length ? ["#timeline", "Timeline"] : null
+  ].filter(Boolean);
 
-  let html = `<h1>ODT-Telemetry Report <span class="badge b-INFO">${esc(sys.capture_id || "capture")}</span> <span class="badge b-OK">${esc(D.source_kind || "replay")}</span></h1>`;
-  if(sys.engine_fixes_disabled_all){
-    html += `<div class="warn-banner"><strong>WARNING:</strong> EngineFixes 'Disable all fixes (A/B test)' is currently ON (disabled_all=true).</div>`;
-  }
-  if(D.session_delta && (D.session_delta.added_mods?.length || D.session_delta.updated_mods?.length || D.session_delta.changed_config_files?.length)){
-    const sd = D.session_delta;
-    html += `<div class="card" style="margin-bottom:12px"><h3>Changes Since Last ${sd.baseline_was_clean?"Clean ":""}Session (${esc(sd.baseline_utc)})</h3>
-      ${sd.added_mods?.length?`<div><strong>Added:</strong> ${esc(sd.added_mods.join(", "))}</div>`:""}
-      ${sd.updated_mods?.length?`<div><strong>Updated:</strong> ${esc(sd.updated_mods.join(", "))}</div>`:""}
-      ${sd.removed_mods?.length?`<div><strong>Removed:</strong> ${esc(sd.removed_mods.join(", "))}</div>`:""}
-      ${sd.changed_config_files?.length?`<div><strong>Changed Configs:</strong> ${esc(sd.changed_config_files.join(", "))}</div>`:""}
-    </div>`;
-  }
-
-  html += `<div class="grid">
-    <div class="card"><h3>System & Runtime</h3>
-      <div class="kv"><span class="k">Map / Raid</span><span class="v">${esc(sys.map||"?")} (${sys.in_raid?"in_raid":"menu"})</span></div>
-      <div class="kv"><span class="k">CPU</span><span class="v">${esc(sys.cpu||"?")} (${sys.active_logical_cores||sys.cpu_logical_cores||"?"}/${sys.cpu_logical_cores||"?"})</span></div>
-      <div class="kv"><span class="k">GPU</span><span class="v">${esc(sys.gpu||"?")} (${sys.gpu_vram_mb||"?"} MB)</span></div>
-      <div class="kv"><span class="k">RAM / OS</span><span class="v">${sys.system_ram_mb||"?"} MB | ${esc(sys.wine_proton||sys.os_version||"?")}</span></div>
-      <div class="kv"><span class="k">Mods</span><span class="v">${sys.client_mods_count||0} client${sys.server_mods_count!=null?", "+sys.server_mods_count+" server":""}</span></div>
+  document.getElementById("topbar").innerHTML = `<div class="topbar-inner">
+    <div class="brand">
+      <h1>ODT-Telemetry</h1>
+      <span class="badge b-INFO">${esc(sys.capture_id || "capture")}</span>
+      <span class="badge b-OK">${esc(D.source_kind || "replay")}</span>
+      <span class="muted" style="font-size:12px" title="Captured UTC">${esc((sys.captured_utc || "").replace("T", " ").replace(/\.\d+Z$/, " UTC"))}</span>
     </div>
-    <div class="card"><h3>Performance</h3>
-      <div class="kv"><span class="k">FPS p50 / p95</span><span class="v">${fmt(fr.fps_p50)} / ${fmt(fr.fps_p95)} FPS</span></div>
-      <div class="kv"><span class="k">dt p50 / p95 / max</span><span class="v">${fmt(fr.p50_dt_ms,2)} / ${fmt(fr.p95_dt_ms,2)} / ${fmt(fr.max_dt_ms,1)} ms</span></div>
-      <div class="kv"><span class="k">Stages U/Pre/Post/PW</span><span class="v">${fmt(fr.stage_update_mean_ms,2)} / ${fmt(fr.stage_prelate_mean_ms,2)} / ${fmt(fr.stage_postlate_mean_ms,2)} / ${fmt(fr.stage_present_wait_mean_ms,2)}</span></div>
-      <div class="kv"><span class="k">GC / Freezes / Hitches</span><span class="v">${fr.gc_gen0_frames||0} / ${D.gameplay_freezes||0} (+${D.loading_stalls||0} load) / ${D.sampled_hitches||0}</span></div>
-      <div class="kv"><span class="k">Real / Noise Errors</span><span class="v">${D.real_errors||0} / ${D.noise_errors||0}</span></div>
-    </div>
-    <div class="card"><h3>Memory & Pools</h3>
-      <div class="kv"><span class="k">Private / Mono</span><span class="v">${fmt(mem.process_private_mb)} / ${fmt(mem.mono_used_mb)} MB</span></div>
-      <div class="kv"><span class="k">DXGI Local / NonLocal</span><span class="v">${fmt(mem.dxgi_local_mb)} / ${fmt(mem.dxgi_nonlocal_mb)} MB</span></div>
-      <div class="kv"><span class="k">GC Mode / Bundles</span><span class="v">${esc(mem.gc_mode||"?")} / ${mem.asset_bundles_loaded??"-"}</span></div>
-      <div class="kv"><span class="k">Pools (Stale / Zombie)</span><span class="v">${mem.objects_factory_pools_total??"-"} (${mem.objects_factory_stale_cross_raid??"-"} / ${mem.objects_factory_zombies??"-"})</span></div>
-      <div class="kv"><span class="k">Mip 10s / Dormant</span><span class="v">${fmt(mem.mip_upload_rate10s)}/s / ${fmt(mem.mip_dormant_nonstream_mb)} MB</span></div>
+    <div class="navlinks">
+      ${nav.map(([href, lbl]) => `<a href="${href}">${lbl}</a>`).join("")}
+      <button class="btn btn-primary" id="btnCopySummary">Copy Summary (Discord/GitHub)</button>
     </div>
   </div>`;
+  document.getElementById("btnCopySummary").onclick = () => copyText(buildDiscordSummary(), "Copied Markdown summary to clipboard!");
 
-  html += `<div class="bar">${SYMPTOMS.map(s => `<button class="tab ${activeSym===s.id?"active":""}" data-sym="${s.id}">${esc(s.label)}</button>`).join("")}
-    <input class="search" id="q" placeholder="Filter errors / Harmony / configs..." value="${esc(searchQ)}"></div>`;
+  // Verdict card (plain-English at-a-glance status)
+  const fr = D.frames || {}, mem = D.memory || {};
+  const allF = D.findings || [];
+  const nCrit = allF.filter(f => f.severity === "CRITICAL").length;
+  const nHigh = allF.filter(f => f.severity === "HIGH").length;
+  const nMed = allF.filter(f => f.severity === "MEDIUM").length;
+  let vCls = "v-OK", vBadge = "b-OK", vLabel = "Looks Healthy";
+  if(D.crash || nCrit > 0){ vCls = "v-CRIT"; vBadge = "b-CRITICAL"; vLabel = D.crash ? "Crash Captured" : "Critical Issues Detected"; }
+  else if(nHigh > 0 || sys.engine_fixes_disabled_all){ vCls = "v-CRIT"; vBadge = "b-HIGH"; vLabel = "Action Needed"; }
+  else if(nMed > 0 || (D.real_errors || 0) > 0){ vCls = "v-WARN"; vBadge = "b-MEDIUM"; vLabel = "Warnings Found"; }
 
-  html += `<h2>Findings (${findings.length})</h2>`;
-  if(!findings.length) html += `<div class="card muted">No findings matched this filter.</div>`;
-  for(const f of findings){
-    html += `<div class="finding f-${esc(f.severity)}"><span class="badge b-${esc(f.severity)}">${esc(f.severity)}</span> <strong>${esc(f.id)}</strong> - ${esc(f.title)}<div class="muted">${esc(f.detail)}</div>${f.recommendation?`<div><em>Action:</em> ${esc(f.recommendation)}</div>`:""}</div>`;
+  const parts = [];
+  parts.push(`${sys.in_raid ? "In-raid" : "Menu"} capture on ${sys.map || "unknown"}`);
+  if(fr.count > 0) parts.push(`${fmt(fr.fps_p50)} FPS median (p95 ${fmt(fr.p95_dt_ms,1)} ms, max ${fmt(fr.max_dt_ms,0)} ms)`);
+  if(mem.process_private_mb != null) parts.push(`${fmtGb(mem.process_private_mb)} RAM`);
+  if(mem.dxgi_local_mb != null && mem.dxgi_budget_mb != null) parts.push(`${fmtGb(mem.dxgi_local_mb)} / ${fmtGb(mem.dxgi_budget_mb)} VRAM`);
+  parts.push(`${sys.client_mods_count || 0} client${sys.server_mods_count != null ? " + " + sys.server_mods_count + " server" : ""} mods`);
+  const fSummary = (nCrit + nHigh + nMed) > 0
+    ? `${nCrit ? nCrit + " critical, " : ""}${nHigh ? nHigh + " high, " : ""}${nMed ? nMed + " medium" : ""} finding(s) below.`
+    : "No major issues detected automatically.";
+
+  let vHtml = "";
+  if(sys.engine_fixes_disabled_all){
+    vHtml += `<div class="warn-banner"><strong>WARNING:</strong> EngineFixes <code>Disable all fixes (A/B test)</code> is currently ON. Performance numbers in this capture do not include EngineFixes optimizations.</div>`;
   }
+  vHtml += `<div class="verdict ${vCls}">
+    <div>
+      <div class="verdict-title"><span class="badge ${vBadge}">${vLabel}</span> <span>${esc(fSummary)}</span></div>
+      <div class="verdict-sub">${esc(parts.join(" | "))}</div>
+    </div>
+    <div style="font-size:12px;color:var(--muted)">Tip: Click any <strong>mod name</strong> anywhere below to cross-filter the whole report.</div>
+  </div>`;
 
-  if(D.crash){
-    const cr = D.crash;
-    html += `<h2>Native Crash Forensics</h2><div class="card">
-      <div class="mono"><strong>${esc(cr.exception_code_hex)}</strong> (${esc(cr.exception_name)}) fault=${esc(cr.fault_address_hex)} (${esc(cr.access_kind)}) | phase=${esc(cr.phase)} | plugin=${esc(cr.active_plugin)} | region=${esc(cr.rip_region_kind)}</div>
-      ${cr.mono_gc_descriptor_match?`<div style="margin-top:6px"><strong>Mono GC Match:</strong> ${esc(cr.mono_gc_descriptor_match)}</div>`:""}
-      ${cr.disassembly?`<details open><summary>Disassembly around RIP</summary><pre>${esc(cr.disassembly)}</pre></details>`:""}
-      <details open><summary>Stack Trace (${(cr.stack||[]).length} frames)</summary><pre>${(cr.stack||[]).map(f=>`#${f.index} ${f.symbol || (f.module+"+"+f.rva_hex)} (${f.ip_hex})`).join("\n")}</pre></details>
+  if(D.session_delta && (D.session_delta.added_mods?.length || D.session_delta.updated_mods?.length || D.session_delta.removed_mods?.length || D.session_delta.changed_config_files?.length)){
+    const sd = D.session_delta;
+    vHtml += `<div class="card" style="margin-bottom:12px;border-color:var(--accent)"><h3>Changes Since Last ${sd.baseline_was_clean?"Clean ":""}Session <span class="mono muted">${esc((sd.baseline_utc||"").slice(0,19).replace("T"," "))}</span></h3>
+      ${sd.added_mods?.length?`<div class="kv"><span class="k">Added Mods</span><span class="v">${sd.added_mods.map(m => modPill(m)).join("")}</span></div>`:""}
+      ${sd.updated_mods?.length?`<div class="kv"><span class="k">Updated Mods</span><span class="v">${sd.updated_mods.map(m => modPill(m)).join("")}</span></div>`:""}
+      ${sd.removed_mods?.length?`<div class="kv"><span class="k">Removed Mods</span><span class="v">${esc(sd.removed_mods.join(", "))}</span></div>`:""}
+      ${sd.changed_config_files?.length?`<div class="kv"><span class="k">Changed Config Files</span><span class="v">${esc(sd.changed_config_files.join(", "))}</span></div>`:""}
     </div>`;
   }
+  document.getElementById("verdictBox").innerHTML = vHtml;
+}
 
-  if((D.chart_time_s||[]).length > 1){
-    html += `<h2>Frametime & Update Stage Timeline <span class="muted" style="font-size:12px">(blue=dt_ms, yellow=Update, red pins=errors/hangs, green pins=events)</span></h2><canvas id="dtChart"></canvas>`;
+function modPill(name, rawTitle){
+  const n = String(name || "?");
+  return `<span class="pill" data-mod="${esc(n)}" title="${esc(rawTitle ? rawTitle + " (click to filter)" : "Click to filter report by " + n)}">${esc(n)}</span>`;
+}
+
+function renderFilterBar(){
+  const allF = D.findings || [];
+  const tabsHtml = SYMPTOMS.map(s => {
+    const cnt = s.id === "all" ? allF.length
+      : (s.focusErrors ? (D.top_errors || []).filter(e => !e.is_noise).length
+      : allF.filter(f => matchSym(s.id, f.category, f.title + " " + f.domain)).length);
+    return `<button class="tab ${state.sym===s.id?"active":""}" data-sym="${s.id}">${esc(s.label)}<span class="cnt">(${cnt})</span></button>`;
+  }).join("");
+  document.getElementById("symTabs").innerHTML = tabsHtml;
+  document.querySelectorAll("#symTabs .tab").forEach(b => b.onclick = () => {
+    state.sym = b.dataset.sym;
+    renderFilterBar();
+    renderContent();
+  });
+
+  const chips = [];
+  if(state.modFilter) chips.push(`<span class="active-chip">Mod: <strong>${esc(state.modFilter)}</strong><button id="clrMod" title="Clear mod filter">&times;</button></span>`);
+  if(state.subFilter) chips.push(`<span class="active-chip">Subsystem: <strong>${esc(state.subFilter)}</strong><button id="clrSub" title="Clear subsystem filter">&times;</button></span>`);
+  if(state.sym !== "all" || state.q || state.modFilter || state.subFilter) chips.push(`<button class="btn btn-xs" id="btnResetAll">Reset filters</button>`);
+  document.getElementById("activeChips").innerHTML = chips.join(" ");
+  const cm = document.getElementById("clrMod"); if(cm) cm.onclick = () => { state.modFilter = ""; renderFilterBar(); renderContent(); };
+  const cs = document.getElementById("clrSub"); if(cs) cs.onclick = () => { state.subFilter = ""; renderFilterBar(); renderContent(); };
+  const ra = document.getElementById("btnResetAll"); if(ra) ra.onclick = () => {
+    state.sym = "all"; state.q = ""; state.modFilter = ""; state.subFilter = "";
+    document.getElementById("searchInput").value = "";
+    renderFilterBar(); renderContent();
+  };
+}
+
+function drawInteractiveChart(canvasId, tipId, xs, series, events, unit, autoScaleMax){
+  const c = document.getElementById(canvasId);
+  const tip = document.getElementById(tipId);
+  if(!c || !xs || xs.length < 2) return;
+  const dpr = window.devicePixelRatio || 1;
+  const cw = c.clientWidth || 800, ch = 210;
+  c.width = cw * dpr; c.height = ch * dpr;
+  const ctx = c.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const pad = {l:54, r:16, t:18, b:26};
+  const pw = cw - pad.l - pad.r, ph = ch - pad.t - pad.b;
+  const minX = xs[0], maxX = Math.max(xs[xs.length-1], minX + 0.1);
+  let rawMax = 1;
+  for(const s of series){ for(const v of (s.vals || [])) if(v != null && v > rawMax) rawMax = v; }
+  const maxY = autoScaleMax ? Math.min(Math.max(autoScaleMax, 10), Math.max(rawMax * 1.1, 10)) : Math.max(rawMax * 1.12, 10);
+  const toX = x => pad.l + ((x - minX) / (maxX - minX)) * pw;
+  const toY = y => pad.t + ph * (1 - Math.min(Math.max(y || 0, 0), maxY) / maxY);
+
+  function paint(hoverIdx){
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.strokeStyle = "#21262d"; ctx.lineWidth = 1;
+    ctx.fillStyle = "#8b949e"; ctx.font = "11px Consolas,monospace";
+    for(let i=0;i<=4;i++){
+      const gy = pad.t + ph * (1 - i/4);
+      ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(cw - pad.r, gy); ctx.stroke();
+      const val = maxY * i / 4;
+      ctx.fillText((val >= 100 ? val.toFixed(0) : val.toFixed(1)) + unit, 4, gy + 4);
+    }
+
+    if(events && events.length){
+      for(const ev of events){
+        if(ev.time_s == null || ev.time_s < minX || ev.time_s > maxX) continue;
+        const ex = toX(ev.time_s);
+        ctx.strokeStyle = (ev.kind === "error" || ev.kind === "hang") ? "rgba(248,81,73,0.45)" : "rgba(63,185,80,0.3)";
+        ctx.beginPath(); ctx.moveTo(ex, pad.t); ctx.lineTo(ex, pad.t + ph); ctx.stroke();
+      }
+    }
+
+    for(const s of series){
+      if(!s.vals || s.vals.length !== xs.length) continue;
+      ctx.strokeStyle = s.color; ctx.lineWidth = s.width || 1.5;
+      ctx.beginPath();
+      for(let i=0;i<xs.length;i++){
+        const x = toX(xs[i]), y = toY(s.vals[i]);
+        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    // Mark clipped peaks on primary series so big spikes stay visible even in auto-scale mode
+    const primary = series[0]?.vals || [];
+    let lastLabelX = -100;
+    for(let i=0;i<xs.length;i++){
+      if(primary[i] > maxY * 1.02){
+        const x = toX(xs[i]);
+        ctx.fillStyle = "#f85149";
+        ctx.beginPath(); ctx.arc(x, pad.t + 3, 3.5, 0, Math.PI * 2); ctx.fill();
+        if(x - lastLabelX > 52){
+          ctx.fillStyle = "#ff7b72";
+          ctx.fillText(primary[i].toFixed(0) + unit, Math.min(x + 4, cw - 54), pad.t + 10);
+          lastLabelX = x;
+        }
+      }
+    }
+
+    ctx.fillStyle = "#8b949e";
+    ctx.fillText(minX.toFixed(0) + "s", pad.l, ch - 6);
+    ctx.fillText(((minX + maxX)/2).toFixed(0) + "s", pad.l + pw/2 - 14, ch - 6);
+    ctx.fillText(maxX.toFixed(0) + "s", cw - pad.r - 36, ch - 6);
+
+    if(hoverIdx != null && hoverIdx >= 0 && hoverIdx < xs.length){
+      const hx = toX(xs[hoverIdx]);
+      ctx.strokeStyle = "rgba(88,166,255,0.65)"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ph); ctx.stroke();
+      for(const s of series){
+        if(!s.vals || s.vals.length !== xs.length) continue;
+        ctx.fillStyle = s.color;
+        ctx.beginPath(); ctx.arc(hx, toY(s.vals[hoverIdx]), 3.5, 0, Math.PI*2); ctx.fill();
+      }
+    }
   }
-  if((D.session_heartbeat||[]).length > 1){
-    html += `<h2>Full-Session Health History (10s Heartbeat: FPS & RAM)</h2><canvas id="hbChart"></canvas>`;
+  paint(null);
+
+  c.onmousemove = e => {
+    const r = c.getBoundingClientRect();
+    const mx = e.clientX - r.left;
+    const frac = Math.min(1, Math.max(0, (mx - pad.l) / pw));
+    const targetX = minX + frac * (maxX - minX);
+    let best = 0, bestD = Infinity;
+    for(let i=0;i<xs.length;i++){
+      const d = Math.abs(xs[i] - targetX);
+      if(d < bestD){ bestD = d; best = i; }
+    }
+    paint(best);
+    const lines = [`t = ${xs[best].toFixed(2)}s`];
+    for(const s of series){
+      if(!s.vals || s.vals.length !== xs.length) continue;
+      const v = s.vals[best];
+      const extra = (s.label === "dt_ms" && v > 0) ? ` (${(1000/v).toFixed(1)} FPS)` : "";
+      lines.push(`${s.label}: ${fmt(v, 2)}${unit}${extra}`);
+    }
+    tip.textContent = lines.join("\n");
+    tip.style.whiteSpace = "pre";
+    tip.style.display = "block";
+    const left = Math.min(cw - tip.offsetWidth - 10, Math.max(pad.l, mx + 12));
+    tip.style.left = left + "px";
+    tip.style.top = "28px";
+  };
+  c.onmouseleave = () => { tip.style.display = "none"; paint(null); };
+}
+
+function renderContent(){
+  const sys = D.system || {}, fr = D.frames || {}, mem = D.memory || {};
+  const vramPct = (mem.dxgi_local_mb && mem.dxgi_budget_mb) ? Math.min(100, (100 * mem.dxgi_local_mb / mem.dxgi_budget_mb)) : null;
+  const nonLocalCls = (mem.dxgi_nonlocal_mb || 0) >= 2048 ? "v-bad" : ((mem.dxgi_nonlocal_mb || 0) >= 768 ? "v-warn" : "v-ok");
+  const errCls = (D.real_errors || 0) === 0 ? "v-ok" : ((D.top_errors||[]).some(e => e.kills_coroutine) ? "v-bad" : "v-warn");
+  const poolBad = ((mem.objects_factory_stale_cross_raid || 0) + (mem.objects_factory_zombies || 0)) > 0;
+  const coroKills = (D.top_errors || []).filter(e => e.kills_coroutine).length;
+
+  let html = `<section id="overview"><div class="grid">
+    <div class="card"><h3>System &amp; Environment</h3>
+      <div class="kv"><span class="k">Map / State</span><span class="v">${esc(sys.map||"?")} (${sys.in_raid?"In Raid":"Menu"}${sys.is_headless?", Headless":""})</span></div>
+      <div class="kv"><span class="k" title="Active logical CPU threads allowed by Windows process affinity mask">CPU</span><span class="v">${esc((sys.cpu||"?").trim())} (${sys.active_logical_cores||sys.cpu_logical_cores||"?"}/${sys.cpu_logical_cores||"?"} threads)</span></div>
+      <div class="kv"><span class="k">GPU</span><span class="v">${esc(sys.gpu||"?")} (${fmtGb(sys.gpu_vram_mb)})</span></div>
+      <div class="kv"><span class="k">System RAM / OS</span><span class="v">${fmtGb(sys.system_ram_mb)} | ${esc(sys.wine_proton||sys.os_version||"Windows")}</span></div>
+      <div class="kv"><span class="k">Loaded Mods</span><span class="v">${sys.client_mods_count||0} client${sys.server_mods_count!=null?", "+sys.server_mods_count+" server":""}</span></div>
+      ${sys.engine_fixes_banner?`<div class="kv"><span class="k">EngineFixes</span><span class="v ${sys.engine_fixes_disabled_all?"v-bad":"v-ok"}">${esc(sys.engine_fixes_banner)}</span></div>`:""}
+      ${(sys.native_hooks||[]).length?`<div class="kv"><span class="k" title="Proxy DLLs in game root or overlay DLLs injected into process">Hooks / Overlays</span><span class="v">${esc(sys.native_hooks.join(", "))}</span></div>`:""}
+    </div>
+
+    <div class="card"><h3>Frame Pacing &amp; Performance</h3>
+      <div class="kv"><span class="k" title="Median (p50) and 5% worst (p95) frame rates over the capture window">FPS (Median / 95th)</span><span class="v">${fmt(fr.fps_p50)} / ${fmt(fr.fps_p95)} FPS</span></div>
+      <div class="kv"><span class="k" title="Lower is smoother. p95 shows choppy frames; max shows the single worst stall">Frametime (p50 / p95 / Max)</span><span class="v">${fmt(fr.p50_dt_ms,2)} / ${fmt(fr.p95_dt_ms,2)} / <span class="${(fr.max_dt_ms||0)>=250?"v-bad":((fr.max_dt_ms||0)>=50?"v-warn":"")}">${fmt(fr.max_dt_ms,1)} ms</span></span></div>
+      <div class="kv"><span class="k" title="Unity PlayerLoop average time: Update (scripts/AI), PreLate (animators), PostLate (rendering), PresentWait (GPU/vsync wait)">Stages (Upd / Pre / Post / Wait)</span><span class="v">${fmt(fr.stage_update_mean_ms,2)} / ${fmt(fr.stage_prelate_mean_ms,2)} / ${fmt(fr.stage_postlate_mean_ms,2)} / ${fmt(fr.stage_present_wait_mean_ms,2)} ms</span></div>
+      <div class="kv"><span class="k" title="Mono garbage-collection pauses, >2s gameplay freezes, and >250ms hitches">GC / Freezes / Hitches</span><span class="v">${fr.gc_gen0_frames||0} GC | <span class="${(D.gameplay_freezes||0)>0?"v-bad":"v-ok"}">${D.gameplay_freezes||0} freezes</span> | ${D.sampled_hitches||0} hitches</span></div>
+      ${fr.scoped_split?`<div class="kv"><span class="k">Scoped vs Unscoped</span><span class="v">${fmt(fr.scoped_split.unscoped_p50_ms,2)} -> ${fmt(fr.scoped_split.scoped_p50_ms,2)} ms (${fr.scoped_split.delta_p50_ms>=0?"+":""}${fmt(fr.scoped_split.delta_p50_ms,2)} ms)</span></div>`:""}
+      ${fr.draw_calls_mean?`<div class="kv"><span class="k">Mean Draw Calls</span><span class="v">${fmt(fr.draw_calls_mean,0)}</span></div>`:""}
+    </div>
+
+    <div class="card"><h3>Memory, VRAM &amp; Pools</h3>
+      <div class="kv"><span class="k" title="Process private RAM and Mono C# managed heap">RAM (Private / Mono Heap)</span><span class="v">${fmtGb(mem.process_private_mb)} / ${fmtGb(mem.mono_used_mb)}</span></div>
+      <div class="kv"><span class="k" title="Dedicated GPU VRAM used vs OS budget">VRAM Used / Budget</span><span class="v">${fmtGb(mem.dxgi_local_mb)} / ${fmtGb(mem.dxgi_budget_mb)}${vramPct!=null?" ("+vramPct.toFixed(0)+"%)":""}</span></div>
+      ${vramPct!=null?`<div class="meter"><div class="meter-fill ${vramPct>=92?"meter-bad":(vramPct>=80?"meter-warn":"")}" style="width:${vramPct.toFixed(1)}%"></div></div>`:""}
+      <div class="kv"><span class="k" title="Textures/buffers spilled from GPU VRAM into slower system RAM">Shared RAM Spillover</span><span class="v ${nonLocalCls}">${fmtGb(mem.dxgi_nonlocal_mb)}</span></div>
+      <div class="kv"><span class="k" title="Mono GC state and loaded Unity AssetBundles">GC Mode / AssetBundles</span><span class="v">${esc(mem.gc_mode||"?")} / ${mem.asset_bundles_loaded??"-"}</span></div>
+      <div class="kv"><span class="k" title="ObjectsFactory pools; stale cross-raid or zombie pools indicate raid unload leaks">Pools (Stale / Zombie)</span><span class="v ${poolBad?"v-bad":"v-ok"}">${mem.objects_factory_pools_total??"-"} (${mem.objects_factory_stale_cross_raid??0} / ${mem.objects_factory_zombies??0})</span></div>
+      ${mem.mip_budget_mb!=null?`<div class="kv"><span class="k" title="Unity Texture Mipmap Streaming budget vs desired texture memory">MipStreaming (Des / Bud)</span><span class="v">${fmtGb(mem.mip_desired_mb)} / ${fmtGb(mem.mip_budget_mb)}${mem.mip_upload_rate10s!=null?" ("+fmt(mem.mip_upload_rate10s)+"/s)":""}</span></div>`:""}
+    </div>
+
+    <div class="card"><h3>Stability &amp; Diagnostics</h3>
+      <div class="kv"><span class="k" title="Real exceptions vs benign Unity/objectPool noise">Errors (Real / Noise)</span><span class="v ${errCls}">${D.real_errors||0} real / ${D.noise_errors||0} noise</span></div>
+      <div class="kv"><span class="k" title="Coroutines permanently killed by an uncaught exception (stops AI/spawners/loops)">Killed Coroutines</span><span class="v ${coroKills>0?"v-bad":"v-ok"}">${coroKills}</span></div>
+      ${(D.mod_cpu_summary||[]).length?`<div class="kv"><span class="k" title="Most sampled plugin on Unity MainThread during hitches/freezes">Top Sampled Mod CPU</span><span class="v">${modPill(D.mod_cpu_summary[0].name||D.mod_cpu_summary[0].guid)} (${fmt(D.mod_cpu_summary[0].main_inclusive_pct)}%)</span></div>`:""}
+      <div class="kv"><span class="k">Previous Session</span><span class="v muted">${esc(D.previous_session_note || "Normal / none")}</span></div>
+      <div class="kv"><span class="k" title="Recent Windows Error Reporting crash dumps for EscapeFromTarkov.exe">Local WER Crash Dumps</span><span class="v ${(D.recent_local_crash_dumps||[]).length?"v-warn":"v-ok"}">${(D.recent_local_crash_dumps||[]).length}</span></div>
+    </div>
+  </div></section>`;
+
+  // Findings
+  const findings = (D.findings || []).filter(f =>
+    matchSym(state.sym, f.category, (f.title||"") + " " + (f.domain||"") + " " + (f.detail||"")) &&
+    matchText((f.id||"") + " " + (f.title||"") + " " + (f.detail||"") + " " + (f.recommendation||""))
+  );
+  html += `<section id="findings"><div class="sec-head"><h2>Key Findings <span class="badge b-MUTED">${findings.length}</span></h2></div>`;
+  if(!findings.length){
+    html += `<div class="card muted">No findings match the current filter.</div>`;
+  } else {
+    for(const f of findings){
+      const cleanDetail = splitErrorMessageAndStack(f.detail, "").head;
+      html += `<div class="finding f-${esc(f.severity)}">
+        <div class="finding-top">
+          <span class="badge b-${esc(f.severity)}">${esc(f.severity)}</span>
+          <span class="finding-title">${esc(f.title)}</span>
+          <span class="mono muted" style="font-size:11px;margin-left:auto">${esc(f.id)}</span>
+        </div>
+        ${cleanDetail?`<div class="finding-detail">${esc(cleanDetail)}</div>`:""}
+        ${f.recommendation?`<div class="finding-action"><strong>What to do:</strong> ${esc(f.recommendation)}</div>`:""}
+      </div>`;
+    }
+  }
+  html += `</section>`;
+
+  // Crash Forensics (if present)
+  if(D.crash){
+    const cr = D.crash;
+    html += `<section id="crash"><div class="sec-head"><h2>Native Crash Forensics</h2></div><div class="card">
+      <div class="mono" style="margin-bottom:6px"><span class="badge b-CRITICAL">${esc(cr.exception_code_hex)}</span> <strong>${esc(cr.exception_name)}</strong> | Fault: <code>${esc(cr.fault_address_hex)}</code> (${esc(cr.access_kind)}) | Phase: <code>${esc(cr.phase)}</code> | Plugin: ${modPill(cr.active_plugin||"unknown")} | Region: <code>${esc(cr.rip_region_kind)}</code></div>
+      ${cr.mono_gc_descriptor_match?`<div style="margin:6px 0"><strong>Mono GC Match:</strong> <code>${esc(cr.mono_gc_descriptor_match)}</code></div>`:""}
+      ${(cr.tdr_events||[]).length?`<div class="warn-banner" style="margin-top:8px"><strong>GPU Driver Reset (TDR Event 4101):</strong><br>${cr.tdr_events.map(esc).join("<br>")}</div>`:""}
+      ${cr.disassembly?`<details open><summary>Faulting Instruction Disassembly</summary><pre>${esc(cr.disassembly)}</pre></details>`:""}
+      <details open><summary>Unwound Stack Trace (${(cr.stack||[]).length} frames)</summary><pre>${(cr.stack||[]).map(f=>`#${f.index} ${f.symbol || ((f.module||"JIT/Cave")+"+"+f.rva_hex)} (${f.ip_hex})`).join("\n")}</pre></details>
+      ${(cr.black_box_breadcrumbs||[]).length?`<details><summary>Black Box Last Breadcrumbs (${cr.black_box_breadcrumbs.length})</summary><pre>${esc(cr.black_box_breadcrumbs.slice(-40).join("\n"))}</pre></details>`:""}
+    </div></section>`;
   }
 
+  // Interactive Charts
+  const hasDt = (D.chart_time_s||[]).length > 1;
+  const hasHb = (D.session_heartbeat||[]).length > 1;
+  if(hasDt || hasHb){
+    html += `<section id="charts">`;
+    if(hasDt){
+      html += `<div class="sec-head"><h2>Frametime &amp; Stage Timeline</h2>
+        <div class="sec-controls">
+          <button class="btn btn-xs" id="btnScaleMode">${state.chartAutoScale ? "Scale: Readable (p95 focus)" : "Scale: Full (include max spike)"}</button>
+        </div></div>
+      <div class="chart-box">
+        <div class="chart-legend">
+          <span><span class="dot" style="background:#58a6ff"></span>Total Frametime (dt_ms)</span>
+          <span><span class="dot" style="background:#d29922"></span>Update Stage (Scripts/AI)</span>
+          <span><span class="dot" style="background:#bc8cff"></span>PostLate Stage (Render)</span>
+          <span><span class="dot" style="background:#f85149"></span>Clipped Spike / Error Pin</span>
+          <span class="muted" style="margin-left:auto">Hover chart for exact frame readout</span>
+        </div>
+        <canvas id="dtChart"></canvas>
+        <div class="chart-tip" id="dtTip"></div>
+      </div>`;
+    }
+    if(hasHb){
+      const hbOpts = [
+        ["fps_p50","FPS (Median)"],
+        ["ram_gb","Private RAM (GB)"],
+        ["vram_gb","VRAM Local (GB)"],
+        ["asset_bundles","AssetBundles"],
+        ["errors_real_total","Real Errors"]
+      ];
+      html += `<div class="sec-head" style="margin-top:16px"><h2>Session Health History <span class="muted" style="font-size:12px">(10s heartbeat across up to 1 hour)</span></h2>
+        <div class="sec-controls">${hbOpts.map(([k,l]) => `<button class="btn btn-xs ${state.hbMetric===k?"btn-primary":""}" data-hb="${k}">${l}</button>`).join("")}</div></div>
+      <div class="chart-box">
+        <canvas id="hbChart"></canvas>
+        <div class="chart-tip" id="hbTip"></div>
+      </div>`;
+    }
+    html += `</section>`;
+  }
+
+  // GPU Probe (if present)
   if(D.gpu_probe && (D.gpu_probe.passes||[]).length){
-    html += `<h2>Per-Stage CPU + RenderThread + GPU & ComputeBuffer Probe</h2><div class="scroll"><table><thead><tr><th>Camera</th><th>Stage</th><th>Pass</th><th>Main CPU</th><th>RT CPU</th><th>GPU p50</th><th>GPU p95</th><th>Dispatches</th><th>Buf Upload KB</th><th>UAV Hazards</th></tr></thead><tbody>` +
-      D.gpu_probe.passes.map(p=>`<tr><td>${esc(p.camera)}</td><td>${esc(p.stage)}</td><td class="mono">${esc(p.pass_name)}</td><td>${fmt(p.main_cpu_p50_ms,2)}</td><td>${fmt(p.rt_cpu_p50_ms,2)}</td><td><strong>${fmt(p.gpu_p50_ms,2)}</strong></td><td>${fmt(p.gpu_p95_ms,2)}</td><td>${p.dispatches}</td><td>${fmt(p.buffer_upload_kb,1)}</td><td>${p.uav_hazards}</td></tr>`).join("") +
-      `</tbody></table></div>`;
+    const gp = D.gpu_probe;
+    html += `<section id="gpuprobe"><div class="sec-head"><h2>Per-Stage GPU &amp; ComputeBuffer Probe <span class="badge b-INFO">${gp.frames_sampled} frames | Total GPU p50: ${fmt(gp.total_gpu_p50_ms,2)} ms | Clock: ${fmt(gp.gpu_clock_median_mhz,0)} MHz</span></h2></div>
+    <div class="scroll"><table><thead><tr><th>Camera</th><th>Stage</th><th>Pass</th><th class="num">RT CPU ms</th><th class="num">GPU p50 ms</th><th class="num">GPU p95 ms</th><th class="num">Share</th><th class="num">Dispatches</th><th class="num">Draws</th><th class="num">Upload KB</th><th class="num">UAV Haz</th><th>Dims</th></tr></thead><tbody>` +
+      gp.passes.map(p => `<tr><td>${esc(p.camera)}</td><td>${esc(p.stage)}</td><td class="mono">${esc(p.pass_name)}</td><td class="num">${fmt(p.rt_cpu_p50_ms,3)}</td><td class="num"><strong>${fmt(p.gpu_p50_ms,3)}</strong></td><td class="num">${fmt(p.gpu_p95_ms,3)}</td><td class="num">${fmt(p.gpu_share_pct,1)}%</td><td class="num">${p.dispatches}</td><td class="num">${p.draws}</td><td class="num">${fmt(p.buffer_upload_kb,1)}</td><td class="num ${p.uav_hazards>=4?"v-warn":""}">${p.uav_hazards}</td><td class="mono">${esc(p.dispatch_dims)}</td></tr>`).join("") +
+    `</tbody></table></div></section>`;
   }
 
-  html += `<h2>Subsystem Suspects (${subs.length})</h2><div class="scroll"><table><thead><tr><th>Subsystem</th><th>Mods Touching It</th><th>Patches</th><th>Method Collisions</th><th>Type Overlaps</th><th>API Touches</th></tr></thead><tbody>` +
-    subs.map(s=>`<tr><td><strong>${esc(s.subsystem)}</strong></td><td>${esc((s.mods||[]).join(", "))}</td><td>${s.patched_method_count}</td><td>${s.same_method_collisions}</td><td>${s.same_type_overlaps}</td><td class="mono">${esc((s.api_touches||[]).join(", "))}</td></tr>`).join("") +
-    `</tbody></table></div>`;
+  // Errors (NEVER truncated!)
+  const allErrs = D.top_errors || [];
+  const errs = allErrs.filter(e =>
+    (!state.hideNoise || !e.is_noise) &&
+    matchText((e.attributed_assembly||"") + " " + (e.source||"") + " " + (e.message||"") + " " + (e.sample_stack||"") + " " + (e.throwing_patchers||[]).join(" "))
+  );
+  const shownErrs = state.showAllErrors ? errs : errs.slice(0, 50);
+  html += `<section id="errors"><div class="sec-head">
+    <h2>Errors &amp; Exceptions <span class="badge ${errs.length?"b-MEDIUM":"b-OK"}">${errs.length} shown / ${allErrs.length} buckets</span></h2>
+    <div class="sec-controls">
+      <label><input type="checkbox" id="chkNoise" ${state.hideNoise?"checked":""}> Hide benign noise (${D.noise_errors||0})</label>
+    </div></div>`;
+  if(!errs.length){
+    html += `<div class="card muted">No errors match the current filter.</div>`;
+  } else {
+    html += `<div class="scroll scroll-tall"><table><thead><tr><th class="num" style="width:65px">Count</th><th style="width:190px">Mod / Source</th><th>Error Message &amp; Full Stack</th><th style="width:60px"></th></tr></thead><tbody>`;
+    shownErrs.forEach((e, idx) => {
+      const sp = splitErrorMessageAndStack(e.message, e.sample_stack);
+      const stackLines = sp.stack ? sp.stack.split(/\r?\n/).length : 0;
+      const frameSpan = e.first_frame > 0 ? `F${e.first_frame}${e.last_frame > e.first_frame ? ".." + e.last_frame : ""}` : "";
+      html += `<tr class="${e.is_noise?"row-muted":""}">
+        <td class="num"><strong>${e.count}x</strong></td>
+        <td>
+          <div>${modPill(friendlyMod(e.attributed_assembly || "?"))}</div>
+          <div class="err-meta">
+            ${e.source?`<span class="badge b-MUTED">${esc(e.source)}</span>`:""}
+            ${frameSpan?`<span class="mono muted" style="font-size:11px">${esc(frameSpan)}</span>`:""}
+            ${e.kills_coroutine?`<span class="badge b-HIGH" title="This exception permanently stopped a Unity coroutine">COROUTINE KILLED</span>`:""}
+            ${e.is_noise?`<span class="badge b-MUTED">noise</span>`:""}
+          </div>
+        </td>
+        <td>
+          <div class="err-msg">${esc(sp.head)}</div>
+          <div class="err-meta">
+            ${(e.throwing_patchers||[]).length?`<span class="badge b-HIGH">Throwing patcher: ${esc(e.throwing_patchers.map(friendlyMod).join(", "))}</span>`:""}
+            ${(e.ancestor_dmds||[]).length?`<span class="badge b-MUTED" title="Harmony-patched ancestor on the call stack (may just be a caller, not the culprit)">Ancestor DMD: ${esc(e.ancestor_dmds.map(a => a.method + " @d" + a.depth).join(", "))}</span>`:""}
+          </div>
+          ${sp.stack?`<details><summary>Show stack trace (${stackLines} line${stackLines===1?"":"s"})</summary><pre>${esc(sp.stack)}</pre></details>`:""}
+        </td>
+        <td><button class="btn btn-xs" data-copy-err="${idx}">Copy</button></td>
+      </tr>`;
+    });
+    html += `</tbody></table>`;
+    if(!state.showAllErrors && errs.length > 50){
+      html += `<div class="show-more-bar"><button class="btn" id="btnAllErrs">Show all ${errs.length} error buckets</button></div>`;
+    }
+    html += `</div>`;
+  }
+  html += `</section>`;
 
-  html += `<h2>Errors (${errs.length}) <label style="font-size:12px;margin-left:12px;color:var(--muted)"><input type="checkbox" id="chkNoise" ${hideNoise?"checked":""}> Hide benign noise</label></h2><div class="scroll"><table><thead><tr><th>Count</th><th>Attributed</th><th>Details</th></tr></thead><tbody>` +
-    errs.slice(0,100).map(e=>`<tr><td class="mono">${e.count}x</td><td><strong>${esc(e.attributed_assembly||"?")}</strong>${e.kills_coroutine?` <span class="badge b-HIGH">COROUTINE_KILLED</span>`:""}</td><td>${esc(e.message)}${e.sample_stack?`<details><summary>Stack</summary><pre>${esc(e.sample_stack)}</pre></details>`:""}</td></tr>`).join("") +
-    `</tbody></table></div>`;
-
-  if(colls.length){
-    html += `<h2>Harmony Overlaps (${colls.length})</h2><div class="scroll"><table><thead><tr><th>Kind</th><th>Subsystem</th><th>Target</th><th>Owners</th><th>Flags</th></tr></thead><tbody>` +
-      colls.slice(0,120).map(c=>`<tr><td>${esc(c.kind)}</td><td>${esc(c.subsystem)}</td><td class="mono">${esc(c.target)}</td><td>${esc((c.owners||[]).join(", "))}</td><td>${esc((c.risk_flags||[]).join(", "))}</td></tr>`).join("") +
-      `</tbody></table></div>`;
+  // Subsystem Suspects (granular EFT domains, compact expandable mod pills, Other pushed to bottom)
+  const subs = (D.subsystem_suspects || [])
+    .filter(s => matchSym(state.sym, null, s.subsystem) && matchText(s.subsystem + " " + (s.mods||[]).join(" ") + " " + (s.api_touches||[]).join(" ")))
+    .slice()
+    .sort((a, b) => {
+      const ao = (a.subsystem||"").toLowerCase() === "other" ? 1 : 0;
+      const bo = (b.subsystem||"").toLowerCase() === "other" ? 1 : 0;
+      if(ao !== bo) return ao - bo;
+      return (b.same_method_collisions*10 + b.same_type_overlaps*3 + (b.mods||[]).length) - (a.same_method_collisions*10 + a.same_type_overlaps*3 + (a.mods||[]).length);
+    });
+  if(subs.length){
+    html += `<section id="subsystems"><div class="sec-head">
+      <h2>Subsystem Suspects <span class="muted" style="font-size:12px">(mods grouped by engine domain - click a subsystem to filter Harmony Overlaps)</span></h2>
+    </div><div class="scroll"><table><thead><tr><th style="width:220px">Engine Subsystem</th><th>Mods Touching This Area</th><th class="num">Patches</th><th class="num" title="Two or more mods patching the exact same method">Method Collisions</th><th class="num" title="Two or more mods patching different methods on the same class">Type Overlaps</th><th>Engine APIs Touched</th></tr></thead><tbody>`;
+    for(const s of subs){
+      const isOther = (s.subsystem||"").toLowerCase() === "other";
+      const mods = (s.mods || []).map(friendlyMod);
+      const isExp = !!state.expandedSubs[s.subsystem];
+      const shown = isExp ? mods : mods.slice(0, 6);
+      const rest = mods.length - shown.length;
+      html += `<tr class="${isOther?"row-muted":""}">
+        <td>
+          <span class="pill pill-sub" data-sub-jump="${esc(s.subsystem)}" title="Filter Harmony Overlaps to ${esc(s.subsystem)}">${esc(s.subsystem)}</span>
+          <div class="muted" style="font-size:11px;margin-top:2px">${mods.length} mod${mods.length===1?"":"s"}</div>
+        </td>
+        <td>
+          ${shown.map(m => modPill(m)).join("")}
+          ${rest > 0 ? `<span class="pill pill-more" data-sub-exp="${esc(s.subsystem)}">+${rest} more</span>` : (isExp && mods.length > 6 ? `<span class="pill pill-more" data-sub-exp="${esc(s.subsystem)}">show less</span>` : "")}
+        </td>
+        <td class="num">${s.patched_method_count}</td>
+        <td class="num ${s.same_method_collisions>=10?"v-warn":""}"><strong>${s.same_method_collisions}</strong></td>
+        <td class="num">${s.same_type_overlaps}</td>
+        <td>${(s.api_touches||[]).length ? s.api_touches.map(a => `<span class="pill pill-api">${esc(a)}</span>`).join("") : `<span class="muted">-</span>`}</td>
+      </tr>`;
+    }
+    html += `</tbody></table></div></section>`;
   }
 
-  if((D.configs||[]).length){
-    html += `<h2>Plugin Configs (${cfgs.length} / ${D.configs.length}) <label style="font-size:12px;margin-left:12px;color:var(--muted)"><input type="checkbox" id="chkChanged" ${changedOnly?"checked":""}> Changed from default only</label></h2><div class="scroll"><table><thead><tr><th>Plugin</th><th>Section</th><th>Key</th><th>Value</th><th>Default</th></tr></thead><tbody>` +
-      cfgs.slice(0,300).map(c=>`<tr><td>${esc(c.plugin_name||c.guid)}</td><td>${esc(c.section)}</td><td class="mono">${esc(c.key)}</td><td class="mono">${esc(c.value)}</td><td class="mono muted">${esc(c.default_value)}</td></tr>`).join("") +
-      `</tbody></table></div>`;
+  // Harmony Overlaps (friendly mod names, risk filter, kind selector)
+  const allColls = D.harmony_collisions || [];
+  const riskyCount = allColls.filter(c => (c.risk_flags||[]).length > 0).length;
+  const colls = allColls.filter(c => {
+    if(state.riskyOnly && !(c.risk_flags||[]).length) return false;
+    if(state.overlapKind !== "all" && c.kind !== state.overlapKind) return false;
+    if(state.subFilter && (c.subsystem||"").toLowerCase() !== state.subFilter.toLowerCase()) return false;
+    if(!matchSym(state.sym, null, c.subsystem)) return false;
+    const fOwners = (c.owners||[]).map(friendlyMod);
+    return matchText((c.target||"") + " " + (c.subsystem||"") + " " + fOwners.join(" ") + " " + (c.owners||[]).join(" ") + " " + (c.risk_flags||[]).join(" "));
+  });
+  const shownColls = state.showAllOverlaps ? colls : colls.slice(0, 80);
+  if(allColls.length){
+    html += `<section id="harmony"><div class="sec-head">
+      <h2>Harmony Overlaps <span class="badge b-MUTED">${colls.length} / ${allColls.length}</span></h2>
+      <div class="sec-controls">
+        <label><input type="checkbox" id="chkRisky" ${state.riskyOnly?"checked":""}> High-risk flags only (${riskyCount})</label>
+        <button class="btn btn-xs ${state.overlapKind==="all"?"btn-primary":""}" data-okind="all">All</button>
+        <button class="btn btn-xs ${state.overlapKind==="same_method"?"btn-primary":""}" data-okind="same_method">Same Method</button>
+        <button class="btn btn-xs ${state.overlapKind==="same_type"?"btn-primary":""}" data-okind="same_type">Same Class</button>
+      </div></div>`;
+    if(!colls.length){
+      html += `<div class="card muted">No Harmony overlaps match the current filter.</div>`;
+    } else {
+      html += `<div class="scroll"><table><thead><tr><th style="width:105px">Overlap</th><th style="width:185px">Subsystem</th><th>Target Method / Class</th><th>Mods Patching It</th><th style="width:130px">Risk Flags</th></tr></thead><tbody>`;
+      for(const c of shownColls){
+        const t = formatTargetShort(c.target);
+        const fOwners = Array.from(new Set((c.owners || []).map(friendlyMod)));
+        html += `<tr>
+          <td><span class="badge ${c.kind==="same_method"?"b-MEDIUM":"b-MUTED"}">${c.kind==="same_method"?"Same Method":"Same Class"}</span></td>
+          <td><span class="pill pill-sub" data-sub-jump="${esc(c.subsystem)}">${esc(c.subsystem||"Other")}</span></td>
+          <td class="wrap-cell mono" title="${esc(t.full)}"><strong>${esc(t.short)}</strong><span class="muted">${esc(t.sig)}</span></td>
+          <td>${fOwners.map((m, i) => modPill(m, (c.owners||[])[i] && (c.owners||[])[i] !== m ? "Harmony ID: " + c.owners[i] : "")).join("")}</td>
+          <td>${(c.risk_flags||[]).length ? c.risk_flags.map(rf => `<span class="badge b-HIGH">${esc(rf)}</span>`).join(" ") : `<span class="muted">-</span>`}</td>
+        </tr>`;
+      }
+      html += `</tbody></table>`;
+      if(!state.showAllOverlaps && colls.length > 80){
+        html += `<div class="show-more-bar"><button class="btn" id="btnAllColls">Show all ${colls.length} Harmony overlaps</button></div>`;
+      }
+      html += `</div>`;
+    }
+    html += `</section>`;
   }
 
-  document.getElementById("app").innerHTML = html;
-  document.querySelectorAll("button[data-sym]").forEach(b => b.onclick = () => { activeSym = b.dataset.sym; render(); });
-  const qEl = document.getElementById("q");
-  if(qEl){ qEl.oninput = () => { searchQ = qEl.value.toLowerCase(); render(); }; }
-  const nEl = document.getElementById("chkNoise");
-  if(nEl){ nEl.onchange = () => { hideNoise = nEl.checked; render(); }; }
-  const cEl = document.getElementById("chkChanged");
-  if(cEl){ cEl.onchange = () => { changedOnly = cEl.checked; render(); }; }
+  // Two-column compact insights: Top Spike Frames + Sampled Mod CPU + Cross-Raid Ledger
+  const spikes = D.top_spikes || [];
+  const modCpu = D.mod_cpu_summary || [];
+  const raids = D.session_raids || [];
+  if(spikes.length || modCpu.length || raids.length){
+    html += `<section id="perfdetails"><div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(420px,1fr))">`;
+    if(spikes.length){
+      html += `<div class="card"><h3>Worst Spike Frames</h3><div class="scroll" style="max-height:260px"><table><thead><tr><th class="num">Frame</th><th class="num">Time</th><th class="num">dt ms</th><th class="num">Upd</th><th class="num">Post</th><th class="num">GC</th><th>Likely Stage</th></tr></thead><tbody>` +
+        spikes.map(sp => `<tr><td class="num">${sp.frame}</td><td class="num">${fmt(sp.time_s,1)}s</td><td class="num v-bad"><strong>${fmt(sp.dt_ms,1)}</strong></td><td class="num">${fmt(sp.stage_update_ms,1)}</td><td class="num">${fmt(sp.stage_postlate_ms,1)}</td><td class="num">${sp.gc_gen0_delta}</td><td><span class="badge b-MUTED">${esc(sp.cause_hint||"Mixed")}</span></td></tr>`).join("") +
+      `</tbody></table></div></div>`;
+    }
+    if(modCpu.length){
+      html += `<div class="card"><h3>Sampled Mod CPU During Hitches/Freezes</h3><div class="scroll" style="max-height:260px"><table><thead><tr><th>Mod</th><th class="num">Main Incl %</th><th class="num">Self %</th><th class="num">Worker %</th></tr></thead><tbody>` +
+        modCpu.map(m => `<tr><td>${modPill(m.name||m.guid, m.guid)}</td><td class="num"><span class="cpu-bar" style="width:${Math.min(70, Math.max(2, (m.main_inclusive_pct||0)*0.7)).toFixed(0)}px"></span>${fmt(m.main_inclusive_pct,1)}%</td><td class="num">${fmt(m.main_self_pct,1)}%</td><td class="num">${fmt(m.worker_inclusive_pct,1)}%</td></tr>`).join("") +
+      `</tbody></table></div></div>`;
+    }
+    html += `</div>`;
+    if(raids.length){
+      html += `<div class="card" style="margin-top:12px"><h3>Cross-Raid Session Ledger</h3><div class="scroll" style="max-height:240px"><table><thead><tr><th class="num">Raid</th><th>Map</th><th class="num">Load s</th><th class="num">End RAM</th><th class="num">Bundles</th><th class="num">Pools</th><th class="num">VRAM Local / NonLocal</th><th class="num">Mip Uploads</th></tr></thead><tbody>` +
+        raids.map(r => `<tr><td class="num">${r.raid_index}</td><td class="mono">${esc(r.map)}</td><td class="num">${fmt(r.load_sec,1)}</td><td class="num">${fmtGb(r.end_private_mb)}</td><td class="num">${r.end_bundles??"-"}</td><td class="num">${r.end_pools??"-"}</td><td class="num">${fmtGb(r.end_dxgi_local_mb)} / ${fmtGb(r.end_dxgi_nonlocal_mb)}</td><td class="num">${r.mip_uploads_delta??"-"}</td></tr>`).join("") +
+      `</tbody></table></div></div>`;
+    }
+    html += `</section>`;
+  }
 
-  if((D.chart_time_s||[]).length > 1) drawChart("dtChart", D.chart_time_s, D.chart_dt_ms, D.chart_update_ms, D.timeline, "ms");
-  if((D.session_heartbeat||[]).length > 1){
+  // Plugin Configs (defaults to Changed-only = ON!)
+  const allCfgs = D.configs || [];
+  const changedCnt = allCfgs.filter(c => !c.is_default).length;
+  const cfgs = allCfgs.filter(c =>
+    (!state.changedOnly || !c.is_default) &&
+    matchText((c.plugin_name||"") + " " + (c.guid||"") + " " + (c.section||"") + " " + (c.key||"") + " " + (c.value||""))
+  );
+  const shownCfgs = state.showAllConfigs ? cfgs : cfgs.slice(0, 200);
+  if(allCfgs.length){
+    html += `<section id="configs"><div class="sec-head">
+      <h2>Plugin Configs <span class="badge b-MUTED">${cfgs.length} shown (${changedCnt} changed / ${allCfgs.length} total)</span></h2>
+      <div class="sec-controls">
+        <label><input type="checkbox" id="chkChanged" ${state.changedOnly?"checked":""}> Changed from default only</label>
+      </div></div>`;
+    if(!cfgs.length){
+      html += `<div class="card muted">No plugin configs match the current filter. Uncheck "Changed from default only" to search all ${allCfgs.length} config entries.</div>`;
+    } else {
+      html += `<div class="scroll"><table><thead><tr><th style="width:210px">Plugin</th><th style="width:180px">Section</th><th>Setting Key</th><th>Current Value</th><th>Default</th></tr></thead><tbody>` +
+        shownCfgs.map(c => `<tr><td>${modPill(c.plugin_name||c.guid, c.guid)}</td><td>${esc(c.section)}</td><td class="mono wrap-cell">${esc(c.key)}</td><td class="mono wrap-cell ${!c.is_default?"v-warn":""}"><strong>${esc(c.value)}</strong></td><td class="mono muted wrap-cell">${esc(c.default_value)}</td></tr>`).join("") +
+      `</tbody></table>`;
+      if(!state.showAllConfigs && cfgs.length > 200){
+        html += `<div class="show-more-bar"><button class="btn" id="btnAllCfgs">Show all ${cfgs.length} matching configs</button></div>`;
+      }
+      html += `</div>`;
+    }
+    html += `</section>`;
+  }
+
+  // Installed Mods Browser (collapsible)
+  const modsList = (D.mods || []).filter(m => matchText((m.name||"") + " " + (m.guid||"") + " " + (m.assembly_name||"") + " " + (m.version||"")));
+  if((D.mods || []).length){
+    html += `<section id="mods"><details ${state.q||state.modFilter?"open":""}><summary style="font-size:14px;font-weight:600;color:var(--accent)">Installed Client Mods (${modsList.length} / ${D.mods.length})</summary>
+      <div class="scroll" style="margin-top:8px"><table><thead><tr><th>Mod Name</th><th>Version</th><th>GUID</th><th>Assembly</th></tr></thead><tbody>` +
+      modsList.map(m => `<tr><td>${modPill(m.name||m.guid)}</td><td class="mono">${esc(m.version||m.product_version||"?")}</td><td class="mono muted">${esc(m.guid)}</td><td class="mono muted">${esc(m.assembly_name)}</td></tr>`).join("") +
+      `</tbody></table></div></details></section>`;
+  }
+
+  // Recent Event Timeline & WER Dumps (collapsible)
+  const tl = (D.timeline || []).filter(ev => matchText((ev.kind||"") + " " + (ev.source||"") + " " + (ev.summary||"")));
+  if(tl.length || (D.recent_local_crash_dumps||[]).length){
+    html += `<section id="timeline">`;
+    if(tl.length){
+      html += `<details><summary style="font-size:14px;font-weight:600;color:var(--accent)">Recent Event Timeline (${tl.length} events)</summary>
+        <div class="scroll" style="margin-top:8px;max-height:300px"><table><thead><tr><th class="num">Time</th><th class="num">Frame</th><th>Event</th><th>Details</th></tr></thead><tbody>` +
+        tl.slice(-80).map(ev => `<tr><td class="num">${ev.time_s!=null?fmt(ev.time_s,2)+"s":esc(ev.utc)}</td><td class="num">F${ev.frame||0}</td><td><span class="badge b-MUTED">${esc(ev.kind)}</span></td><td class="wrap-cell mono">${esc(ev.summary)}</td></tr>`).join("") +
+        `</tbody></table></div></details>`;
+    }
+    if((D.recent_local_crash_dumps||[]).length){
+      html += `<details style="margin-top:10px"><summary style="font-size:13px;color:var(--med)">Recent Local Windows Crash Dumps (${D.recent_local_crash_dumps.length})</summary>
+        <pre>${esc(D.recent_local_crash_dumps.join("\n"))}</pre></details>`;
+    }
+    html += `</section>`;
+  }
+
+  document.getElementById("content").innerHTML = html;
+
+  // Bind dynamic handlers inside #content
+  document.querySelectorAll("[data-mod]").forEach(el => el.onclick = e => {
+    e.stopPropagation();
+    state.modFilter = (state.modFilter === el.dataset.mod) ? "" : el.dataset.mod;
+    renderFilterBar(); renderContent();
+  });
+  document.querySelectorAll("[data-sub-exp]").forEach(el => el.onclick = () => {
+    state.expandedSubs[el.dataset.subExp] = !state.expandedSubs[el.dataset.subExp];
+    renderContent();
+  });
+  document.querySelectorAll("[data-sub-jump]").forEach(el => el.onclick = () => {
+    state.subFilter = (state.subFilter === el.dataset.subJump) ? "" : el.dataset.subJump;
+    renderFilterBar(); renderContent();
+    const hSec = document.getElementById("harmony");
+    if(hSec && state.subFilter) hSec.scrollIntoView({behavior:"smooth", block:"start"});
+  });
+  document.querySelectorAll("[data-copy-err]").forEach(el => el.onclick = () => {
+    const e = shownErrs[Number(el.dataset.copyErr)];
+    if(!e) return;
+    const sp = splitErrorMessageAndStack(e.message, e.sample_stack);
+    copyText(`[${e.count}x ${e.attributed_assembly || "?"}] ${sp.head}${sp.stack ? "\n" + sp.stack : ""}`, "Copied error & stack!");
+  });
+  const chkNoise = document.getElementById("chkNoise");
+  if(chkNoise) chkNoise.onchange = () => { state.hideNoise = chkNoise.checked; renderContent(); };
+  const btnAllErrs = document.getElementById("btnAllErrs");
+  if(btnAllErrs) btnAllErrs.onclick = () => { state.showAllErrors = true; renderContent(); };
+  const chkRisky = document.getElementById("chkRisky");
+  if(chkRisky) chkRisky.onchange = () => { state.riskyOnly = chkRisky.checked; renderContent(); };
+  document.querySelectorAll("[data-okind]").forEach(b => b.onclick = () => { state.overlapKind = b.dataset.okind; renderContent(); });
+  const btnAllColls = document.getElementById("btnAllColls");
+  if(btnAllColls) btnAllColls.onclick = () => { state.showAllOverlaps = true; renderContent(); };
+  const chkChanged = document.getElementById("chkChanged");
+  if(chkChanged) chkChanged.onchange = () => { state.changedOnly = chkChanged.checked; renderContent(); };
+  const btnAllCfgs = document.getElementById("btnAllCfgs");
+  if(btnAllCfgs) btnAllCfgs.onclick = () => { state.showAllConfigs = true; renderContent(); };
+  const btnScale = document.getElementById("btnScaleMode");
+  if(btnScale) btnScale.onclick = () => { state.chartAutoScale = !state.chartAutoScale; renderContent(); };
+  document.querySelectorAll("[data-hb]").forEach(b => b.onclick = () => { state.hbMetric = b.dataset.hb; renderContent(); });
+
+  // Draw interactive charts
+  if(hasDt){
+    const autoCeil = Math.max((fr.p95_dt_ms || 16) * 2.6, 35);
+    drawInteractiveChart("dtChart", "dtTip", D.chart_time_s, [
+      {label:"dt_ms", vals:D.chart_dt_ms, color:"#58a6ff", width:1.7},
+      {label:"Update", vals:D.chart_update_ms, color:"#d29922", width:1.2},
+      {label:"PostLate", vals:D.chart_postlate_ms, color:"#bc8cff", width:1.1}
+    ], D.timeline, "ms", state.chartAutoScale ? autoCeil : null);
+  }
+  if(hasHb){
     const hb = D.session_heartbeat;
-    drawChart("hbChart", hb.map(x=>x.uptime_s), hb.map(x=>x.fps_p50), null, [], "fps");
+    const xs = hb.map(x => x.uptime_s);
+    const mapM = {
+      fps_p50: {label:"FPS p50", vals:hb.map(x => x.fps_p50), unit:" fps", color:"#3fb950"},
+      ram_gb: {label:"Private RAM", vals:hb.map(x => (x.ram_private_mb||0)/1024), unit:" GB", color:"#58a6ff"},
+      vram_gb: {label:"VRAM Local", vals:hb.map(x => (x.vram_local_mb||0)/1024), unit:" GB", color:"#d29922"},
+      asset_bundles: {label:"AssetBundles", vals:hb.map(x => x.asset_bundles||0), unit:"", color:"#bc8cff"},
+      errors_real_total: {label:"Real Errors", vals:hb.map(x => x.errors_real_total||0), unit:"", color:"#f85149"}
+    }[state.hbMetric] || {label:"FPS p50", vals:hb.map(x => x.fps_p50), unit:" fps", color:"#3fb950"};
+    drawInteractiveChart("hbChart", "hbTip", xs, [{label:mapM.label, vals:mapM.vals, color:mapM.color, width:1.8}], [], mapM.unit, null);
   }
 }
-render();
+
+document.getElementById("searchInput").oninput = e => {
+  state.q = e.target.value.trim();
+  renderFilterBar();
+  renderContent();
+};
+window.addEventListener("resize", () => {
+  if((D.chart_time_s||[]).length > 1 || (D.session_heartbeat||[]).length > 1) renderContent();
+});
+
+renderStaticChrome();
+renderFilterBar();
+renderContent();
 })();
 </script>
 </body>

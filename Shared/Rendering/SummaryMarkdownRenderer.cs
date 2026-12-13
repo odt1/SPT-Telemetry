@@ -220,10 +220,11 @@ public static class SummaryMarkdownRenderer
             }
         }
 
-        // 9. Subsystem Suspects Matrix
+        // 9. Subsystem Suspects Matrix (concrete engine domains first; push "Other" to the end)
         var suspects = (s.SubsystemSuspects ?? new List<SubsystemSuspectsDto>())
             .Where(x => x.Mods.Count >= 2 || x.SameMethodCollisions > 0 || x.SameTypeOverlaps > 0)
-            .OrderByDescending(x => x.SameMethodCollisions * 10 + x.SameTypeOverlaps * 3 + x.Mods.Count)
+            .OrderBy(x => string.Equals(x.Subsystem, "Other", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+            .ThenByDescending(x => x.SameMethodCollisions * 10 + x.SameTypeOverlaps * 3 + x.Mods.Count)
             .Take(8)
             .ToList();
         if (suspects.Count > 0)

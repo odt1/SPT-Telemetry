@@ -494,55 +494,67 @@ internal static class BundleSummaryBuilder
         // errors.json
         if (TryGet("errors", out var errObj))
         {
-            summary.TotalErrors = errObj.Value<long?>("total_errors") ?? 0;
-            long realCnt = 0, noiseCnt = 0;
-            if (errObj["errors"] is JArray arr)
+            try
             {
-                foreach (var e in arr.OfType<JObject>())
+                summary.TotalErrors = errObj.Value<long?>("total_errors") ?? 0;
+                long realCnt = 0, noiseCnt = 0;
+                if (errObj["errors"] is JArray arr)
                 {
-                    long c = e.Value<long?>("count") ?? 1;
-                    bool isNoise = e.Value<bool?>("is_noise") ?? false;
-                    if (isNoise) noiseCnt += c; else realCnt += c;
-                    if (summary.TopErrors.Count < 30)
+                    foreach (var e in arr.OfType<JObject>())
                     {
-                        var dto = new ErrorSummaryItemDto
+                        long c = e.Value<long?>("count") ?? 1;
+                        bool isNoise = e.Value<bool?>("is_noise") ?? false;
+                        if (isNoise) noiseCnt += c; else realCnt += c;
+                        if (summary.TopErrors.Count < 200)
                         {
-                            Count = c,
-                            Source = e.Value<string>("source") ?? string.Empty,
-                            AttributedAssembly = e.Value<string>("attributed_assembly") ?? string.Empty,
-                            TopFrame = e.Value<string>("top_mod_frame") ?? string.Empty,
-                            KillsCoroutine = e.Value<bool?>("kills_coroutine") ?? false,
-                            CoroutineMethod = e.Value<string>("coroutine_method") ?? string.Empty,
-                            IsNoise = isNoise,
-                            FirstFrame = e.Value<int?>("first_frame") ?? 0,
-                            LastFrame = e.Value<int?>("last_frame") ?? 0,
-                            Message = e.Value<string>("sample_message") ?? e.Value<string>("type_or_prefix") ?? string.Empty,
-                            SampleStack = e.Value<string>("sample_stack") ?? string.Empty
-                        };
-                        if (e["throwing_frame_patchers"] is JArray tp)
-                            foreach (var tpItem in tp) if (tpItem != null) dto.ThrowingPatchers.Add(tpItem.ToString());
-                        else if (e["harmony_patchers"] is JArray hp)
-                            foreach (var hpItem in hp) if (hpItem != null) dto.ThrowingPatchers.Add(hpItem.ToString());
-                        if (e["ancestor_dmd_patchers"] is JArray ap)
-                        {
-                            foreach (var a in ap.OfType<JObject>())
+                            var dto = new ErrorSummaryItemDto
                             {
-                                var ad = new AncestorDmdDto
+                                Count = c,
+                                Source = e.Value<string>("source") ?? string.Empty,
+                                AttributedAssembly = e.Value<string>("attributed_assembly") ?? string.Empty,
+                                TopFrame = e.Value<string>("top_mod_frame") ?? string.Empty,
+                                KillsCoroutine = e.Value<bool?>("kills_coroutine") ?? false,
+                                CoroutineMethod = e.Value<string>("coroutine_method") ?? string.Empty,
+                                IsNoise = isNoise,
+                                FirstFrame = e.Value<int?>("first_frame") ?? 0,
+                                LastFrame = e.Value<int?>("last_frame") ?? 0,
+                                Message = e.Value<string>("sample_message") ?? e.Value<string>("type_or_prefix") ?? string.Empty,
+                                SampleStack = e.Value<string>("sample_stack") ?? string.Empty
+                            };
+                            if (e["throwing_frame_patchers"] is JArray tp)
+                                foreach (var tpItem in tp) if (tpItem != null) dto.ThrowingPatchers.Add(tpItem.ToString());
+                            else if (e["harmony_patchers"] is JArray hp)
+                                foreach (var hpItem in hp) if (hpItem != null) dto.ThrowingPatchers.Add(hpItem.ToString());
+                            if (e["ancestor_dmd_patchers"] is JArray ap)
+                            {
+                                foreach (var a in ap.OfType<JObject>())
                                 {
-                                    Method = a.Value<string>("method") ?? string.Empty,
-                                    Depth = a.Value<int?>("depth") ?? 0
-                                };
-                                if (a["owners"] is JArray ao)
-                                    foreach (var o in ao) if (o != null) ad.Owners.Add(o.ToString());
-                                dto.AncestorDmds.Add(ad);
+                                    var ad = new AncestorDmdDto
+                                    {
+                                        Method = a.Value<string>("method") ?? string.Empty,
+                                        Depth = a.Value<int?>("depth") ?? 0
+                                    };
+                                    if (a["owners"] is JArray ao)
+                                        foreach (var o in ao) if (o != null) ad.Owners.Add(o.ToString());
+                                    dto.AncestorDmds.Add(ad);
+                                }
                             }
+                            summary.TopErrors.Add(dto);
                         }
-                        summary.TopErrors.Add(dto);
                     }
                 }
+                summary.RealErrors = realCnt;
+                summary.NoiseErrors = noiseCnt;
+                summary.TopErrors.Sort((a, b) =>
+                {
+                    int c1 = b.KillsCoroutine.CompareTo(a.KillsCoroutine);
+                    if (c1 != 0) return c1;
+                    int c2 = a.IsNoise.CompareTo(b.IsNoise);
+                    if (c2 != 0) return c2;
+                    return b.Count.CompareTo(a.Count);
+                });
             }
-            summary.RealErrors = realCnt;
-            summary.NoiseErrors = noiseCnt;
+            catch { }
         }
 
         // memory.json
@@ -661,51 +673,83 @@ internal static class BundleSummaryBuilder
         // harmony.json
         if (TryGet("harmony", out var harmObj))
         {
-            if (harmObj["subsystem_suspects"] is JArray subs)
+            try
             {
-                foreach (var s in subs.OfType<JObject>())
+                if (harmObj["subsystem_suspects"] is JArray subs)
                 {
-                    var dto = new SubsystemSuspectsDto
+                    foreach (var s in subs.OfType<JObject>())
                     {
-                        Subsystem = s.Value<string>("subsystem") ?? string.Empty,
-                        PatchedMethodCount = s.Value<int?>("patched_method_count") ?? 0,
-                        SameMethodCollisions = s.Value<int?>("same_method_collisions") ?? 0,
-                        SameTypeOverlaps = s.Value<int?>("same_type_overlaps") ?? 0
-                    };
-                    if (s["mods"] is JArray ma) foreach (var x in ma) if (x != null) dto.Mods.Add(x.ToString());
-                    if (s["api_touches"] is JArray aa) foreach (var x in aa) if (x != null) dto.ApiTouches.Add(x.ToString());
-                    summary.SubsystemSuspects.Add(dto);
+                        var dto = new SubsystemSuspectsDto
+                        {
+                            Subsystem = s.Value<string>("subsystem") ?? string.Empty,
+                            PatchedMethodCount = s.Value<int?>("patched_method_count") ?? 0,
+                            SameMethodCollisions = s.Value<int?>("same_method_collisions") ?? 0,
+                            SameTypeOverlaps = s.Value<int?>("same_type_overlaps") ?? 0
+                        };
+                        if (s["mods"] is JArray ma) foreach (var x in ma) if (x != null) dto.Mods.Add(x.ToString());
+                        if (s["api_touches"] is JArray aa) foreach (var x in aa) if (x != null) dto.ApiTouches.Add(x.ToString());
+                        summary.SubsystemSuspects.Add(dto);
+                    }
+                    summary.SubsystemSuspects.Sort((a, b) =>
+                    {
+                        int ao = string.Equals(a.Subsystem, "Other", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+                        int bo = string.Equals(b.Subsystem, "Other", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+                        if (ao != bo) return ao.CompareTo(bo);
+                        int sa = a.SameMethodCollisions * 10 + a.SameTypeOverlaps * 3 + a.Mods.Count;
+                        int sb2 = b.SameMethodCollisions * 10 + b.SameTypeOverlaps * 3 + b.Mods.Count;
+                        return sb2.CompareTo(sa);
+                    });
+                }
+                if (harmObj["collisions"] is JArray cols)
+                {
+                    var colList = new List<HarmonyCollisionSummaryDto>();
+                    foreach (var c in cols.OfType<JObject>())
+                    {
+                        string tgt = c.Value<string>("target") ?? string.Empty;
+                        string sub = c.Value<string>("subsystem");
+                        if (string.IsNullOrEmpty(sub))
+                        {
+                            int colon = tgt.IndexOf(':');
+                            string body = colon >= 0 ? tgt.Substring(colon + 1) : tgt;
+                            int paren = body.IndexOf('(');
+                            if (paren >= 0) body = body.Substring(0, paren);
+                            int dot = body.LastIndexOf('.');
+                            sub = OdtTelemetry.Shared.Analysis.DiagHeuristics.ClassifyHarmonySubsystem(dot > 0 ? body.Substring(0, dot) : body, dot > 0 ? body.Substring(dot + 1) : string.Empty);
+                        }
+                        var dto = new HarmonyCollisionSummaryDto
+                        {
+                            Kind = "same_method",
+                            Target = tgt,
+                            Subsystem = sub
+                        };
+                        if (c["owners"] is JArray oa) foreach (var x in oa) if (x != null) dto.Owners.Add(x.ToString());
+                        if (c["risk_flags"] is JArray ra) foreach (var x in ra) if (x != null) dto.RiskFlags.Add(x.ToString());
+                        colList.Add(dto);
+                    }
+                    colList.Sort((a, b) =>
+                    {
+                        int r = b.RiskFlags.Count.CompareTo(a.RiskFlags.Count);
+                        if (r != 0) return r;
+                        return b.Owners.Count.CompareTo(a.Owners.Count);
+                    });
+                    summary.HarmonyCollisions.AddRange(colList.Take(200));
+                }
+                if (harmObj["same_type_overlaps"] is JArray sto)
+                {
+                    foreach (var c in sto.OfType<JObject>().Take(100))
+                    {
+                        var dto = new HarmonyCollisionSummaryDto
+                        {
+                            Kind = "same_type",
+                            Target = c.Value<string>("declaring_type") ?? c.Value<string>("type") ?? string.Empty,
+                            Subsystem = c.Value<string>("subsystem") ?? string.Empty
+                        };
+                        if (c["owners"] is JArray oa) foreach (var x in oa) if (x != null) dto.Owners.Add(x.ToString());
+                        summary.HarmonyCollisions.Add(dto);
+                    }
                 }
             }
-            if (harmObj["collisions"] is JArray cols)
-            {
-                foreach (var c in cols.OfType<JObject>().Take(64))
-                {
-                    var dto = new HarmonyCollisionSummaryDto
-                    {
-                        Kind = "same_method",
-                        Target = c.Value<string>("target") ?? string.Empty,
-                        Subsystem = c.Value<string>("subsystem") ?? string.Empty
-                    };
-                    if (c["owners"] is JArray oa) foreach (var x in oa) if (x != null) dto.Owners.Add(x.ToString());
-                    if (c["risk_flags"] is JArray ra) foreach (var x in ra) if (x != null) dto.RiskFlags.Add(x.ToString());
-                    summary.HarmonyCollisions.Add(dto);
-                }
-            }
-            if (harmObj["same_type_overlaps"] is JArray sto)
-            {
-                foreach (var c in sto.OfType<JObject>().Take(32))
-                {
-                    var dto = new HarmonyCollisionSummaryDto
-                    {
-                        Kind = "same_type",
-                        Target = c.Value<string>("type") ?? string.Empty,
-                        Subsystem = c.Value<string>("subsystem") ?? string.Empty
-                    };
-                    if (c["owners"] is JArray oa) foreach (var x in oa) if (x != null) dto.Owners.Add(x.ToString());
-                    summary.HarmonyCollisions.Add(dto);
-                }
-            }
+            catch { }
         }
 
         // session_raids.json

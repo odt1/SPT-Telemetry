@@ -405,59 +405,69 @@ internal static class BundleSummaryBuilder
         // mods.json
         if (TryGet("mods", out var modsObj))
         {
-            if (modsObj["mods"] is JArray arr)
+            try
             {
-                summary.System.ClientModsCount = arr.Count;
-                foreach (var m in arr.OfType<JObject>())
+                if (modsObj["mods"] is JArray arr)
                 {
-                    summary.Mods.Add(new ModEntryDto
+                    summary.System.ClientModsCount = arr.Count;
+                    foreach (var m in arr.OfType<JObject>())
                     {
-                        Guid = m.Value<string>("guid") ?? string.Empty,
-                        Name = m.Value<string>("name") ?? string.Empty,
-                        Version = m.Value<string>("version") ?? string.Empty,
-                        ProductVersion = m.Value<string>("product_version") ?? string.Empty,
-                        AssemblyName = m.Value<string>("assembly_name") ?? string.Empty,
-                        Enabled = m.Value<bool?>("enabled") ?? true
-                    });
-                }
-            }
-            if (modsObj["native_hooks"] is JObject nh)
-            {
-                if (nh["root_proxy_dlls"] is JArray rpd)
-                {
-                    foreach (var x in rpd.OfType<JObject>())
-                    {
-                        string n = x.Value<string>("name");
-                        if (!string.IsNullOrEmpty(n)) summary.System.NativeHooks.Add(n);
-                    }
-                }
-                if (nh["injected_overlays"] is JArray ov)
-                {
-                    foreach (var x in ov)
-                    {
-                        string n = x?.ToString();
-                        if (!string.IsNullOrEmpty(n) && !summary.System.NativeHooks.Contains(n))
-                            summary.System.NativeHooks.Add(n);
-                    }
-                }
-            }
-            if (modsObj["install_hygiene"]?["warnings"] is JArray hyw)
-            {
-                foreach (var w in hyw)
-                {
-                    string ws = w?.ToString();
-                    if (!string.IsNullOrEmpty(ws))
-                        summary.Findings.Add(new Finding
+                        summary.Mods.Add(new ModEntryDto
                         {
-                            Id = "INSTALL_HYGIENE_" + ws.Split(':')[0],
-                            Severity = FindingSeverity.Medium,
-                            Category = "hygiene",
-                            Domain = "mods",
-                            Title = $"Install hygiene warning: {ws}",
-                            Recommendation = "Resolve duplicate DLLs or non-standard install path before troubleshooting mod conflicts."
+                            Guid = m.Value<string>("guid") ?? string.Empty,
+                            Name = m.Value<string>("name") ?? string.Empty,
+                            Version = m.Value<string>("version") ?? string.Empty,
+                            ProductVersion = m.Value<string>("product_version") ?? string.Empty,
+                            AssemblyName = m.Value<string>("assembly_name") ?? string.Empty,
+                            Enabled = m.Value<bool?>("enabled") ?? true
                         });
+                    }
+                }
+                var seenHookNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                void AddHook(string dllName, string ver)
+                {
+                    if (string.IsNullOrWhiteSpace(dllName) || !seenHookNames.Add(dllName)) return;
+                    summary.System.NativeHooks.Add(!string.IsNullOrWhiteSpace(ver) ? $"{dllName} ({ver})" : dllName);
+                }
+                if (modsObj["native_hooks"] is JObject nh)
+                {
+                    if (nh["root_proxy_dlls"] is JArray rpd)
+                    {
+                        foreach (var x in rpd.OfType<JObject>())
+                            AddHook(x.Value<string>("name"), x.Value<string>("product_version") ?? x.Value<string>("file_version"));
+                    }
+                    if (nh["injected_overlays"] is JArray ov)
+                    {
+                        foreach (var x in ov) AddHook(x?.ToString(), null);
+                    }
+                }
+                if (modsObj["root_graphics_dlls"] is JArray rgd)
+                {
+                    foreach (var x in rgd)
+                    {
+                        if (x is JObject xo) AddHook(xo.Value<string>("name"), xo.Value<string>("product_version") ?? xo.Value<string>("file_version"));
+                        else AddHook(x?.ToString(), null);
+                    }
+                }
+                if (modsObj["install_hygiene"] is JObject hyObj && hyObj["warnings"] is JArray hyw)
+                {
+                    foreach (var w in hyw)
+                    {
+                        string ws = w?.ToString();
+                        if (!string.IsNullOrEmpty(ws))
+                            summary.Findings.Add(new Finding
+                            {
+                                Id = "INSTALL_HYGIENE_" + ws.Split(':')[0],
+                                Severity = FindingSeverity.Medium,
+                                Category = "hygiene",
+                                Domain = "mods",
+                                Title = $"Install hygiene warning: {ws}",
+                                Recommendation = "Resolve duplicate DLLs or non-standard install path before troubleshooting mod conflicts."
+                            });
+                    }
                 }
             }
+            catch { }
         }
 
         // configs.json (or configs_changed.json)
@@ -538,85 +548,114 @@ internal static class BundleSummaryBuilder
         // memory.json
         if (TryGet("memory", out var memSnap))
         {
-            if (memSnap["asset_bundles"] is JObject ab)
-                summary.Memory.AssetBundlesLoaded = ab.Value<int?>("loaded_count");
-            if (memSnap["objects_factory"] is JObject ofObj)
+            try
             {
-                summary.Memory.ObjectsFactoryPoolsTotal = ofObj.Value<int?>("pools_total");
-                summary.Memory.ObjectsFactoryStaleCrossRaid = ofObj.Value<int?>("stale_cross_raid_count");
-                summary.Memory.ObjectsFactoryZombies = ofObj.Value<int?>("zombie_total");
-            }
-            if (memSnap["physics_and_cloth"] is JObject pc)
-                summary.Memory.ActiveClothCount = pc.Value<int?>("active_cloth_count");
+                if (memSnap["asset_bundles"] is JObject ab)
+                    summary.Memory.AssetBundlesLoaded = ab.Value<int?>("loaded_count");
+                if (memSnap["objects_factory"] is JObject ofObj)
+                {
+                    summary.Memory.ObjectsFactoryPoolsTotal = ofObj.Value<int?>("total_pools") ?? ofObj.Value<int?>("pools_total");
+                    summary.Memory.ObjectsFactoryStaleCrossRaid = ofObj.Value<int?>("stale_cross_raid_total") ?? ofObj.Value<int?>("stale_cross_raid_count");
+                    summary.Memory.ObjectsFactoryZombies = ofObj.Value<int?>("zombie_total");
+                }
+                if (memSnap["physics_simulation"] is JObject psObj)
+                    summary.Memory.ActiveClothCount = psObj.Value<int?>("active_cloth_count");
+                else if (memSnap["physics_and_cloth"] is JObject pc)
+                    summary.Memory.ActiveClothCount = pc.Value<int?>("active_cloth_count");
 
-            if (memSnap["enginefixes_health"] is JObject ef && ef.Value<bool?>("loaded") == true)
-            {
-                string ver = ef.Value<string>("version") ?? "?";
-                bool disAll = ef.Value<bool?>("disabled_all") ?? false;
-                int caves = ef.Value<int?>("active_cave_count") ?? 0;
-                int failed = (ef["failed_toggles"] as JArray)?.Count ?? 0;
-                summary.System.EngineFixesDisabledAll = disAll;
-                summary.System.EngineFixesBanner = disAll
-                    ? $"EngineFixes {ver} LOADED (DISABLE ALL = ON, caves={caves})"
-                    : $"EngineFixes {ver} active (caves={caves}, failed_toggles={failed})";
-            }
+                if (memSnap["enginefixes_health"] is JObject ef && ef.Value<bool?>("loaded") == true)
+                {
+                    string ver = ef.Value<string>("version") ?? "?";
+                    bool disAll = ef.Value<bool?>("disabled_all") ?? false;
+                    int caves = ef.Value<int?>("active_cave_count") ?? 0;
+                    int failed = (ef["failed_toggles"] as JArray)?.Count ?? 0;
+                    summary.System.EngineFixesDisabledAll = disAll;
+                    summary.System.EngineFixesBanner = disAll
+                        ? $"v{ver} (**DISABLED ALL FIXES = TRUE**)"
+                        : $"v{ver} (caves={caves}, failed_toggles={failed})";
+                }
 
-            AddDomainAnomalies(summary, "memory", memSnap["anomalies"] as JArray);
+                AddDomainAnomalies(summary, "memory", memSnap["anomalies"] as JArray);
+            }
+            catch { }
         }
 
         // mipstreaming.json
         if (TryGet("mipstreaming", out var mipObj))
         {
-            if (mipObj["memory"] is JObject mm)
+            try
             {
-                summary.Memory.MipBudgetMb = mm.Value<double?>("budget_mb");
-                summary.Memory.MipDesiredMb = mm.Value<double?>("desired_mb");
-                summary.Memory.MipCurrentMb = mm.Value<double?>("current_mb");
-                summary.Memory.MipDormantNonstreamMb = mm.Value<double?>("dormant_nonstream_mb");
+                if (mipObj["unity"] is JObject mu)
+                {
+                    summary.Memory.MipBudgetMb = mu.Value<double?>("budget_mb");
+                    summary.Memory.MipUploadRate10s = mu.Value<double?>("upload_rate_10s_per_sec")
+                        ?? mu.Value<double?>("upload_rate_per_sec");
+                    summary.Memory.MipUploadsTotal = mu.Value<ulong?>("streaming_mipmap_upload_count");
+                }
+                if (mipObj["memory"] is JObject mm)
+                {
+                    summary.Memory.MipBudgetMb ??= mm.Value<double?>("budget_mb");
+                    summary.Memory.MipDesiredMb = mm.Value<double?>("desired_texture_mb") ?? mm.Value<double?>("desired_mb");
+                    summary.Memory.MipCurrentMb = mm.Value<double?>("current_texture_mb") ?? mm.Value<double?>("current_mb");
+                    summary.Memory.MipDormantNonstreamMb = mm.Value<double?>("dormant_nonstream_mb");
+                    summary.Memory.MipUploadRate10s ??= mm.Value<double?>("upload_rate_10s_per_sec") ?? mm.Value<double?>("upload_rate_per_sec");
+                    summary.Memory.MipUploadsTotal ??= mm.Value<ulong?>("upload_count");
+                }
+                AddDomainAnomalies(summary, "mipstreaming", mipObj["anomalies"] as JArray);
             }
-            if (mipObj["unity"] is JObject mu)
-            {
-                summary.Memory.MipUploadRate10s = mu.Value<double?>("upload_rate_10s_per_sec")
-                    ?? mu.Value<double?>("upload_rate_per_sec");
-                summary.Memory.MipUploadsTotal = mu.Value<ulong?>("streaming_mipmap_upload_count");
-            }
-            AddDomainAnomalies(summary, "mipstreaming", mipObj["anomalies"] as JArray);
+            catch { }
         }
 
         // scene.json, culling.json, bots.json, leaks.json
         if (TryGet("scene", out var sceneObj))
         {
-            if (sceneObj["render_textures"]?["duplicate_groups"] is JArray dg)
-                summary.Memory.DuplicateRtGroups = dg.Count;
-            AddDomainAnomalies(summary, "scene", sceneObj["anomalies"] as JArray);
+            try
+            {
+                if (sceneObj["render_textures"] is JObject rtObj)
+                {
+                    var dg = rtObj["duplicate_groups"] as JArray ?? rtObj["duplicate_render_textures"] as JArray;
+                    if (dg != null) summary.Memory.DuplicateRtGroups = dg.Count;
+                }
+                AddDomainAnomalies(summary, "scene", sceneObj["anomalies"] as JArray);
+            }
+            catch { }
         }
         if (TryGet("culling", out var cullObj))
-            AddDomainAnomalies(summary, "culling", cullObj["anomalies"] as JArray);
+            try { AddDomainAnomalies(summary, "culling", cullObj["anomalies"] as JArray); } catch { }
         if (TryGet("bots", out var botsObj))
-            AddDomainAnomalies(summary, "bots", botsObj["anomalies"] as JArray);
+            try { AddDomainAnomalies(summary, "bots", botsObj["anomalies"] as JArray); } catch { }
         if (TryGet("leaks", out var leaksObj))
-            AddDomainAnomalies(summary, "leaks", leaksObj["last_scan"]?["anomalies"] as JArray);
+            try
+            {
+                if (leaksObj["last_scan"] is JObject lsObj)
+                    AddDomainAnomalies(summary, "leaks", lsObj["anomalies"] as JArray);
+            }
+            catch { }
 
         // hangs.json
         if (TryGet("hangs", out var hangsObj))
         {
-            summary.GameplayFreezes = hangsObj.Value<long?>("total_freezes") ?? 0;
-            summary.SampledHitches = hangsObj.Value<long?>("total_hitches") ?? 0;
-            summary.LowFpsBursts = hangsObj.Value<long?>("total_bursts") ?? 0;
-            if (hangsObj["mod_cpu_summary"]?["by_plugin"] is JArray byPlug)
+            try
             {
-                foreach (var p in byPlug.OfType<JObject>().Take(16))
+                summary.GameplayFreezes = hangsObj.Value<long?>("total_freezes") ?? 0;
+                summary.SampledHitches = hangsObj.Value<long?>("total_hitches") ?? 0;
+                summary.LowFpsBursts = hangsObj.Value<long?>("total_bursts") ?? 0;
+                if (hangsObj["mod_cpu_summary"] is JObject mcsObj && mcsObj["by_plugin"] is JArray byPlug)
                 {
-                    summary.ModCpuSummary.Add(new ModCpuAttributionDto
+                    foreach (var p in byPlug.OfType<JObject>().Take(16))
                     {
-                        Guid = p.Value<string>("guid") ?? string.Empty,
-                        Name = p.Value<string>("name") ?? p.Value<string>("guid") ?? string.Empty,
-                        MainInclusivePct = p.Value<double?>("main_inclusive_pct") ?? 0,
-                        MainSelfPct = p.Value<double?>("main_self_pct") ?? 0,
-                        WorkerInclusivePct = p.Value<double?>("worker_inclusive_pct") ?? 0
-                    });
+                        summary.ModCpuSummary.Add(new ModCpuAttributionDto
+                        {
+                            Guid = p.Value<string>("guid") ?? string.Empty,
+                            Name = p.Value<string>("name") ?? p.Value<string>("guid") ?? string.Empty,
+                            MainInclusivePct = p.Value<double?>("main_inclusive_pct") ?? 0,
+                            MainSelfPct = p.Value<double?>("main_self_pct") ?? 0,
+                            WorkerInclusivePct = p.Value<double?>("worker_inclusive_pct") ?? 0
+                        });
+                    }
                 }
             }
+            catch { }
         }
 
         // harmony.json

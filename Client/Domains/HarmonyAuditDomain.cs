@@ -221,13 +221,15 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             }
 
             // Universal 3-level subsystem ownership & IL side-effect map (zero mod cooperation needed)
+            // Resolve SPT ModulePatch class-name Harmony IDs back to friendly plugin / assembly names via ModOwnership.
+            string[] friendlyMods = ResolveFriendlyPatchMods(info, owners);
             string declName = decl?.FullName ?? decl?.Name ?? string.Empty;
             string subsystem = OdtTelemetry.Shared.Analysis.DiagHeuristics.ClassifyHarmonySubsystem(declName, method.Name);
             if (!subAgg.TryGetValue(subsystem, out var srec))
                 srec = (new HashSet<string>(StringComparer.OrdinalIgnoreCase), 0, 0, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
             srec.Methods++;
-            if (owners.Length >= 2) srec.Colls++;
-            for (int o = 0; o < owners.Length; o++) srec.Mods.Add(owners[o]);
+            if (friendlyMods.Length >= 2) srec.Colls++;
+            for (int o = 0; o < friendlyMods.Length; o++) srec.Mods.Add(friendlyMods[o]);
             foreach (string api in ScanPatchesApiTouches(info)) srec.Apis.Add(api);
             subAgg[subsystem] = srec;
 
@@ -238,7 +240,7 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                     tset = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     typeOwners[declName] = tset;
                 }
-                for (int o = 0; o < owners.Length; o++) tset.Add(owners[o]);
+                for (int o = 0; o < friendlyMods.Length; o++) tset.Add(friendlyMods[o]);
             }
 
             if (allMethods != null)
@@ -610,6 +612,45 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                 index = p.index
             })
             .ToArray();
+    }
+
+    private static string[] ResolveFriendlyPatchMods(Patches info, string[] fallbackOwners)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddPatches(IReadOnlyCollection<Patch> list)
+        {
+            if (list == null) return;
+            foreach (var p in list)
+            {
+                if (p == null) continue;
+                string label = null;
+                if (p.PatchMethod?.DeclaringType != null)
+                {
+                    var mo = ModOwnership.ResolveType(p.PatchMethod.DeclaringType);
+                    if (mo.IsPlugin && !string.IsNullOrEmpty(mo.ModName))
+                        label = mo.ModName;
+                    else if (mo.IsPlugin && !string.IsNullOrEmpty(mo.ModGuid))
+                        label = mo.ModGuid;
+                    else if (!string.IsNullOrEmpty(mo.AssemblyName))
+                        label = mo.AssemblyName;
+                }
+                if (string.IsNullOrEmpty(label))
+                    label = p.owner;
+                if (!string.IsNullOrEmpty(label))
+                    names.Add(label);
+            }
+        }
+        AddPatches(info.Prefixes);
+        AddPatches(info.Postfixes);
+        AddPatches(info.Transpilers);
+        AddPatches(info.Finalizers);
+        AddPatches(info.ILManipulators);
+        if (names.Count == 0 && fallbackOwners != null)
+        {
+            for (int i = 0; i < fallbackOwners.Length; i++)
+                if (!string.IsNullOrEmpty(fallbackOwners[i])) names.Add(fallbackOwners[i]);
+        }
+        return names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     private static string FormatPatchMethod(MethodInfo mi)

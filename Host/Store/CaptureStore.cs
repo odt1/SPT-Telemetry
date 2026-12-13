@@ -565,26 +565,38 @@ internal sealed class CaptureHandle : IDisposable
             s.System.ClientModsCount = s.Mods.Count;
         }
 
+        var seenHooks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddHook(string dllName, string ver)
+        {
+            if (string.IsNullOrWhiteSpace(dllName) || !seenHooks.Add(dllName)) return;
+            s.System.NativeHooks.Add(!string.IsNullOrWhiteSpace(ver) ? $"{dllName} ({ver})" : dllName);
+        }
+
+        if (root.TryGetProperty("native_hooks", out var nh) && nh.ValueKind == JsonValueKind.Object)
+        {
+            if (nh.TryGetProperty("root_proxy_dlls", out var rpd) && rpd.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in rpd.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String) AddHook(item.GetString(), null);
+                    else AddHook(Str(item, "name") ?? Str(item, "file"), Str(item, "product_version") ?? Str(item, "file_version") ?? Str(item, "product") ?? Str(item, "version"));
+                }
+            }
+            if (nh.TryGetProperty("injected_overlays", out var ov) && ov.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in ov.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String) AddHook(item.GetString(), null);
+                    else AddHook(Str(item, "name") ?? Str(item, "file"), Str(item, "product_version") ?? Str(item, "version"));
+                }
+            }
+        }
         if (root.TryGetProperty("root_graphics_dlls", out var rgd) && rgd.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in rgd.EnumerateArray())
             {
-                string label = item.ValueKind == JsonValueKind.String ? item.GetString() : (Str(item, "name") ?? Str(item, "file"));
-                if (!string.IsNullOrEmpty(label)) s.System.NativeHooks.Add(label);
-            }
-        }
-        if (root.TryGetProperty("native_hooks", out var nh) && nh.ValueKind == JsonValueKind.Object)
-        {
-            foreach (string key in new[] { "root_proxy_dlls", "injected_overlays" })
-            {
-                if (nh.TryGetProperty(key, out var narr) && narr.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var item in narr.EnumerateArray())
-                    {
-                        string nm = item.ValueKind == JsonValueKind.String ? item.GetString() : $"{Str(item, "name")} ({Str(item, "product") ?? Str(item, "version")})";
-                        if (!string.IsNullOrEmpty(nm) && !s.System.NativeHooks.Contains(nm)) s.System.NativeHooks.Add(nm);
-                    }
-                }
+                if (item.ValueKind == JsonValueKind.String) AddHook(item.GetString(), null);
+                else AddHook(Str(item, "name") ?? Str(item, "file"), Str(item, "product_version") ?? Str(item, "file_version"));
             }
         }
     }
@@ -669,20 +681,31 @@ internal sealed class CaptureHandle : IDisposable
                 : $"v{ver} (caves={caves}, failed_toggles={failed})";
         }
 
+        var physMem = Obj(root, "physics_simulation");
+        if (physMem.HasValue)
+            s.Memory.ActiveClothCount = Int(physMem.Value, "active_cloth_count") ?? s.Memory.ActiveClothCount;
+
         IngestAnomalies(s, root, "memory", "memory");
     }
 
     private static void PopulateMipStreaming(BundleSummary s, JsonElement root)
     {
+        var unity = Obj(root, "unity");
+        if (unity.HasValue)
+        {
+            s.Memory.MipBudgetMb = Dbl(unity.Value, "budget_mb");
+            s.Memory.MipUploadRate10s = Dbl(unity.Value, "upload_rate_10s_per_sec") ?? Dbl(unity.Value, "upload_rate_per_sec");
+            s.Memory.MipUploadsTotal = ULng(unity.Value, "streaming_mipmap_upload_count");
+        }
         var mem = Obj(root, "memory");
         if (mem.HasValue)
         {
-            s.Memory.MipBudgetMb = Dbl(mem.Value, "budget_mb");
+            s.Memory.MipBudgetMb ??= Dbl(mem.Value, "budget_mb");
             s.Memory.MipDesiredMb = Dbl(mem.Value, "desired_texture_mb") ?? Dbl(mem.Value, "desired_mb");
             s.Memory.MipCurrentMb = Dbl(mem.Value, "current_texture_mb") ?? Dbl(mem.Value, "current_mb");
             s.Memory.MipDormantNonstreamMb = Dbl(mem.Value, "dormant_nonstream_mb");
-            s.Memory.MipUploadRate10s = Dbl(mem.Value, "upload_rate_10s_per_sec") ?? Dbl(mem.Value, "upload_rate_per_sec");
-            s.Memory.MipUploadsTotal = ULng(mem.Value, "upload_count") ?? ULng(mem.Value, "streaming_mipmap_upload_count");
+            s.Memory.MipUploadRate10s ??= Dbl(mem.Value, "upload_rate_10s_per_sec") ?? Dbl(mem.Value, "upload_rate_per_sec");
+            s.Memory.MipUploadsTotal ??= ULng(mem.Value, "upload_count") ?? ULng(mem.Value, "streaming_mipmap_upload_count");
         }
         IngestAnomalies(s, root, "mipstreaming", "visuals");
     }
@@ -690,7 +713,7 @@ internal sealed class CaptureHandle : IDisposable
     private static void PopulateScene(BundleSummary s, JsonElement root)
     {
         var rts = Obj(root, "render_textures");
-        if (rts.HasValue && rts.Value.TryGetProperty("duplicate_render_textures", out var dupArr) && dupArr.ValueKind == JsonValueKind.Array)
+        if (rts.HasValue && (rts.Value.TryGetProperty("duplicate_groups", out var dupArr) || rts.Value.TryGetProperty("duplicate_render_textures", out dupArr)) && dupArr.ValueKind == JsonValueKind.Array)
             s.Memory.DuplicateRtGroups = dupArr.GetArrayLength();
 
         var phys = Obj(root, "physics_simulation");

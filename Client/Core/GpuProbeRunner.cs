@@ -226,10 +226,14 @@ internal sealed class GpuProbeRunner
                 }
             }
 
-            // Inject frame-begin at earliest stage of first camera and frame-end at latest stage of last camera.
+            // Inject frame-begin at the earliest guaranteed stage of firstCam (DeferredShading
+            // never executes BeforeDepthTexture; it begins at BeforeGBuffer) and frame-end at AfterEverything.
             Camera firstCam = targetCams[0];
             Camera lastCam = targetCams[targetCams.Count - 1];
-            PrependFrameMarker(firstCam, CameraEvent.BeforeDepthTexture, cbPtr, GpuEvtFrameBegin, "ODT_GpuFrameBegin");
+            CameraEvent frameBeginEvt = firstCam.actualRenderingPath == RenderingPath.DeferredShading
+                ? CameraEvent.BeforeGBuffer
+                : CameraEvent.BeforeForwardOpaque;
+            PrependFrameMarker(firstCam, frameBeginEvt, cbPtr, GpuEvtFrameBegin, "ODT_GpuFrameBegin");
             AppendFrameMarker(lastCam, CameraEvent.AfterEverything, cbPtr, GpuEvtFrameEnd, "ODT_GpuFrameEnd");
 
             int rc = OdtGpu_StartProbe(_passes.Count, hookD3dContext ? 1 : 0);

@@ -502,11 +502,18 @@ internal static class LiveOrchestrator
             }
         }
 
-        string srvLogs = Path.Combine(sptRoot, "SPT", "user", "logs");
-        if (Directory.Exists(srvLogs))
+        foreach (string srvLogs in new[]
         {
+            Path.Combine(sptRoot, "SPT_Runtime", "user", "logs", "spt"),
+            Path.Combine(sptRoot, "SPT", "user", "logs", "spt"),
+            Path.Combine(sptRoot, "user", "logs", "spt"),
+            Path.Combine(sptRoot, "SPT_Runtime", "user", "logs"),
+            Path.Combine(sptRoot, "SPT", "user", "logs")
+        })
+        {
+            if (!Directory.Exists(srvLogs)) continue;
             var latestSrv = new DirectoryInfo(srvLogs).GetFiles("spt*.log").OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault();
-            if (latestSrv != null) TryCopy(latestSrv.FullName, Path.Combine(logsDir, "server", latestSrv.Name));
+            if (latestSrv != null) { TryCopy(latestSrv.FullName, Path.Combine(logsDir, "server", latestSrv.Name)); break; }
         }
 
         // Also harvest latest crash_raw.json if present

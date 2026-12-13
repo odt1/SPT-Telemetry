@@ -1403,8 +1403,11 @@ internal static class ReplaySnapshotBundler
         {
             string[] serverLogDirs =
             {
-                Path.Combine(payload.GameRootPath, "SPT", "user", "logs"),
+                Path.Combine(payload.GameRootPath, "SPT_Runtime", "user", "logs", "spt"),
+                Path.Combine(payload.GameRootPath, "SPT", "user", "logs", "spt"),
+                Path.Combine(payload.GameRootPath, "user", "logs", "spt"),
                 Path.Combine(payload.GameRootPath, "SPT_Runtime", "user", "logs"),
+                Path.Combine(payload.GameRootPath, "SPT", "user", "logs"),
                 Path.Combine(payload.GameRootPath, "user", "logs")
             };
             for (int i = 0; i < serverLogDirs.Length; i++)

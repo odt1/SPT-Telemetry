@@ -187,6 +187,7 @@ internal static class LiveInspector
         bool includeNonPublic = body?.Value<bool?>("include_non_public") ?? false;
         int maxItems = Math.Clamp(body?.Value<int?>("max_items") ?? 16, 0, 128);
 
+        SplitImplicitMemberChain(ref typeName, ref memberPath);
         ResolveInspectRoot(typeName, path, sceneFilter, instanceId, out object rootInstance, out Type rootType, out string targetLabel);
 
         if (string.IsNullOrWhiteSpace(memberPath))
@@ -283,6 +284,7 @@ internal static class LiveInspector
         if (valueToken == null)
             throw new ArgumentException("core/inspect set_member requires 'value'.");
 
+        SplitImplicitMemberChain(ref typeName, ref memberPath);
         ResolveInspectRoot(typeName, path, sceneFilter, instanceId, out object rootInstance, out Type rootType, out string targetLabel);
 
         var tokens = ParseMemberPath(memberPath);
@@ -490,6 +492,34 @@ internal static class LiveInspector
     }
 
     // --- Root Resolution ---
+
+    /// <summary>
+    /// Allows CLI callers to pass dotted chains like "UnityEngine.Camera.main.farClipPlane"
+    /// (which naive LastIndexOf('.') splits into type="UnityEngine.Camera.main", member="farClipPlane")
+    /// by peeling trailing segments off typeName onto memberPath until a valid Type resolves.
+    /// </summary>
+    private static void SplitImplicitMemberChain(ref string typeName, ref string memberPath)
+    {
+        if (string.IsNullOrWhiteSpace(typeName)) return;
+        if (CoreDomain.ResolveType(typeName) != null) return;
+
+        string candidateType = typeName;
+        string prefixMember = memberPath ?? string.Empty;
+        while (true)
+        {
+            int dot = candidateType.LastIndexOf('.');
+            if (dot <= 0) break;
+            string seg = candidateType.Substring(dot + 1);
+            candidateType = candidateType.Substring(0, dot);
+            prefixMember = string.IsNullOrEmpty(prefixMember) ? seg : (seg + "." + prefixMember);
+            if (CoreDomain.ResolveType(candidateType) != null)
+            {
+                typeName = candidateType;
+                memberPath = prefixMember;
+                return;
+            }
+        }
+    }
 
     private static void ResolveInspectRoot(
         string typeName,

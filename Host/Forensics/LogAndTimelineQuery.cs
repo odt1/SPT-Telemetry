@@ -392,7 +392,7 @@ internal static class LogAndTimelineQuery
             if (q.TryGetProperty("shadow_cascades", out var qc)) cascades = qc.ToString();
             if (q.TryGetProperty("shadow_distance", out var qd)) dist = qd.ToString();
         }
-        sb.Append($"- Sun shadows: mode=`{mode}`, res=`{res}`");
+        sb.Append($"- Sun shadows: mode=`{(mode == "?" ? "none" : mode)}`, res=`{res}`");
         if (cascades != null) sb.Append($", cascades=`{cascades}`");
         if (dist != null) sb.Append($", dist=`{dist}m`");
         sb.Append('\n');
@@ -401,23 +401,34 @@ internal static class LogAndTimelineQuery
         if ((r.TryGetProperty("shadow_caster_census", out casters) || r.TryGetProperty("casters", out casters))
             && casters.ValueKind == JsonValueKind.Object)
         {
-            string tot = casters.TryGetProperty("total_active", out var ta) ? ta.ToString()
-                : (casters.TryGetProperty("total_shadow_casters", out var tsc) ? tsc.ToString()
-                : (casters.TryGetProperty("total", out var t2) ? t2.ToString() : "?"));
-            sb.Append($"- Active shadow casters: `{tot}`");
-            if (casters.TryGetProperty("distance_buckets", out var db) && db.ValueKind == JsonValueKind.Object)
+            bool skippedFast = casters.TryGetProperty("skipped_fast", out var sf) && sf.ValueKind == JsonValueKind.True;
+            if (skippedFast)
             {
-                var parts = db.EnumerateObject().Select(p => $"{p.Name}={p.Value}").Take(6);
-                sb.Append(" | Distance buckets: ").Append(string.Join(", ", parts));
+                sb.Append("- Shadow caster census: *(skipped in fast mode)*\n");
             }
-            sb.Append('\n');
-            if (casters.TryGetProperty("top_shaders", out var ts) && ts.ValueKind == JsonValueKind.Array)
+            else
             {
-                var top = ts.EnumerateArray().Take(5).Select(x =>
-                    x.ValueKind == JsonValueKind.Object
-                        ? $"{(x.TryGetProperty("shader", out var sn) ? sn.GetString() : "?")}={((x.TryGetProperty("count", out var sc)) ? sc.ToString() : "?")}"
-                        : x.ToString());
-                sb.Append("- Top caster shaders: ").Append(string.Join(", ", top)).Append('\n');
+                string tot = casters.TryGetProperty("total_active", out var ta) ? ta.ToString()
+                    : (casters.TryGetProperty("total_shadow_casters", out var tsc) ? tsc.ToString()
+                    : (casters.TryGetProperty("total", out var t2) ? t2.ToString() : null));
+                if (!string.IsNullOrEmpty(tot))
+                {
+                    sb.Append($"- Active shadow casters: `{tot}`");
+                    if (casters.TryGetProperty("distance_buckets", out var db) && db.ValueKind == JsonValueKind.Object)
+                    {
+                        var parts = db.EnumerateObject().Select(p => $"{p.Name}={p.Value}").Take(6);
+                        sb.Append(" | Distance buckets: ").Append(string.Join(", ", parts));
+                    }
+                    sb.Append('\n');
+                }
+                if (casters.TryGetProperty("top_shaders", out var ts) && ts.ValueKind == JsonValueKind.Array)
+                {
+                    var top = ts.EnumerateArray().Take(5).Select(x =>
+                        x.ValueKind == JsonValueKind.Object
+                            ? $"{(x.TryGetProperty("shader", out var sn) ? sn.GetString() : "?")}={((x.TryGetProperty("count", out var sc)) ? sc.ToString() : "?")}"
+                            : x.ToString());
+                    sb.Append("- Top caster shaders: ").Append(string.Join(", ", top)).Append('\n');
+                }
             }
         }
     }

@@ -485,6 +485,13 @@ internal static class SharedV2Tests
         // BenchRunner shader A/B features
         string bench = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "BenchRunner.cs"), Encoding.UTF8);
         assert(bench.Contains("CameraPan") && bench.Contains("CaptureScreenshots"), "BenchRunner.cs missing CameraPan / CaptureScreenshots.");
+
+        // Regression guards from live F10 + gpuprobe verification
+        string bsb = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "BundleSummaryBuilder.cs"), Encoding.UTF8);
+        assert(!bsb.Contains("]?["), "BundleSummaryBuilder.cs must NEVER chain JToken indexers (]?[ throws on JValue null).");
+        string gpr = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "GpuProbeRunner.cs"), Encoding.UTF8);
+        assert(gpr.Contains("BeforeGBuffer") && gpr.Contains("BeforeForwardOpaque"),
+            "GpuProbeRunner.cs must select BeforeGBuffer for DeferredShading and BeforeForwardOpaque for Forward.");
     }
 
     private static void TestNativeAotGoldenZip(string modRoot, Action<bool, string> assert)

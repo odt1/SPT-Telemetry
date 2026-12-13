@@ -75,6 +75,7 @@ typedef struct GpuProbeState {
     ID3D11DeviceContext *ctx;
     volatile LONG active;
     volatile LONG hook_installed;
+    volatile LONG in_render_cb;
     int pass_count;
     int active_slot;
     int active_pass;
@@ -540,25 +541,33 @@ static void gpu_retire_slot(GpuFrameSlot *s) {
     s->in_flight = 0;
 }
 
+static void gpu_begin_frame_slot_rt(void) {
+    int slot = (int)(g_gpu.frame_seq % GPU_RING_FRAMES);
+    GpuFrameSlot *s = &g_gpu.ring[slot];
+    if (s->in_flight) gpu_retire_slot(s);
+    memset(s->counters, 0, sizeof(s->counters));
+    memset(s->rt_start_qpc, 0, sizeof(s->rt_start_qpc));
+    memset(s->rt_end_qpc, 0, sizeof(s->rt_end_qpc));
+    s->pass_count = g_gpu.pass_count;
+    g_gpu.active_slot = slot;
+    g_gpu.active_pass = -1;
+    g_gpu.recent_uav_count = 0;
+    if (s->disjoint_q) g_gpu.ctx->lpVtbl->Begin(g_gpu.ctx, (ID3D11Asynchronous *)s->disjoint_q);
+    if (s->frame_start_q) g_gpu.ctx->lpVtbl->End(g_gpu.ctx, (ID3D11Asynchronous *)s->frame_start_q);
+}
+
 static void __stdcall odt_gpu_render_event(int event_id) {
-    if (!InterlockedCompareExchange(&g_gpu.active, 0, 0) || !g_gpu.ctx) return;
+    InterlockedIncrement(&g_gpu.in_render_cb);
+    if (!InterlockedCompareExchange(&g_gpu.active, 0, 0) || !g_gpu.ctx) {
+        InterlockedDecrement(&g_gpu.in_render_cb);
+        return;
+    }
 
     int kind = event_id & GPU_EVT_MASK;
     int idx = event_id & GPU_EVT_PASS_MASK;
 
     if (kind == GPU_EVT_FRAME_BEGIN) {
-        int slot = (int)(g_gpu.frame_seq % GPU_RING_FRAMES);
-        GpuFrameSlot *s = &g_gpu.ring[slot];
-        if (s->in_flight) gpu_retire_slot(s);
-        memset(s->counters, 0, sizeof(s->counters));
-        memset(s->rt_start_qpc, 0, sizeof(s->rt_start_qpc));
-        memset(s->rt_end_qpc, 0, sizeof(s->rt_end_qpc));
-        s->pass_count = g_gpu.pass_count;
-        g_gpu.active_slot = slot;
-        g_gpu.active_pass = -1;
-        g_gpu.recent_uav_count = 0;
-        if (s->disjoint_q) g_gpu.ctx->lpVtbl->Begin(g_gpu.ctx, (ID3D11Asynchronous *)s->disjoint_q);
-        if (s->frame_start_q) g_gpu.ctx->lpVtbl->End(g_gpu.ctx, (ID3D11Asynchronous *)s->frame_start_q);
+        gpu_begin_frame_slot_rt();
     } else if (kind == GPU_EVT_FRAME_END) {
         int slot = g_gpu.active_slot;
         if (slot >= 0 && slot < GPU_RING_FRAMES) {
@@ -571,6 +580,10 @@ static void __stdcall odt_gpu_render_event(int event_id) {
         g_gpu.active_pass = -1;
         g_gpu.active_slot = -1;
     } else if (kind == GPU_EVT_PASS_BEGIN) {
+        if (g_gpu.active_slot < 0) {
+            // Fallback in case a camera pipeline skipped the FrameBegin CameraEvent.
+            gpu_begin_frame_slot_rt();
+        }
         int slot = g_gpu.active_slot;
         if (slot >= 0 && slot < GPU_RING_FRAMES && idx >= 0 && idx < g_gpu.pass_count && idx < GPU_MAX_PASSES) {
             GpuFrameSlot *s = &g_gpu.ring[slot];
@@ -588,6 +601,7 @@ static void __stdcall odt_gpu_render_event(int event_id) {
             if (g_gpu.active_pass == idx) g_gpu.active_pass = -1;
         }
     }
+    InterlockedDecrement(&g_gpu.in_render_cb);
 }
 
 __declspec(dllexport) int __cdecl OdtGpu_InitFromTexture(void *native_texture_ptr) {
@@ -688,6 +702,10 @@ __declspec(dllexport) int __cdecl OdtGpu_StartProbe(int pass_count, int hook_d3d
 __declspec(dllexport) int __cdecl OdtGpu_StopProbe(void) {
     AcquireSRWLockExclusive(&g_gpu.lock);
     InterlockedExchange(&g_gpu.active, 0);
+    // Spin briefly until any in-flight RenderThread callback exits before unhooking or releasing queries.
+    for (int spin = 0; spin < 5000 && InterlockedCompareExchange(&g_gpu.in_render_cb, 0, 0) > 0; ++spin) {
+        Sleep(0);
+    }
     gpu_uninstall_vtable_hooks_locked();
     g_gpu.active_pass = -1;
     g_gpu.active_slot = -1;
@@ -719,10 +737,8 @@ __declspec(dllexport) int __cdecl OdtGpu_PollResultsJson(char **out_json) {
     *out_json = NULL;
 
     AcquireSRWLockExclusive(&g_gpu.lock);
-    // Drain any completed in-flight slots without blocking.
-    for (int f = 0; f < GPU_RING_FRAMES; ++f) {
-        if (g_gpu.ring[f].in_flight) gpu_retire_slot(&g_gpu.ring[f]);
-    }
+    // Do NOT call ID3D11DeviceContext::GetData from Unity's MainThread here (D3D11 ImmediateContext
+    // is single-threaded to Unity's RenderThread; frames 0..N-4 were already retired on RenderThread).
 
     JsonWriter jw;
     jw_init_heap(&jw, 8192);

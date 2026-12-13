@@ -744,9 +744,9 @@ internal static class Program
         Assert(plugin.Contains("new CullingDiagDomain()") && plugin.Contains("new MemoryDiagDomain()"),
             "Plugin.cs must register CullingDiagDomain and MemoryDiagDomain.");
 
-        string hostProg = File.ReadAllText(Path.Combine(modRoot, "Host", "Program.cs"), Encoding.UTF8);
-        Assert(hostProg.Contains("telem snap") && hostProg.Contains("memory") && hostProg.Contains("gpuprobe"),
-            "Host/Program.cs help text must cover snap, memory, and gpuprobe.");
+        string cliHelp = File.ReadAllText(Path.Combine(modRoot, "Host", "Commands", "CliHelp.cs"), Encoding.UTF8);
+        Assert(cliHelp.Contains("telem snap") && cliHelp.Contains("memory") && cliHelp.Contains("culling") && cliHelp.Contains("gpuprobe"),
+            "Host/Commands/CliHelp.cs help text must cover snap, memory, culling, and gpuprobe.");
     }
 
     private static void TestMipStreamingHeuristics()

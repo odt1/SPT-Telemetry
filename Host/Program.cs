@@ -27,14 +27,27 @@ internal static class Program
         Console.OutputEncoding = Encoding.UTF8;
         try
         {
-            if (args.Length == 0 || IsHelp(args[0]))
+            if (args.Length == 0 || args[0].Equals("-h", StringComparison.OrdinalIgnoreCase) || args[0].Equals("--help", StringComparison.OrdinalIgnoreCase))
             {
-                PrintUsage();
+                CliHelp.PrintOverview();
                 return 0;
             }
 
             string cmd = args[0].Trim().ToLowerInvariant();
             string[] rest = args.Skip(1).ToArray();
+
+            if (cmd == "help")
+                return rest.Length > 0 ? CliHelp.PrintTopicOrCommand(rest[0]) : CliHelp.PrintTopicOrCommand(null);
+
+            if (rest.Any(a => a.Equals("-h", StringComparison.OrdinalIgnoreCase) || a.Equals("--help", StringComparison.OrdinalIgnoreCase)))
+            {
+                string topicHelp = CliHelp.GetHelpText(cmd);
+                if (topicHelp != null)
+                {
+                    Console.Write(topicHelp);
+                    return 0;
+                }
+            }
 
             // Dispatch known subcommands BEFORE drag-and-drop path check so running `telem logs latest`
             // from a directory containing a `Logs\` subfolder is never hijacked as a drag-and-drop path.
@@ -867,7 +880,6 @@ internal static class Program
         if (p.Length >= 2 && int.TryParse(p[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int b)) end = b;
     }
 
-    private static bool IsHelp(string s) => s is "-h" or "--help" or "help";
     private static bool HasFlag(string[] args, params string[] flags) => args.Any(a => flags.Any(f => a.Equals(f, StringComparison.OrdinalIgnoreCase)));
 
     private static string GetOpt(string[] args, params string[] names)
@@ -927,38 +939,7 @@ internal static class Program
 
     private static int UnknownCommand(string cmd)
     {
-        Console.Error.WriteLine($"Unknown command '{cmd}'. Run 'telem --help' for usage.");
+        Console.Error.WriteLine($"Unknown command '{cmd}'. Run 'telem --help' for usage or 'telem help domains' for reference topics.");
         return 1;
-    }
-
-    private static void PrintUsage()
-    {
-        Console.WriteLine("ODT-Telemetry v2.0 CLI (self-contained native executable)");
-        Console.WriteLine("Drag & drop any .zip, capture folder, or crash_raw.json onto telem.exe to open REPORT.html.\n");
-        Console.WriteLine("Offline Forensics & Comparison (accepts dir | .zip | raw-logs | bare name | latest[~N]):");
-        Console.WriteLine("  telem list [--limit 15] [--json]");
-        Console.WriteLine("  telem report <cap> [--window t1:t2] [--filter <mod>] [--html] [--json] [-o file]");
-        Console.WriteLine("  telem triage <cap_or_dir...> [--html] [--json] [-o file]");
-        Console.WriteLine("  telem diff <A> <B> [--only perf,memory,scene,mipstreaming,configs,errors,hangs,harmony] [--guid g]");
-        Console.WriteLine("  telem explain <cap> [--top 5|--frame N] [--min-ms 30]         (alias: spikes)");
-        Console.WriteLine("  telem waits <cap> [--tid main|render|<id>] [--min-gap-ms 5] [--frame N]");
-        Console.WriteLine("  telem butterfly <cap> [--symbol re] [--module sub] [--callers|--callees]");
-        Console.WriteLine("  telem logs <cap> [--file LogOutput|Player|Player-prev|eft:*|spt|all] [--grep re] [--around-frame N]");
-        Console.WriteLine("  telem timeline <cap> [--window f1:f2|--last-sec N]");
-        Console.WriteLine("  telem errors <cap> [--filter re] [--exclude-noise] [--dedupe] [--since-frame F]");
-        Console.WriteLine("  telem harmony <cap> [--target re] [--owner re] [--collisions-only] [--subsystems]");
-        Console.WriteLine("  telem configs <cap> [--guid sub] [--grep re] [--changed-only]");
-        Console.WriteLine("  telem snap <d1,d2,...> [--from <cap>] [--summary] [--guid g] [--changed-only]");
-        Console.WriteLine("  telem sql <cap> \"<SQL>\" [--json] | telem sql <cap> --schema");
-        Console.WriteLine("  telem crash <crash_raw.json|zip> [--symbols srv*C:\\symbols] [--html] [--json]\n");
-        Console.WriteLine("Live Control Plane & Profiling:");
-        Console.WriteLine("  telem doctor [--json] | status | caps | flush [--seconds 60] [--tag name]");
-        Console.WriteLine("  telem capture [--duration 10] [--tag name] [--wpr] [--presentmon] [--probe <preset>] [--gpuprobe]");
-        Console.WriteLine("  telem inspect <Type.Member ...> [--non-public] [--max-items 20] [--instance-id N] [--scene name]");
-        Console.WriteLine("  telem action <domain>/<verb> [--json '{...}' | --file body.json|-]");
-        Console.WriteLine("  telem probe <preset> [--duration 5] [--last] | gpuprobe [--duration 3] [--camera FPS] | alloc [--duration 5]");
-        Console.WriteLine("  telem bench [--list | --validate [preset] | --preset <name> | --file spec.json]");
-        Console.WriteLine("  telem smoke [--map factory4_day] [--raids 2] [--raid-sec 15] [--check-leaks]");
-        Console.WriteLine("  telem watch [--port 7778] [--duration 10] [--wpr] [--presentmon] | harvest [--out <dir>]");
     }
 }

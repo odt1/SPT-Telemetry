@@ -1,0 +1,1098 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace OdtTelemetry.Host.Commands;
+
+/// <summary>
+/// Self-contained, zero-context CLI help system supporting overview (`telem --help`),
+/// per-command help (`telem <cmd> --help` / `telem help <cmd>`), and deep-dive reference topics
+/// (`telem help domains`, `telem help actions`, `telem help mutators`, `telem help env`).
+/// </summary>
+internal static class CliHelp
+{
+    public static void PrintOverview()
+    {
+        Console.Write(GetOverviewText());
+    }
+
+    public static int PrintTopicOrCommand(string topicRaw)
+    {
+        if (string.IsNullOrWhiteSpace(topicRaw))
+        {
+            PrintOverview();
+            return 0;
+        }
+
+        string key = topicRaw.Trim().ToLowerInvariant();
+        string text = GetHelpText(key);
+        if (text != null)
+        {
+            Console.Write(text);
+            return 0;
+        }
+
+        Console.Error.WriteLine($"Unknown help topic or command '{topicRaw}'.");
+        Console.Error.WriteLine("Try 'telem --help', 'telem help domains', 'telem help actions', 'telem help mutators', or 'telem help env'.");
+        return 1;
+    }
+
+    public static string GetOverviewText() => """
+ODT-Telemetry v2.0 CLI (self-contained native win-x64 executable, zero Python/.NET runtime required)
+
+WHAT IT IS
+  Universal diagnostics, crash forensics, GPU/shader profiling, and A/B benchmarking suite for
+  SPT 4.1.x / Unity 2022.3.43f1 / BepInEx 5. Works in two modes:
+    1) Offline forensics on any player .zip, extracted capture dir, raw-log dir, or crash_raw.json
+       (zero game connection, zero external tools required).
+    2) Live control plane against a running client on http://127.0.0.1:7777 (opt-in in BepInEx F12).
+
+GUI DRAG & DROP
+  Drop any replay .zip, capture folder, folder of multiple .zips, or crash_raw.json directly onto
+  telem.exe to generate and open a self-contained offline REPORT.html in your default browser.
+
+CAPTURE TARGET RESOLUTION (<cap>)
+  Every offline command accepts any of:
+    - Path to a .zip archive (including raw LogOutput.log/Player.log zips) or capture directory
+    - Bare capture name inside TELEM_CAPTURES_DIR
+    - latest (newest capture/zip) or latest~N (N captures back, e.g. latest~1)
+
+OFFLINE FORENSICS & COMPARISON (no game required, no admin required)
+  list          List captures and .zip archives in captures dir with map, size, and stream flags
+  report        Build canonical SUMMARY.md (or JSON) + optional self-contained offline REPORT.html
+  triage        Chronologically batch-triage multiple .zips or folders into one trend report + HTML
+  diff          Covariate-matched A/B diff across perf, memory, scene, mip, configs, errors, harmony
+                (alias: compare)
+  explain       Attribute worst spike frames across frames.csv, events, errors, hangs, and ETW
+                (alias: spikes)
+  waits         Analyze off-CPU ETW CSwitch/wait chains from trace.etl (requires optional xperf)
+  butterfly     Query ETW CPU hotspot butterfly rollups from etw_butterfly.json
+  logs          Search logs inside any .zip/dir (LogOutput, Player, Player-prev, eft:*, spt server)
+  timeline      Print merged chronological frame-transition, GC, spike, and event timeline
+  errors        Query deduplicated errors (prioritizes COROUTINE_KILLED, splits throwing vs DMD)
+  harmony       Search Harmony patches, collisions, type overlaps, or 18-subsystem Suspects
+  configs       Search full BepInEx configs.json (or legacy configs_changed.json) offline
+  snap          Read one or more live OR offline (--from <cap>) domain snapshots cleanly
+  sql           Run read-only SQL over frames/events/session_heartbeat (requires optional duckdb)
+  crash         Symbolize crash_raw.json/.zip via dbghelp PDBs + Iced x64 disasm + Event 4101 TDR
+
+LIVE CONTROL PLANE & PROFILING (requires Enable HTTP Control Plane in F12; actions/benches/probes
+also require Enable Remote Control in F12; [ADMIN] = Administrator PowerShell needed for --wpr/--presentmon)
+  doctor        Check admin state, SPT/captures/symbols paths, optional tools, and :7777 health
+  status        Fetch live /status JSON (map, screen, FPS, bots, weather, control plane flags)
+  caps          Fetch live /capabilities JSON (all registered domains, actions, mutators, presets)
+  flush         Flush trailing flight-recorder ring + snapshots + logs + REPORT.html to a .zip
+  inspect       Batched runtime Unity/C# type/object/member inspector (non-public, indexing, hints)
+  action        Execute any live domain/verb control action (pose, weather, bots, raid, menu, UI)
+  gpuprobe      Time-boxed 4-frame D3D11 GPU timestamp + RT CPU + vtable + ComputeBuffer profiler
+  probe         Time-boxed surgical Harmony C# method profiler (4 built-in presets or custom spec)
+  alloc         Time-boxed native Mono BDWGC allocation profiler (OdtAllocProf.dll, MB/s + stacks)
+  bench         List, validate, or run bracketed interleaved A/B sweeps (camera_pan + screenshots)
+  capture       Live QPC-aligned capture [ADMIN for --wpr / --presentmon] with SUMMARY + REPORT.html
+  smoke         Automated multi-raid load/soak/unload + optional post-raid static leak soak test
+  watch         Background loopback listener (:7778) for zero-Alt-Tab Shift+F10 captures [ADMIN w/ --wpr]
+  harvest       Offline log + crash_raw.json harvester (works even when the game is closed)
+
+DEEP-DIVE REFERENCE TOPICS (run these for zero-context onboarding!)
+  telem help <command>     Detailed flags, behavior, and copy-paste examples for any command above
+  telem <command> --help   Same as 'telem help <command>'
+  telem help domains       In-depth guide to all 15 snapshot domains, query params, and anomalies
+  telem help actions       All 19 live actions with exact JSON bodies and PowerShell 5.1 examples
+  telem help mutators      All mutator keys (bepinex/unity/eft) + ExperimentSpec & ProbeSpec JSON
+  telem help env           Environment variables, F12 safe defaults, elevation, and PS 5.1 quoting
+""";
+
+    public static string GetHelpText(string topic)
+    {
+        return topic switch
+        {
+            "overview" or "all" => GetOverviewText(),
+            "domains" or "snapshots" or "domain" => GetDomainsHelp(),
+            "actions" or "action-list" => GetActionsHelp(),
+            "mutators" or "mutator" or "presets" or "specs" => GetMutatorsHelp(),
+            "env" or "environment" or "config" or "defaults" or "setup" => GetEnvHelp(),
+
+            "doctor" => """
+USAGE
+  telem doctor [--json]
+
+DESCRIPTION
+  Inspects the local environment and live game connectivity in one read-only call:
+    - Administrator elevation status (required only for --wpr / --presentmon)
+    - Resolved SPT root, captures directory, and offline PDB symbols path
+    - Optional external tool discovery (duckdb.exe, wpr.exe, xperf.exe, PresentMon-*-x64.exe)
+    - Live loopback control plane reachability on 127.0.0.1:7777, plugin version, and whether
+      'Enable Remote Control' is turned on in BepInEx F12
+
+OPTIONS
+  --json       Emit machine-readable JSON (recommended first step for AI agents and scripts)
+
+EXAMPLES
+  telem doctor
+  telem doctor --json
+""",
+
+            "list" => """
+USAGE
+  telem list [--limit 15] [--json]
+
+DESCRIPTION
+  Lists recent capture directories and .zip archives in TELEM_CAPTURES_DIR sorted newest-first,
+  showing guessed map name, size in MB, and whether DuckDB, ETW, or PresentMon streams exist.
+
+OPTIONS
+  --limit N    Maximum rows to display (default: 15)
+  --json       Emit JSON array of capture inventory objects
+
+EXAMPLES
+  telem list --limit 25
+  telem list --json
+""",
+
+            "report" => """
+USAGE
+  telem report [<cap>] [--window t1:t2] [--filter <mod>] [--html] [--json] [-o <file>]
+
+DESCRIPTION
+  Builds the canonical inverted-pyramid SUMMARY.md (or BundleSummary JSON) for any capture folder,
+  .zip archive, raw-log bundle, or latest[~N]. Runs all universal signal detectors (periodic waves,
+  regime step changes, micro-stutter chains, top spikes), evaluates KnownIssuesEngine + known_issues.json,
+  and enriches crash_raw.json if present.
+
+OPTIONS
+  <cap>            Capture path, .zip, bare name, or latest[~N] (default: latest)
+  --window t1:t2   Restrict frame analysis to time_s in [t1, t2] seconds (e.g. --window 10:40)
+  --filter <mod>   Append an ETW butterfly rollup filtered to symbols/modules matching <mod>
+  --html           Also write self-contained dark-mode REPORT.html next to the capture/zip
+  --json           Output canonical snake_case BundleSummary JSON instead of Markdown
+  -o, --out <file> Write Markdown/JSON output to a file instead of stdout
+
+EXAMPLES
+  telem report latest --html
+  telem report path\to\player_replay.zip --html
+  telem report latest --window 15:45 --json -o summary.json
+""",
+
+            "triage" => """
+USAGE
+  telem triage <cap_or_dir...> [--html] [--json] [-o <file>]
+
+DESCRIPTION
+  Chronologically triages multiple captures, .zip archives, or a folder containing multiple player
+  .zip files (including raw-log folders and crash bundles). Produces a multi-replay trend table
+  (FPS, p95, RAM, DXGI local/non-local VRAM, AssetBundles, real errors, freezes), deduplicated
+  findings across all replays, and an optional consolidated TRIAGE_REPORT.html. Unreadable/corrupt
+  zips are skipped with a stderr warning rather than aborting the batch.
+
+OPTIONS
+  <cap_or_dir...>  One or more .zip files, capture directories, or parent folders containing zips
+  --html           Write consolidated TRIAGE_REPORT.html
+  --json           Emit consolidated BundleSummary JSON instead of Markdown
+  -o, --out <file> Write Markdown/JSON output to a file
+
+EXAMPLES
+  telem triage C:\Reports\UserSession\ --html
+  telem triage raid1.zip raid2.zip raid3.zip --html
+""",
+
+            "diff" or "compare" => """
+USAGE
+  telem diff [<capA>] [<capB>] [--only <domains>] [--guid <sub|plugin>] [--top 15] [-o <file>]
+  telem compare ... (alias)
+
+DESCRIPTION
+  Covariate-matched comparison between two captures or .zip archives (defaults: latest~1 vs latest).
+  Compares frametime percentiles, PlayerLoop stages, draw-call-matched unscoped single-camera buckets
+  (eliminating camera-angle confounds), GPU clock-drift warnings (>8% boost drift), memory/VRAM/pools/
+  AssetBundle prefix deltas, MipStreaming, Scene cameras/RenderTextures, BepInEx configs (handling
+  v1 changed-only vs v2 full configs cleanly), non-noise error deltas, hangs, and Harmony overlaps.
+
+OPTIONS
+  <capA> <capB>     Baseline and comparison captures/zips (defaults: latest~1 latest)
+  --only <list>     Comma-separated subset: perf,memory,mipstreaming,scene,configs,errors,hangs,harmony
+                    (alias: --domains)
+  --guid <substr>   Filter config diffs to plugin GUIDs containing <substr>
+  --top N           Max rows per delta table (default: 15)
+  -o, --out <file>  Write Markdown output to a file
+
+EXAMPLES
+  telem diff baseline.zip degraded.zip
+  telem diff latest~1 latest --only perf,memory,configs
+  telem diff good.zip bad.zip --only configs --guid enginefixes
+""",
+
+            "explain" or "spikes" => """
+USAGE
+  telem explain [<cap>] [--top 5] [--min-ms 30] [--frame N] [-o <file>]
+  telem spikes ... (alias)
+
+DESCRIPTION
+  Attributes the worst frame spikes (or one exact --frame N) by cross-referencing frames.csv
+  PlayerLoop stages (Early/Fixed/Update/PreLate/PostLate/PresentWait), GC Gen0 deltas, bots/physics
+  counters, events.jsonl, errors.json, OdtHangWatch native/JIT stacks (with offline dbghelp PDB
+  symbolization), on-CPU ETW samples, and automatic off-CPU ETW CSwitch wait fallback when on-CPU
+  coverage is below 50% of the spike duration.
+
+OPTIONS
+  <cap>            Capture/zip or latest[~N] (default: latest)
+  --top N          Number of worst spikes to explain (default: 5)
+  --min-ms M       Minimum dt_ms threshold for spike selection (default: 30.0)
+  --frame N        Explain one specific Unity frame number instead of top-N spikes
+  -o, --out <file> Write Markdown output to a file
+
+EXAMPLES
+  telem explain latest --top 5
+  telem explain player.zip --min-ms 50
+  telem explain latest --frame 14820
+""",
+
+            "waits" => """
+USAGE
+  telem waits [<cap>] [--tid main|render|<id>] [--min-gap-ms 5] [--frame N] [--top 15] [-o <file>]
+
+DESCRIPTION
+  Analyzes off-CPU scheduling gaps and blocking/waking threads from an ETW trace.etl capture using
+  xperf -quiet -a dumper (CSwitch events). Use this when a frame stalled with low on-CPU samples
+  (mutex contention, disk I/O, GPU driver/D3D11 present blocking, or OS preemption).
+
+OPTIONS
+  <cap>            Unzipped ETW capture folder containing trace.etl (default: latest)
+  --tid <spec>     Target thread: 'main' (default), 'render', or numeric Windows TID
+  --min-gap-ms M   Minimum off-CPU gap duration in ms (default: 5.0)
+  --frame N        Restrict analysis to the QPC window around Unity frame N
+  --top N          Max wait gaps to show (default: 15)
+  -o, --out <file> Write Markdown output to a file
+
+EXAMPLES
+  telem waits latest --tid main --min-gap-ms 10
+  telem waits latest --tid render --frame 9200
+""",
+
+            "butterfly" => """
+USAGE
+  telem butterfly [<cap>] [--symbol <regex>] [--module <substr>] [--callers] [--callees] [--top 20] [-o <file>]
+
+DESCRIPTION
+  Queries ETW CPU sample rollups from etw_butterfly.json (exclusive/inclusive module totals and
+  per-symbol samples with optional caller and callee trees).
+
+OPTIONS
+  <cap>             Capture/zip containing etw_butterfly.json (default: latest)
+  --symbol <regex>  Case-insensitive regex filter on module!symbol
+  --module <substr> Substring filter on module name (e.g. UnityPlayer, MonoJIT, mono-2.0)
+  --callers         Print top callers for each matching symbol
+  --callees         Print top callees for each matching symbol
+  --top N           Max entries per section (default: 20)
+  -o, --out <file>  Write Markdown output to a file
+
+EXAMPLES
+  telem butterfly latest --module UnityPlayer --top 15
+  telem butterfly latest --symbol "Render|Shadow" --callers --callees
+""",
+
+            "logs" => """
+USAGE
+  telem logs [<cap>] [--file <sel>] [--grep <regex>] [--around-frame N | --around-time S]
+             [--window 2.0] [--unloads] [--traces] [--limit 100] [-o <file>]
+
+DESCRIPTION
+  Searches log files stored inside any capture folder or .zip archive (including nested
+  logs/eft/log_*/* files and sibling server logs/server/spt*.log) without extracting the zip.
+
+OPTIONS
+  <cap>              Capture/zip or latest[~N] (default: latest)
+  --file <sel>       File selector: all (default), LogOutput (or bepinex), Player, Player-prev
+                     (or prev), spt (or server), or eft:<subname> (e.g. eft:errors, eft:traces)
+  --grep <regex>     Case-insensitive regex line filter (2s regex timeout)
+  --around-frame N   Match lines referencing frame N or within --window seconds of frame N's clock
+  --around-time S    Match lines within --window seconds of capture time_s = S
+  --window SEC       Half-window in seconds for --around-frame / --around-time (default: 2.0)
+  --unloads          Shortcut filter for Unity 'Unloading N Unused Serialized files' lines
+  --traces           Shortcut filter for EFT load milestones (MapLoading, PoolsCreating, SpawnLoot...)
+  --limit N          Maximum matching lines to emit (default: 100)
+  -o, --out <file>   Write output to a file
+
+EXAMPLES
+  telem logs player.zip --file LogOutput --grep "NullReference|Exception"
+  telem logs latest --file Player-prev --grep "Crash|Violation|mono_"
+  telem logs latest --file all --around-frame 12345 --window 3
+  telem logs latest --file Player --unloads
+""",
+
+            "timeline" => """
+USAGE
+  telem timeline [<cap>] [--window f1:f2] [--last-sec N] [--limit 120] [-o <file>]
+
+DESCRIPTION
+  Prints a merged chronological timeline combining events.jsonl (config changes, raids, watchdog
+  alerts, custom ETW markers) with frame-derived state transitions (bots_alive, ragdolls_active,
+  physics_sim_active, GC Gen0 collections, and >= 50 ms frame spikes).
+
+OPTIONS
+  <cap>             Capture/zip or latest[~N] (default: latest)
+  --window f1:f2    Restrict to Unity frame range [f1, f2] (e.g. --window 5000:5500)
+  --last-sec N      Restrict to the last N seconds of the capture
+  --limit N         Maximum trailing events to display (default: 120)
+  -o, --out <file>  Write output to a file
+
+EXAMPLES
+  telem timeline latest --last-sec 15
+  telem timeline player.zip --window 10000:10400
+""",
+
+            "errors" => """
+USAGE
+  telem errors [<cap>] [--filter <regex>] [--exclude-noise] [--dedupe] [--since-frame F]
+               [--limit 30] [-o <file>]
+
+DESCRIPTION
+  Displays deduplicated Unity, BepInEx, and EFT NLog errors captured in snapshots/errors.json.
+  Prioritizes fatal COROUTINE_KILLED errors (which silently break AI/raid loops) and separates
+  throwing-frame Harmony patchers (depth <= 1) from incidental ancestor DMD wrappers (depth >= 2).
+
+OPTIONS
+  <cap>             Capture/zip or latest[~N] (default: latest)
+  --filter <regex>  Filter by message, attributed assembly, or sample stack regex
+  --exclude-noise   Hide benign engine/asset log noise
+  --dedupe          Merge buckets sharing the same assembly + normalized first message line
+                    (preserving COROUTINE_KILLED flags and coroutine method names)
+  --since-frame F   Only include errors seen at or after frame F
+  --limit N         Max buckets to show (default: 30)
+  -o, --out <file>  Write Markdown output to a file
+
+EXAMPLES
+  telem errors player.zip --exclude-noise --dedupe
+  telem errors latest --filter "SAIN|BigBrain|NullReference"
+""",
+
+            "harmony" => """
+USAGE
+  telem harmony [<cap>] [--target <regex>] [--owner <regex>] [--collisions-only]
+                [--subsystems] [--limit 80] [-o <file>]
+
+DESCRIPTION
+  Audits all Harmony patches captured in snapshots/harmony.json: inspect multi-mod same-method
+  collisions, same-type overlaps, full all_targets listings, or the 18-subsystem Suspects matrix
+  for narrowing 200+ mod conflicts by engine domain.
+
+OPTIONS
+  <cap>              Capture/zip or latest[~N] (default: latest)
+  --subsystems       Show the 18-subsystem Suspects table (mods, patches, collisions, type overlaps)
+  --collisions-only  Only show methods patched by >= 2 distinct owners
+  --target <regex>   Regex filter on target Type.Method
+  --owner <regex>    Regex filter on Harmony owner ID / mod name
+  --limit N          Max rows to print (default: 80)
+  -o, --out <file>   Write Markdown output to a file
+
+EXAMPLES
+  telem harmony player.zip --subsystems
+  telem harmony player.zip --collisions-only
+  telem harmony player.zip --target "Player\.OnDead|Ragdoll" --owner "Hollywood|Ragdoll"
+""",
+
+            "configs" => """
+USAGE
+  telem configs [<cap>] [--guid <substr>] [--grep <regex>] [--changed-only] [--limit 120] [-o <file>]
+
+DESCRIPTION
+  Searches BepInEx plugin config entries stored in snapshots/configs.json (or v1 configs_changed.json).
+
+OPTIONS
+  <cap>             Capture/zip or latest[~N] (default: latest)
+  --guid <substr>   Filter by plugin GUID or friendly plugin name substring
+  --grep <regex>    Regex filter across section, key, and current value
+  --changed-only    Show only settings modified from their default value
+  --limit N         Max rows to print (default: 120)
+  -o, --out <file>  Write Markdown output to a file
+
+EXAMPLES
+  telem configs player.zip --changed-only
+  telem configs player.zip --guid enginefixes --changed-only
+  telem configs latest --grep "F10|Shadow|Mip"
+""",
+
+            "snap" => """
+USAGE
+  telem snap <d1[,d2,...]> [--from <cap>] [--summary] [--guid <g>] [--section <s>]
+             [--changed-only] [--param k=v ...] [-o <file>]
+
+DESCRIPTION
+  Reads one or more diagnostic domain snapshots either LIVE from http://127.0.0.1:7777 or OFFLINE
+  from a capture/zip (--from <cap>). Run 'telem help domains' for an in-depth guide to all 15 domains:
+    mods, configs, player_state, shadows, scene, mipstreaming, culling, memory, bots, harmony,
+    leaks, errors, hangs, session_raids, ui
+
+OPTIONS
+  <d1,d2,...>       One or more comma-separated domain names
+  --from <cap>      Read offline from a capture folder, .zip, or latest[~N] instead of live HTTP
+  --summary         Render compact Markdown summary instead of raw JSON (auto-enabled for >1 offline)
+  --guid <g>        Shortcut query param guid=<g> (used by configs)
+  --section <s>     Shortcut query param section=<s> (used by configs)
+  --changed-only    Shortcut query param changed_only=true (used by configs)
+  --param k=v       Repeatable raw query parameter (e.g. --param now=true --param resources=true)
+  -o, --out <file>  Write output to a file
+
+EXAMPLES
+  telem snap mods,errors,memory,mipstreaming --summary
+  telem snap configs --guid com.odt.enginefixes --changed-only
+  telem snap leaks --param now=true --param resources=true
+  telem snap shadows,scene --from latest --summary
+  telem snap harmony --param collisions_only=true -o harmony.json
+""",
+
+            "sql" => """
+USAGE
+  telem sql <cap> "<SQL>" [--json] [-o <file>]
+  telem sql <cap> --schema
+
+DESCRIPTION
+  Executes read-only DuckDB SQL directly against any capture folder OR .zip archive using optional
+  duckdb.exe. Automatically exposes CSV/JSONL views (frames, events, session_heartbeat) even when
+  no prebuilt capture.duckdb file exists; if capture.duckdb exists, queries it read-only directly.
+
+OPTIONS
+  <cap>             Capture folder, .zip archive, or latest[~N] (default: latest)
+  "<SQL>"           Read-only SQL SELECT/WITH/DESCRIBE/SHOW query
+  --schema          List all available tables/views and column schemas in the capture
+  --json            Output rows as JSON array instead of Markdown table
+  -o, --out <file>  Write output to a file
+
+EXAMPLES
+  telem sql latest --schema
+  telem sql latest "SELECT frame, dt_ms, stage_update_ms, bots_alive FROM frames ORDER BY dt_ms DESC LIMIT 10"
+  telem sql player.zip "SELECT utc, fps_p50, ram_private_mb, vram_nonlocal_mb FROM session_heartbeat"
+""",
+
+            "crash" => """
+USAGE
+  telem crash <crash_raw.json|CrashReport.zip|dir> [--symbols <path>] [--html] [--json] [-o <file>]
+
+DESCRIPTION
+  Offline native crash forensic resolver for OdtHangWatch crash dumps:
+    1) Symbolizes native module+RVA stack frames via WDK dbghelp.dll against offline PDBs
+    2) Disassembles the faulting code bytes around RIP in-process via Iced (works for PE, Mono JIT,
+       and native code caves)
+    3) Queries Windows System Event Log for Display Event 4101 GPU TDR resets within +/- 10 minutes
+    4) Optionally resolves Mono BDWGC bitmap descriptor in R14 if gcdescr.exe is available
+
+OPTIONS
+  <target>          Path to crash_raw.json, CrashReport-*.zip, or capture directory
+  --symbols <path>  Override offline symbol search path (default: TELEM_SYMBOLS_PATH or srv*C:\symbols)
+  --html            Also write self-contained CRASH_REPORT.html next to the target
+  --json            Output enriched CrashRawRecord JSON instead of Markdown
+  -o, --out <file>  Write Markdown/JSON output to a file
+
+EXAMPLES
+  telem crash C:\Games\SPT\BepInEx\plugins\ODT-Telemetry\captures\CrashReport-20261213.zip --html
+  telem crash crash_raw.json --symbols srv*C:\symbols --html
+""",
+
+            "status" => """
+USAGE
+  telem status [-o <file>]
+
+DESCRIPTION
+  Fetches live GET /status from 127.0.0.1:7777: plugin version, current map/scene, in_raid flag,
+  is_headless flag, rolling FPS/frametime stats, bot counts, weather/clouds, active runner states
+  (bench/probe/gpuprobe/alloc), and control_plane settings (remote_control_enabled).
+""",
+
+            "caps" => """
+USAGE
+  telem caps [-o <file>]
+
+DESCRIPTION
+  Fetches live GET /capabilities from 127.0.0.1:7777: lists all registered snapshot domains and
+  query parameters, all registered domain/verb actions, all mutator prefixes, built-in probe presets,
+  and discovered benchmark presets on disk.
+""",
+
+            "flush" => """
+USAGE
+  telem flush [--seconds 60] [--tag replay] [-o <file>]
+
+DESCRIPTION
+  Triggers the exact same flight-recorder bundle flush as pressing F10 in-game: dumps the trailing
+  ring buffer, 1-hour session_heartbeat.csv, live snapshots, SUMMARY.md, REPORT.html, and scrubbed
+  logs into a .zip under captures/. Requires Enable HTTP Control Plane (does NOT need Remote Control).
+
+OPTIONS
+  --seconds N       Trailing ring seconds to flush (default: 60)
+  --tag <name>      Filename tag suffix (default: replay)
+  -o, --out <file>  Write JSON response to a file
+
+EXAMPLES
+  telem flush --seconds 60 --tag stutter_check
+""",
+
+            "inspect" => """
+USAGE
+  telem inspect <Type.Member> [Type2.Member2 ...] [--non-public] [--max-items 20]
+                [--instance-id N] [--scene <name>] [-o <file>]
+
+DESCRIPTION
+  Batched live runtime Unity/C# inspector backed by POST /action/core/inspect (up to 64 queries in
+  one main-thread round-trip). Supports nested member chains, bracket indexing (List[0].Field,
+  Dict["key"]), non-public fields/properties, Unity fake-null detection (<destroyed Type>), and
+  fuzzy member-name suggestions when a member typo occurs. Requires Enable Remote Control in F12.
+
+  For advanced ops (find_objects, set_member, or per-query heterogeneous options), call
+  'telem action core/inspect --file -' directly (see 'telem help actions').
+
+OPTIONS
+  <Type.Member...>  One or more Type.MemberPath expressions (e.g. Camera.main.farClipPlane)
+  --non-public      Include private/protected/internal fields and properties
+  --max-items N     Max elements previewed per collection/dictionary (default: 20)
+  --instance-id N   Target a specific Unity Object by GetInstanceID()
+  --scene <name>    Restrict scene object lookup to a specific Unity scene name
+  -o, --out <file>  Write JSON result to a file
+
+EXAMPLES
+  telem inspect EFT.GameWorld.MainPlayer.Location Camera.main.farClipPlane --non-public
+  telem inspect UnityEngine.QualitySettings.shadowDistance UnityEngine.QualitySettings.streamingMipmapsActive
+""",
+
+            "action" => """
+USAGE
+  telem action <domain>/<verb> [--json '<json>' | --file <path|->] [-o <file>]
+  telem action <domain> <verb> [--json '<json>' | --file <path|->] [-o <file>]
+
+DESCRIPTION
+  Executes any live control action on POST /action/<domain>/<verb>. Requires Enable Remote Control
+  in BepInEx F12. Run 'telem help actions' for the complete list of all 19 actions and JSON schemas.
+
+  POWERSHELL 5.1 QUOTING WARNING:
+    Windows PowerShell 5.1 strips unescaped double quotes passed to native .exe arguments.
+    Always pass JSON via stdin ('--file -') or a file ('--file body.json') instead of inline --json.
+
+OPTIONS
+  --file <path|->   Read JSON request body from file path, or '-' to read UTF-8 stdin
+  --json '<json>'   Inline JSON request body (safe in pwsh/bash; avoid in PS 5.1)
+  -o, --out <file>  Write JSON response to a file
+
+EXAMPLES (PowerShell 5.1 safe)
+  @'
+  {"save":"lexos_sun"}
+  '@ | telem action raid/pose --file -
+
+  @'
+  {"cloud_density":-1.0,"fog":0.0,"rain":0.0,"hour":12.0}
+  '@ | telem action weather/set --file -
+""",
+
+            "gpuprobe" => """
+USAGE
+  telem gpuprobe [--duration 3] [--camera <name>] [--no-buffers] [--no-d3d-hook] [--json] [-o <file>]
+
+DESCRIPTION
+  Time-boxed per-stage CPU RenderThread + D3D11 hardware GPU timestamp + ComputeBuffer profiler
+  built for shader/post-FX optimization (XeGTAO, temporal NRD, TAA, volumetrics, custom CommandBuffers).
+  Zero overhead when idle: attaches a 4-frame non-stalling D3D11_QUERY_TIMESTAMP ring, optional
+  ID3D11DeviceContext vtable counters (Dispatch/Draw/Map/UpdateSubresource/Copy/UAV hazards), and
+  managed ComputeBuffer Harmony caller attribution, then unhooks cleanly on finish.
+  Requires Enable Remote Control in F12. Mutually exclusive with active bench or surgical probe.
+
+OPTIONS
+  --duration SEC    Probe duration in seconds, clamped to 0.5..15.0 (default: 3.0)
+  --camera <name>   Substring filter for target camera (default: primary gameplay/CommandBuffer cams)
+  --no-buffers      Skip managed ComputeBuffer.SetData/GetData Harmony hooks
+  --no-d3d-hook     Skip ID3D11DeviceContext vtable dispatch/copy/UAV counters (timestamps only)
+  --json            Emit raw GpuProbeResultDto JSON instead of formatted Markdown tables
+  -o, --out <file>  Write output to a file
+
+EXAMPLES
+  telem gpuprobe --duration 4 --camera "FPS Camera"
+  telem gpuprobe --duration 3 --json -o gpuprobe.json
+""",
+
+            "probe" => """
+USAGE
+  telem probe [<preset>] [--duration 5] [--no-callers] [--no-save] [-o <file>]
+  telem probe --file <spec.json|-> [--no-save] [-o <file>]
+  telem probe --last [-o <file>]
+
+DESCRIPTION
+  Time-boxed surgical Harmony C# method profiler with Mono gshared collision guards and automatic
+  unpatch on finish. Measures exact inclusive/self ms/frame, call counts, off-thread calls, IL size
+  (inlining hazard flag), and sampled caller stacks. Requires Enable Remote Control in F12.
+
+BUILT-IN PRESETS
+  mods              Hot Update/LateUpdate/FixedUpdate methods across loaded BepInEx plugin assemblies
+  bot_update        EFT bot brain, BotOwner, and AI decision tick methods
+  physics_casts     UnityEngine.Physics Raycast/SphereCast/OverlapSphere/Linecast hot paths
+  shadow_hooks      Shadow/light/rendering callbacks and culling dispatchers
+
+OPTIONS
+  <preset>          Built-in preset name (default: mods)
+  --duration SEC    Probe duration in seconds, clamped to 0.5..60.0 (default: 5.0)
+  --no-callers      Disable sampled stack walks for lower hook overhead
+  --file <path|->   Use a custom ProbeSpec JSON file or '-' stdin (see 'telem help mutators')
+  --json '<json>'   Inline custom ProbeSpec JSON
+  --no-save         Do not save timestamped JSON under captures/_probes/
+  --last            Print the most recently saved probe JSON (or live /probe/status)
+  -o, --out <file>  Write JSON output to a file
+
+EXAMPLES
+  telem probe bot_update --duration 5
+  telem probe physics_casts --duration 5
+  telem probe --file examples\presets\probe_custom_mod.json
+  telem probe --last
+""",
+
+            "alloc" => """
+USAGE
+  telem alloc [--duration 5] [-o <file>]
+
+DESCRIPTION
+  Time-boxed native Mono BDWGC allocation profiler backed by OdtAllocProf.dll. Measures exact live
+  allocation MB/s broken down by managed type and call stack, then completely detaches its runtime
+  hooks when finished so idle overhead returns to 0%. Requires Enable Remote Control in F12.
+
+OPTIONS
+  --duration SEC    Profiling window in seconds, clamped to 0.5..60.0 (default: 5.0)
+  -o, --out <file>  Write JSON report to a file
+
+EXAMPLES
+  telem alloc --duration 8 -o alloc.json
+""",
+
+            "bench" => """
+USAGE
+  telem bench --list
+  telem bench --validate [<preset_or_file>]
+  telem bench [--preset <name> | --file <spec.json|->] [--no-wait] [--json-out] [-o <file>]
+
+DESCRIPTION
+  Runs a bracketed interleaved A/B benchmark (Base_0 -> Test_0 -> Base_1 -> ...) with automatic
+  config mutation, weather/camera lock (or deterministic camera_pan for temporal shaders), optional
+  paired per-phase screenshots, GPU clock-drift confound checking (>8% drift warning), and guaranteed
+  config/state rollback on completion, abort, or disconnect. Requires Enable Remote Control in F12.
+
+BUILT-IN PRESETS (in BepInEx/plugins/ODT-Telemetry/presets/)
+  sun_shadows.json       Sun shadow distance, cascades, DistantShadow, and overcast cutoff sweep
+  enginefixes_ab.json    EngineFixes A/B toggle comparison sweep
+  derp_scoped.json       Dynamic External Resolution / PiP optic camera scaling sweep
+  bots_pause_ab.json     Pause bot AI ticks (eft:Bots.PauseAI) vs live bots to isolate AI CPU
+  mipstreaming_ab.json   Unity Texture2D MipStreaming budget/headroom sweep
+  smoothie_odt.json      Legacy Smoothie comparison preset
+
+OPTIONS
+  --list               List all installed preset .json files and descriptions
+  --validate [preset]  Verify every bepinex:* mutator key in a preset exists in live /snapshot/configs
+  --preset <name>      Run a built-in preset by filename (e.g. sun_shadows.json)
+  --file <path|->      Run a custom ExperimentSpec JSON file or '-' stdin (see 'telem help mutators')
+  --no-wait            Return immediately after starting the benchmark without polling/analyzing
+  --json-out           Emit structured JSON analysis instead of Markdown
+  -o, --out <file>     Write analysis output to a file
+
+EXAMPLES
+  telem bench --list
+  telem bench --validate sun_shadows.json
+  telem bench --preset bots_pause_ab.json
+  telem bench --file examples\presets\ab_config_toggle.json
+""",
+
+            "capture" => """
+USAGE
+  telem capture [--duration 10] [--tag <name>] [--wpr] [--presentmon] [--probe <preset>]
+                [--gpuprobe] [--no-player-loop] [-o <file>]
+
+DESCRIPTION
+  Runs a live QPC-synchronized capture against the game, collecting frames.csv, events.jsonl,
+  session_heartbeat.csv, live snapshots, optional WPR ETW CPU trace (--wpr, ADMIN), optional Intel
+  PresentMon hardware GPU/CPU busy CSV (--presentmon, ADMIN), optional concurrent surgical probe
+  or GPU probe, and generates SUMMARY.md + REPORT.html automatically on stop.
+
+OPTIONS
+  --duration SEC     Capture duration in seconds (default: 10.0, max 3600)
+  --tag <name>       Capture folder tag suffix (default: capture)
+  --wpr              [ADMIN] Record Windows Performance Recorder ETW CPU/CSwitch trace (trace.etl)
+  --presentmon       [ADMIN] Record Intel PresentMon hardware CPU/GPU busy stream (presentmon.csv)
+  --probe <preset>   Also run a surgical Harmony probe preset during capture
+  --gpuprobe         Also run a D3D11 gpuprobe pass during capture
+  --no-player-loop   Disable PlayerLoop per-stage timing during this capture
+  -o, --out <file>   Write summary output to a file
+
+EXAMPLES
+  telem capture --duration 15 --tag streets_baseline
+  telem capture --duration 15 --tag streets_etw --wpr --presentmon   # Administrator PowerShell
+""",
+
+            "smoke" => """
+USAGE
+  telem smoke [--map <location>] [--raids 2] [--raid-sec 15] [--check-leaks] [-o <file>]
+
+DESCRIPTION
+  Automated multi-raid soak test: launches raids from MainMenu (or HideoutGame, which EFT unloads
+  automatically), soaks in-raid while tracking frame vitals, memory/VRAM/pool growth, and errors,
+  exfils via menu/leave_raid, and optionally runs post-raid static leak scans (--check-leaks) to
+  catch retained Player/BotOwner/GameWorld/ServerAirDrop references. Requires Enable Remote Control.
+
+OPTIONS
+  --map <location>   EFT location ID (default: factory4_day; e.g. bigmap, shoreline, tarkovstreets)
+  --raids N          Number of consecutive raids to run (default: 2)
+  --raid-sec SEC     In-raid soak duration per raid in seconds (default: 15.0)
+  --check-leaks      Run post-raid /snapshot/leaks?now=true&resources=true after each raid unload
+  -o, --out <file>   Write Markdown soak summary to a file
+
+EXAMPLES
+  telem smoke --map factory4_day --raids 2 --raid-sec 15 --check-leaks
+""",
+
+            "watch" => """
+USAGE
+  telem watch [--port 7778] [--duration 10] [--wpr] [--presentmon]
+
+DESCRIPTION
+  Starts a loopback-only HTTP trigger listener (127.0.0.1:7778/trigger) with strict CSRF validation
+  for zero-Alt-Tab captures. Press Shift+F10 in-game (requires Enable HTTP Control Plane in F12) to
+  trigger a coordinated capture while staying in fullscreen/borderless. Run in Administrator
+  PowerShell when using --wpr or --presentmon.
+
+OPTIONS
+  --port N           Loopback listen port (default: 7778)
+  --duration SEC     Duration of each triggered capture in seconds (default: 10.0)
+  --wpr              [ADMIN] Include WPR ETW CPU trace in each triggered capture
+  --presentmon       [ADMIN] Include PresentMon hardware timings in each triggered capture
+
+EXAMPLES
+  telem watch --duration 15 --wpr --presentmon
+""",
+
+            "harvest" => """
+USAGE
+  telem harvest [--out <dir>]
+
+DESCRIPTION
+  Offline diagnostic harvester that works even when EscapeFromTarkov.exe is closed or crashed on
+  startup. Collects BepInEx LogOutput.log, Unity Player.log / Player-prev.log, newest EFT log_*
+  files, sibling SPT server logs, and any pending crash_raw*.json into a timestamped capture folder,
+  and generates SUMMARY.md + REPORT.html automatically.
+
+OPTIONS
+  -o, --out <dir>    Destination directory (default: captures/<timestamp>_harvest)
+
+EXAMPLES
+  telem harvest
+  telem harvest --out C:\Temp\crash_harvest
+""",
+
+            _ => null
+        };
+    }
+
+    private static string GetDomainsHelp() => """
+ODT-TELEMETRY v2.0 - ALL 15 SNAPSHOT DOMAINS (IN-DEPTH REFERENCE)
+
+Inspect any domain live (`telem snap <domain> [--param k=v]`) or offline (`telem snap <domain> --from <cap>`).
+Combine multiple domains in one call: `telem snap mods,errors,memory,mipstreaming --summary`.
+
+1. mods  (CoreDomain)
+   Params  : (none)
+   Captures: Every loaded BepInEx plugin (guid, name, assembly_name, version, product_version,
+             file_version, location, config_count, has_instance, enabled), preloader patchers,
+             extra DLLs, root graphics DLLs, native_hooks (root proxy DLLs + injected overlays like
+             ReShade/RTSS/Discord/SpecialK/OBS), and install_hygiene checks (OneDrive sync path,
+             Program Files permissions, non-ASCII path, duplicate DLLs, low free disk space).
+   Anomalies: DUPLICATE_PLUGIN_DLL, INSTALL_HYGIENE_*.
+
+2. configs  (CoreDomain)
+   Params  : guid=<substr>, section=<substr>, changed_only=true
+   Captures: Complete BepInEx ConfigEntry dump across all loaded plugins (guid, plugin_name,
+             section, key, value, default_value, is_default). Used offline by 'telem configs',
+             'telem diff --only configs', KnownIssuesEngine, and REPORT.html's searchable Configs tab.
+
+3. player_state  (CoreDomain / ReplaySnapshotBundler)
+   Params  : (none)
+   Captures: Live player posture, movement state, active weapon and optic/aim state, indoor flag,
+             health/hydration/energy, and world coordinates (x, y, z, yaw, pitch).
+
+4. shadows  (RenderShadowsDomain)
+   Params  : fast=true, include_inactive_lights=true
+   Captures: Active sun/moon Light properties, Unity QualitySettings shadows/cascades/distance,
+             TOD_Sky cloud density / overcast shadow cutoff (>= 0.4 disables sun shadows!),
+             DistantShadow state, and 32-layer shadow caster census with distance buckets and top
+             caster shaders (skipped when fast=true during quick F10 replays).
+
+5. scene  (RenderShadowsDomain)
+   Params  : fast=true
+   Captures: Active Unity Camera inventory (name, enabled, depth, renderingPath, cullingMask,
+             farClipPlane, owner_mod_guid, temporal_state jitter/motion-vectors/SSAA/DLSS/FSR/TAA
+             flags), per-mod GPU footprint, lightweight O(1) culling summary, post-processing layers,
+             reflection probes, and RenderTexture census with duplicate-RT grouping.
+   Anomalies: DUPLICATE_RENDER_TEXTURES (leaked/duplicated full-res RenderTextures per raid).
+
+6. mipstreaming  (MipStreamingDomain)
+   Params  : top=<N>, include_all_1p=true, fast=true
+   Captures: Unity QualitySettings streamingMipmaps budget/desired/current VRAM, DXGI VRAM,
+             120-slot 2 Hz rolling mip upload ring (true upload_rate_10s_per_sec and
+             upload_rate_60s_per_sec), dormant_nonstream_mb, budget_minus_desired_mb, EngineFixes
+             adaptive headroom state, 1P weapon mip sharpness audit, GPU-driven streaming census,
+             and TextureQuadTree bounds/worker health.
+   Anomalies: DESIRED_EXCEEDS_BUDGET, BUDGET_STARVED_BY_NON_STREAMING, HIGH_UPLOAD_CHURN,
+              LOW_STREAMING_HEADROOM, DISCARD_UNUSED_MIPS_ON, FIRST_PERSON_WEAPON_BLURRED,
+              MAIN_CAMERA_UPSCALER_BIAS_MISSING, OPTIC_CAMERA_OVERBIASED, VRAM_OVERSUBSCRIBED,
+              SDMODE_GLOBAL_MIP_LIMIT_STUCK, UPLOAD_BUFFER_LEAKED, GPU_DRIVEN_STREAMING_BLIND,
+              QUADTREE_WORKER_DEAD, QUADTREE_INVALID_BOUNDS, NATIVE_DISTSQ_PATCH_INACTIVE.
+
+7. culling  (CullingDiagDomain)
+   Params  : top=<N>, fast=true
+   Captures: PerfectCulling active cell/groups/snap rays (read via non-blocking locks so it never
+             stalls worker threads), ScreenDistanceSwitcher proxy audit, LODGroup and GPUInstancer
+             LOD bias parity, EngineFixes culling state, and DisablerCullingObject indoor/lock
+             parity vs camera position.
+   Anomalies: DISABLER_CULLING_LOCKED_MISMATCH, PERFECT_CULLING_ACTIVE_CELL_NULL,
+              PERFECT_CULLING_ALL_SNAP_RAYS_BLOCKED, PERFECT_CULLING_LOD_BIAS_DESYNC,
+              GPU_INSTANCER_LOD_BIAS_DESYNC, SCREEN_SWITCHER_MISSING_PROXY.
+
+8. memory  (MemoryDiagDomain)
+   Params  : top=<N>
+   Captures: Win32 process private/working-set/commit RAM, Mono heap + GC mode + RaidGcController,
+             DXGI local VRAM / budget / non-local system-RAM spillover, AssetBundle total & top
+             prefix census, EFT ObjectsFactory pools + DependencyGraph (stale cross-raid & zombie
+             pools), PhysicsExtensions live simulation + active Cloth census, EnvironmentManagerBase
+             trigger groups, optional mod_contributors, and EngineFixes health (version, active
+             caves, failed toggles, disabled_all flag).
+   Anomalies: VRAM_SPILLOVER_HIGH, ASSET_BUNDLES_HIGH, OBJECTSFACTORY_STALE_CROSS_RAID_POOLS,
+              OBJECTSFACTORY_ZOMBIE_POOLS, PLAYER_ZOMBIE_POOL_LEAKED, POOLED_PREFAB_LIVE_PHYSICS,
+              PHYSICS_SIMULATE_ACTIVE_NO_RAGDOLLS, ZOMBIE_ENVIRONMENT_TRIGGER_GROUP,
+              GC_MODE_ENABLED_WITH_PAUSE_RAID_GC, ENGINEFIXES_FAILED_TOGGLES.
+
+9. bots  (BotsDomain)
+   Params  : (none)
+   Captures: Active bot count/spawner queue, per-bot brain/layer/animator state, ORBIT dormancy
+             count (via cached delegate), active ragdoll telemetry (velocity/angular-velocity
+             spinning ragdoll and floating weapon detection), recent deaths ring (OnPlayerDeadStatic),
+             SAIN LookSensor.HeadPoint staleness check, and FIKA ObservedPlayerView fallback.
+   Anomalies: ANOMALY_SPINNING_RAGDOLL_OR_FLOATING_WEAPON, SAIN_VISION_COROUTINE_DEAD.
+
+10. harmony  (HarmonyAuditDomain)
+    Params  : collisions_only=true, all=true, include_targets=true
+    Captures: Every Harmony patch across the process: multi-mod same-method collisions (with prefix/
+              postfix/transpiler/finalizer owners, resolved friendly mod names, and risk flags),
+              full all_targets map, same_type_overlaps, 18-subsystem Suspects matrix (plus Other)
+              with cached IL API-touch scanning, Mono gshared closed-generic hazards, async-method
+              transpilers, and BepInEx Chainloader dependency errors.
+
+11. leaks  (LeakWatchdogDomain)
+    Params  : now=true, resources=true, include_uninitialized=true
+    Captures: Post-raid static-reference leak audit. Phase 0 runs an uncapped targeted pre-pass for
+              high-risk crash singletons (ServerAirDrop / union crash hazard); Phases 1-2 walk loaded
+              plugin static fields under per-assembly node budgets looking for retained Player,
+              BotOwner, GameWorld, or raid references. Optional resources=true adds Unity resource
+              count deltas. Off by default on raid exit for zero stutter; invoke on demand ~10s after
+              returning to MainMenu with `--param now=true --param resources=true`.
+    Anomalies: UNION_CRASH_HAZARD_SERVER_AIRDROP, LEAK_SCAN_TRUNCATED.
+
+12. errors  (LeakWatchdogDomain)
+    Params  : (none)
+    Captures: Deduplicated Unity, BepInEx, and multiline-deduped EFT NLog errors. Separates
+              depth <= 1 throwing_frame_patchers from depth >= 2 ancestor_dmd_patchers, flags
+              COROUTINE_KILLED errors (with coroutine_method), classifies benign is_noise vs real
+              errors, tracks FirstChanceException total/rate/attributed samples, UnobservedTaskException,
+              GarbageCollector.GCMode flips, and PlayerLoop replacements.
+
+13. hangs  (Plugin / HangWatchdog)
+    Params  : (none)
+    Captures: Native OdtHangWatch.dll watchdog status, recovered hitches (>= 250 ms), gameplay
+              freezes (>= 2,000 ms), loading stalls, sustained low-FPS bursts (>= 50 ms for >= 3 s)
+              with live-resolved Mono JIT + native stacks, per-mod CPU attribution (mod_cpu_summary),
+              and 64 KB mmap blackbox.bin crash watchdog status.
+
+14. session_raids  (Plugin / SessionRaidLedger)
+    Params  : (none)
+    Captures: Cross-raid ledger tracking each raid's map, duration, load_sec, exfil_unload_sec,
+              end private RAM, end Mono heap, non-streaming textures, AssetBundle count,
+              ObjectsFactory pools, DontDestroyOnLoad pools, DXGI local/non-local VRAM, and mip
+              upload deltas across the entire play session.
+
+15. ui  (UiDiagDomain)
+    Params  : (none)
+    Captures: Root Unity Canvas inventory (with owner_mod_guid attribution), Canvas.willRenderCanvases
+              subscribers, and results of the latest timed ui/capture rebuild audit (redundant
+              RectTransform setter percentage and top LayoutRebuilder.MarkLayoutForRebuild callers).
+""";
+
+    private static string GetActionsHelp() => """
+ODT-TELEMETRY v2.0 - ALL 19 LIVE ACTIONS (`telem action <domain>/<verb> --file -`)
+
+All live actions require 'Enable HTTP Control Plane' AND 'Enable Remote Control' in BepInEx F12.
+In Windows PowerShell 5.1, always pipe JSON via stdin ('--file -') so quotes are never stripped:
+  @'
+  {"key":"value"}
+  '@ | telem action <domain>/<verb> --file -
+
+CORE DOMAIN
+  core/set_config       Update a BepInEx ConfigEntry live (default persist=false, safe rollback).
+                        Body: {"guid":"...","section":"...","key":"...","value":true,"persist":false}
+  core/inspect          Inspect/modify live Unity & C# objects (prefer 'telem inspect' for get_member).
+                        Single ops:
+                          {"op":"find_objects","type":"UnityEngine.Camera","name_contains":"FPS",
+                           "include_inactive":false,"scene":"","max_results":20}
+                          {"op":"get_member","type":"EFT.GameWorld","member":"MainPlayer.Location",
+                           "include_non_public":true,"max_items":20,"instance_id":0,"scene":""}
+                          {"op":"set_member","type":"...","member":"...","value":...,"instance_id":0}
+                        Batched (up to 64 queries in one round-trip):
+                          {"queries":[{"id":"q1","op":"get_member","type":"...","member":"..."}, ...]}
+  core/screenshot       Capture a PNG screenshot from the live game viewport.
+                        Body: {"path":"C:\\Temp\\shot.png","super_size":1}
+  core/modprofiler      Toggle ModProfiler headless capture mode if ModProfiler is installed.
+                        Body: {"headless":true}
+
+WEATHER & RENDER DOMAIN
+  weather/set           Override EFT weather fields immediately (clear sun: cloud_density=-1.0).
+                        Body: {"cloud_density":-1.0,"fog":0.0,"rain":0.0,"wind_magnitude":0.0,"hour":12.0}
+  weather/lock          Lock or unlock weather overrides so dynamic weather cannot drift mid-test.
+                        Body: {"locked":true}
+
+RAID CONTROL DOMAIN
+  raid/pose             Save, load, list, or delete reproducible player camera/position poses in raid.
+                        Body: {"save":"spot1"} | {"load":"spot1"} | {"action":"list"} | {"action":"delete","name":"spot1"}
+  raid/freeze_cam       Freeze/unfreeze player camera rotation and movement during benchmarks.
+                        Body: {"enabled":true}
+  raid/ads              Toggle optic/ADS aiming state and optional optic magnification/aim index.
+                        Body: {"aiming":true,"aim_index":0}  (also accepts "aim" or "enabled")
+
+MENU AUTOMATION DOMAIN
+  menu/state            Query current screen, raid state, Hideout state, and menu readiness.
+                        Body: {}
+  menu/start_raid       Start an offline SPT raid from MainMenu OR HideoutGame (unloads Hideout safely).
+                        Body: {"location":"factory4_day","bot_amount":"AsOnline","difficulty":"AsOnline",
+                               "side":"Pmc","time":"CURR","bosses":true,"allow_locked":false}
+  menu/leave_raid       Exit the current raid cleanly back to MainMenu.
+                        Body: {"exit_status":"Left"}  (Survived | Killed | Runner | MissingInAction | Left)
+
+BOTS DOMAIN
+  bots/pause_ai         Pause/resume bot AI ticks without despawning bots (isolates AI CPU vs skinning).
+                        Body: {"paused":true}  (also accepts "enabled")
+  bots/clear            Despawn active bots in the current raid.
+                        Body: {}
+  bots/spawn            Request additional bot spawns in raid.
+                        Body: {"count":5,"role":"assault","difficulty":"normal"}
+
+WATCHDOGS, UI & DEBUG DOMAINS
+  watchdogs/clear_errors Clear accumulated error buckets in LeakWatchdogDomain.
+                         Body: {}
+  ui/capture            Start a time-boxed UI layout rebuild + RectTransform redundant-setter capture
+                        (then read results via 'telem snap ui').
+                        Body: {"duration_sec":2.0}
+  debug/hang            Inject a synthetic main-thread stall to test OdtHangWatch freeze capture.
+                        Body: {"ms":2500,"mode":"managed"}
+  debug/burst           Trigger an on-demand OdtHangWatch stack-sampling burst.
+                        Body: {"samples":20,"interval_ms":30}
+""";
+
+    private static string GetMutatorsHelp() => """
+ODT-TELEMETRY v2.0 - MUTATORS, EXPERIMENT SPEC & PROBE SPEC
+
+1. MUTATOR KEYS (used inside BenchRunner phase mutations[])
+   All mutations are recorded before execution and automatically restored on finish or abort.
+
+   bepinex:<guid>:<section>:<key>
+     Mutates any loaded BepInEx plugin's ConfigEntry<T> live (SaveOnConfigSet disabled during bench).
+     Discover exact keys via: telem snap configs --guid <substr>
+     Validate before running: telem bench --validate <preset_or_file>
+
+   unity:QualitySettings.<property>
+     Supported properties (case-insensitive):
+       shadowCascades, shadowDistance, shadowResolution, shadows,
+       lodBias, maximumLODLevel, pixelLightCount, vSyncCount
+
+   eft:SunLight.<property>
+     shadows (None|Hard|Soft), shadowResolution (Low|Medium|High|VeryHigh), intensity (float)
+
+   eft:DistantShadow.enabled         (bool)
+   eft:Weather.CloudDensity          (float, -1.0 = clear sky; >= 0.4 disables sun shadows!)
+   eft:Weather.Fog                   (float, 0.0 = clear)
+   eft:Weather.Rain                  (float, 0.0 = dry)
+   eft:Weather.WindMagnitude         (float)
+   eft:Weather.Hour                  (float, 0.0..24.0)
+   eft:Bots.PauseAI                  (bool, pauses AI ticks without despawning bots)
+
+2. EXPERIMENT SPEC JSON (`telem bench --file spec.json`)
+   {
+     "name": "my_shader_ab",
+     "settle_sec": 1.5,                // Per-phase warmup before measuring (>= 1.3s for weather/sun)
+     "measure_sec": 3.0,               // Per-phase measured window
+     "interleave_baselines": true,     // Expands to Base_0 -> Test_0 -> Base_1 -> Test_1 -> Base_2
+     "freeze_cam": true,               // Locks camera pose (ignored during camera_pan)
+     "lock_weather": true,             // Prevents dynamic clouds from crossing 0.4 mid-sweep
+     "weather": { "cloud_density": -1.0, "fog": 0.0, "rain": 0.0, "hour": 12.0 },
+     "enable_player_loop": true,       // Records per-stage PlayerLoop timings
+     "capture_screenshots": true,      // Saves paired per-phase PNGs for visual QA
+     "wait_distant_shadow_idle": false,
+     "camera_pan": {                   // Deterministic sweep for temporal shaders (XeGTAO+NRD/TAA/DLSS)
+       "enabled": true,
+       "yaw_deg": 45.0,
+       "pitch_deg": 0.0,
+       "ping_pong": true
+     },
+     "phases": [
+       {
+         "name": "Feature_Off",
+         "settle_sec": 2.0,
+         "measure_sec": 3.0,
+         "mutations": [
+           { "target": "bepinex:com.example.mod:General:EnableFeature", "value": false }
+         ]
+       },
+       {
+         "name": "Feature_On",
+         "mutations": [
+           { "target": "bepinex:com.example.mod:General:EnableFeature", "value": true }
+         ]
+       }
+     ]
+   }
+
+3. CUSTOM SURGICAL PROBE SPEC JSON (`telem probe --file probe.json`)
+   {
+     "name": "custom_mod_probe",
+     "duration_sec": 5.0,
+     "capture_callers": true,
+     "max_stack_walks": 4000,
+     "targets": [
+       { "assembly": "MyMod", "type": "MyMod.HotController", "method": "Update", "label": "Hot.Update" },
+       {
+         "type": "UnityEngine.Physics",
+         "method": "Raycast",
+         "label": "Physics.Raycast(Ray,out Hit,float,int)",
+         "parameter_types": ["UnityEngine.Ray","UnityEngine.RaycastHit&","System.Single","System.Int32"]
+       }
+     ]
+   }
+""";
+
+    private static string GetEnvHelp() => """
+ODT-TELEMETRY v2.0 - ENVIRONMENT, SAFE DEFAULTS & OPERATIONAL RULES
+
+1. ENVIRONMENT VARIABLES (all optional)
+   TELEM_SPT_PATH / SPT_PATH   SPT install root (auto-detected from parent dir, else C:\Games\SPT)
+   TELEM_CAPTURES_DIR          Captures root for latest[~N] and list (default: <SPT>\BepInEx\plugins\ODT-Telemetry\captures)
+   TELEM_SYMBOLS_PATH          Offline _NT_SYMBOL_PATH for xperf & crash PDBs (default: srv*C:\symbols)
+   TELEM_DUCKDB_EXE            Override path to optional duckdb.exe (needed only for 'telem sql')
+   TELEM_WPR_EXE               Override path to optional wpr.exe (needed only for '--wpr')
+   TELEM_XPERF_EXE             Override path to optional xperf.exe (needed only for '--wpr'/'waits')
+   TELEM_PRESENTMON_EXE        Override path to optional PresentMon-*-x64.exe (needed only for '--presentmon')
+
+2. SAFE 24/7 CLIENT DEFAULTS (toggleable live in BepInEx F12 without restarting)
+   Control Plane -> Enable HTTP Control Plane    : false  (no open loopback :7777 port by default)
+   Control Plane -> Enable Remote Control        : false  (blocks action/inspect/bench/probe/gpuprobe/alloc/smoke)
+   Watchdogs     -> Enable Freeze/Hitch Watchdog : true   (OdtHangWatch.dll + 64 KB mmap blackbox.bin)
+   Watchdogs     -> Auto Save Freeze Dumps       : false  (keeps recovered freezes in memory for F10; hard crashes always write)
+   Watchdogs     -> Enable Post-Raid Leak Scan   : false  (zero post-raid stutter; use 'snap leaks --param now=true')
+   Hotkeys:
+     F10       : Always active - saves privacy-scrubbed replay .zip with SUMMARY.md + REPORT.html
+     Shift+F10 : Triggers 'telem watch' on 127.0.0.1:7778 (requires Enable HTTP Control Plane)
+     Ctrl+F10  : Starts/aborts default bench preset (requires Enable Remote Control)
+
+3. ELEVATION & SHELL RULES
+   - Offline commands, live status/snap/inspect/action/probe/gpuprobe/alloc/bench/smoke, and
+     frametime-only captures run in a NORMAL non-elevated shell.
+   - Only '--wpr' and '--presentmon' require an Administrator PowerShell.
+   - Windows PowerShell 5.1 strips unescaped double quotes in arguments passed to native .exe tools:
+     always pass JSON bodies via '--file -' (piped from a single-quoted here-string @' ... '@) or '--file path.json'.
+   - Always pass '-quiet' if invoking xperf.exe manually (telem.exe enforces '-quiet' and strictly
+     offline symbol paths automatically).
+""";
+}

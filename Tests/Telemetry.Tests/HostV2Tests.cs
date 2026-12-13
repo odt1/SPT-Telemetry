@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
+using OdtTelemetry.Host.Commands;
 using OdtTelemetry.Host.Forensics;
 using OdtTelemetry.Host.Orchestration;
 using OdtTelemetry.Host.Store;
@@ -22,6 +23,7 @@ internal static class HostV2Tests
         run("Host v2: LiveOrchestrator watch CSRF, Host, Content-Type, and body-size hardening", () => TestWatchCsrfValidation(assert));
         run("Host v2: CaptureHandle parity, path-traversal guard, temp cleanup, DiffEngine, TriageEngine, and LogAndTimelineQuery", () => TestCaptureDiffTriageAndQueries(assert));
         run("Host v2: WaitsAndExplainEngine CSV quoting and Butterfly schema parsing", () => TestWaitsAndButterfly(assert));
+        run("Host v2: CliHelp covers every command, all 15 domains, all 19 actions, mutators, and env", () => TestCliHelpCoverage(assert));
         run("Host v2: Core-review regression invariants across Client, Native, Preloader, and Packaging", () => TestCoreReviewInvariants(modRoot, assert));
     }
 
@@ -361,6 +363,57 @@ internal static class HostV2Tests
         {
             try { Directory.Delete(tmp, recursive: true); } catch { }
         }
+    }
+
+    private static void TestCliHelpCoverage(Action<bool, string> assert)
+    {
+        string overview = CliHelp.GetOverviewText();
+        assert(!string.IsNullOrWhiteSpace(overview) && !overview.Contains('\u2014') && !overview.Contains('\u2013'),
+            "CliHelp overview must be non-empty and free of em/en dashes");
+
+        string[] cmds =
+        {
+            "doctor", "list", "report", "triage", "diff", "compare", "explain", "spikes",
+            "waits", "butterfly", "logs", "timeline", "errors", "harmony", "configs", "snap",
+            "sql", "crash", "status", "caps", "action", "inspect", "flush", "probe", "gpuprobe",
+            "alloc", "bench", "capture", "smoke", "watch", "harvest"
+        };
+        foreach (string c in cmds)
+        {
+            string h = CliHelp.GetHelpText(c);
+            assert(!string.IsNullOrWhiteSpace(h) && h.Contains("USAGE", StringComparison.Ordinal),
+                $"Missing or malformed CLI help text for command '{c}'");
+            assert(!h.Contains('\u2014') && !h.Contains('\u2013'), $"CLI help for '{c}' contains em/en dash");
+        }
+
+        string domHelp = CliHelp.GetHelpText("domains");
+        string[] all15Domains =
+        {
+            "mods", "configs", "player_state", "shadows", "scene", "mipstreaming", "culling",
+            "memory", "bots", "harmony", "leaks", "errors", "hangs", "session_raids", "ui"
+        };
+        foreach (string d in all15Domains)
+            assert(domHelp.Contains(d, StringComparison.Ordinal), $"CliHelp 'domains' missing domain '{d}'");
+
+        string actHelp = CliHelp.GetHelpText("actions");
+        string[] all19Actions =
+        {
+            "core/set_config", "core/inspect", "core/screenshot", "core/modprofiler",
+            "weather/set", "weather/lock", "raid/pose", "raid/freeze_cam", "raid/ads",
+            "menu/state", "menu/start_raid", "menu/leave_raid",
+            "bots/pause_ai", "bots/clear", "bots/spawn",
+            "watchdogs/clear_errors", "ui/capture", "debug/hang", "debug/burst"
+        };
+        foreach (string a in all19Actions)
+            assert(actHelp.Contains(a, StringComparison.Ordinal), $"CliHelp 'actions' missing action '{a}'");
+
+        string mutHelp = CliHelp.GetHelpText("mutators");
+        foreach (string tok in new[] { "bepinex:", "unity:QualitySettings.", "eft:SunLight.", "eft:DistantShadow.enabled", "eft:Weather.", "eft:Bots.PauseAI", "camera_pan", "capture_screenshots" })
+            assert(mutHelp.Contains(tok, StringComparison.Ordinal), $"CliHelp 'mutators' missing '{tok}'");
+
+        string envHelp = CliHelp.GetHelpText("env");
+        assert(envHelp.Contains("TELEM_SYMBOLS_PATH", StringComparison.Ordinal) && envHelp.Contains("Enable Remote Control", StringComparison.Ordinal),
+            "CliHelp 'env' missing key env/default documentation");
     }
 
     private static void TestCoreReviewInvariants(string modRoot, Action<bool, string> assert)

@@ -114,7 +114,7 @@ dotnet build Client\Telemetry.Client.csproj -c Debug -p:SptPath="D:\Games\SPT"
 # Publish self-contained NativeAOT telem.exe (from VS Developer PowerShell / devshell)
 dotnet publish Host\Telem.Cli.csproj -c Release -r win-x64
 
-# Run offline C# + Shared + Host + NativeAOT golden-zip test suite (34 checks)
+# Run offline C# + Shared + Host + NativeAOT golden-zip test suite (35 checks)
 dotnet run --project Tests\Telemetry.Tests\Telemetry.Tests.csproj
 
 # Rebuild native DLLs (only after editing Native/*.c; verifies zero msvcrt.dll imports)
@@ -129,7 +129,9 @@ pwsh -NoProfile -File tools\package.ps1
 `telem.ps1` automatically resolves the local `telem.exe` binary (or falls back to `dotnet run` in a source checkout). Launch the game, enable **`Enable HTTP Control Plane`** (and **`Enable Remote Control`** for actions/benches/probes) live in BepInEx **`F12`**, then run:
 
 ```powershell
-# 1. Check environment, optional tools, and live connection to the game
+# 1. Built-in zero-context CLI help & environment/connectivity check
+.\telem.exe --help
+.\telem.exe help domains
 .\telem.exe doctor
 
 # 2. Live status, capabilities, and multi-domain snapshots

@@ -1,6 +1,6 @@
 # SPT-Telemetry
 
-> **Release (`2.0.1`)** - Built for **SPT 4.1.x** (`4.1.6` tested, Unity 2022.3.43f1, BepInEx 5).
+> **Release (`2.0.2`)** - Built for **SPT 4.1.x** (`4.1.6` tested, Unity 2022.3.43f1, BepInEx 5).
 
 `SPT-Telemetry` is a universal client diagnostics suite (`ODT-Telemetry.dll`, early-boot preloader `ODT-Telemetry.Preloader.dll`, native helpers `OdtHangWatch.dll` + `OdtAllocProf.dll`) and a **self-contained native host binary (`telem.exe`)** with **zero Python, .NET runtime, or external tool requirements**.
 
@@ -120,7 +120,7 @@ dotnet run --project Tests\Telemetry.Tests\Telemetry.Tests.csproj
 # Rebuild native DLLs (only after editing Native/*.c; verifies zero msvcrt.dll imports)
 & 'C:\Program Files\Git\bin\bash.exe' Native/build.sh
 
-# Package release ZIP -> dist/SPT-Telemetry-2.0.1.zip
+# Package release ZIP -> dist/SPT-Telemetry-2.0.2.zip
 pwsh -NoProfile -File tools\package.ps1
 ```
 

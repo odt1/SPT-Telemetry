@@ -72,7 +72,7 @@ Check these fields before issuing follow-up commands:
 
 ### Live Control Plane & Profiling
 
-- **Read / Flush** (requires `Enable HTTP Control Plane` in F12): `doctor [--json]`, `status`, `caps`, `snap <d1,d2,...> [--summary] [--guid g] [--section s] [--changed-only] [--param k=v]`, `flush [--seconds 60] [--tag name]`, `watch [--port 7778] [--duration 10] [--wpr] [--presentmon]`.
+- **Read / Flush** (requires `Enable HTTP Control Plane` in F12): `doctor [--json]`, `status`, `caps`, `snap <d1,d2,...> [--summary] [--guid g] [--section s] [--changed-only] [--param k=v]`, `flush [--seconds 60] [--tag name]`, `watch [--port 7778] [--duration 10] [--wpr] [--wpr-profile cpu|deep] [--presentmon]`.
 - **Inspect & Control** (also requires `Enable Remote Control` in F12):
   - `inspect <Type.Member ...> [--non-public] [--max-items 20] [--instance-id N] [--scene name]` (batched `get_member`, up to 64 targets, bracket indexing, `<destroyed Type>`, fuzzy suggestions).
   - `action <domain>/<verb> [--file body.json|- | --json '{...}']` (all 19 actions listed in Section 5).
@@ -81,7 +81,7 @@ Check these fields before issuing follow-up commands:
   - `probe [<preset>] [--duration 5] [--no-callers] [--file spec.json|-] [--no-save] [--last]` (presets: `mods`, `bot_update`, `physics_casts`, `shadow_hooks`).
   - `alloc [--duration 5]` (native Mono BDWGC `OdtAllocProf.dll`, 0.5..60 s).
   - `bench [--list | --validate [preset] | --preset <name> | --file spec.json|-] [--no-wait] [--json-out]` (presets: `sun_shadows.json`, `enginefixes_ab.json`, `derp_scoped.json`, `bots_pause_ab.json`, `mipstreaming_ab.json`, `smoothie_odt.json`).
-  - `capture [--duration 10] [--tag name] [--wpr] [--presentmon] [--probe <preset>] [--gpuprobe] [--no-player-loop]` (**Administrator PowerShell** only when passing `--wpr` or `--presentmon`).
+  - `capture [--duration 10] [--tag name] [--wpr] [--wpr-profile cpu|deep] [--presentmon] [--probe <preset>] [--gpuprobe] [--no-player-loop]` (**Administrator PowerShell** only when passing `--wpr`, `--wpr-profile`, or `--presentmon`; `cpu` = lean `ODT_EFT_CPU` default, `deep` = opt-in `ODT_EFT_DEEP` adding DiskIO/FileIO/HardFaults/VirtualAllocation/CPU Frequency & Power for ETWAnalyzer/WPA).
   - `smoke [--map factory4_day] [--raids 2] [--raid-sec 15] [--check-leaks]`.
 
 ## 4. Deep-Dive Reference: All 15 Diagnostic Domains

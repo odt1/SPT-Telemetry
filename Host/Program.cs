@@ -688,13 +688,14 @@ internal static class Program
     {
         double dur = Math.Clamp(GetDoubleOpt(args, "--duration", 10.0), 0.5, 3600.0);
         string tag = GetOpt(args, "--tag") ?? "capture";
-        bool wpr = HasFlag(args, "--wpr");
+        string wprProfile = GetOpt(args, "--wpr-profile");
+        bool wpr = HasFlag(args, "--wpr") || !string.IsNullOrWhiteSpace(wprProfile);
         bool pm = HasFlag(args, "--presentmon");
         string probe = GetOpt(args, "--probe");
         bool gpu = HasFlag(args, "--gpuprobe");
         bool playerLoop = !HasFlag(args, "--no-player-loop");
         string outPath = GetOpt(args, "--out", "-o");
-        return LiveOrchestrator.RunCapture(dur, tag, wpr, pm, probe, gpu, playerLoop, outPath);
+        return LiveOrchestrator.RunCapture(dur, tag, wpr, pm, probe, gpu, playerLoop, outPath, wprProfile);
     }
 
     private static int CmdSmoke(string[] args)
@@ -711,9 +712,10 @@ internal static class Program
     {
         int port = Math.Clamp(GetIntOpt(args, "--port", 7778), 1, 65535);
         double dur = Math.Clamp(GetDoubleOpt(args, "--duration", 10.0), 0.5, 3600.0);
-        bool wpr = HasFlag(args, "--wpr");
+        string wprProfile = GetOpt(args, "--wpr-profile");
+        bool wpr = HasFlag(args, "--wpr") || !string.IsNullOrWhiteSpace(wprProfile);
         bool pm = HasFlag(args, "--presentmon");
-        return LiveOrchestrator.RunWatch(port, dur, wpr, pm);
+        return LiveOrchestrator.RunWatch(port, dur, wpr, pm, wprProfile);
     }
 
     private static int CmdHarvest(string[] args)

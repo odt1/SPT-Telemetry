@@ -70,7 +70,7 @@ Every `F10` replay `.zip`, `telem capture`, `CrashReport-*.zip`, or `telem harve
 - **`snapshots/*.json`**: Live snapshots of all diagnostic domains (`mods`, `configs`, `player_state`, `shadows`, `scene`, `mipstreaming`, `culling`, `memory`, `bots`, `harmony`, `leaks`, `errors`, `hangs`, `session_raids`, `ui`, plus optional `gpuprobe.json`).
 - **`logs/`**: Head+tail spam-collapsed `LogOutput.log`, `Player.log`, `Player-prev.log` (checked for prior-session crashes), nested `logs/eft/log_*/*`, and sibling SPT server `logs/server/spt*.log`.
 - **`crash_raw.json`** (on hard crashes): Native crash dump written directly from Win32 `OdtHangWatch.dll` (exception code, fault address, registers, unwound stack, loaded modules with PDB GUIDs, 64 bytes around `RIP`, `D3D11 DeviceRemovedReason`, and last `blackbox.bin` breadcrumbs).
-- **Optional deep streams**: `trace.etl` + `etw_butterfly.json` + `etw_samples.csv` (from `--wpr`), `presentmon.csv` (from `--presentmon`), `capture.duckdb` (legacy/optional), and paired per-phase PNG screenshots (from `bench` with `"capture_screenshots": true`).
+- **Optional deep streams**: `trace.etl` + `etw_butterfly.json` + `etw_samples.csv` (from `--wpr`, lean `ODT_EFT_CPU` by default or opt-in `--wpr-profile deep` = `ODT_EFT_DEEP` adding DiskIO/FileIO/HardFaults/VirtualAllocation/CPU Frequency & Power for ETWAnalyzer/WPA), `presentmon.csv` (from `--presentmon`), `capture.duckdb` (legacy/optional), and paired per-phase PNG screenshots (from `bench` with `"capture_screenshots": true`).
 
 ## 5. All 15 Snapshot Domains Explained In Depth
 

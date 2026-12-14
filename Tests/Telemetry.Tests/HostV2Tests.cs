@@ -447,12 +447,28 @@ internal static class HostV2Tests
 
     private static void TestLiveCaptureRegressions(string modRoot, Action<bool, string> assert)
     {
-        // 1. LiveOrchestrator WPR profile name must match tools/eft_cpu.wprp Profile Name
+        // 1. LiveOrchestrator WPR profiles must match tools/eft_cpu.wprp (lean ODT_EFT_CPU + opt-in ODT_EFT_DEEP)
         string wprp = File.ReadAllText(Path.Combine(modRoot, "tools", "eft_cpu.wprp"), Encoding.UTF8);
         string orchCs = File.ReadAllText(Path.Combine(modRoot, "Host", "Orchestration", "LiveOrchestrator.cs"), Encoding.UTF8);
         assert(wprp.Contains("Name=\"ODT_EFT_CPU\"", StringComparison.Ordinal), "eft_cpu.wprp must declare Profile Name=\"ODT_EFT_CPU\"");
-        assert(orchCs.Contains("!ODT_EFT_CPU\\\"", StringComparison.Ordinal) && !orchCs.Contains("!EftCpuProfile", StringComparison.Ordinal),
-            "LiveOrchestrator must invoke WPR with !ODT_EFT_CPU matching eft_cpu.wprp");
+        assert(wprp.Contains("Name=\"ODT_EFT_DEEP\"", StringComparison.Ordinal), "eft_cpu.wprp must declare Profile Name=\"ODT_EFT_DEEP\"");
+        assert(wprp.Contains("Value=\"DiskIO\"", StringComparison.Ordinal) &&
+               wprp.Contains("Value=\"FileIO\"", StringComparison.Ordinal) &&
+               wprp.Contains("Value=\"HardFaults\"", StringComparison.Ordinal) &&
+               wprp.Contains("Value=\"VirtualAllocation\"", StringComparison.Ordinal) &&
+               wprp.Contains("Microsoft-Windows-Kernel-Processor-Power", StringComparison.Ordinal) &&
+               wprp.Contains("Microsoft-Windows-Kernel-Power", StringComparison.Ordinal) &&
+               wprp.Contains("<CaptureStateOnSave>", StringComparison.Ordinal),
+            "eft_cpu.wprp ODT_EFT_DEEP must include DiskIO/FileIO/HardFaults/VirtualAllocation and Kernel-Processor-Power/Kernel-Power CaptureStateOnSave");
+        assert(LiveOrchestrator.ResolveWprProfileName(null) == "ODT_EFT_CPU" &&
+               LiveOrchestrator.ResolveWprProfileName("cpu") == "ODT_EFT_CPU" &&
+               LiveOrchestrator.ResolveWprProfileName("ODT_EFT_CPU") == "ODT_EFT_CPU" &&
+               LiveOrchestrator.ResolveWprProfileName("deep") == "ODT_EFT_DEEP" &&
+               LiveOrchestrator.ResolveWprProfileName("ODT_EFT_DEEP") == "ODT_EFT_DEEP" &&
+               LiveOrchestrator.ResolveWprProfileName("invalid_profile") == null,
+            "LiveOrchestrator.ResolveWprProfileName must map cpu/deep and reject unknown profiles");
+        assert(orchCs.Contains("!{resolvedWprProfile}\\\"", StringComparison.Ordinal) && !orchCs.Contains("!EftCpuProfile", StringComparison.Ordinal),
+            "LiveOrchestrator must invoke WPR with resolved profile name matching eft_cpu.wprp");
         assert(orchCs.Contains("\"mods\"", StringComparison.Ordinal) && orchCs.Contains("\"harmony\"", StringComparison.Ordinal) && orchCs.Contains("\"configs\"", StringComparison.Ordinal),
             "LiveOrchestrator.RunCapture must collect mods, harmony, and configs snapshots alongside perf domains");
 

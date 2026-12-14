@@ -700,8 +700,8 @@ EXAMPLES
 
             "capture" => """
 USAGE
-  telem capture [--duration 10] [--tag <name>] [--wpr] [--presentmon] [--probe <preset>]
-                [--gpuprobe] [--no-player-loop] [-o <file>]
+  telem capture [--duration 10] [--tag <name>] [--wpr] [--wpr-profile cpu|deep] [--presentmon]
+                [--probe <preset>] [--gpuprobe] [--no-player-loop] [-o <file>]
 
 DESCRIPTION
   Runs a live QPC-synchronized capture against the game, collecting frames.csv, events.jsonl,
@@ -711,18 +711,22 @@ DESCRIPTION
   generates SUMMARY.md + REPORT.html automatically on stop.
 
 OPTIONS
-  --duration SEC     Capture duration in seconds (default: 10.0, max 3600)
-  --tag <name>       Capture folder tag suffix (default: capture)
-  --wpr              [ADMIN] Record Windows Performance Recorder ETW CPU/CSwitch trace (trace.etl)
-  --presentmon       [ADMIN] Record Intel PresentMon hardware CPU/GPU busy stream (presentmon.csv)
-  --probe <preset>   Also run a surgical Harmony probe preset during capture
-  --gpuprobe         Also run a D3D11 gpuprobe pass during capture
-  --no-player-loop   Disable PlayerLoop per-stage timing during this capture
-  -o, --out <file>   Write summary output to a file
+  --duration SEC          Capture duration in seconds (default: 10.0, max 3600)
+  --tag <name>            Capture folder tag suffix (default: capture)
+  --wpr                   [ADMIN] Record Windows Performance Recorder ETW trace (trace.etl)
+  --wpr-profile cpu|deep  [ADMIN] WPR profile (implies --wpr; default: cpu = lean ODT_EFT_CPU;
+                          deep = ODT_EFT_DEEP adding DiskIO/FileIO/HardFaults/VirtualAllocation/
+                          CPU Frequency & Power for ETWAnalyzer and WPA)
+  --presentmon            [ADMIN] Record Intel PresentMon hardware CPU/GPU busy stream (presentmon.csv)
+  --probe <preset>        Also run a surgical Harmony probe preset during capture
+  --gpuprobe              Also run a D3D11 gpuprobe pass during capture
+  --no-player-loop        Disable PlayerLoop per-stage timing during this capture
+  -o, --out <file>        Write summary output to a file
 
 EXAMPLES
   telem capture --duration 15 --tag streets_baseline
-  telem capture --duration 15 --tag streets_etw --wpr --presentmon   # Administrator PowerShell
+  telem capture --duration 15 --tag streets_etw --wpr --presentmon               # Administrator PowerShell
+  telem capture --duration 15 --tag raid_load_io --wpr-profile deep --presentmon # Deep Disk/File/VA/Freq trace
 """,
 
             "smoke" => """
@@ -748,7 +752,7 @@ EXAMPLES
 
             "watch" => """
 USAGE
-  telem watch [--port 7778] [--duration 10] [--wpr] [--presentmon]
+  telem watch [--port 7778] [--duration 10] [--wpr] [--wpr-profile cpu|deep] [--presentmon]
 
 DESCRIPTION
   Starts a loopback-only HTTP trigger listener (127.0.0.1:7778/trigger) with strict CSRF validation
@@ -757,13 +761,16 @@ DESCRIPTION
   PowerShell when using --wpr or --presentmon.
 
 OPTIONS
-  --port N           Loopback listen port (default: 7778)
-  --duration SEC     Duration of each triggered capture in seconds (default: 10.0)
-  --wpr              [ADMIN] Include WPR ETW CPU trace in each triggered capture
-  --presentmon       [ADMIN] Include PresentMon hardware timings in each triggered capture
+  --port N                Loopback listen port (default: 7778)
+  --duration SEC          Duration of each triggered capture in seconds (default: 10.0)
+  --wpr                   [ADMIN] Include WPR ETW trace in each triggered capture
+  --wpr-profile cpu|deep  [ADMIN] WPR profile (implies --wpr; default: cpu = lean ODT_EFT_CPU;
+                          deep = ODT_EFT_DEEP with DiskIO/FileIO/HardFaults/VirtualAllocation/Power)
+  --presentmon            [ADMIN] Include PresentMon hardware timings in each triggered capture
 
 EXAMPLES
   telem watch --duration 15 --wpr --presentmon
+  telem watch --duration 15 --wpr-profile deep --presentmon
 """,
 
             "harvest" => """

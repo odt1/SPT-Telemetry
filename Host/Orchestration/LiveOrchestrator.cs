@@ -32,6 +32,19 @@ internal static class LiveOrchestrator
 {
     private static readonly UTF8Encoding Utf8NoBom = new(false);
 
+    internal static string ResolveWprProfileName(string wprProfile)
+    {
+        if (string.IsNullOrWhiteSpace(wprProfile)) return "ODT_EFT_CPU";
+        string norm = wprProfile.Trim();
+        if (norm.Equals("cpu", StringComparison.OrdinalIgnoreCase) ||
+            norm.Equals("ODT_EFT_CPU", StringComparison.OrdinalIgnoreCase))
+            return "ODT_EFT_CPU";
+        if (norm.Equals("deep", StringComparison.OrdinalIgnoreCase) ||
+            norm.Equals("ODT_EFT_DEEP", StringComparison.OrdinalIgnoreCase))
+            return "ODT_EFT_DEEP";
+        return null;
+    }
+
     internal static int RunCapture(
         double durationSec,
         string tag,
@@ -40,8 +53,20 @@ internal static class LiveOrchestrator
         string probePreset,
         bool runGpuProbe,
         bool enablePlayerLoop,
-        string outPath)
+        string outPath,
+        string wprProfile = null)
     {
+        string resolvedWprProfile = null;
+        if (useWpr)
+        {
+            resolvedWprProfile = ResolveWprProfileName(wprProfile);
+            if (resolvedWprProfile == null)
+            {
+                Console.Error.WriteLine($"[ERROR] Invalid --wpr-profile '{wprProfile}'. Valid values: cpu (ODT_EFT_CPU), deep (ODT_EFT_DEEP).");
+                return 2;
+            }
+        }
+
         using var client = new LiveHttpClient(timeoutSec: 30.0);
         client.CheckEngineFixesDisabledAllWarning();
 
@@ -90,10 +115,12 @@ internal static class LiveOrchestrator
                 }
                 else
                 {
-                    int rc = RunProcess(wprExe, $"-start \"{wprProfilePath}!ODT_EFT_CPU\" -filemode", 15000, out string wprOut);
+                    int rc = RunProcess(wprExe, $"-start \"{wprProfilePath}!{resolvedWprProfile}\" -filemode", 15000, out string wprOut);
                     wprStarted = rc == 0;
-                    if (!wprStarted)
-                        Console.Error.WriteLine($"[WARN] wpr -start failed (rc={rc}){(string.IsNullOrWhiteSpace(wprOut) ? "" : $": {wprOut}")}");
+                    if (wprStarted)
+                        Console.Error.WriteLine($"[capture] Started WPR profile {resolvedWprProfile}");
+                    else
+                        Console.Error.WriteLine($"[WARN] wpr -start failed (rc={rc}, profile={resolvedWprProfile}){(string.IsNullOrWhiteSpace(wprOut) ? "" : $": {wprOut}")}");
                 }
             }
 
@@ -552,8 +579,13 @@ internal static class LiveOrchestrator
         return (200, null);
     }
 
-    internal static int RunWatch(int listenPort, double durationSec, bool useWpr, bool usePresentMon)
+    internal static int RunWatch(int listenPort, double durationSec, bool useWpr, bool usePresentMon, string wprProfile = null)
     {
+        if (useWpr && ResolveWprProfileName(wprProfile) == null)
+        {
+            Console.Error.WriteLine($"[ERROR] Invalid --wpr-profile '{wprProfile}'. Valid values: cpu (ODT_EFT_CPU), deep (ODT_EFT_DEEP).");
+            return 2;
+        }
         using var listener = new HttpListener();
         listener.Prefixes.Add($"http://127.0.0.1:{listenPort}/");
         listener.Start();
@@ -617,7 +649,7 @@ internal static class LiveOrchestrator
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] Trigger received (tag={tag}); starting {durationSec:F0}s capture...");
             try
             {
-                RunCapture(durationSec, tag, useWpr, usePresentMon, null, false, true, null);
+                RunCapture(durationSec, tag, useWpr, usePresentMon, null, false, true, null, wprProfile);
             }
             catch (Exception ex)
             {

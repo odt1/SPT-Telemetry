@@ -347,9 +347,21 @@ internal static class LiveOrchestrator
         return 0;
     }
 
-    internal static int RunBenchAndAnalyze(string specBody, bool wait, bool asJson, string outPath)
+    internal static int RunBenchAndAnalyze(string specBody, bool wait, bool asJson, string outPath, bool allowUi = false)
     {
         using var live = new LiveHttpClient(timeoutSec: 30.0);
+        if (live.TryGetScreenState(out bool inRaid, out string screen)
+            && inRaid
+            && !string.IsNullOrEmpty(screen)
+            && !string.Equals(screen, "BattleUI", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!allowUi)
+            {
+                Console.Error.WriteLine($"[ERROR] Raid benchmark refused: active screen is '{screen}' (expected 'BattleUI'; close Inventory/Pause menu first, or pass --allow-ui to override).");
+                return 2;
+            }
+            Console.Error.WriteLine($"[WARN] Running raid benchmark with non-BattleUI screen '{screen}' (--allow-ui set).");
+        }
         live.CheckEngineFixesDisabledAllWarning();
         string startRaw = live.PostJsonRaw("/bench/run", specBody);
         if (!wait)
@@ -386,7 +398,7 @@ internal static class LiveOrchestrator
             return 0;
         }
 
-        // Analyze per-phase stats + GPU clock confound check directly from frames.csv + phases.json
+        // Analyze per-phase stats, bracketed deltas, and confounds directly from frames.csv + phases.json + events.jsonl
         string report = AnalyzeBenchCapture(capDir, asJson);
         WriteOut(report, outPath);
         return 0;
@@ -398,6 +410,7 @@ internal static class LiveOrchestrator
         var rows = cap.ReadFrames();
         string phasesJson = cap.ReadText("phases.json");
         var phaseNames = new Dictionary<int, string>();
+        var phaseIsBaseline = new Dictionary<int, bool>();
         if (!string.IsNullOrEmpty(phasesJson))
         {
             try
@@ -409,11 +422,40 @@ internal static class LiveOrchestrator
                     {
                         int idx = TryGetIntCi(p, "index", "Index") ?? -1;
                         string nm = TryGetStringCi(p, "name", "Name") ?? $"phase_{idx}";
-                        if (idx >= 0) phaseNames[idx] = nm;
+                        if (idx >= 0)
+                        {
+                            phaseNames[idx] = nm;
+                            bool? isBase = TryGetBoolCi(p, "is_baseline", "IsBaseline", "baseline", "Baseline");
+                            if (isBase.HasValue) phaseIsBaseline[idx] = isBase.Value;
+                        }
                     }
                 }
             }
             catch { }
+        }
+
+        // Check events.jsonl for mid-bench screen switches (e.g., Inventory/Pause opened during measurement)
+        var screenEvents = new List<string>();
+        string eventsText = cap.ReadText("events.jsonl");
+        if (!string.IsNullOrEmpty(eventsText))
+        {
+            foreach (string rawLine in eventsText.Split('\n'))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0) continue;
+                try
+                {
+                    using var edoc = JsonDocument.Parse(line);
+                    var er = edoc.RootElement;
+                    string etype = TryGetStringCi(er, "type", "event") ?? "";
+                    if (string.Equals(etype, "screen_change", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string detail = er.TryGetProperty("data", out var data) ? data.GetRawText() : etype;
+                        screenEvents.Add(detail);
+                    }
+                }
+                catch { }
+            }
         }
 
         var byPhase = new SortedDictionary<int, List<FrameRow>>();
@@ -430,32 +472,106 @@ internal static class LiveOrchestrator
 
         double minPhaseClock = double.MaxValue;
         double maxPhaseClock = 0.0;
-        var phaseRows = new List<(int Idx, string Name, FrameSummaryDto Sum)>();
+        double minBotsAlive = double.MaxValue, maxBotsAlive = 0.0;
+        double minBotsCombat = double.MaxValue, maxBotsCombat = 0.0;
+        double minPhysSim = double.MaxValue, maxPhysSim = -1.0;
+        bool hasPhysSim = false;
+
+        var phaseRows = new List<(int Idx, string Name, bool IsBase, FrameSummaryDto Sum, double BotsAlive, double BotsCombat, double PhysSim)>();
         foreach (var kv in byPhase)
         {
             var sum = SignalAnalyzer.SummarizeFrames(kv.Value);
             string nm = phaseNames.TryGetValue(kv.Key, out var n) ? n : $"Phase_{kv.Key}";
+            bool isBase = phaseIsBaseline.TryGetValue(kv.Key, out bool b)
+                ? b
+                : nm.StartsWith("Base_", StringComparison.OrdinalIgnoreCase);
+
+            double botsAlive = 0.0, botsCombat = 0.0, physSim = 0.0;
+            int nPhys = 0;
+            foreach (var fr in kv.Value)
+            {
+                botsAlive += fr.BotsAlive;
+                botsCombat += fr.BotsCombat;
+                if (fr.PhysicsSimActive >= 0) { physSim += fr.PhysicsSimActive; nPhys++; }
+            }
+            int cnt = Math.Max(1, kv.Value.Count);
+            botsAlive /= cnt;
+            botsCombat /= cnt;
+            physSim = nPhys > 0 ? physSim / nPhys : -1.0;
+
+            if (botsAlive < minBotsAlive) minBotsAlive = botsAlive;
+            if (botsAlive > maxBotsAlive) maxBotsAlive = botsAlive;
+            if (botsCombat < minBotsCombat) minBotsCombat = botsCombat;
+            if (botsCombat > maxBotsCombat) maxBotsCombat = botsCombat;
+            if (physSim >= 0.0)
+            {
+                hasPhysSim = true;
+                if (physSim < minPhysSim) minPhysSim = physSim;
+                if (physSim > maxPhysSim) maxPhysSim = physSim;
+            }
+
             if (sum.GpuClockMedianMhz.HasValue && sum.GpuClockMedianMhz.Value > 0)
             {
                 if (sum.GpuClockMedianMhz.Value < minPhaseClock) minPhaseClock = sum.GpuClockMedianMhz.Value;
                 if (sum.GpuClockMedianMhz.Value > maxPhaseClock) maxPhaseClock = sum.GpuClockMedianMhz.Value;
             }
-            phaseRows.Add((kv.Key, nm, sum));
+            phaseRows.Add((kv.Key, nm, isBase, sum, botsAlive, botsCombat, physSim));
+        }
+
+        // Compute bracketed deltas for each non-baseline phase flanked by baseline phases
+        var deltas = new List<(string Name, double BaseMean, double TestMean, double DMean, double BaseP50, double TestP50, double DP50, double DFps, double? DUpd, double? DPreL, double? DPostL, double DCbt, double? DPhys)>();
+        for (int i = 1; i + 1 < phaseRows.Count; i++)
+        {
+            var prev = phaseRows[i - 1];
+            var cur = phaseRows[i];
+            var next = phaseRows[i + 1];
+            if (cur.IsBase || !prev.IsBase || !next.IsBase) continue;
+
+            double bMean = 0.5 * (prev.Sum.MeanDtMs + next.Sum.MeanDtMs);
+            double bP50 = 0.5 * (prev.Sum.P50DtMs + next.Sum.P50DtMs);
+            double bFps = bP50 > 0.0 ? 1000.0 / bP50 : 0.0;
+            double? dUpd = (prev.Sum.StageUpdateMeanMs.HasValue && cur.Sum.StageUpdateMeanMs.HasValue && next.Sum.StageUpdateMeanMs.HasValue)
+                ? cur.Sum.StageUpdateMeanMs.Value - 0.5 * (prev.Sum.StageUpdateMeanMs.Value + next.Sum.StageUpdateMeanMs.Value) : null;
+            double? dPreL = (prev.Sum.StagePrelateMeanMs.HasValue && cur.Sum.StagePrelateMeanMs.HasValue && next.Sum.StagePrelateMeanMs.HasValue)
+                ? cur.Sum.StagePrelateMeanMs.Value - 0.5 * (prev.Sum.StagePrelateMeanMs.Value + next.Sum.StagePrelateMeanMs.Value) : null;
+            double? dPostL = (prev.Sum.StagePostlateMeanMs.HasValue && cur.Sum.StagePostlateMeanMs.HasValue && next.Sum.StagePostlateMeanMs.HasValue)
+                ? cur.Sum.StagePostlateMeanMs.Value - 0.5 * (prev.Sum.StagePostlateMeanMs.Value + next.Sum.StagePostlateMeanMs.Value) : null;
+            double dCbt = cur.BotsCombat - 0.5 * (prev.BotsCombat + next.BotsCombat);
+            double? dPhys = (prev.PhysSim >= 0 && cur.PhysSim >= 0 && next.PhysSim >= 0)
+                ? cur.PhysSim - 0.5 * (prev.PhysSim + next.PhysSim) : null;
+
+            deltas.Add((cur.Name, bMean, cur.Sum.MeanDtMs, cur.Sum.MeanDtMs - bMean, bP50, cur.Sum.P50DtMs, cur.Sum.P50DtMs - bP50, cur.Sum.FpsP50 - bFps, dUpd, dPreL, dPostL, dCbt, dPhys));
         }
 
         bool clockConfound = maxPhaseClock > 0 && minPhaseClock < double.MaxValue && (maxPhaseClock - minPhaseClock) / maxPhaseClock > 0.08;
+        bool screenConfound = screenEvents.Count > 0;
+        bool botDriftConfound = phaseRows.Count >= 2 && ((maxBotsAlive - minBotsAlive) >= 2.0 || (maxBotsCombat - minBotsCombat) >= 3.0);
+        bool physSimConfound = hasPhysSim && phaseRows.Count >= 2 && (maxPhysSim - minPhysSim) >= 0.25;
 
         if (asJson)
         {
             var js = new StringBuilder();
             js.Append("{\n  \"capture_id\": ").Append(JsonStr(cap.CaptureId))
               .Append(",\n  \"gpu_clock_confound\": ").Append(clockConfound ? "true" : "false")
+              .Append(",\n  \"screen_change_confound\": ").Append(screenConfound ? "true" : "false")
+              .Append(",\n  \"bot_drift_confound\": ").Append(botDriftConfound ? "true" : "false")
+              .Append(",\n  \"physics_sim_drift_confound\": ").Append(physSimConfound ? "true" : "false")
               .Append(",\n  \"phases\": [\n");
             for (int i = 0; i < phaseRows.Count; i++)
             {
-                var (idx, nm, sum) = phaseRows[i];
-                js.Append($"    {{\"index\":{idx},\"name\":{JsonStr(nm)},\"frames\":{sum.Count},\"p50_dt_ms\":{sum.P50DtMs.ToString("F3", CultureInfo.InvariantCulture)},\"fps_p50\":{sum.FpsP50.ToString("F1", CultureInfo.InvariantCulture)},\"p95_dt_ms\":{sum.P95DtMs.ToString("F3", CultureInfo.InvariantCulture)},\"main_ms\":{(sum.MainThreadP50Ms ?? 0).ToString("F2", CultureInfo.InvariantCulture)},\"render_ms\":{(sum.RenderThreadP50Ms ?? 0).ToString("F2", CultureInfo.InvariantCulture)},\"draws\":{(sum.DrawCallsMean ?? 0).ToString("F0", CultureInfo.InvariantCulture)},\"gpu_util_pct\":{(sum.GpuUtilMeanPct ?? 0).ToString("F0", CultureInfo.InvariantCulture)},\"gpu_clock_mhz\":{(sum.GpuClockMedianMhz ?? 0).ToString("F0", CultureInfo.InvariantCulture)}}}");
+                var (idx, nm, isBase, sum, botsA, botsC, physS) = phaseRows[i];
+                js.Append($"    {{\"index\":{idx},\"name\":{JsonStr(nm)},\"is_baseline\":{(isBase ? "true" : "false")},\"frames\":{sum.Count},\"mean_dt_ms\":{sum.MeanDtMs.ToString("F3", CultureInfo.InvariantCulture)},\"p50_dt_ms\":{sum.P50DtMs.ToString("F3", CultureInfo.InvariantCulture)},\"fps_p50\":{sum.FpsP50.ToString("F1", CultureInfo.InvariantCulture)},\"p95_dt_ms\":{sum.P95DtMs.ToString("F3", CultureInfo.InvariantCulture)},\"main_ms\":{(sum.MainThreadP50Ms ?? 0).ToString("F2", CultureInfo.InvariantCulture)},\"render_ms\":{(sum.RenderThreadP50Ms ?? 0).ToString("F2", CultureInfo.InvariantCulture)},\"draws\":{(sum.DrawCallsMean ?? 0).ToString("F0", CultureInfo.InvariantCulture)},\"bots_alive\":{botsA.ToString("F1", CultureInfo.InvariantCulture)},\"bots_combat\":{botsC.ToString("F1", CultureInfo.InvariantCulture)},\"phys_sim_pct\":{(physS >= 0 ? (physS * 100.0).ToString("F0", CultureInfo.InvariantCulture) : "null")},\"gpu_util_pct\":{(sum.GpuUtilMeanPct ?? 0).ToString("F0", CultureInfo.InvariantCulture)},\"gpu_clock_mhz\":{(sum.GpuClockMedianMhz ?? 0).ToString("F0", CultureInfo.InvariantCulture)}}}");
                 js.Append(i + 1 < phaseRows.Count ? ",\n" : "\n");
+            }
+            js.Append("  ],\n  \"deltas\": [\n");
+            for (int i = 0; i < deltas.Count; i++)
+            {
+                var d = deltas[i];
+                string updStr = d.DUpd.HasValue ? d.DUpd.Value.ToString("F3", CultureInfo.InvariantCulture) : "null";
+                string preStr = d.DPreL.HasValue ? d.DPreL.Value.ToString("F3", CultureInfo.InvariantCulture) : "null";
+                string postStr = d.DPostL.HasValue ? d.DPostL.Value.ToString("F3", CultureInfo.InvariantCulture) : "null";
+                js.Append($"    {{\"name\":{JsonStr(d.Name)},\"base_mean_ms\":{d.BaseMean.ToString("F3", CultureInfo.InvariantCulture)},\"test_mean_ms\":{d.TestMean.ToString("F3", CultureInfo.InvariantCulture)},\"delta_mean_ms\":{d.DMean.ToString("F3", CultureInfo.InvariantCulture)},\"base_p50_ms\":{d.BaseP50.ToString("F3", CultureInfo.InvariantCulture)},\"test_p50_ms\":{d.TestP50.ToString("F3", CultureInfo.InvariantCulture)},\"delta_p50_ms\":{d.DP50.ToString("F3", CultureInfo.InvariantCulture)},\"delta_fps_p50\":{d.DFps.ToString("F1", CultureInfo.InvariantCulture)},\"delta_update_ms\":{updStr},\"delta_prelate_ms\":{preStr},\"delta_postlate_ms\":{postStr},\"delta_bots_combat\":{d.DCbt.ToString("F1", CultureInfo.InvariantCulture)}}}");
+                js.Append(i + 1 < deltas.Count ? ",\n" : "\n");
             }
             js.Append("  ]\n}\n");
             return js.ToString();
@@ -464,11 +580,43 @@ internal static class LiveOrchestrator
         var sb = new StringBuilder();
         sb.AppendLine($"# Benchmark Phase Summary: `{cap.CaptureId}`");
         sb.AppendLine();
-        sb.AppendLine("| Phase | Name | Frames | p50 dt ms | FPS p50 | p95 dt ms | Main ms | Render ms | Draws | GPU Util% | GPU Clock MHz |");
-        sb.AppendLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
-        foreach (var (idx, nm, sum) in phaseRows)
-            sb.AppendLine($"| {idx} | `{nm}` | {sum.Count} | **{sum.P50DtMs:F3}** | {sum.FpsP50:F1} | {sum.P95DtMs:F3} | {sum.MainThreadP50Ms ?? 0:F2} | {sum.RenderThreadP50Ms ?? 0:F2} | {sum.DrawCallsMean ?? 0:F0} | {sum.GpuUtilMeanPct ?? 0:F0}% | {sum.GpuClockMedianMhz ?? 0:F0} |");
+        sb.AppendLine("| Phase | Name | Frames | mean ms | p50 dt ms | FPS p50 | p95 dt ms | Main ms | Render ms | Draws | Bots (Cbt) | PhysSim | GPU Util% | GPU Clock MHz |");
+        sb.AppendLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        foreach (var (idx, nm, _, sum, botsA, botsC, physS) in phaseRows)
+        {
+            string physCol = physS >= 0 ? $"{physS * 100.0:F0}%" : "-";
+            sb.AppendLine($"| {idx} | `{nm}` | {sum.Count} | {sum.MeanDtMs:F3} | **{sum.P50DtMs:F3}** | {sum.FpsP50:F1} | {sum.P95DtMs:F3} | {sum.MainThreadP50Ms ?? 0:F2} | {sum.RenderThreadP50Ms ?? 0:F2} | {sum.DrawCallsMean ?? 0:F0} | {botsA:F0} ({botsC:F1}) | {physCol} | {sum.GpuUtilMeanPct ?? 0:F0}% | {sum.GpuClockMedianMhz ?? 0:F0} |");
+        }
 
+        if (deltas.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## Bracketed Deltas (Test - Flanking Baseline Avg)");
+            sb.AppendLine();
+            sb.AppendLine("| Test Phase | mean delta | p50 delta | FPS p50 delta | Update delta | PreLate delta | PostLate delta | Combat delta |");
+            sb.AppendLine("|---|---:|---:|---:|---:|---:|---:|---:|");
+            foreach (var d in deltas)
+            {
+                string fmtOpt(double? v) => v.HasValue ? $"{v.Value:+0.000;-0.000;0.000} ms" : "-";
+                sb.AppendLine($"| `{d.Name}` | {d.DMean:+0.000;-0.000;0.000} ms | **{d.DP50:+0.000;-0.000;0.000} ms** | {d.DFps:+0.0;-0.0;0.0} | {fmtOpt(d.DUpd)} | {fmtOpt(d.DPreL)} | {fmtOpt(d.DPostL)} | {d.DCbt:+0.0;-0.0;0.0} |");
+            }
+        }
+
+        if (screenConfound)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"> **[WARN] SCREEN_CHANGE_CONFOUND**: Detected {screenEvents.Count} UI screen transition(s) during the benchmark (e.g. Inventory or Pause menu opened/closed). Re-run in uninterrupted BattleUI.");
+        }
+        if (botDriftConfound)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"> **[WARN] BOT_DRIFT_CONFOUND**: Bot load drifted across phases (alive {minBotsAlive:F1}..{maxBotsAlive:F1}, combat {minBotsCombat:F1}..{maxBotsCombat:F1}). Compare phases with matching combat load or pause AI.");
+        }
+        if (physSimConfound)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"> **[WARN] PHYSICS_SIM_DRIFT**: Physics.Simulate active share varied across phases ({minPhysSim * 100.0:F0}% to {maxPhysSim * 100.0:F0}%). Check ragdolls, grenades, or physics-leak toggles.");
+        }
         if (clockConfound)
         {
             sb.AppendLine();
@@ -476,6 +624,20 @@ internal static class LiveOrchestrator
         }
 
         return sb.ToString();
+    }
+
+    private static bool? TryGetBoolCi(JsonElement el, params string[] names)
+    {
+        if (el.ValueKind != JsonValueKind.Object) return null;
+        foreach (string n in names)
+        {
+            if (el.TryGetProperty(n, out var v))
+            {
+                if (v.ValueKind == JsonValueKind.True) return true;
+                if (v.ValueKind == JsonValueKind.False) return false;
+            }
+        }
+        return null;
     }
 
     internal static int RunSmoke(string map, int raids, double raidHoldSec, bool checkLeaks, string outPath)

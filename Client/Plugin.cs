@@ -854,7 +854,7 @@ public sealed class Plugin : BaseUnityPlugin
             capturing = _recorder.IsCapturing,
             active_capture = _recorder.ActiveCapture,
             bench = _bench.GetStatus(),
-            probe = _probes.GetStatus(),
+            probe = _probes.GetStatusSummary(),
             alloc_running = _alloc?.IsRunning ?? false,
             gpu_probe_running = _gpuProbe?.IsRunning ?? false,
             hang_watchdog = new

@@ -22,6 +22,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
 
     private static volatile bool _aiPaused;
     private static Harmony _pauseHarmony;
+    private static string[] _pausedTargets = Array.Empty<string>();
     private bool _wasInRaid;
     private int _prevBotsLoading;
     private int _peakBotsLoading;
@@ -414,7 +415,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             ?? body.Value<bool?>("enabled")
             ?? !_aiPaused;
         SetAiPaused(paused);
-        return new { ai_paused = _aiPaused };
+        return new { ai_paused = _aiPaused, paused_targets = _pausedTargets };
     }
 
     private object ActionClearBots(JObject body)
@@ -1331,6 +1332,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             {
                 var h = new Harmony(PauseHarmonyId);
                 _pauseHarmony = h;
+                var patched = new List<string>(8);
                 try
                 {
                     var prefix = new HarmonyMethod(typeof(BotsDomain), nameof(PauseAiPrefix));
@@ -1338,23 +1340,47 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                     var fixedUpdate = AccessTools.Method(typeof(BotOwner), nameof(BotOwner.FixedUpdate));
                     var coreUpdate = AccessTools.Method(typeof(AICoreController), nameof(AICoreController.Update));
 
-                    if (updateManual != null) h.Patch(updateManual, prefix: prefix);
-                    if (fixedUpdate != null) h.Patch(fixedUpdate, prefix: prefix);
-                    if (coreUpdate != null) h.Patch(coreUpdate, prefix: prefix);
+                    if (updateManual != null) { h.Patch(updateManual, prefix: prefix); patched.Add("BotOwner.UpdateManual"); }
+                    if (fixedUpdate != null) { h.Patch(fixedUpdate, prefix: prefix); patched.Add("BotOwner.FixedUpdate"); }
+                    if (coreUpdate != null) { h.Patch(coreUpdate, prefix: prefix); patched.Add("AICoreController.Update"); }
+
+                    // Optional third-party AI frameworks (SAIN + ORBIT): non-fatal reflection lookup
+                    // so PauseAI truly freezes AI ticks when SAIN or ORBIT are installed.
+                    bool patchedSainWorld = TryPatchOptionalPauseTarget(
+                        h, prefix, "SAIN.Components.GameWorldComponent", "WorldTick", new[] { typeof(float) },
+                        "SAIN.GameWorldComponent.WorldTick", patched);
+                    if (!patchedSainWorld)
+                    {
+                        TryPatchOptionalPauseTarget(
+                            h, prefix, "SAIN.Components.BotManagerComponent", "ManualUpdate", new[] { typeof(float), typeof(float) },
+                            "SAIN.BotManagerComponent.ManualUpdate", patched);
+                    }
+                    TryPatchOptionalPauseTarget(
+                        h, prefix, "SAIN.Components.CoverFinderComponent", "Update", Type.EmptyTypes,
+                        "SAIN.CoverFinderComponent.Update", patched);
+                    TryPatchOptionalPauseTarget(
+                        h, prefix, "Orbit.Core.OrbitManager", "Update", Type.EmptyTypes,
+                        "ORBIT.OrbitManager.Update", patched);
+                    TryPatchOptionalPauseTarget(
+                        h, prefix, "Orbit.Looting.OrbitLootHandler", "Update", Type.EmptyTypes,
+                        "ORBIT.OrbitLootHandler.Update", patched);
                 }
                 catch (Exception ex)
                 {
                     _pauseHarmony = null;
+                    _pausedTargets = Array.Empty<string>();
                     try { h.UnpatchSelf(); } catch { }
                     Plugin.Log?.LogWarning($"[ODT-Telemetry] PauseAI patch failed: {ex.Message}");
                     throw;
                 }
+                _pausedTargets = patched.ToArray();
             }
             _aiPaused = true;
         }
         else
         {
             _aiPaused = false;
+            _pausedTargets = Array.Empty<string>();
             var h = _pauseHarmony;
             _pauseHarmony = null;
             if (h != null)
@@ -1367,7 +1393,33 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             }
         }
 
-        EventBus.Emit("bots_pause_ai", "bots", new { paused = _aiPaused });
+        EventBus.Emit("bots_pause_ai", "bots", new { paused = _aiPaused, paused_targets = _pausedTargets });
+    }
+
+    private static bool TryPatchOptionalPauseTarget(
+        Harmony harmony,
+        HarmonyMethod prefix,
+        string typeName,
+        string methodName,
+        Type[] paramTypes,
+        string label,
+        List<string> patched)
+    {
+        try
+        {
+            Type t = AccessTools.TypeByName(typeName);
+            if (t == null) return false;
+            MethodInfo m = AccessTools.Method(t, methodName, paramTypes);
+            if (m == null) return false;
+            harmony.Patch(m, prefix: prefix);
+            patched.Add(label);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] Optional PauseAI target '{label}' skipped: {ex.Message}");
+            return false;
+        }
     }
 
     private static bool PauseAiPrefix() => !_aiPaused;

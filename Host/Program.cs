@@ -759,11 +759,33 @@ internal static class Program
 
         if (HasFlag(args, "--validate"))
         {
-            string presetArg = GetOpt(args, "--preset") ?? GetPositional(args, 0, jsonTakesValue: true);
-            string presetPath = !string.IsNullOrEmpty(presetArg) && File.Exists(presetArg)
-                ? presetArg
-                : Path.Combine(presetsDir, string.IsNullOrEmpty(presetArg) ? "enginefixes_ab.json" : (presetArg.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ? presetArg : presetArg + ".json"));
-            if (!File.Exists(presetPath)) throw new FileNotFoundException($"Preset not found: {presetPath}");
+            string fileArg = GetOpt(args, "--file");
+            string presetText;
+            string displayName;
+            if (!string.IsNullOrEmpty(fileArg))
+            {
+                if (fileArg == "-")
+                {
+                    presetText = Console.In.ReadToEnd();
+                    displayName = "<stdin>";
+                }
+                else
+                {
+                    if (!File.Exists(fileArg)) throw new FileNotFoundException($"Spec file not found: {fileArg}");
+                    presetText = File.ReadAllText(fileArg, Encoding.UTF8);
+                    displayName = Path.GetFileName(fileArg);
+                }
+            }
+            else
+            {
+                string presetArg = GetOpt(args, "--preset") ?? GetPositional(args, 0, jsonTakesValue: true);
+                string presetPath = !string.IsNullOrEmpty(presetArg) && File.Exists(presetArg)
+                    ? presetArg
+                    : Path.Combine(presetsDir, string.IsNullOrEmpty(presetArg) ? "enginefixes_ab.json" : (presetArg.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ? presetArg : presetArg + ".json"));
+                if (!File.Exists(presetPath)) throw new FileNotFoundException($"Preset not found: {presetPath}");
+                presetText = File.ReadAllText(presetPath, Encoding.UTF8);
+                displayName = Path.GetFileName(presetPath);
+            }
             using var client = new LiveHttpClient(timeoutSec: 15.0);
             string cfgRaw = client.GetRaw("/snapshot/configs");
             using var cfgDoc = JsonDocument.Parse(cfgRaw);
@@ -779,7 +801,7 @@ internal static class Program
                     existingKeys.Add($"bepinex:{g}:{sec}:{k}");
                 }
             }
-            using var pDoc = JsonDocument.Parse(File.ReadAllText(presetPath, Encoding.UTF8));
+            using var pDoc = JsonDocument.Parse(presetText);
             int checkedCount = 0;
             int missing = 0;
             if (pDoc.RootElement.TryGetProperty("phases", out var phases) && phases.ValueKind == JsonValueKind.Array)
@@ -822,7 +844,7 @@ internal static class Program
                 }
             }
             Console.WriteLine(missing == 0
-                ? $"[OK] All {checkedCount} BepInEx mutator key(s) in '{Path.GetFileName(presetPath)}' exist live."
+                ? $"[OK] All {checkedCount} BepInEx mutator key(s) in '{displayName}' exist live."
                 : $"[FAIL] {missing} of {checkedCount} BepInEx key(s) stale/missing.");
             return missing == 0 ? 0 : 1;
         }
@@ -839,7 +861,8 @@ internal static class Program
         }
         bool wait = !HasFlag(args, "--no-wait");
         bool asJson = HasFlag(args, "--json-out");
-        return LiveOrchestrator.RunBenchAndAnalyze(specBody, wait, asJson, GetOpt(args, "--out", "-o"));
+        bool allowUi = HasFlag(args, "--allow-ui");
+        return LiveOrchestrator.RunBenchAndAnalyze(specBody, wait, asJson, GetOpt(args, "--out", "-o"), allowUi);
     }
 
     private static string ReadBodyArg(string[] args)

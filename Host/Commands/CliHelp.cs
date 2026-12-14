@@ -665,14 +665,15 @@ EXAMPLES
             "bench" => """
 USAGE
   telem bench --list
-  telem bench --validate [<preset_or_file>]
-  telem bench [--preset <name> | --file <spec.json|->] [--no-wait] [--json-out] [-o <file>]
+  telem bench --validate [--file <spec.json|-> | --preset <name> | <preset_or_file>]
+  telem bench [--preset <name> | --file <spec.json|->] [--allow-ui] [--no-wait] [--json-out] [-o <file>]
 
 DESCRIPTION
   Runs a bracketed interleaved A/B benchmark (Base_0 -> Test_0 -> Base_1 -> ...) with automatic
   config mutation, weather/camera lock (or deterministic camera_pan for temporal shaders), optional
-  paired per-phase screenshots, GPU clock-drift confound checking (>8% drift warning), and guaranteed
-  config/state rollback on completion, abort, or disconnect. Requires Enable Remote Control in F12.
+  paired per-phase screenshots, screen/GPU-clock/bot-drift confound checking, bracketed delta
+  reporting, and guaranteed config/state rollback on completion, abort, or disconnect. Requires
+  Enable Remote Control in F12.
 
 BUILT-IN PRESETS (in BepInEx/plugins/ODT-Telemetry/presets/)
   sun_shadows.json       Sun shadow distance, cascades, DistantShadow, and overcast cutoff sweep
@@ -684,9 +685,10 @@ BUILT-IN PRESETS (in BepInEx/plugins/ODT-Telemetry/presets/)
 
 OPTIONS
   --list               List all installed preset .json files and descriptions
-  --validate [preset]  Verify every bepinex:* mutator key in a preset exists in live /snapshot/configs
+  --validate [preset]  Verify every bepinex:* mutator key in --file/--preset/<arg> exists live
   --preset <name>      Run a built-in preset by filename (e.g. sun_shadows.json)
   --file <path|->      Run a custom ExperimentSpec JSON file or '-' stdin (see 'telem help mutators')
+  --allow-ui           Allow starting a raid benchmark even when screen != BattleUI (e.g. Inventory)
   --no-wait            Return immediately after starting the benchmark without polling/analyzing
   --json-out           Emit structured JSON analysis instead of Markdown
   -o, --out <file>     Write analysis output to a file
@@ -694,6 +696,7 @@ OPTIONS
 EXAMPLES
   telem bench --list
   telem bench --validate sun_shadows.json
+  telem bench --validate --file custom_ab.json
   telem bench --preset bots_pause_ab.json
   telem bench --file examples\presets\ab_config_toggle.json
 """,

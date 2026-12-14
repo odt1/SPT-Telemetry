@@ -736,5 +736,76 @@ internal static class HostV2Tests
         string leakCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
         assert(leakCs.Contains("LastMsgSigCache", StringComparison.Ordinal) && leakCs.Contains("GetOrComputeMessageSigs", StringComparison.Ordinal) && leakCs.Contains("_lastUnityMsgCache", StringComparison.Ordinal) && leakCs.Contains("_lastBepInExMsgCache", StringComparison.Ordinal),
             "LeakWatchdogDomain must include thread-safe 1-slot fast path for OnUnityLogMessage and OnBepInExLogEvent");
+
+        // 7. Bench --validate --file fix, BattleUI guard, bracketed deltas + confounds, PauseAI SAIN/ORBIT hooks, compact /status probe summary
+        string progCs = File.ReadAllText(Path.Combine(modRoot, "Host", "Program.cs"), Encoding.UTF8);
+        assert(progCs.Contains("string fileArg = GetOpt(args, \"--file\");", StringComparison.Ordinal)
+            && progCs.Contains("Spec file not found:", StringComparison.Ordinal)
+            && progCs.Contains("--allow-ui", StringComparison.Ordinal),
+            "Program.cs bench --validate must honor --file first and wire --allow-ui");
+
+        string botsCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "BotsDomain.cs"), Encoding.UTF8);
+        assert(botsCs.Contains("SAIN.Components.GameWorldComponent", StringComparison.Ordinal)
+            && botsCs.Contains("SAIN.Components.CoverFinderComponent", StringComparison.Ordinal)
+            && botsCs.Contains("Orbit.Core.OrbitManager", StringComparison.Ordinal)
+            && botsCs.Contains("Orbit.Looting.OrbitLootHandler", StringComparison.Ordinal),
+            "BotsDomain.SetAiPaused must optionally pause SAIN and ORBIT AI loops");
+
+        string probeCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
+        assert(probeCs.Contains("GetStatusSummary()", StringComparison.Ordinal)
+            && probeCs.Contains("full_endpoint = \"/probe/status\"", StringComparison.Ordinal)
+            && pluginCs.Contains("probe = _probes.GetStatusSummary()", StringComparison.Ordinal),
+            "Plugin.BuildStatus must use compact SurgicalProbeRunner.GetStatusSummary()");
+
+        string benchTmp = Path.Combine(Path.GetTempPath(), "odt_telem_bench_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(benchTmp);
+        try
+        {
+            File.WriteAllText(Path.Combine(benchTmp, "phases.json"), """
+            {
+              "phases": [
+                { "Index": 0, "Name": "Base_0", "IsBaseline": true },
+                { "Index": 1, "Name": "Test_OFF", "IsBaseline": false },
+                { "Index": 2, "Name": "Base_1", "IsBaseline": true }
+              ]
+            }
+            """, Encoding.UTF8);
+            File.WriteAllText(Path.Combine(benchTmp, "events.jsonl"),
+                "{\"qpc_ticks\":100,\"type\":\"screen_change\",\"source\":\"ui\",\"data\":{\"from\":\"BattleUI\",\"to\":\"Inventory\"}}\n",
+                Encoding.UTF8);
+            var sbCsv = new StringBuilder();
+            sbCsv.AppendLine("qpc_ticks,frame,time_s,phase_idx,is_settle,dt_ms,main_thread_ms,draw_calls,setpass,shadow_casters,batches,skinned_meshes,cam_count,main_total_ms,main_cull_ms,main_draw_ms,optic_total_ms,optic_cull_ms,optic_draw_ms,other_cams_ms,stage_early_ms,stage_fixed_ms,stage_update_ms,stage_prelate_ms,stage_postlate_ms,gc_gen0_delta,mono_heap_mb,gc_mode,is_scoped,cam_turn_deg,pos_x,pos_y,pos_z,yaw,pitch,sun_alt,clouds,fog,rain,sun_intensity,sun_shadows,shadow_cascades,shadow_dist,lod_bias,indoor,bots_alive,bots_active,bots_combat,bots_visible,bots_30m,bots_80m,bots_loading,bots_delayed,ragdolls_active,animators_active,smoothie_lod_skipped,distant_shadow_rem,render_thread_ms,stage_present_wait_ms,vram_local_mb,vram_nonlocal_mb,vram_budget_mb,gpu_util_pct,gpu_clock_mhz,gpu_temp_c,gpu_throttle_mask,physics_bodies,physics_sim_active,bots_dormant,first_chance_exc_rate");
+            void AddPhase(int pIdx, double dt, double upd, int bots, int cbt, int phys)
+            {
+                for (int k = 0; k < 5; k++)
+                    sbCsv.AppendLine($"{1000 + pIdx * 100 + k},{pIdx * 10 + k},{(pIdx * 5 + k * 0.01):F3},{pIdx},0,{dt:F3},{dt:F3},3000,500,100,200,20,1,2,1,1,0,0,0,0,0.1,0.2,{upd:F3},2.0,3.0,0,4000,1,0,0,0,0,0,0,0,40,0,0,0,1,2,1,30,3,0,{bots},{bots},{cbt},2,0,0,0,0,0,{bots},0,0,0,0.5,4000,50,15000,45,2800,60,0,1,{phys},0,0");
+            }
+            AddPhase(0, 10.0, 4.0, 20, 2, 0);
+            AddPhase(1, 12.0, 5.5, 22, 6, 1);
+            AddPhase(2, 10.0, 4.0, 20, 2, 0);
+            File.WriteAllText(Path.Combine(benchTmp, "frames.csv"), sbCsv.ToString(), Encoding.UTF8);
+
+            string benchMd = LiveOrchestrator.AnalyzeBenchCapture(benchTmp, asJson: false);
+            assert(benchMd.Contains("## Bracketed Deltas (Test - Flanking Baseline Avg)", StringComparison.Ordinal)
+                && benchMd.Contains("`Test_OFF`", StringComparison.Ordinal)
+                && benchMd.Contains("+2.000 ms", StringComparison.Ordinal)
+                && benchMd.Contains("+1.500 ms", StringComparison.Ordinal)
+                && benchMd.Contains("SCREEN_CHANGE_CONFOUND", StringComparison.Ordinal)
+                && benchMd.Contains("BOT_DRIFT_CONFOUND", StringComparison.Ordinal)
+                && benchMd.Contains("PHYSICS_SIM_DRIFT", StringComparison.Ordinal),
+                $"AnalyzeBenchCapture Markdown missing expected deltas/confounds:\n{benchMd}");
+
+            string benchJs = LiveOrchestrator.AnalyzeBenchCapture(benchTmp, asJson: true);
+            assert(benchJs.Contains("\"screen_change_confound\": true", StringComparison.Ordinal)
+                && benchJs.Contains("\"bot_drift_confound\": true", StringComparison.Ordinal)
+                && benchJs.Contains("\"physics_sim_drift_confound\": true", StringComparison.Ordinal)
+                && benchJs.Contains("\"delta_p50_ms\":2.000", StringComparison.Ordinal)
+                && benchJs.Contains("\"delta_update_ms\":1.500", StringComparison.Ordinal),
+                $"AnalyzeBenchCapture JSON missing expected fields:\n{benchJs}");
+        }
+        finally
+        {
+            try { Directory.Delete(benchTmp, recursive: true); } catch { }
+        }
     }
 }

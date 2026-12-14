@@ -99,6 +99,7 @@ internal sealed class SurgicalProbeRunner
     private int _startFrame;
     private readonly List<string> _warnings = new();
     private object _lastResult;
+    private object _lastSummary;
     private string _saveDir;
     private volatile Task _lastWriteTask;
 
@@ -264,6 +265,18 @@ internal sealed class SurgicalProbeRunner
         };
     }
 
+    internal object GetStatusSummary()
+    {
+        bool running = _activeSession != null;
+        return new
+        {
+            running,
+            name = _spec?.Name,
+            remaining_sec = running ? Math.Max(0f, _endAt - Time.realtimeSinceStartup) : 0f,
+            last_result = _lastSummary
+        };
+    }
+
     internal void Shutdown()
     {
         if (_activeSession != null)
@@ -387,6 +400,26 @@ internal sealed class SurgicalProbeRunner
             warnings = _warnings.ToArray(),
             by_mod = byMod,
             methods = rows
+        };
+
+        _lastSummary = new
+        {
+            status = "completed",
+            name = _spec?.Name,
+            elapsed_sec = Math.Round(elapsed, 3),
+            frames,
+            stack_walks = stackWalks,
+            warnings_count = _warnings.Count,
+            methods_instrumented = rows.Length,
+            methods_hit = rows.Count(r => r.calls > 0),
+            mods_count = byMod.Length,
+            top_mods = byMod.Take(5).Select(m => new
+            {
+                mod = m.mod_name ?? m.key,
+                self_ms_per_frame = m.self_ms_per_frame,
+                inclusive_ms_per_frame = m.inclusive_ms_per_frame
+            }).ToArray(),
+            full_endpoint = "/probe/status"
         };
 
         if (!string.IsNullOrEmpty(_saveDir))

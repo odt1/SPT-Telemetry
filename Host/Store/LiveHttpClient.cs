@@ -75,6 +75,30 @@ internal sealed class LiveHttpClient : IDisposable
     }
 
     /// <summary>
+    /// Reads current in_raid and screen name from /status for preflight bench guards.
+    /// </summary>
+    public bool TryGetScreenState(out bool inRaid, out string screen)
+    {
+        inRaid = false;
+        screen = string.Empty;
+        try
+        {
+            string raw = GetRaw("/status");
+            using var doc = JsonDocument.Parse(raw);
+            var r = UnwrapData(doc.RootElement);
+            if (r.TryGetProperty("in_raid", out var ir) && ir.ValueKind == JsonValueKind.True)
+                inRaid = true;
+            if (r.TryGetProperty("screen", out var sc) && sc.ValueKind == JsonValueKind.String)
+                screen = sc.GetString() ?? string.Empty;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Preflight check warning if EngineFixes 'Disable all fixes (A/B test)' is left ON before a capture/bench.
     /// </summary>
     public bool CheckEngineFixesDisabledAllWarning()

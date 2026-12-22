@@ -163,6 +163,11 @@ internal static class ModOwnership
         }
 
         string clean = assemblyName.Trim();
+        int comma = clean.IndexOf(',');
+        if (comma > 0)
+        {
+            clean = clean.Substring(0, comma).Trim();
+        }
         if (clean.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
         {
             clean = clean.Substring(0, clean.Length - 4);
@@ -273,6 +278,8 @@ internal static class ModOwnership
             || name.StartsWith("EFT.", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("com.nvidia.reflex", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("Il2Cpp", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("Sirenix.", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("UnityAsyncOperationsExtensions", StringComparison.OrdinalIgnoreCase)
             || name.Equals("NLog", StringComparison.OrdinalIgnoreCase)
             || name.Equals("Newtonsoft.Json", StringComparison.OrdinalIgnoreCase);
     }

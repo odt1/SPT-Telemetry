@@ -34,7 +34,7 @@ internal sealed class Il2CppResolveBatchResult
 // plus shared SPT 5.0 IL2CPP runtime helpers (Boehm GC stats, Il2CppObjectPool pressure, headless/raid checks).
 internal static class Il2CppSymbolResolver
 {
-    private const ulong MaxMethodBodyDeltaBytes = 0x100000UL; // 1 MB safety cap between adjacent method prologues
+    private const ulong MaxMethodBodyDeltaBytes = 0x10000UL; // 64 KB cap avoids false matches across unmapped native/runtime gaps
 
     private readonly struct CaveRange
     {
@@ -183,7 +183,9 @@ internal static class Il2CppSymbolResolver
         var asmNames = new string[numAssemblies];
         for (int i = 0; i < numAssemblies; i++)
         {
-            asmNames[i] = br.ReadString();
+            string rawName = br.ReadString();
+            int comma = rawName.IndexOf(',');
+            asmNames[i] = comma > 0 ? rawName.Substring(0, comma).Trim() : rawName;
         }
 
         fs.Seek(dataOffset, SeekOrigin.Begin);

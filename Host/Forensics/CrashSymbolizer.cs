@@ -22,7 +22,7 @@ namespace OdtTelemetry.Host.Forensics;
 /// </summary>
 internal static class CrashSymbolizer
 {
-    private const ulong MaxIl2CppBodyDeltaBytes = 0x100000UL;
+    private const ulong MaxIl2CppBodyDeltaBytes = 0x10000UL;
     private const uint SYMOPT_UNDNAME = 0x00000002;
     private const uint SYMOPT_LOAD_LINES = 0x00000010;
     private const uint SYMOPT_FAVOR_COMPRESSED = 0x00800000;

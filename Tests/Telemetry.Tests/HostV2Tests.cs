@@ -976,7 +976,97 @@ internal static class HostV2Tests
             assert(!h.Contains('\u2014') && !h.Contains('\u2013'), $"CliHelp for '{cmd}' contains em/en dash");
         }
         string actHelp = CliHelp.GetHelpText("actions");
-        foreach (string a in new[] { "il2cpp/resolve_rva", "ue/eval", "ue/inspect", "ue/hooks", "ue/ui" })
+        foreach (string a in new[] { "il2cpp/resolve_rva", "il2cpp/dump_type", "ue/eval", "ue/inspect", "ue/hooks", "ue/ui" })
             assert(actHelp.Contains(a, StringComparison.Ordinal), $"CliHelp actions missing '{a}'");
+
+        // 5. Phase 2.5 platform additions: @ue + IL2CPP collections/unwrapping, il2cpp/dump_type, TelemetryBus F10 export, console commands
+        string inspectCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LiveInspector.cs"), Encoding.UTF8);
+        assert(inspectCs.Contains("\"@ue\"", StringComparison.Ordinal)
+            && inspectCs.Contains("UnwrapIl2CppObject", StringComparison.Ordinal)
+            && inspectCs.Contains("TryReadIl2CppCollectionIndex", StringComparison.Ordinal)
+            && inspectCs.Contains("Il2CppSystem.Array", StringComparison.Ordinal),
+            "LiveInspector must support @ue shorthand, IL2CPP derived-type unwrapping, and IL2CPP collections");
+
+        string il2cppCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "Il2CppDiagDomain.cs"), Encoding.UTF8);
+        assert(il2cppCs.Contains("\"dump_type\"", StringComparison.Ordinal)
+            && il2cppCs.Contains("il2cpp_field_get_offset", StringComparison.Ordinal)
+            && il2cppCs.Contains("ReadClassInjectorStats", StringComparison.Ordinal)
+            && il2cppCs.Contains("GetRegisteredCavesSnapshot", StringComparison.Ordinal),
+            "Il2CppDiagDomain must expose il2cpp/dump_type, ClassInjector stats, and registered_caves");
+
+        string bundlerCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "ReplaySnapshotBundler.cs"), Encoding.UTF8);
+        assert(bundlerCs.Contains("GetRegisteredExternalSnapshotNames", StringComparison.Ordinal)
+            && bundlerCs.Contains("ext_", StringComparison.Ordinal),
+            "ReplaySnapshotBundler must export TelemetryBus external snapshots into ext_<name>.json on F10");
+
+        string pluginCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
+        assert(pluginCs.Contains("\"telem.ue\"", StringComparison.Ordinal)
+            && pluginCs.Contains("\"telem.bench\"", StringComparison.Ordinal),
+            "Plugin.cs must register telem.ue and telem.bench console commands");
+
+        // 6. Behavioral test: BenchRunner UNITY_EXPLORER_UI_OPEN confound + Unity 6 SetPass fallback when Draws == -1
+        string tmp25 = Path.Combine(Path.GetTempPath(), "odt_telem_p25_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp25);
+        try
+        {
+            File.WriteAllText(Path.Combine(tmp25, "phases.json"), """
+            {
+              "unity_explorer_ui_open": true,
+              "phases": [
+                { "Index": 0, "Name": "Base_0", "IsBaseline": true },
+                { "Index": 1, "Name": "Test_A", "IsBaseline": false },
+                { "Index": 2, "Name": "Base_1", "IsBaseline": true }
+              ]
+            }
+            """, Encoding.UTF8);
+            File.WriteAllText(Path.Combine(tmp25, "frames.csv"),
+                "qpc_ticks,frame,time_s,phase_idx,is_settle,dt_ms,draw_calls,setpass,gpu_clock_mhz\n" +
+                "1000,1,0.0,0,0,8.33,-1,420,2580\n" +
+                "2000,2,0.1,1,0,8.10,-1,380,2580\n" +
+                "3000,3,0.2,2,0,8.33,-1,420,2580\n",
+                Encoding.UTF8);
+
+            string md = LiveOrchestrator.AnalyzeBenchCapture(tmp25, asJson: false);
+            assert(md.Contains("UNITY_EXPLORER_UI_OPEN", StringComparison.Ordinal)
+                && md.Contains("| SetPass |", StringComparison.Ordinal)
+                && md.Contains("| 420 |", StringComparison.Ordinal),
+                $"AnalyzeBenchCapture Markdown missing UNITY_EXPLORER_UI_OPEN or SetPass fallback:\n{md}");
+
+            string js = LiveOrchestrator.AnalyzeBenchCapture(tmp25, asJson: true);
+            assert(js.Contains("\"unity_explorer_ui_confound\": true", StringComparison.Ordinal)
+                && js.Contains("\"setpass\":420", StringComparison.Ordinal),
+                $"AnalyzeBenchCapture JSON missing unity_explorer_ui_confound or setpass:\n{js}");
+
+            // 7. Behavioral test: SessionHeartbeatRow 19-col SPT 5.0 CSV + 17-col legacy CSV backward compat
+            string hb19 = Path.Combine(tmp25, "hb19");
+            Directory.CreateDirectory(hb19);
+            File.WriteAllText(Path.Combine(hb19, "session_heartbeat.csv"),
+                "utc,qpc_ticks,uptime_s,map,phase,fps_p50,fps_p95,ram_private_mb,mono_used_mb,vram_local_mb,vram_nonlocal_mb,asset_bundles,objects_factory_pools,mip_uploads_total,bots_alive,physics_bodies,errors_real_total,coreclr_heap_mb,il2cpp_pool_live\n" +
+                "2026-12-22T20:00:00Z,100,10.0,menu,menu,120.0,115.0,2100.5,340.2,1800.0,200.0,12,0,50,0,0,0,72.45,4321\n",
+                Encoding.UTF8);
+            using (var cap19 = CaptureHandle.Open(hb19))
+            {
+                var rows19 = cap19.ReadHeartbeat();
+                assert(rows19.Count == 1 && Math.Abs(rows19[0].CoreClrHeapMb - 72.45) < 0.01 && rows19[0].Il2CppPoolLive == 4321,
+                    $"Expected 19-col heartbeat CoreClrHeapMb=72.45 & Il2CppPoolLive=4321, got {rows19.Count} rows");
+            }
+
+            string hb17 = Path.Combine(tmp25, "hb17");
+            Directory.CreateDirectory(hb17);
+            File.WriteAllText(Path.Combine(hb17, "session_heartbeat.csv"),
+                "utc,qpc_ticks,uptime_s,map,phase,fps_p50,fps_p95,ram_private_mb,mono_used_mb,vram_local_mb,vram_nonlocal_mb,asset_bundles,objects_factory_pools,mip_uploads_total,bots_alive,physics_bodies,errors_real_total\n" +
+                "2026-12-22T20:00:00Z,100,10.0,menu,menu,120.0,115.0,2100.5,340.2,1800.0,200.0,12,0,50,0,0,0\n",
+                Encoding.UTF8);
+            using (var cap17 = CaptureHandle.Open(hb17))
+            {
+                var rows17 = cap17.ReadHeartbeat();
+                assert(rows17.Count == 1 && rows17[0].CoreClrHeapMb < 0 && rows17[0].Il2CppPoolLive == -1,
+                    "Legacy 17-col heartbeat must default CoreClrHeapMb and Il2CppPoolLive to -1");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmp25, recursive: true); } catch { }
+        }
     }
 }

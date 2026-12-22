@@ -411,11 +411,14 @@ internal static class LiveOrchestrator
         string phasesJson = cap.ReadText("phases.json");
         var phaseNames = new Dictionary<int, string>();
         var phaseIsBaseline = new Dictionary<int, bool>();
+        bool ueUiConfound = false;
         if (!string.IsNullOrEmpty(phasesJson))
         {
             try
             {
                 using var pdoc = JsonDocument.Parse(phasesJson);
+                if (TryGetBoolCi(pdoc.RootElement, "unity_explorer_ui_open", "UnityExplorerUiOpen") == true)
+                    ueUiConfound = true;
                 if (pdoc.RootElement.TryGetProperty("phases", out var arr) && arr.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var p in arr.EnumerateArray())
@@ -452,6 +455,10 @@ internal static class LiveOrchestrator
                     {
                         string detail = er.TryGetProperty("data", out var data) ? data.GetRawText() : etype;
                         screenEvents.Add(detail);
+                    }
+                    else if (string.Equals(etype, "unity_explorer_ui_open", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ueUiConfound = true;
                     }
                 }
                 catch { }
@@ -547,6 +554,7 @@ internal static class LiveOrchestrator
         bool screenConfound = screenEvents.Count > 0;
         bool botDriftConfound = phaseRows.Count >= 2 && ((maxBotsAlive - minBotsAlive) >= 2.0 || (maxBotsCombat - minBotsCombat) >= 3.0);
         bool physSimConfound = hasPhysSim && phaseRows.Count >= 2 && (maxPhysSim - minPhysSim) >= 0.25;
+        bool useSetpassCol = phaseRows.Count > 0 && phaseRows.All(p => (p.Sum.DrawCallsMean ?? -1) < 0) && phaseRows.Any(p => (p.Sum.SetpassMean ?? -1) >= 0);
 
         if (asJson)
         {
@@ -556,11 +564,13 @@ internal static class LiveOrchestrator
               .Append(",\n  \"screen_change_confound\": ").Append(screenConfound ? "true" : "false")
               .Append(",\n  \"bot_drift_confound\": ").Append(botDriftConfound ? "true" : "false")
               .Append(",\n  \"physics_sim_drift_confound\": ").Append(physSimConfound ? "true" : "false")
+              .Append(",\n  \"unity_explorer_ui_confound\": ").Append(ueUiConfound ? "true" : "false")
               .Append(",\n  \"phases\": [\n");
             for (int i = 0; i < phaseRows.Count; i++)
             {
                 var (idx, nm, isBase, sum, botsA, botsC, physS) = phaseRows[i];
-                js.Append($"    {{\"index\":{idx},\"name\":{JsonStr(nm)},\"is_baseline\":{(isBase ? "true" : "false")},\"frames\":{sum.Count},\"mean_dt_ms\":{sum.MeanDtMs.ToString("F3", CultureInfo.InvariantCulture)},\"p50_dt_ms\":{sum.P50DtMs.ToString("F3", CultureInfo.InvariantCulture)},\"fps_p50\":{sum.FpsP50.ToString("F1", CultureInfo.InvariantCulture)},\"p95_dt_ms\":{sum.P95DtMs.ToString("F3", CultureInfo.InvariantCulture)},\"main_ms\":{(sum.MainThreadP50Ms ?? 0).ToString("F2", CultureInfo.InvariantCulture)},\"render_ms\":{(sum.RenderThreadP50Ms ?? 0).ToString("F2", CultureInfo.InvariantCulture)},\"draws\":{(sum.DrawCallsMean ?? 0).ToString("F0", CultureInfo.InvariantCulture)},\"bots_alive\":{botsA.ToString("F1", CultureInfo.InvariantCulture)},\"bots_combat\":{botsC.ToString("F1", CultureInfo.InvariantCulture)},\"phys_sim_pct\":{(physS >= 0 ? (physS * 100.0).ToString("F0", CultureInfo.InvariantCulture) : "null")},\"gpu_util_pct\":{(sum.GpuUtilMeanPct ?? 0).ToString("F0", CultureInfo.InvariantCulture)},\"gpu_clock_mhz\":{(sum.GpuClockMedianMhz ?? 0).ToString("F0", CultureInfo.InvariantCulture)}}}");
+                string spStr = sum.SetpassMean.HasValue ? sum.SetpassMean.Value.ToString("F0", CultureInfo.InvariantCulture) : "null";
+                js.Append($"    {{\"index\":{idx},\"name\":{JsonStr(nm)},\"is_baseline\":{(isBase ? "true" : "false")},\"frames\":{sum.Count},\"mean_dt_ms\":{sum.MeanDtMs.ToString("F3", CultureInfo.InvariantCulture)},\"p50_dt_ms\":{sum.P50DtMs.ToString("F3", CultureInfo.InvariantCulture)},\"fps_p50\":{sum.FpsP50.ToString("F1", CultureInfo.InvariantCulture)},\"p95_dt_ms\":{sum.P95DtMs.ToString("F3", CultureInfo.InvariantCulture)},\"main_ms\":{(sum.MainThreadP50Ms ?? 0).ToString("F2", CultureInfo.InvariantCulture)},\"render_ms\":{(sum.RenderThreadP50Ms ?? 0).ToString("F2", CultureInfo.InvariantCulture)},\"draws\":{(sum.DrawCallsMean ?? 0).ToString("F0", CultureInfo.InvariantCulture)},\"setpass\":{spStr},\"bots_alive\":{botsA.ToString("F1", CultureInfo.InvariantCulture)},\"bots_combat\":{botsC.ToString("F1", CultureInfo.InvariantCulture)},\"phys_sim_pct\":{(physS >= 0 ? (physS * 100.0).ToString("F0", CultureInfo.InvariantCulture) : "null")},\"gpu_util_pct\":{(sum.GpuUtilMeanPct ?? 0).ToString("F0", CultureInfo.InvariantCulture)},\"gpu_clock_mhz\":{(sum.GpuClockMedianMhz ?? 0).ToString("F0", CultureInfo.InvariantCulture)}}}");
                 js.Append(i + 1 < phaseRows.Count ? ",\n" : "\n");
             }
             js.Append("  ],\n  \"deltas\": [\n");
@@ -580,12 +590,14 @@ internal static class LiveOrchestrator
         var sb = new StringBuilder();
         sb.AppendLine($"# Benchmark Phase Summary: `{cap.CaptureId}`");
         sb.AppendLine();
-        sb.AppendLine("| Phase | Name | Frames | mean ms | p50 dt ms | FPS p50 | p95 dt ms | Main ms | Render ms | Draws | Bots (Cbt) | PhysSim | GPU Util% | GPU Clock MHz |");
+        string drawColHeader = useSetpassCol ? "SetPass" : "Draws";
+        sb.AppendLine($"| Phase | Name | Frames | mean ms | p50 dt ms | FPS p50 | p95 dt ms | Main ms | Render ms | {drawColHeader} | Bots (Cbt) | PhysSim | GPU Util% | GPU Clock MHz |");
         sb.AppendLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         foreach (var (idx, nm, _, sum, botsA, botsC, physS) in phaseRows)
         {
             string physCol = physS >= 0 ? $"{physS * 100.0:F0}%" : "-";
-            sb.AppendLine($"| {idx} | `{nm}` | {sum.Count} | {sum.MeanDtMs:F3} | **{sum.P50DtMs:F3}** | {sum.FpsP50:F1} | {sum.P95DtMs:F3} | {sum.MainThreadP50Ms ?? 0:F2} | {sum.RenderThreadP50Ms ?? 0:F2} | {sum.DrawCallsMean ?? 0:F0} | {botsA:F0} ({botsC:F1}) | {physCol} | {sum.GpuUtilMeanPct ?? 0:F0}% | {sum.GpuClockMedianMhz ?? 0:F0} |");
+            double drawOrSetpass = useSetpassCol ? (sum.SetpassMean ?? 0) : (sum.DrawCallsMean ?? 0);
+            sb.AppendLine($"| {idx} | `{nm}` | {sum.Count} | {sum.MeanDtMs:F3} | **{sum.P50DtMs:F3}** | {sum.FpsP50:F1} | {sum.P95DtMs:F3} | {sum.MainThreadP50Ms ?? 0:F2} | {sum.RenderThreadP50Ms ?? 0:F2} | {drawOrSetpass:F0} | {botsA:F0} ({botsC:F1}) | {physCol} | {sum.GpuUtilMeanPct ?? 0:F0}% | {sum.GpuClockMedianMhz ?? 0:F0} |");
         }
 
         if (deltas.Count > 0)
@@ -600,6 +612,12 @@ internal static class LiveOrchestrator
                 string fmtOpt(double? v) => v.HasValue ? $"{v.Value:+0.000;-0.000;0.000} ms" : "-";
                 sb.AppendLine($"| `{d.Name}` | {d.DMean:+0.000;-0.000;0.000} ms | **{d.DP50:+0.000;-0.000;0.000} ms** | {d.DFps:+0.0;-0.0;0.0} | {fmtOpt(d.DUpd)} | {fmtOpt(d.DPreL)} | {fmtOpt(d.DPostL)} | {d.DCbt:+0.0;-0.0;0.0} |");
             }
+        }
+
+        if (ueUiConfound)
+        {
+            sb.AppendLine();
+            sb.AppendLine("> **[WARN] UNITY_EXPLORER_UI_OPEN**: UnityExplorerXDX overlay was visible during benchmark measurement, adding Canvas/UI CPU & GPU overhead. Hide UnityExplorer (`F7` or `telem ue ui --hide`) and re-run.");
         }
 
         if (screenConfound)

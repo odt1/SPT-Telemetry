@@ -100,6 +100,28 @@ internal static class Il2CppSymbolResolver
         }
     }
 
+    internal static object[] GetRegisteredCavesSnapshot()
+    {
+        lock (CaveLock)
+        {
+            if (RegisteredCaves.Count == 0) return Array.Empty<object>();
+            var arr = new object[RegisteredCaves.Count];
+            for (int i = 0; i < RegisteredCaves.Count; i++)
+            {
+                var c = RegisteredCaves[i];
+                arr[i] = new
+                {
+                    name = c.Name,
+                    assembly = c.AssemblyName,
+                    start_hex = $"0x{c.Start:X}",
+                    end_hex = $"0x{c.End:X}",
+                    size_bytes = c.End - c.Start
+                };
+            }
+            return arr;
+        }
+    }
+
     internal static void EnsureInitialized()
     {
         if (_initialized) return;

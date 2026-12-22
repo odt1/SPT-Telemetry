@@ -269,6 +269,43 @@ internal static class ReplaySnapshotBundler
                             });
                         }
                     }
+
+                    // Sweep companion-mod external snapshots registered via TelemetryBus.RegisterSnapshot(...)
+                    var builtInNames = new HashSet<string>(
+                        DomainSnapshots.Select(s => s.SnapshotName),
+                        StringComparer.OrdinalIgnoreCase);
+                    var emptyQuery = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string extName in TelemetryBus.GetRegisteredExternalSnapshotNames())
+                    {
+                        if (builtInNames.Contains(extName)) continue;
+                        if (!registry.TryGetSnapshot(extName, out var extHandler)) continue;
+                        string fileName = $"ext_{RingRecorder.SanitizeToken(extName)}.json";
+                        var sw = Stopwatch.StartNew();
+                        try
+                        {
+                            object data = extHandler(emptyQuery);
+                            sw.Stop();
+                            payload.Snapshots.Add(new CapturedSnapshotItem
+                            {
+                                Key = $"ext_{extName}",
+                                FileName = fileName,
+                                Data = data,
+                                CaptureMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2)
+                            });
+                        }
+                        catch (Exception ex)
+                        {
+                            sw.Stop();
+                            payload.Snapshots.Add(new CapturedSnapshotItem
+                            {
+                                Key = $"ext_{extName}",
+                                FileName = fileName,
+                                Data = new { error = ex.Message, exception = ex.GetType().FullName },
+                                CaptureMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                                Error = ex.Message
+                            });
+                        }
+                    }
                 }
                 finally
                 {

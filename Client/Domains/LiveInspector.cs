@@ -10,6 +10,7 @@ using EFT.CameraControl;
 using HarmonyLib;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
+using Il2CppInterop.Runtime.Runtime;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 using UnityEngine;
@@ -261,7 +262,7 @@ internal static class LiveInspector
                 }
             }
 
-            current = next;
+            current = UnwrapIl2CppObject(next);
             bool isDestroyed = IsDestroyedUnityObject(current, out string destroyedLabel);
             if (current == null || isDestroyed)
             {
@@ -512,16 +513,195 @@ internal static class LiveInspector
                 {
                     if (cur == elemIdx)
                     {
-                        value = item;
+                        value = UnwrapIl2CppObject(item);
                         valueType = value?.GetType() ?? typeof(object);
                         return true;
                     }
                     if (++cur > 10000) break;
                 }
             }
+            if (target is Il2CppSystem.Array ilArr)
+            {
+                if (elemIdx >= ilArr.Length) return false;
+                value = UnwrapIl2CppObject(ilArr.GetValue(elemIdx));
+                valueType = value?.GetType() ?? typeof(object);
+                return true;
+            }
+        }
+
+        // IL2CPP generic collections (Il2CppSystem.Collections.Generic.List<T>, Dictionary<K,V>, HashSet<T>, etc.)
+        if (TryReadIl2CppCollectionIndex(target, unquoted, quoted, out value, out valueType))
+        {
+            return true;
         }
 
         return false;
+    }
+
+    private static bool TryReadIl2CppCollectionIndex(object target, string unquoted, bool quoted, out object value, out Type valueType)
+    {
+        value = null;
+        valueType = null;
+        if (target == null) return false;
+
+        Type t = target.GetType();
+        const BindingFlags pubInst = BindingFlags.Public | BindingFlags.Instance;
+
+        // 1. Direct Item[index] property (covers Il2CppSystem.Collections.Generic.List<T>, Dictionary<K,V>, Il2CppArrayBase<T>)
+        try
+        {
+            foreach (var p in t.GetProperties(pubInst))
+            {
+                if (!p.CanRead || p.Name != "Item") continue;
+                var idxParams = p.GetIndexParameters();
+                if (idxParams.Length != 1) continue;
+                Type keyType = idxParams[0].ParameterType;
+
+                if (keyType == typeof(int) && !quoted &&
+                    int.TryParse(unquoted, NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx))
+                {
+                    if (idx < 0) return false;
+                    int? count = TryGetEnumerableCount(target);
+                    if (count.HasValue && idx >= count.Value) return false;
+                    value = UnwrapIl2CppObject(p.GetValue(target, new object[] { idx }));
+                    valueType = value?.GetType() ?? p.PropertyType;
+                    return true;
+                }
+
+                if (keyType == typeof(string))
+                {
+                    var containsKey = t.GetMethod("ContainsKey", pubInst, null, new[] { typeof(string) }, null);
+                    if (containsKey != null && containsKey.Invoke(target, new object[] { unquoted }) is bool has && !has)
+                        continue;
+                    value = UnwrapIl2CppObject(p.GetValue(target, new object[] { unquoted }));
+                    valueType = value?.GetType() ?? p.PropertyType;
+                    return true;
+                }
+
+                if (TryConvertIndexKey(unquoted, keyType, out object typedKey))
+                {
+                    var containsKey = t.GetMethod("ContainsKey", pubInst, null, new[] { keyType }, null);
+                    if (containsKey != null && containsKey.Invoke(target, new object[] { typedKey }) is bool has && !has)
+                        continue;
+                    value = UnwrapIl2CppObject(p.GetValue(target, new object[] { typedKey }));
+                    valueType = value?.GetType() ?? p.PropertyType;
+                    return true;
+                }
+            }
+        }
+        catch { }
+
+        // 2. Duck-typed GetEnumerator() traversal (Il2CppSystem.Collections.Generic.Dictionary/HashSet/Queue/Stack)
+        if (TryGetDuckEnumerator(target, out object enumerator, out MethodInfo moveNext, out PropertyInfo currentProp))
+        {
+            try
+            {
+                int targetIdx = -1;
+                bool wantInt = !quoted && int.TryParse(unquoted, NumberStyles.Integer, CultureInfo.InvariantCulture, out targetIdx) && targetIdx >= 0 && targetIdx <= 10000;
+                int cur = 0;
+                while (cur <= 10000 && moveNext.Invoke(enumerator, null) is bool moved && moved)
+                {
+                    object item = currentProp.GetValue(enumerator);
+                    if (item != null && TryReadKeyValuePair(item, out object k, out object v))
+                    {
+                        if (k != null && string.Equals(k.ToString(), unquoted, StringComparison.OrdinalIgnoreCase))
+                        {
+                            value = UnwrapIl2CppObject(v);
+                            valueType = value?.GetType() ?? typeof(object);
+                            return true;
+                        }
+                    }
+                    else if (wantInt && cur == targetIdx)
+                    {
+                        value = UnwrapIl2CppObject(item);
+                        valueType = value?.GetType() ?? typeof(object);
+                        return true;
+                    }
+                    cur++;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (enumerator is IDisposable disp) { try { disp.Dispose(); } catch { } }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryConvertIndexKey(string raw, Type keyType, out object converted)
+    {
+        converted = null;
+        if (keyType == typeof(int) && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i32)) { converted = i32; return true; }
+        if (keyType == typeof(long) && long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long i64)) { converted = i64; return true; }
+        if (keyType == typeof(uint) && uint.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint u32)) { converted = u32; return true; }
+        if (keyType.IsEnum)
+        {
+            try { converted = Enum.Parse(keyType, raw, ignoreCase: true); return true; } catch { }
+        }
+        return false;
+    }
+
+    private static bool TryGetDuckEnumerator(object target, out object enumerator, out MethodInfo moveNext, out PropertyInfo currentProp)
+    {
+        enumerator = null;
+        moveNext = null;
+        currentProp = null;
+        if (target == null || target is string) return false;
+        try
+        {
+            var getEnum = target.GetType().GetMethod("GetEnumerator", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (getEnum == null) return false;
+            enumerator = getEnum.Invoke(target, null);
+            if (enumerator == null) return false;
+            Type et = enumerator.GetType();
+            moveNext = et.GetMethod("MoveNext", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            currentProp = et.GetProperty("Current", BindingFlags.Public | BindingFlags.Instance);
+            return moveNext != null && currentProp != null && currentProp.CanRead;
+        }
+        catch
+        {
+            enumerator = null;
+            moveNext = null;
+            currentProp = null;
+            return false;
+        }
+    }
+
+    private static bool TryReadKeyValuePair(object item, out object key, out object value)
+    {
+        key = null;
+        value = null;
+        if (item == null) return false;
+        Type it = item.GetType();
+        if (!it.Name.StartsWith("KeyValuePair`2", StringComparison.Ordinal)) return false;
+        var kp = it.GetProperty("Key", BindingFlags.Public | BindingFlags.Instance);
+        var vp = it.GetProperty("Value", BindingFlags.Public | BindingFlags.Instance);
+        if (kp == null || vp == null) return false;
+        key = kp.GetValue(item);
+        value = vp.GetValue(item);
+        return true;
+    }
+
+    internal static object UnwrapIl2CppObject(object val)
+    {
+        if (val is not Il2CppObjectBase ilObj) return val;
+        if (val is Il2CppSystem.ValueType) return val;
+        try
+        {
+            IntPtr ptr = ilObj.Pointer;
+            if (ptr == IntPtr.Zero) return val;
+            IntPtr klass = IL2CPP.il2cpp_object_get_class(ptr);
+            if (klass == IntPtr.Zero || IL2CPP.il2cpp_class_is_valuetype(klass)) return val;
+            var unwrapped = Il2CppObjectPool.Get<Il2CppObjectBase>(ptr);
+            if (unwrapped != null && unwrapped.GetType() != val.GetType() && val.GetType().IsAssignableFrom(unwrapped.GetType()))
+            {
+                return unwrapped;
+            }
+        }
+        catch { }
+        return val;
     }
 
     // --- Root Resolution ---
@@ -535,14 +715,14 @@ internal static class LiveInspector
     {
         if (string.IsNullOrWhiteSpace(typeName)) return;
 
-        // SPT 5.0 live shorthands: @camera, @optic, @player, @gameworld, @host
+        // SPT 5.0 live shorthands: @ue, @camera, @optic, @player, @gameworld, @host
         if (typeName.StartsWith("@", StringComparison.Ordinal))
         {
-            int dot = typeName.IndexOf('.');
-            if (dot > 1)
+            int sep = typeName.IndexOfAny(new[] { '.', '[' });
+            if (sep > 1)
             {
-                string rootAlias = typeName.Substring(0, dot);
-                string rest = typeName.Substring(dot + 1);
+                string rootAlias = typeName.Substring(0, sep);
+                string rest = typeName[sep] == '.' ? typeName.Substring(sep + 1) : typeName.Substring(sep);
                 typeName = rootAlias;
                 memberPath = string.IsNullOrEmpty(memberPath) ? rest : (rest + "." + memberPath);
             }
@@ -621,6 +801,12 @@ internal static class LiveInspector
             label = $"@gameworld({gw.LocationId ?? gw.GetType().Name})";
             return true;
         }
+        if (key == "@ue" || key == "@inspector")
+        {
+            if (!UnityExplorerBridgeDomain.TryGetActiveInspectorTarget(out instance, out type, out label))
+                throw new KeyNotFoundException("@ue has no active UnityExplorerXDX Inspector tab (or UnityExplorerXDX is not loaded). Open/select an object in F7 first.");
+            return true;
+        }
         if (key == "@host")
         {
             var host = Plugin.HostObject;
@@ -631,7 +817,7 @@ internal static class LiveInspector
             return true;
         }
 
-        throw new ArgumentException($"Unknown inspect shorthand '{alias}'. Supported: @camera, @optic, @player, @gameworld, @host.");
+        throw new ArgumentException($"Unknown inspect shorthand '{alias}'. Supported: @ue, @camera, @optic, @player, @gameworld, @host.");
     }
 
     private static void ResolveInspectRoot(
@@ -1008,7 +1194,7 @@ internal static class LiveInspector
                     SuggestMembers(currentType, tok.Name, current == null));
             }
 
-            current = next;
+            current = UnwrapIl2CppObject(next);
             if (current == null || IsDestroyedUnityObject(current, out _))
             {
                 target = null;
@@ -1028,6 +1214,7 @@ internal static class LiveInspector
     internal static object ToInspectValue(object val, Type declaredType, int maxItems, int depth)
     {
         if (val == null) return null;
+        val = UnwrapIl2CppObject(val);
         if (IsDestroyedUnityObject(val, out string destroyedLabel)) return destroyedLabel;
 
         Type t = val.GetType();
@@ -1073,6 +1260,52 @@ internal static class LiveInspector
                 catch { }
                 return new { type = t.Name, count = knownCount ?? items.Count, truncated = knownCount.HasValue && knownCount.Value > items.Count, items };
             }
+            if (val is Il2CppSystem.Array ilArr)
+            {
+                int total = ilArr.Length;
+                int take = Math.Min(total, maxItems);
+                var items = new List<object>(take);
+                for (int i = 0; i < take; i++)
+                {
+                    object elem = null;
+                    try { elem = ilArr.GetValue(i); } catch { }
+                    items.Add(ToInspectValue(elem, elem?.GetType(), 0, depth + 1));
+                }
+                return new { type = t.Name, count = total, truncated = total > items.Count, items };
+            }
+            if (val is Il2CppObjectBase &&
+                TryGetDuckEnumerator(val, out object enumerator, out MethodInfo moveNext, out PropertyInfo currentProp))
+            {
+                int? knownCount = TryGetEnumerableCount(val);
+                var items = new List<object>();
+                int n = 0;
+                try
+                {
+                    while (n < maxItems && moveNext.Invoke(enumerator, null) is bool moved && moved)
+                    {
+                        object item = currentProp.GetValue(enumerator);
+                        if (item != null && TryReadKeyValuePair(item, out object k, out object v))
+                        {
+                            items.Add(new
+                            {
+                                key = ToInspectValue(k, k?.GetType(), 0, depth + 1),
+                                value = ToInspectValue(v, v?.GetType(), 0, depth + 1)
+                            });
+                        }
+                        else
+                        {
+                            items.Add(ToInspectValue(item, item?.GetType(), 0, depth + 1));
+                        }
+                        n++;
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (enumerator is IDisposable disp) { try { disp.Dispose(); } catch { } }
+                }
+                return new { type = t.Name, count = knownCount ?? items.Count, truncated = knownCount.HasValue && knownCount.Value > items.Count, items };
+            }
         }
 
         return CoreDomain.ToJsonSafeValue(val, declaredType);
@@ -1082,7 +1315,9 @@ internal static class LiveInspector
     {
         try
         {
-            var prop = val.GetType().GetProperty("Count", BindingFlags.Public | BindingFlags.Instance);
+            var t = val.GetType();
+            var prop = t.GetProperty("Count", BindingFlags.Public | BindingFlags.Instance)
+                ?? t.GetProperty("Length", BindingFlags.Public | BindingFlags.Instance);
             if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0 && prop.PropertyType == typeof(int))
                 return (int)prop.GetValue(val);
         }

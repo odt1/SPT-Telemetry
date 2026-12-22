@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using OdtTelemetry.Domains;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -106,6 +107,7 @@ internal sealed class BenchRunner
     private bool _weLockedWeather;
     private JObject _savedLockedWeatherValues;
     private bool _appliedInitialWeather;
+    private bool _unityExplorerUiOpenObserved;
     private volatile object _lastResult;
 
     internal bool IsRunning => _running || _writing;
@@ -245,6 +247,11 @@ internal sealed class BenchRunner
             _startedMapId = _recorder.LatestScalars.MapId;
             _startedSceneName = SceneManager.GetActiveScene().name;
             _sceneUnloadedAbortPending = false;
+            _unityExplorerUiOpenObserved = UnityExplorerBridgeDomain.IsUiMenuOpen();
+            if (_unityExplorerUiOpenObserved)
+            {
+                EventBus.Emit("unity_explorer_ui_open", "bench", new { phase = -1, at = "start" });
+            }
             HookSceneUnloaded(true);
             _weFrozeCam = false;
             _hasPanAnchor = false;
@@ -407,6 +414,11 @@ internal sealed class BenchRunner
             {
                 if (!_inSettle)
                 {
+                    if (!_unityExplorerUiOpenObserved && UnityExplorerBridgeDomain.IsUiMenuOpen())
+                    {
+                        _unityExplorerUiOpenObserved = true;
+                        EventBus.Emit("unity_explorer_ui_open", "bench", new { phase = _phaseCursor, at = "measure" });
+                    }
                     ApplyDeterministicCameraPan(now);
                 }
                 return;
@@ -741,6 +753,7 @@ internal sealed class BenchRunner
             : new List<ExecutedPhaseRecord>();
         int phasesCompleted = executedSnap.Count(p => p.MeasureEndQpc > 0);
         int frameCount = snapshot?.Length ?? cap?.FrameCount ?? 0;
+        bool ueUiOpenSnap = _unityExplorerUiOpenObserved;
 
         object resultObj = new
         {
@@ -750,7 +763,8 @@ internal sealed class BenchRunner
             capture_id = cap?.Id,
             capture_dir = cap?.Directory,
             frames = frameCount,
-            phases_completed = phasesCompleted
+            phases_completed = phasesCompleted,
+            unity_explorer_ui_open = ueUiOpenSnap
         };
 
         void WriteOutputsAtomic()
@@ -776,6 +790,7 @@ internal sealed class BenchRunner
                     experiment = specSnap,
                     aborted,
                     abort_reason = reason,
+                    unity_explorer_ui_open = ueUiOpenSnap,
                     phases = executedSnap
                 }, Formatting.Indented);
                 File.WriteAllText(tmpPath, json, new UTF8Encoding(false));

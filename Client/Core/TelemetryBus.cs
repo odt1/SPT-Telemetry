@@ -215,6 +215,16 @@ public static class TelemetryBus
         EtwEmitter.Emit(kind.Trim(), detail ?? string.Empty);
     }
 
+    internal static string[] GetRegisteredExternalSnapshotNames()
+    {
+        return Records
+            .Where(r => string.Equals(r.Kind, "snapshot", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(r.Name))
+            .Select(r => r.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
     internal static object GetSummary()
     {
         var items = Records

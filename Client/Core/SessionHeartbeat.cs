@@ -88,6 +88,15 @@ internal sealed class SessionHeartbeatRing
         ulong mipUploads = 0;
         try { mipUploads = Texture.streamingMipmapUploadCount; } catch { }
 
+        double coreClrMb = -1.0;
+        try { coreClrMb = GC.GetTotalMemory(false) / BytesPerMb; } catch { }
+
+        int poolLive = -1;
+        if (Il2CppSymbolResolver.TryReadObjectPoolStats(out _, out int liveCached, out _, out int liveDisplaced))
+        {
+            poolLive = liveCached + liveDisplaced;
+        }
+
         var row = new SessionHeartbeatRow
         {
             Utc = DateTime.UtcNow.ToString("O"),
@@ -106,7 +115,9 @@ internal sealed class SessionHeartbeatRing
             MipUploadsTotal = mipUploads,
             BotsAlive = scalars.BotsAlive,
             PhysicsBodies = scalars.PhysicsBodies,
-            ErrorsRealTotal = realErrorsTotal
+            ErrorsRealTotal = realErrorsTotal,
+            CoreClrHeapMb = coreClrMb >= 0 ? Math.Round(coreClrMb, 2) : -1.0,
+            Il2CppPoolLive = poolLive
         };
 
         lock (_sync)
@@ -135,7 +146,7 @@ internal sealed class SessionHeartbeatRing
     internal static string FormatCsv(IReadOnlyList<SessionHeartbeatRow> rows)
     {
         var sb = new StringBuilder(Math.Max(256, (rows?.Count ?? 0) * 96));
-        sb.AppendLine("utc,qpc_ticks,uptime_s,map,phase,fps_p50,fps_p95,ram_private_mb,mono_used_mb,vram_local_mb,vram_nonlocal_mb,asset_bundles,objects_factory_pools,mip_uploads_total,bots_alive,physics_bodies,errors_real_total");
+        sb.AppendLine("utc,qpc_ticks,uptime_s,map,phase,fps_p50,fps_p95,ram_private_mb,mono_used_mb,vram_local_mb,vram_nonlocal_mb,asset_bundles,objects_factory_pools,mip_uploads_total,bots_alive,physics_bodies,errors_real_total,coreclr_heap_mb,il2cpp_pool_live");
         if (rows == null) return sb.ToString();
         var ic = CultureInfo.InvariantCulture;
         for (int i = 0; i < rows.Count; i++)
@@ -157,7 +168,9 @@ internal sealed class SessionHeartbeatRing
               .Append(r.MipUploadsTotal).Append(',')
               .Append(r.BotsAlive).Append(',')
               .Append(r.PhysicsBodies).Append(',')
-              .Append(r.ErrorsRealTotal).Append('\n');
+              .Append(r.ErrorsRealTotal).Append(',')
+              .Append(r.CoreClrHeapMb.ToString("F2", ic)).Append(',')
+              .Append(r.Il2CppPoolLive).Append('\n');
         }
         return sb.ToString();
     }

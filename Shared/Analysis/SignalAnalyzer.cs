@@ -76,8 +76,8 @@ public static class SignalAnalyzer
         double sumEarly = 0.0, sumFixed = 0.0, sumUpdate = 0.0, sumPrelate = 0.0, sumPostlate = 0.0, sumPw = 0.0;
         int nEarly = 0, nFixed = 0, nUpdate = 0, nPrelate = 0, nPostlate = 0, nPw = 0;
         double sumMainCam = 0.0, sumOpticCam = 0.0, sumOtherCam = 0.0;
-        double sumDraws = 0.0, sumShadows = 0.0, sumBots = 0.0, sumDormant = 0.0, sumPhys = 0.0, sumGpuUtil = 0.0;
-        int nDormant = 0, nPhys = 0, nGpuUtil = 0;
+        double sumDraws = 0.0, sumSetpass = 0.0, sumShadows = 0.0, sumBots = 0.0, sumDormant = 0.0, sumPhys = 0.0, sumGpuUtil = 0.0;
+        int nSetpass = 0, nDormant = 0, nPhys = 0, nGpuUtil = 0;
         int maxGpuTemp = -1;
         int gcFrames = 0;
         int fpsCapHits = 0;
@@ -108,6 +108,7 @@ public static class SignalAnalyzer
             sumOpticCam += r.OpticTotalMs;
             sumOtherCam += r.OtherCamsMs;
             sumDraws += r.DrawCalls;
+            if (r.Setpass >= 0) { sumSetpass += r.Setpass; nSetpass++; }
             sumShadows += r.ShadowCasters;
             sumBots += r.BotsAlive;
             if (r.BotsDormant >= 0) { sumDormant += r.BotsDormant; nDormant++; }
@@ -155,6 +156,7 @@ public static class SignalAnalyzer
         dto.OpticCamMeanMs = Math.Round(sumOpticCam / rows.Count, 3);
         dto.OtherCamsMeanMs = Math.Round(sumOtherCam / rows.Count, 3);
         dto.DrawCallsMean = Math.Round(sumDraws / rows.Count, 1);
+        if (nSetpass > 0) dto.SetpassMean = Math.Round(sumSetpass / nSetpass, 1);
         dto.ShadowCastersMean = Math.Round(sumShadows / rows.Count, 1);
         dto.BotsAliveMean = Math.Round(sumBots / rows.Count, 1);
         if (nDormant > 0) dto.BotsDormantMean = Math.Round(sumDormant / nDormant, 1);

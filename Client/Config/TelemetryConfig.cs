@@ -62,7 +62,7 @@ internal static class TelemetryConfig
             SectionServer,
             "Enable Live C# Eval",
             false,
-            "Off by default (triple-gated behind HTTP Control Plane + Remote Control + this toggle). Allows live C# REPL evaluation via the UnityExplorerXDX bridge (Phase 2).");
+            "Off by default (triple-gated behind HTTP Control Plane + Remote Control + this toggle). Allows live C# REPL evaluation via the UnityExplorerXDX bridge (POST /action/ue/eval and 'telem eval').");
 
         ListenPort = config.Bind(
             SectionServer,

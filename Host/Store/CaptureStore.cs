@@ -293,7 +293,9 @@ internal sealed class CaptureHandle : IDisposable
                 MipUploadsTotal = GetUL(p, C("mip_uploads_total"), 0),
                 BotsAlive = GetI(p, C("bots_alive"), 0),
                 PhysicsBodies = GetI(p, C("physics_bodies"), 0),
-                ErrorsRealTotal = GetL(p, C("errors_real_total"), 0)
+                ErrorsRealTotal = GetL(p, C("errors_real_total"), 0),
+                CoreClrHeapMb = GetD(p, C("coreclr_heap_mb"), -1.0),
+                Il2CppPoolLive = GetI(p, C("il2cpp_pool_live"), -1)
             });
         }
         return list;

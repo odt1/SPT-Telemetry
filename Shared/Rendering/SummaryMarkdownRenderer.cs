@@ -107,7 +107,10 @@ public static class SummaryMarkdownRenderer
             sb.Append("- **Frametime (").Append(fr.Count).Append(" frames / ").Append(fr.DurationSec.ToString("F1", ic)).Append("s)**: p50=")
                 .Append(fr.P50DtMs.ToString("F2", ic)).Append(" ms (").Append(fr.FpsP50.ToString("F1", ic)).Append(" FPS), p95=")
                 .Append(fr.P95DtMs.ToString("F2", ic)).Append(" ms, max=").Append(fr.MaxDtMs.ToString("F2", ic)).Append(" ms, GC frames=")
-                .Append(fr.GcGen0Frames).Append('\n');
+                .Append(fr.GcGen0Frames);
+            if ((fr.DrawCallsMean ?? -1) < 0 && fr.SetpassMean.HasValue && fr.SetpassMean.Value >= 0)
+                sb.Append(", SetPass=").Append(fr.SetpassMean.Value.ToString("F0", ic));
+            sb.Append('\n');
 
             if (fr.WarmupP50Ms.HasValue && fr.SteadyP50Ms.HasValue)
             {

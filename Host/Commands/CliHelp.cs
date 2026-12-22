@@ -542,15 +542,17 @@ USAGE
 
 DESCRIPTION
   Batched live runtime Unity/C# inspector backed by POST /action/core/inspect (up to 64 queries in
-  one main-thread round-trip). Supports nested member chains, bracket indexing (List[0].Field,
-  Dict["key"]), non-public fields/properties, Unity fake-null detection (<destroyed Type>), and
-  fuzzy member-name suggestions when a member typo occurs. Requires Enable Remote Control in F12.
+  one main-thread round-trip). Supports SPT 5.0 live root shorthands (@ue for UnityExplorerXDX's
+  active Inspector tab, @camera, @optic, @player, @gameworld, @host), nested member chains, bracket
+  indexing (List[0].Field, Dict["key"] across both BCL and Il2CppSystem.Collections.Generic),
+  non-public fields/properties, IL2CPP derived-type unwrapping, Unity fake-null detection, and
+  fuzzy member-name suggestions. Requires Enable Remote Control in F12.
 
   For advanced ops (find_objects, set_member, or per-query heterogeneous options), call
   'telem action core/inspect --file -' directly (see 'telem help actions').
 
 OPTIONS
-  <Type.Member...>  One or more Type.MemberPath expressions (e.g. Camera.main.farClipPlane)
+  <Type.Member...>  One or more Type.MemberPath or @shorthand expressions (e.g. @ue.transform.position)
   --non-public      Include private/protected/internal fields and properties
   --max-items N     Max elements previewed per collection/dictionary (default: 20)
   --instance-id N   Target a specific Unity Object by GetInstanceID()
@@ -558,6 +560,7 @@ OPTIONS
   -o, --out <file>  Write JSON result to a file
 
 EXAMPLES
+  telem inspect @ue @camera.farClipPlane --non-public
   telem inspect EFT.GameWorld.MainPlayer.Location Camera.main.farClipPlane --non-public
   telem inspect UnityEngine.QualitySettings.shadowDistance UnityEngine.QualitySettings.streamingMipmapsActive
 """,
@@ -622,7 +625,7 @@ USAGE
 
 DESCRIPTION
   Executes any live control action on POST /action/<domain>/<verb>. Requires Enable Remote Control
-  in BepInEx F12. Run 'telem help actions' for the complete list of all 19 actions and JSON schemas.
+  in BepInEx F12. Run 'telem help actions' for the complete list of all 25 actions and JSON schemas.
 
   POWERSHELL 5.1 QUOTING WARNING:
     Windows PowerShell 5.1 strips unescaped double quotes passed to native .exe arguments.
@@ -1071,9 +1074,12 @@ WATCHDOGS, UI & DEBUG DOMAINS
 IL2CPP & UNITYEXPLORER BRIDGE DOMAINS (SPT 5.0)
   il2cpp/resolve_rva    Resolve one or more hex GameAssembly.dll RVAs or VAs live via MethodAddressToToken.db.
                         Body: {"rva":"0x6C2000","signature":true} | {"addresses":["0x..."]}
+  il2cpp/dump_type      Dump live IL2CPP class layout (Il2CppClass*, instance size, inheritance chain, native
+                        field offsets 0x..., and method RVAs + vtable slots) for any type or @shorthand.
+                        Body: {"type":"EFT.Player","include_inherited":true,"method_filter":"Update"}
   ue/eval               [TRIPLE-GATED] Evaluate C# snippet via UnityExplorerXDX ConsoleScriptEvaluator.
                         Body: {"code":"UnityEngine.Time.frameCount","reset":false,"inspect":false,"add_usings":["EFT"]}
-  ue/inspect            Open a live object or shorthand (@camera/@player/@gameworld) in UnityExplorer Inspector.
+  ue/inspect            Open a live object or shorthand (@ue/@camera/@player/@gameworld) in UnityExplorer Inspector.
                         Body: {"type":"@camera","show_ui":true} | {"close_all":true}
   ue/hooks              List, toggle, or delete active UnityExplorer HookList entries.
                         Body: {"op":"list"} | {"op":"toggle","index":0} | {"op":"delete","index":0}

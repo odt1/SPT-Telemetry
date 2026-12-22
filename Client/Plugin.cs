@@ -754,6 +754,36 @@ public sealed class Plugin : BasePlugin
         return $"ODT-Telemetry {ModInfo.DisplayVersion} [SPT 5.0 IL2CPP] | {http} | {remote} | Boehm={boehmMb:0.0}MB | CoreCLR={coreClrMb:0.0}MB | Errors={ErrorWatchdogDomain.RealErrorsTotal}";
     }
 
+    internal string RunOrAbortBenchFromConsole(string arg)
+    {
+        if (_bench == null) return "BenchRunner not initialized.";
+        string token = (arg ?? string.Empty).Trim();
+        if (string.Equals(token, "abort", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_bench.IsRunning) return "No benchmark is currently running.";
+            _bench.Abort("console_abort");
+            return "Benchmark aborted and settings restored.";
+        }
+        if (string.Equals(token, "status", StringComparison.OrdinalIgnoreCase))
+        {
+            return _bench.IsRunning ? "Benchmark is currently running." : "Benchmark runner is idle.";
+        }
+        if (_bench.IsRunning)
+        {
+            return "A benchmark is already running. Use 'telem.bench abort' first.";
+        }
+
+        string presetName = string.IsNullOrEmpty(token) ? TelemetryConfig.DefaultBenchPreset.Value : token;
+        if (!presetName.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) presetName += ".json";
+        string presetPath = Path.Combine(PluginDir, "presets", presetName);
+        if (!File.Exists(presetPath))
+        {
+            return $"Preset not found: {presetPath}";
+        }
+        _bench.StartFromPresetFile(presetPath, CapturesDir);
+        return $"Started benchmark preset '{presetName}' -> {CapturesDir}";
+    }
+
     internal object BuildStatus()
     {
         var s = _recorder.LatestScalars;
@@ -990,5 +1020,30 @@ internal sealed class TelemetryConsoleCommands
         }
         string label = inst.FlushReplayInteractive(seconds);
         ConsoleScreen.Log($"ODT-Telemetry flushed replay -> {label}");
+    }
+
+    [ConsoleCommand("telem.ue", "Print UnityExplorerXDX bridge status and active Inspector selection")]
+    public static void UnityExplorerSummary()
+    {
+        ConsoleScreen.Log(UnityExplorerBridgeDomain.BuildConsoleSummary());
+    }
+
+    [ConsoleCommand("telem.bench", "Run a benchmark preset filename, or pass 'abort' / 'status'")]
+    public static void BenchControl([ConsoleArgument("status", "Preset filename, 'abort', or 'status'")] string arg)
+    {
+        var inst = Plugin.Instance;
+        if (inst == null)
+        {
+            ConsoleScreen.LogError("ODT-Telemetry not initialized.");
+            return;
+        }
+        try
+        {
+            ConsoleScreen.Log(inst.RunOrAbortBenchFromConsole(arg));
+        }
+        catch (Exception ex)
+        {
+            ConsoleScreen.LogError($"ODT-Telemetry bench error: {ex.Message}");
+        }
     }
 }

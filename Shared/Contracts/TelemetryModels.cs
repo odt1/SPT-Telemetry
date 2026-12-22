@@ -143,6 +143,9 @@ public sealed class SessionHeartbeatRow
     public int BotsAlive { get; set; }
     public int PhysicsBodies { get; set; }
     public long ErrorsRealTotal { get; set; }
+    // v3 SPT 5.0 additive columns (-1 on legacy SPT 4.1 17-column heartbeat CSVs)
+    public double CoreClrHeapMb { get; set; } = -1.0;
+    public int Il2CppPoolLive { get; set; } = -1;
 }
 
 public sealed class TimelineEvent
@@ -241,6 +244,7 @@ public sealed class FrameSummaryDto
     public double? OpticCamMeanMs { get; set; }
     public double? OtherCamsMeanMs { get; set; }
     public double? DrawCallsMean { get; set; }
+    public double? SetpassMean { get; set; }
     public double? ShadowCastersMean { get; set; }
     public double? BotsAliveMean { get; set; }
     public double? BotsDormantMean { get; set; }

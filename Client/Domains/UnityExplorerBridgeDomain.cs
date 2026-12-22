@@ -62,6 +62,8 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
         public Type MouseInspectModeType;
     }
 
+    internal static UnityExplorerBridgeDomain Instance { get; private set; }
+
     private UeReflectionCache _cache;
     private bool _resolveAttempted;
 
@@ -69,6 +71,7 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
 
     public void Register(TelemetryRegistry registry)
     {
+        Instance = this;
         registry.RegisterSnapshot("ue", SnapshotUnityExplorer);
         registry.RegisterAction("ue", "eval", ActionEval, "code", "reset", "add_usings", "inspect", "max_items");
         registry.RegisterAction("ue", "inspect", ActionInspectInUe, "type", "path", "member", "instance_id", "scene", "show_ui", "close_all");
@@ -82,6 +85,79 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
 
     public void OnShutdown()
     {
+        if (ReferenceEquals(Instance, this)) Instance = null;
+    }
+
+    internal static bool IsUiMenuOpen()
+    {
+        var inst = Instance;
+        var c = inst?.ResolveBridge();
+        if (c == null || c.ShowMenuProp == null) return false;
+        try { return c.ShowMenuProp.GetValue(null) is bool b && b; }
+        catch { return false; }
+    }
+
+    internal static bool TryGetActiveInspectorTarget(out object target, out Type targetType, out string label)
+    {
+        target = null;
+        targetType = null;
+        label = null;
+        var inst = Instance;
+        var c = inst?.ResolveBridge();
+        if (c == null) return false;
+
+        try
+        {
+            object active = c.ActiveInspectorProp?.GetValue(null);
+            if (active == null) return false;
+
+            const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            Type it = active.GetType();
+            object rawTarget = it.GetProperty("Target", anyInst)?.GetValue(active);
+            Type declaredTargetType = it.GetProperty("TargetType", anyInst)?.GetValue(active) as Type;
+
+            if (rawTarget == null && declaredTargetType == null) return false;
+
+            if (rawTarget is Type staticType)
+            {
+                target = null;
+                targetType = staticType;
+                label = $"@ue({staticType.FullName})";
+                return true;
+            }
+
+            if (rawTarget != null)
+            {
+                rawTarget = LiveInspector.UnwrapIl2CppObject(rawTarget);
+                target = rawTarget;
+                targetType = rawTarget.GetType();
+                string name = rawTarget is UnityEngine.Object uo && uo != null ? uo.name : targetType.Name;
+                label = $"@ue({name})";
+                return true;
+            }
+
+            target = null;
+            targetType = declaredTargetType;
+            label = $"@ue({declaredTargetType.FullName})";
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static string BuildConsoleSummary()
+    {
+        var inst = Instance;
+        var c = inst?.ResolveBridge();
+        if (c == null) return "UnityExplorerXDX not detected.";
+        bool show = IsUiMenuOpen();
+        var tabs = ReadInspectorTabs(c, out int activeIdx);
+        string activeDesc = "(none)";
+        if (TryGetActiveInspectorTarget(out _, out var tType, out var tLabel))
+            activeDesc = $"{tLabel} [{tType?.Name}]";
+        return $"UnityExplorerXDX {c.Version} | UI={(show ? "OPEN" : "hidden")} | tabs={tabs.Count} (active={activeIdx}: {activeDesc})";
     }
 
     private UeReflectionCache ResolveBridge()

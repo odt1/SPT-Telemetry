@@ -1310,7 +1310,7 @@ internal static class Program
                 string presetArg = GetOpt(args, "--preset") ?? GetPositional(args, 0, jsonTakesValue: true);
                 string presetPath = !string.IsNullOrEmpty(presetArg) && File.Exists(presetArg)
                     ? presetArg
-                    : Path.Combine(presetsDir, string.IsNullOrEmpty(presetArg) ? "enginefixes_ab.json" : (presetArg.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ? presetArg : presetArg + ".json"));
+                    : Path.Combine(presetsDir, string.IsNullOrEmpty(presetArg) ? "unity_shadows_ab.json" : (presetArg.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ? presetArg : presetArg + ".json"));
                 if (!File.Exists(presetPath)) throw new FileNotFoundException($"Preset not found: {presetPath}");
                 presetText = File.ReadAllText(presetPath, Encoding.UTF8);
                 displayName = Path.GetFileName(presetPath);

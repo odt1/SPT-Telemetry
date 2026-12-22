@@ -10,7 +10,7 @@ internal static class HudBanner
     private static readonly object Sync = new();
     private static readonly Dictionary<string, string> PersistentBySource = new(StringComparer.OrdinalIgnoreCase);
     private static readonly string[] SourcePriority = { "bench", "probe", "capture", "default" };
-    private static readonly GUIContent CachedContent = new();
+    private static GUIContent _cachedContent;
 
     private static string _flashText;
     private static long _flashUntilQpc;
@@ -124,9 +124,10 @@ internal static class HudBanner
         }
 
         if (string.IsNullOrEmpty(line)) return;
+        _cachedContent ??= new GUIContent();
         if (contentUpdated)
         {
-            CachedContent.text = line;
+            _cachedContent.text = line;
         }
 
         if (_boxStyle == null)
@@ -149,7 +150,7 @@ internal static class HudBanner
         float width = Mathf.Clamp(line.Length * 7.8f + 24f, 220f, maxWidth);
         var rect = new Rect(14f, 14f, width, 28f);
         GUI.Box(rect, GUIContent.none, _boxStyle);
-        GUI.Label(new Rect(rect.x + 8f, rect.y + 3f, rect.width - 16f, 22f), CachedContent, _labelStyle);
+        GUI.Label(new Rect(rect.x + 8f, rect.y + 3f, rect.width - 16f, 22f), _cachedContent, _labelStyle);
     }
 
     private static string ResolvePersistentLocked()

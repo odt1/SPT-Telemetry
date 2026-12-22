@@ -105,7 +105,11 @@ internal static class DiffEngine
             sb.Append("## Memory, AssetBundles & ObjectsFactory Pools\n\n");
             sb.Append("| Metric | A | B | Delta |\n|---|---:|---:|---:|\n");
             AppendOptRow(sb, "Process Private (MB)", sumA.Memory.ProcessPrivateMb, sumB.Memory.ProcessPrivateMb, "F1");
-            AppendOptRow(sb, "Mono Used (MB)", sumA.Memory.MonoUsedMb, sumB.Memory.MonoUsedMb, "F1");
+            AppendOptRow(sb, "Boehm/Mono Used (MB)", sumA.Memory.MonoUsedMb, sumB.Memory.MonoUsedMb, "F1");
+            if (sumA.Memory.CoreClrHeapMb.HasValue || sumB.Memory.CoreClrHeapMb.HasValue)
+                AppendOptRow(sb, "CoreCLR Heap (MB)", sumA.Memory.CoreClrHeapMb, sumB.Memory.CoreClrHeapMb, "F1");
+            if (sumA.Memory.Il2CppPoolLive.HasValue || sumB.Memory.Il2CppPoolLive.HasValue)
+                AppendOptRow(sb, "Il2CppObjectPool Live", sumA.Memory.Il2CppPoolLive, sumB.Memory.Il2CppPoolLive, "F0");
             AppendOptRow(sb, "DXGI Local VRAM (MB)", sumA.Memory.DxgiLocalMb, sumB.Memory.DxgiLocalMb, "F1");
             AppendOptRow(sb, "DXGI Non-Local VRAM (MB)", sumA.Memory.DxgiNonlocalMb, sumB.Memory.DxgiNonlocalMb, "F1");
             AppendOptRow(sb, "AssetBundles Loaded", sumA.Memory.AssetBundlesLoaded, sumB.Memory.AssetBundlesLoaded, "F0");

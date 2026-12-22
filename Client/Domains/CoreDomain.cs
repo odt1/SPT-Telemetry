@@ -91,12 +91,12 @@ internal sealed class CoreDomain : ITelemetryDomain
             InstallGlobalConfigWatchers();
         }
 
-        // Core 2 Hz gameplay & quality scalars (keeps frames.csv / status / session_heartbeat live even before Phase 3 domains)
+        // Base 2 Hz gameplay & quality scalars (refined by RaidControlDomain/RenderStackDomain/BotsDomain)
         try
         {
             GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
-            bool inHideout = gw is HideoutGameWorld;
-            bool inRaid = Il2CppSymbolResolver.IsGameWorldInRaid(gw);
+            bool inHideout = gw != null && gw.TryCast<HideoutGameWorld>() != null;
+            bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
             scalars.InHideout = inHideout;
             scalars.InRaid = inRaid;
             scalars.MapId = inHideout ? "hideout" : (inRaid ? (gw.LocationId ?? "raid") : "menu");

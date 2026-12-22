@@ -166,8 +166,7 @@ internal sealed class SessionHistoryStore
         {
             string[] keys =
             {
-                "com.sptushonka.core", "com.sptushonka.custom", "com.sptushonka.singleplayer", "com.sptushonka.debugging",
-                "com.SPT.core", "com.SPT.custom", "com.SPT.singleplayer", "com.SPT.common"
+                "com.sptushonka.core", "com.sptushonka.custom", "com.sptushonka.singleplayer", "com.sptushonka.debugging"
             };
             for (int i = 0; i < keys.Length; i++)
             {

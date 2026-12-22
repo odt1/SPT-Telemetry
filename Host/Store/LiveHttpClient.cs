@@ -113,11 +113,16 @@ internal sealed class LiveHttpClient : IDisposable
 
     /// <summary>
     /// Preflight check warning if EngineFixes 'Disable all fixes (A/B test)' is left ON before a capture/bench.
+    /// Avoids invoking a heavy main-thread /snapshot/memory walk unless an EngineFixes contributor is present.
     /// </summary>
     public bool CheckEngineFixesDisabledAllWarning()
     {
         try
         {
+            string capsRaw = GetRaw("/capabilities");
+            if (capsRaw.IndexOf("enginefixes", StringComparison.OrdinalIgnoreCase) < 0)
+                return false;
+
             string raw = GetRaw("/snapshot/memory");
             using var doc = JsonDocument.Parse(raw);
             var r = UnwrapData(doc.RootElement);

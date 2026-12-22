@@ -91,7 +91,9 @@ $requiredFiles = @(
     (Join-Path $patcherStage 'ODT-Telemetry.Preloader.dll'),
     (Join-Path $pluginStage 'ODT-Telemetry.dll'),
     (Join-Path $pluginStage 'ODT-Telemetry.Shared.dll'),
+    (Join-Path $pluginStage 'Newtonsoft.Json.dll'),
     (Join-Path $pluginStage 'OdtHangWatch.dll'),
+    (Join-Path $pluginStage 'presets\unity_shadows_ab.json'),
     (Join-Path $hostStage 'telem.exe'),
     (Join-Path $hostStage 'tools\eft_cpu.wprp')
 )

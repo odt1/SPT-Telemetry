@@ -434,14 +434,16 @@ internal sealed class LoopbackServer
                                 var benchRes = await _mainThread.RunAsync(() =>
                                 {
                                     EnsureRemoteControlEnabled(method, path);
-                                    if (_gpuProbe != null && _gpuProbe.IsRunning)
+                                    if ((_gpuProbe != null && _gpuProbe.IsRunning)
+                                        || (_probes != null && _probes.IsRunning)
+                                        || (_alloc != null && _alloc.IsRunning))
                                         return (Conflict: true, Data: (object)null);
                                     return (Conflict: false, Data: _bench.StartFromPresetFile(presetPath, _capturesRoot, tagOverride));
                                 }).ConfigureAwait(false);
                                 if (benchRes.Conflict)
                                 {
                                     statusCode = 409;
-                                    payload = new { error = "GPU probe is active; wait for it to finish or stop it before starting a benchmark." };
+                                    payload = new { error = "Another profiler (gpuprobe, surgical probe, or alloc profiler) is active; wait for it to finish or stop it before starting a benchmark." };
                                 }
                                 else
                                 {
@@ -454,14 +456,16 @@ internal sealed class LoopbackServer
                                 var benchRes = await _mainThread.RunAsync(() =>
                                 {
                                     EnsureRemoteControlEnabled(method, path);
-                                    if (_gpuProbe != null && _gpuProbe.IsRunning)
+                                    if ((_gpuProbe != null && _gpuProbe.IsRunning)
+                                        || (_probes != null && _probes.IsRunning)
+                                        || (_alloc != null && _alloc.IsRunning))
                                         return (Conflict: true, Data: (object)null);
                                     return (Conflict: false, Data: _bench.Start(spec, _capturesRoot, tagOverride));
                                 }).ConfigureAwait(false);
                                 if (benchRes.Conflict)
                                 {
                                     statusCode = 409;
-                                    payload = new { error = "GPU probe is active; wait for it to finish or stop it before starting a benchmark." };
+                                    payload = new { error = "Another profiler (gpuprobe, surgical probe, or alloc profiler) is active; wait for it to finish or stop it before starting a benchmark." };
                                 }
                                 else
                                 {

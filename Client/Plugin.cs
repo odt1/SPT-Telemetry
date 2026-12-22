@@ -197,7 +197,7 @@ public sealed class Plugin : BasePlugin
         _registry.RegisterAction("debug", "hang", _hangWatchdog.ActionDebugHang);
         _registry.RegisterAction("debug", "burst", _hangWatchdog.ActionDebugBurst);
 
-        _remoteControlEnabled = TelemetryConfig.EnableRemoteControl.Value;
+        _remoteControlEnabled = EffectiveRemoteControlEnabled;
         _server = new LoopbackServer(
             ResolveConfiguredListenPort(),
             _mainThread,
@@ -261,9 +261,17 @@ public sealed class Plugin : BasePlugin
         _recorderConfigDirty = true;
     }
 
+    internal static volatile bool DevSessionOverride;
+    internal static bool EffectiveHttpEnabled
+        => DevSessionOverride || (TelemetryConfig.EnableHttpControlPlane != null && TelemetryConfig.EnableHttpControlPlane.Value);
+    internal static bool EffectiveRemoteControlEnabled
+        => DevSessionOverride || (TelemetryConfig.EnableRemoteControl != null && TelemetryConfig.EnableRemoteControl.Value);
+    internal static bool EffectiveLiveCSharpEvalEnabled
+        => DevSessionOverride || (TelemetryConfig.EnableLiveCSharpEval != null && TelemetryConfig.EnableLiveCSharpEval.Value);
+
     private void OnRemoteControlSettingChanged(object sender, EventArgs e)
     {
-        bool enabled = TelemetryConfig.EnableRemoteControl.Value;
+        bool enabled = EffectiveRemoteControlEnabled;
         _remoteControlEnabled = enabled;
         if (!enabled)
         {
@@ -300,7 +308,7 @@ public sealed class Plugin : BasePlugin
     private void SyncHttpServerState()
     {
         if (_server == null) return;
-        bool wantHttp = TelemetryConfig.EnableHttpControlPlane.Value;
+        bool wantHttp = EffectiveHttpEnabled;
         int desiredPort = ResolveConfiguredListenPort();
 
         if (!wantHttp)
@@ -708,7 +716,7 @@ public sealed class Plugin : BasePlugin
 
             if (IsShortcutTriggered(TelemetryConfig.HotkeyHostDeepCapture.Value))
             {
-                if (TelemetryConfig.EnableHttpControlPlane.Value && _server != null && _server.IsRunning)
+                if (EffectiveHttpEnabled && _server != null && _server.IsRunning)
                 {
                     LoopbackServer.TriggerHostWatchAsync(
                         ResolveConfiguredHostWatchPort(),
@@ -764,21 +772,15 @@ public sealed class Plugin : BasePlugin
 
     internal string SetDevSessionNonPersisted(bool enable)
     {
-        bool prevSave = Config.SaveOnConfigSet;
-        Config.SaveOnConfigSet = false;
-        try
-        {
-            TelemetryConfig.EnableHttpControlPlane.Value = enable;
-            TelemetryConfig.EnableRemoteControl.Value = enable;
-            TelemetryConfig.EnableLiveCSharpEval.Value = enable;
-        }
-        finally
-        {
-            Config.SaveOnConfigSet = prevSave;
-        }
+        // Keep dev-session override purely in memory so saving unrelated F12 settings can never
+        // persist EnableHttpControlPlane / EnableRemoteControl / EnableLiveCSharpEval to .cfg.
+        DevSessionOverride = enable;
+        _remoteControlEnabled = EffectiveRemoteControlEnabled;
+        if (!_remoteControlEnabled) _remoteControlDisabledPending = true;
+        SyncHttpServerState();
         return enable
-            ? "ODT-Telemetry DEV session -> ON (HTTP + Remote + Live Eval enabled in memory ONLY; not saved to .cfg)."
-            : "ODT-Telemetry DEV session -> OFF (HTTP + Remote + Live Eval disabled in memory).";
+            ? "ODT-Telemetry DEV session -> ON (HTTP + Remote + Live Eval enabled in memory ONLY; ConfigEntry values untouched and never saved to .cfg)."
+            : "ODT-Telemetry DEV session -> OFF (in-memory dev override cleared; restored to F12 .cfg defaults).";
     }
 
     internal string BuildConsoleStatusLine()
@@ -808,10 +810,25 @@ public sealed class Plugin : BasePlugin
         {
             return "A benchmark is already running. Use 'telem.bench abort' first.";
         }
+        if ((_gpuProbe != null && _gpuProbe.IsRunning)
+            || (_probes != null && _probes.IsRunning)
+            || (_alloc != null && _alloc.IsRunning))
+        {
+            return "Another profiler (gpuprobe, surgical probe, or alloc profiler) is active; wait for it to finish before starting a benchmark.";
+        }
 
         string presetName = string.IsNullOrEmpty(token) ? TelemetryConfig.DefaultBenchPreset.Value : token;
         if (!presetName.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) presetName += ".json";
-        string presetPath = Path.Combine(PluginDir, "presets", presetName);
+        string presetsRoot = Path.GetFullPath(Path.Combine(PluginDir, "presets"));
+        string presetPath;
+        try
+        {
+            presetPath = LoopbackServer.ResolveConfinedPresetPath(presetName, presetsRoot);
+        }
+        catch (Exception ex)
+        {
+            return $"Invalid preset name '{presetName}': {ex.Message}";
+        }
         if (!File.Exists(presetPath))
         {
             return $"Preset not found: {presetPath}";
@@ -903,7 +920,8 @@ public sealed class Plugin : BasePlugin
                 http_enabled = _server?.IsRunning ?? false,
                 port = _server?.Port ?? ResolveConfiguredListenPort(),
                 remote_control_enabled = _remoteControlEnabled,
-                live_eval_enabled = TelemetryConfig.EnableLiveCSharpEval?.Value ?? false
+                live_eval_enabled = EffectiveLiveCSharpEvalEnabled,
+                dev_session_override = DevSessionOverride
             },
             captures_dir = CapturesDir,
             plugin_dir = PluginDir,

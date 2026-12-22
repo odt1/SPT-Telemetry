@@ -174,7 +174,8 @@ public static class SummaryMarkdownRenderer
 
         if (mem.ProcessPrivateMb.HasValue || mem.DxgiLocalMb.HasValue)
         {
-            sb.Append("- **Memory / VRAM**: Private=").Append(FmtOpt(mem.ProcessPrivateMb)).Append(" MB, Mono=").Append(FmtOpt(mem.MonoUsedMb))
+            string gcHeapLabel = (mem.CoreClrHeapMb.HasValue || mem.Il2CppPoolLive.HasValue) ? "Boehm" : "Mono";
+            sb.Append("- **Memory / VRAM**: Private=").Append(FmtOpt(mem.ProcessPrivateMb)).Append(" MB, ").Append(gcHeapLabel).Append('=').Append(FmtOpt(mem.MonoUsedMb))
                 .Append(" MB");
             if (mem.CoreClrHeapMb.HasValue) sb.Append(", CoreCLR=").Append(FmtOpt(mem.CoreClrHeapMb)).Append(" MB");
             if (mem.Il2CppPoolLive.HasValue) sb.Append(", Il2CppPool=").Append(mem.Il2CppPoolLive.Value);

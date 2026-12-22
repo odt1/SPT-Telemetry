@@ -275,7 +275,12 @@ function buildDiscordSummary(){
   lines.push(`- **Hardware**: ${sys.cpu || "?"} | ${sys.gpu || "?"} (${sys.gpu_vram_mb || "?"} MB) | ${fmtGb(sys.system_ram_mb)} RAM`);
   if(sys.engine_fixes_banner) lines.push(`- **EngineFixes**: ${sys.engine_fixes_banner}`);
   if(fr.count > 0) lines.push(`- **Performance**: p50=${fmt(fr.p50_dt_ms,2)} ms (${fmt(fr.fps_p50)} FPS), p95=${fmt(fr.p95_dt_ms,2)} ms, max=${fmt(fr.max_dt_ms,1)} ms, GC=${fr.gc_gen0_frames||0}, Freezes=${D.gameplay_freezes||0}, Hitches=${D.sampled_hitches||0}`);
-  if(mem.process_private_mb != null) lines.push(`- **Memory / VRAM**: Private=${fmtGb(mem.process_private_mb)}, Mono=${fmtGb(mem.mono_used_mb)}, DXGI=${fmtGb(mem.dxgi_local_mb)}/${fmtGb(mem.dxgi_budget_mb)} (NonLocal=${fmtGb(mem.dxgi_nonlocal_mb)}), GC=${mem.gc_mode||"?"}, Bundles=${mem.asset_bundles_loaded??"-"}`);
+  if(mem.process_private_mb != null) {
+    const gcLbl = (mem.coreclr_heap_mb != null || mem.il2cpp_pool_live != null) ? "Boehm" : "Mono";
+    const clrPart = mem.coreclr_heap_mb != null ? `, CoreCLR=${fmt(mem.coreclr_heap_mb,1)} MB` : "";
+    const poolPart = mem.il2cpp_pool_live != null ? `, Il2CppPool=${mem.il2cpp_pool_live}` : "";
+    lines.push(`- **Memory / VRAM**: Private=${fmtGb(mem.process_private_mb)}, ${gcLbl}=${fmtGb(mem.mono_used_mb)}${clrPart}${poolPart}, DXGI=${fmtGb(mem.dxgi_local_mb)}/${fmtGb(mem.dxgi_budget_mb)} (NonLocal=${fmtGb(mem.dxgi_nonlocal_mb)}), GC=${mem.gc_mode||"?"}, Bundles=${mem.asset_bundles_loaded??"-"}`);
+  }
   const topF = (D.findings || []).filter(f => f.severity !== "INFO").slice(0, 6);
   if(topF.length){
     lines.push("**Key Findings**:");
@@ -535,6 +540,13 @@ function renderContent(){
   const poolBad = ((mem.objects_factory_stale_cross_raid || 0) + (mem.objects_factory_zombies || 0)) > 0;
   const coroKills = (D.top_errors || []).filter(e => e.kills_coroutine).length;
 
+  const isIl2Cpp = mem.coreclr_heap_mb != null || mem.il2cpp_pool_live != null || mem.class_injector_count != null || (D.module_patch_missing||[]).length > 0 || (D.shared_body_guard_active_count||0) > 0;
+  const gcRuntimeName = isIl2Cpp ? "Boehm" : "Mono";
+  const mpMissingCnt = (D.module_patch_missing || []).length;
+  const sbgActive = D.shared_body_guard_active_count || 0;
+  const sbgSkipped = D.shared_body_guard_skipped_calls || 0;
+  const inlinedTargets = D.inlined_patched_targets_count || 0;
+
   let html = `<section id="overview"><div class="grid">
     <div class="card"><h3>System &amp; Environment</h3>
       <div class="kv"><span class="k">Map / State</span><span class="v">${esc(sys.map||"?")} (${sys.in_raid?"In Raid":"Menu"}${sys.is_headless?", Headless":""})</span></div>
@@ -550,17 +562,18 @@ function renderContent(){
       <div class="kv"><span class="k" title="Median (p50) and 5% worst (p95) frame rates over the capture window">FPS (Median / 95th)</span><span class="v">${fmt(fr.fps_p50)} / ${fmt(fr.fps_p95)} FPS</span></div>
       <div class="kv"><span class="k" title="Lower is smoother. p95 shows choppy frames; max shows the single worst stall">Frametime (p50 / p95 / Max)</span><span class="v">${fmt(fr.p50_dt_ms,2)} / ${fmt(fr.p95_dt_ms,2)} / <span class="${(fr.max_dt_ms||0)>=250?"v-bad":((fr.max_dt_ms||0)>=50?"v-warn":"")}">${fmt(fr.max_dt_ms,1)} ms</span></span></div>
       <div class="kv"><span class="k" title="Unity PlayerLoop average time: Update (scripts/AI), PreLate (animators), PostLate (rendering), PresentWait (GPU/vsync wait)">Stages (Upd / Pre / Post / Wait)</span><span class="v">${fmt(fr.stage_update_mean_ms,2)} / ${fmt(fr.stage_prelate_mean_ms,2)} / ${fmt(fr.stage_postlate_mean_ms,2)} / ${fmt(fr.stage_present_wait_mean_ms,2)} ms</span></div>
-      <div class="kv"><span class="k" title="Mono garbage-collection pauses, >2s gameplay freezes, and >250ms hitches">GC / Freezes / Hitches</span><span class="v">${fr.gc_gen0_frames||0} GC | <span class="${(D.gameplay_freezes||0)>0?"v-bad":"v-ok"}">${D.gameplay_freezes||0} freezes</span> | ${D.sampled_hitches||0} hitches</span></div>
+      <div class="kv"><span class="k" title="Garbage-collection pauses, >2s gameplay freezes, and >250ms hitches">GC / Freezes / Hitches</span><span class="v">${fr.gc_gen0_frames||0} GC | <span class="${(D.gameplay_freezes||0)>0?"v-bad":"v-ok"}">${D.gameplay_freezes||0} freezes</span> | ${D.sampled_hitches||0} hitches</span></div>
       ${fr.scoped_split?`<div class="kv"><span class="k">Scoped vs Unscoped</span><span class="v">${fmt(fr.scoped_split.unscoped_p50_ms,2)} -> ${fmt(fr.scoped_split.scoped_p50_ms,2)} ms (${fr.scoped_split.delta_p50_ms>=0?"+":""}${fmt(fr.scoped_split.delta_p50_ms,2)} ms)</span></div>`:""}
-      ${fr.draw_calls_mean?`<div class="kv"><span class="k">Mean Draw Calls</span><span class="v">${fmt(fr.draw_calls_mean,0)}</span></div>`:""}
+      ${fr.draw_calls_mean?`<div class="kv"><span class="k">Mean Draw Calls</span><span class="v">${fmt(fr.draw_calls_mean,0)}</span></div>`:(fr.setpass_mean?`<div class="kv"><span class="k" title="Unity 6 Release fallback when Draw Calls counter is unavailable">Mean SetPass Calls</span><span class="v">${fmt(fr.setpass_mean,0)}</span></div>`:"")}
     </div>
 
     <div class="card"><h3>Memory, VRAM &amp; Pools</h3>
-      <div class="kv"><span class="k" title="Process private RAM and Mono C# managed heap">RAM (Private / Mono Heap)</span><span class="v">${fmtGb(mem.process_private_mb)} / ${fmtGb(mem.mono_used_mb)}</span></div>
+      <div class="kv"><span class="k" title="Process private RAM and game managed/Boehm heap">RAM (Private / ${gcRuntimeName} Heap)</span><span class="v">${fmtGb(mem.process_private_mb)} / ${fmtGb(mem.mono_used_mb)}</span></div>
+      ${mem.coreclr_heap_mb!=null||mem.il2cpp_pool_live!=null?`<div class="kv"><span class="k" title="SPT 5.0 CoreCLR .NET 10 plugin heap and live Il2CppObjectPool interop wrappers">CoreCLR Heap / Il2CppPool</span><span class="v">${mem.coreclr_heap_mb!=null?fmt(mem.coreclr_heap_mb,1)+" MB":"-"} / ${mem.il2cpp_pool_live??"-"} live</span></div>`:""}
       <div class="kv"><span class="k" title="Dedicated GPU VRAM used vs OS budget">VRAM Used / Budget</span><span class="v">${fmtGb(mem.dxgi_local_mb)} / ${fmtGb(mem.dxgi_budget_mb)}${vramPct!=null?" ("+vramPct.toFixed(0)+"%)":""}</span></div>
       ${vramPct!=null?`<div class="meter"><div class="meter-fill ${vramPct>=92?"meter-bad":(vramPct>=80?"meter-warn":"")}" style="width:${vramPct.toFixed(1)}%"></div></div>`:""}
       <div class="kv"><span class="k" title="Textures/buffers spilled from GPU VRAM into slower system RAM">Shared RAM Spillover</span><span class="v ${nonLocalCls}">${fmtGb(mem.dxgi_nonlocal_mb)}</span></div>
-      <div class="kv"><span class="k" title="Mono GC state and loaded Unity AssetBundles">GC Mode / AssetBundles</span><span class="v">${esc(mem.gc_mode||"?")} / ${mem.asset_bundles_loaded??"-"}</span></div>
+      <div class="kv"><span class="k" title="Runtime GC mode and loaded Unity AssetBundles">GC Mode / AssetBundles</span><span class="v">${esc(mem.gc_mode||"?")} / ${mem.asset_bundles_loaded??"-"}</span></div>
       <div class="kv"><span class="k" title="ObjectsFactory pools; stale cross-raid or zombie pools indicate raid unload leaks">Pools (Stale / Zombie)</span><span class="v ${poolBad?"v-bad":"v-ok"}">${mem.objects_factory_pools_total??"-"} (${mem.objects_factory_stale_cross_raid??0} / ${mem.objects_factory_zombies??0})</span></div>
       ${mem.mip_budget_mb!=null?`<div class="kv"><span class="k" title="Unity Texture Mipmap Streaming budget vs desired texture memory">MipStreaming (Des / Bud)</span><span class="v">${fmtGb(mem.mip_desired_mb)} / ${fmtGb(mem.mip_budget_mb)}${mem.mip_upload_rate10s!=null?" ("+fmt(mem.mip_upload_rate10s)+"/s)":""}</span></div>`:""}
     </div>
@@ -568,6 +581,7 @@ function renderContent(){
     <div class="card"><h3>Stability &amp; Diagnostics</h3>
       <div class="kv"><span class="k" title="Real exceptions vs benign Unity/objectPool noise">Errors (Real / Noise)</span><span class="v ${errCls}">${D.real_errors||0} real / ${D.noise_errors||0} noise</span></div>
       <div class="kv"><span class="k" title="Coroutines permanently killed by an uncaught exception (stops AI/spawners/loops)">Killed Coroutines</span><span class="v ${coroKills>0?"v-bad":"v-ok"}">${coroKills}</span></div>
+      ${isIl2Cpp?`<div class="kv"><span class="k" title="SPT 5.0 IL2CPP patch health: failed ModulePatch targets, SharedBodyGuard guards (skipped calls), [InlinedInto] targets, and ClassInjector types">IL2CPP Patch Health</span><span class="v ${mpMissingCnt>0?"v-bad":(sbgSkipped>0||inlinedTargets>0?"v-warn":"v-ok")}">Missing:${mpMissingCnt} | SBG:${sbgActive}${sbgSkipped>0?" ("+sbgSkipped+" skip)":""} | Inl:${inlinedTargets}${mem.class_injector_count!=null?" | CI:"+mem.class_injector_count:""}</span></div>`:""}
       ${(D.mod_cpu_summary||[]).length?`<div class="kv"><span class="k" title="Most sampled plugin on Unity MainThread during hitches/freezes">Top Sampled Mod CPU</span><span class="v">${modPill(D.mod_cpu_summary[0].name||D.mod_cpu_summary[0].guid)} (${fmt(D.mod_cpu_summary[0].main_inclusive_pct)}%)</span></div>`:""}
       <div class="kv"><span class="k">Previous Session</span><span class="v muted">${esc(D.previous_session_note || "Normal / none")}</span></div>
       <div class="kv"><span class="k" title="Recent Windows Error Reporting crash dumps for EscapeFromTarkov.exe">Local WER Crash Dumps</span><span class="v ${(D.recent_local_crash_dumps||[]).length?"v-warn":"v-ok"}">${(D.recent_local_crash_dumps||[]).length}</span></div>
@@ -634,10 +648,12 @@ function renderContent(){
       </div>`;
     }
     if(hasHb){
+      const hasIl2CppHb = (D.session_heartbeat || []).some(x => (x.coreclr_heap_mb != null && x.coreclr_heap_mb >= 0) || (x.il2cpp_pool_live != null && x.il2cpp_pool_live >= 0));
       const hbOpts = [
         ["fps_p50","FPS (Median)"],
         ["ram_gb","Private RAM (GB)"],
         ["vram_gb","VRAM Local (GB)"],
+        ...(hasIl2CppHb ? [["coreclr_mb","CoreCLR Heap (MB)"], ["il2cpp_pool_live","Il2CppPool Live"]] : []),
         ["asset_bundles","AssetBundles"],
         ["errors_real_total","Real Errors"]
       ];
@@ -938,6 +954,8 @@ function renderContent(){
       fps_p50: {label:"FPS p50", vals:hb.map(x => x.fps_p50), unit:" fps", color:"#3fb950"},
       ram_gb: {label:"Private RAM", vals:hb.map(x => (x.ram_private_mb||0)/1024), unit:" GB", color:"#58a6ff"},
       vram_gb: {label:"VRAM Local", vals:hb.map(x => (x.vram_local_mb||0)/1024), unit:" GB", color:"#d29922"},
+      coreclr_mb: {label:"CoreCLR Heap", vals:hb.map(x => Math.max(0, x.coreclr_heap_mb||0)), unit:" MB", color:"#79c0ff"},
+      il2cpp_pool_live: {label:"Il2CppPool Live", vals:hb.map(x => Math.max(0, x.il2cpp_pool_live||0)), unit:"", color:"#ffa657"},
       asset_bundles: {label:"AssetBundles", vals:hb.map(x => x.asset_bundles||0), unit:"", color:"#bc8cff"},
       errors_real_total: {label:"Real Errors", vals:hb.map(x => x.errors_real_total||0), unit:"", color:"#f85149"}
     }[state.hbMetric] || {label:"FPS p50", vals:hb.map(x => x.fps_p50), unit:" fps", color:"#3fb950"};

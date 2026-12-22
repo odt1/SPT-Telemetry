@@ -73,16 +73,19 @@
     <!-- CoreCLR .NET 10 JIT & Loader symbols for BepInEx 6 / SPT 5.0 plugins in WPA/ETWAnalyzer -->
     <EventProvider Id="EventProvider_DotNETRuntime" Name="Microsoft-Windows-DotNETRuntime" Level="4">
       <Keywords>
-        <Keyword Value="0x11"/>
+        <!-- GC (0x1) | Loader (0x8) | JIT (0x10) -->
+        <Keyword Value="0x19"/>
       </Keywords>
     </EventProvider>
 
     <EventProvider Id="EventProvider_DotNETRuntimeRundown" Name="Microsoft-Windows-DotNETRuntimeRundown" Level="4">
       <Keywords>
-        <Keyword Value="0x50"/>
+        <!-- LoaderRundown (0x8) | JITRundown (0x10) | StartEnumeration (0x40) -->
+        <Keyword Value="0x58"/>
       </Keywords>
       <CaptureStateOnSave>
-        <Keyword Value="0x50"/>
+        <!-- LoaderRundown (0x8) | JITRundown (0x10) | EndEnumeration (0x80) -->
+        <Keyword Value="0x98"/>
       </CaptureStateOnSave>
     </EventProvider>
 

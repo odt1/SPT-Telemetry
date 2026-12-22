@@ -31,7 +31,8 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
     private int _peakBotsLoading;
     private long _botLoadStartQpc;
 
-    private readonly Plane[] _frustumPlanes = new Plane[6];
+    private Il2CppStructArray<Plane> _frustumPlanes;
+    private Il2CppStructArray<Plane> EnsureFrustumPlanes() => _frustumPlanes ??= new Il2CppStructArray<Plane>(6);
     private readonly object _deathsLock = new();
     private readonly List<object> _recentDeaths = new(16);
     private const int MaxRecentDeaths = 16;
@@ -187,7 +188,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         bool hasCam = cam != null;
         if (hasCam)
         {
-            GeometryUtility.CalculateFrustumPlanes(cam, _frustumPlanes);
+            GeometryUtility.CalculateFrustumPlanes(cam, EnsureFrustumPlanes());
         }
 
         Player mainPlayer = gw != null ? gw.MainPlayer : null;
@@ -240,7 +241,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 if (!vis && hasCam)
                 {
                     vis = GeometryUtility.TestPlanesAABB(
-                        _frustumPlanes,
+                        EnsureFrustumPlanes(),
                         new Bounds(pos + new Vector3(0f, 0.9f, 0f), new Vector3(0.8f, 1.8f, 0.8f)));
                 }
                 if (vis) obsVisible++;
@@ -578,7 +579,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
 
         Camera cam = CameraManager.Exist ? CameraManager.Instance?.Camera : null;
         bool hasCam = cam != null;
-        if (hasCam) GeometryUtility.CalculateFrustumPlanes(cam, _frustumPlanes);
+        if (hasCam) GeometryUtility.CalculateFrustumPlanes(cam, EnsureFrustumPlanes());
 
         Player mainPlayer = gw != null ? gw.MainPlayer : null;
         bool hasMainPlayer = mainPlayer != null;
@@ -824,7 +825,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
     {
         Camera cam = CameraManager.Exist ? CameraManager.Instance?.Camera : null;
         bool hasCam = cam != null;
-        if (hasCam) GeometryUtility.CalculateFrustumPlanes(cam, _frustumPlanes);
+        if (hasCam) GeometryUtility.CalculateFrustumPlanes(cam, EnsureFrustumPlanes());
 
         Player mainPlayer = gw != null ? gw.MainPlayer : null;
         IntPtr mainPlayerPtr = mainPlayer != null ? mainPlayer.Pointer : IntPtr.Zero;
@@ -861,7 +862,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             float dist = hasRefPos ? Vector3.Distance(pos, refPos) : -1f;
 
             bool inFrustum = hasCam && GeometryUtility.TestPlanesAABB(
-                _frustumPlanes,
+                EnsureFrustumPlanes(),
                 new Bounds(pos + new Vector3(0f, 0.9f, 0f), new Vector3(0.8f, 1.8f, 0.8f)));
             bool visToCam = false;
             try { visToCam = ip.IsVisibleToCamera; } catch { }
@@ -936,7 +937,6 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             new() { Assembly = acAsm, Type = typeof(LookSensor).FullName, Method = nameof(LookSensor.ManualUpdate), Label = "LookSensor.ManualUpdate" },
             new() { Assembly = acAsm, Type = typeof(BotMover).FullName, Method = nameof(BotMover.ManualUpdate), Label = "BotMover.ManualUpdate" },
             new() { Assembly = acAsm, Type = typeof(BotMover).FullName, Method = nameof(BotMover.ManualFixedUpdate), Label = "BotMover.ManualFixedUpdate" },
-            new() { Assembly = acAsm, Type = typeof(BotSteering).FullName, Method = nameof(BotSteering.ManualFixedUpdate), Label = "BotSteering.ManualFixedUpdate" },
             new()
             {
                 Assembly = acAsm,
@@ -992,10 +992,9 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         var targets = new List<ProbeTargetSpec>
         {
             new() { Assembly = acAsm, Type = physExtType, Method = nameof(PhysicsExtensions.Raycast), Label = "PhysicsExtensions.Raycast" },
-            new() { Assembly = acAsm, Type = physExtType, Method = nameof(PhysicsExtensions.SphereCast), Label = "PhysicsExtensions.SphereCast" },
-            new() { Assembly = acAsm, Type = physExtType, Method = nameof(PhysicsExtensions.OverlapSphereNonAlloc), Label = "PhysicsExtensions.OverlapSphereNonAlloc" },
-            new() { Assembly = acAsm, Type = physExtType, Method = nameof(PhysicsExtensions.OverlapBoxNonAlloc), Label = "PhysicsExtensions.OverlapBoxNonAlloc" },
-            PhysSpec(nameof(Physics.Raycast), "Physics.Raycast(v3,dir,hit,dist,mask,qti)", v3, v3, hitRef, f32, i32, qti),
+            PhysSpec(nameof(Physics.Raycast), "Physics.Raycast(v3,dir,hit,dist)", v3, v3, hitRef, f32),
+            PhysSpec(nameof(Physics.Raycast), "Physics.Raycast(v3,dir,hit,dist,mask)", v3, v3, hitRef, f32, i32),
+            PhysSpec(nameof(Physics.Raycast), "Physics.Raycast(ray,hit,dist,mask)", ray, hitRef, f32, i32),
             PhysSpec(nameof(Physics.Raycast), "Physics.Raycast(ray,hit,dist,mask,qti)", ray, hitRef, f32, i32, qti),
             PhysSpec(nameof(Physics.RaycastNonAlloc), "Physics.RaycastNonAlloc(v3,dir,hits,dist,mask,qti)", v3, v3, hitArr, f32, i32, qti),
             PhysSpec(nameof(Physics.Linecast), "Physics.Linecast(hit)", v3, v3, hitRef, i32, qti),
@@ -1113,7 +1112,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
     private bool CheckBotVisible(Player player, Vector3 pos, bool hasCam, out bool inFrustum, out bool rendererVisible)
     {
         inFrustum = hasCam && GeometryUtility.TestPlanesAABB(
-            _frustumPlanes,
+            EnsureFrustumPlanes(),
             new Bounds(pos + new Vector3(0f, 0.9f, 0f), new Vector3(0.8f, 1.8f, 0.8f)));
 
         rendererVisible = false;

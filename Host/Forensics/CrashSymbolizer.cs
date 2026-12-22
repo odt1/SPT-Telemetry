@@ -303,6 +303,8 @@ internal static class CrashSymbolizer
         string[] searchDirs =
         {
             sptRoot,
+            Path.Combine(sptRoot, "dotnet"),
+            Path.Combine(sptRoot, "EscapeFromTarkov_Data", "Plugins", "x86_64"),
             Path.Combine(sptRoot, "MonoBleedingEdge", "EmbedRuntime"),
             Path.Combine(sptRoot, "BepInEx", "plugins", "ODT-Telemetry"),
             Path.Combine(sptRoot, "BepInEx", "plugins", "ODT-EngineFixes"),

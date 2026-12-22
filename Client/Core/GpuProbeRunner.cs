@@ -709,18 +709,52 @@ internal sealed class GpuProbeRunner
         [PatchPostfix] private static void Postfix(ComputeShader computeShader, long __state) => CmdDispatchComputePostfix(computeShader, __state);
     }
 
-    private bool TryPatchBufferMethod(MethodBase method, Func<MethodBase, ModulePatch> patchFactory)
+    private bool TryPatchBufferMethod(
+        MethodBase method,
+        Func<MethodBase, ModulePatch> patchFactory,
+        bool allowSameTypeSharedAlias = false,
+        HashSet<ulong> seenNativeRvas = null)
     {
         if (method == null || patchFactory == null) return false;
-        // Never patch IL2CPP shared-body or stripped methods (D3D11 vtable hooks still capture all native GPU ops).
+        // Never patch cross-type IL2CPP shared-body or zero-direct-call inlined methods
+        // (D3D11 vtable hooks still capture all native GPU ops). When allowSameTypeSharedAlias
+        // is true (e.g. CommandBuffer.DispatchCompute / Internal_DispatchCompute), permit a
+        // shared body whose sharers all belong to the exact same declaring type and deduplicate by RVA.
         try
         {
             var sbAttr = method.GetCustomAttribute<SharedBodyAttribute>();
-            if (sbAttr != null && sbAttr.Count > 1) return false;
+            if (sbAttr != null && sbAttr.Count > 1)
+            {
+                bool safeSameType = allowSameTypeSharedAlias
+                    && sbAttr.Methods != null
+                    && sbAttr.Methods.Length == sbAttr.Count
+                    && method.DeclaringType?.FullName is string declFull;
+                if (safeSameType)
+                {
+                    string prefix = method.DeclaringType.FullName + ".";
+                    for (int i = 0; i < sbAttr.Methods.Length; i++)
+                    {
+                        if (string.IsNullOrEmpty(sbAttr.Methods[i]) ||
+                            !sbAttr.Methods[i].StartsWith(prefix, StringComparison.Ordinal))
+                        {
+                            safeSameType = false;
+                            break;
+                        }
+                    }
+                }
+                if (!safeSameType) return false;
+            }
             var inlAttr = method.GetCustomAttribute<InlinedIntoAttribute>();
             if (inlAttr != null && inlAttr.DirectCalls == 0) return false;
         }
         catch { }
+
+        if (seenNativeRvas != null)
+        {
+            ulong nativeRva = SurgicalProbeRunner.TryReadNativeRva(method);
+            if (nativeRva != 0 && !seenNativeRvas.Add(nativeRva))
+                return true;
+        }
 
         // Guard against stacking duplicate detours if HarmonyX/MonoMod failed to detach a prior
         // InternalCall NativeDetour on teardown (which would otherwise multiply counts 2x/3x/4x).
@@ -753,16 +787,20 @@ internal sealed class GpuProbeRunner
             try
             {
                 // Prefer Unity's non-generic internal entrypoints (covers Array, List<T>, NativeArray<T>
-                // with exact count * elemSize bytes and zero Mono gshared hazard); fall back to public Array overloads.
+                // with exact count * elemSize bytes); fall back to public Array overloads.
+                var seenNativeRvas = new HashSet<ulong>();
                 bool patchedSet = false;
                 bool patchedGet = false;
                 const BindingFlags anyInstance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
                 var internalSet = typeof(ComputeBuffer).GetMethod("InternalSetData", anyInstance);
                 if (internalSet != null && !internalSet.IsGenericMethod)
-                    patchedSet = TryPatchBufferMethod(internalSet, m => new InternalSetDataPatch(m));
+                    patchedSet = TryPatchBufferMethod(internalSet, m => new InternalSetDataPatch(m), seenNativeRvas: seenNativeRvas);
+                var internalSetNative = typeof(ComputeBuffer).GetMethod("InternalSetNativeData", anyInstance);
+                if (internalSetNative != null && !internalSetNative.IsGenericMethod)
+                    TryPatchBufferMethod(internalSetNative, m => new InternalSetDataPatch(m), seenNativeRvas: seenNativeRvas);
                 var internalGet = typeof(ComputeBuffer).GetMethod("InternalGetData", anyInstance);
                 if (internalGet != null && !internalGet.IsGenericMethod)
-                    patchedGet = TryPatchBufferMethod(internalGet, m => new InternalGetDataPatch(m));
+                    patchedGet = TryPatchBufferMethod(internalGet, m => new InternalGetDataPatch(m), seenNativeRvas: seenNativeRvas);
 
                 if (!patchedSet || !patchedGet)
                 {
@@ -772,15 +810,15 @@ internal sealed class GpuProbeRunner
                         var ps = m.GetParameters();
                         bool isArrayParam = ps.Length == 1 && (ps[0].ParameterType == typeof(Il2CppSystem.Array) || ps[0].ParameterType == typeof(Array));
                         if (!patchedSet && m.Name == nameof(ComputeBuffer.SetData) && isArrayParam)
-                            TryPatchBufferMethod(m, target => new SetDataPatch(target));
+                            TryPatchBufferMethod(m, target => new SetDataPatch(target), seenNativeRvas: seenNativeRvas);
                         else if (!patchedGet && m.Name == nameof(ComputeBuffer.GetData) && isArrayParam)
-                            TryPatchBufferMethod(m, target => new GetDataPatch(target));
+                            TryPatchBufferMethod(m, target => new GetDataPatch(target), seenNativeRvas: seenNativeRvas);
                     }
                 }
 
                 var copyCount = typeof(ComputeBuffer).GetMethod(nameof(ComputeBuffer.CopyCount), BindingFlags.Public | BindingFlags.Static);
                 if (copyCount != null)
-                    TryPatchBufferMethod(copyCount, m => new CopyCountPatch(m));
+                    TryPatchBufferMethod(copyCount, m => new CopyCountPatch(m), seenNativeRvas: seenNativeRvas);
 
                 bool patchedCmdDispatch = false;
                 foreach (var m in typeof(CommandBuffer).GetMethods(anyInstance))
@@ -788,7 +826,7 @@ internal sealed class GpuProbeRunner
                     if (m.IsGenericMethod) continue;
                     if (m.Name == "Internal_DispatchCompute" || m.Name == "Internal_DispatchComputeIndirect")
                     {
-                        if (TryPatchBufferMethod(m, target => new CmdDispatchPatch(target)))
+                        if (TryPatchBufferMethod(m, target => new CmdDispatchPatch(target), allowSameTypeSharedAlias: true, seenNativeRvas: seenNativeRvas))
                             patchedCmdDispatch = true;
                     }
                 }
@@ -801,7 +839,7 @@ internal sealed class GpuProbeRunner
                         {
                             var ps = m.GetParameters();
                             if (ps.Length >= 3 && ps[0].ParameterType == typeof(ComputeShader))
-                                TryPatchBufferMethod(m, target => new CmdDispatchPatch(target));
+                                TryPatchBufferMethod(m, target => new CmdDispatchPatch(target), allowSameTypeSharedAlias: true, seenNativeRvas: seenNativeRvas);
                         }
                     }
                 }

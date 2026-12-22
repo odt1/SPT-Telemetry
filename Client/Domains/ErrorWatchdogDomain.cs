@@ -302,6 +302,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         bool shouldEmitEvent = false;
         long countAfter = 1;
         ErrorBucket createdOrUpdated = null;
+        bool needNewBucket = false;
 
         lock (_errorLock)
         {
@@ -319,44 +320,71 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
             }
             else if (_errors.Count < MaxErrorKeys)
             {
-                string sampleStack = stackTrace ?? string.Empty;
-                if (sampleStack.Length > 2048) sampleStack = sampleStack.Substring(0, 2048);
-
-                bool killsCoro = DiagHeuristics.IsCoroutineKillStack(sampleStack, out string coroMethod);
-                AnalyzeStackAttribution(
-                    source,
-                    sampleStack,
-                    out string attributedAsm,
-                    out string topModFrame,
-                    out string[] throwingPatchers,
-                    out AncestorPatcherInfo[] ancestorPatchers);
-
-                var nb = new ErrorBucket
-                {
-                    Source = source,
-                    TypeOrPrefix = string.IsNullOrEmpty(prefix) ? kind : prefix,
-                    SampleMessage = firstLine.Length > 512 ? firstLine.Substring(0, 512) : firstLine,
-                    SampleStack = sampleStack,
-                    TopModFrame = topModFrame,
-                    AttributedAssembly = attributedAsm,
-                    IsNoise = isNoise,
-                    KillsCoroutine = killsCoro,
-                    CoroutineMethod = killsCoro ? coroMethod : string.Empty,
-                    ThrowingFramePatchers = throwingPatchers,
-                    AncestorDmdPatchers = ancestorPatchers,
-                    Count = 1,
-                    FirstFrame = frame,
-                    LastFrame = frame,
-                    FirstUtc = DateTime.UtcNow.ToString("O"),
-                    LastUtc = DateTime.UtcNow.ToString("O")
-                };
-                _errors[key] = nb;
-                createdOrUpdated = nb;
-                shouldEmitEvent = !isNoise;
+                needNewBucket = true;
             }
             else
             {
                 _droppedDistinctKeys++;
+            }
+        }
+
+        if (needNewBucket)
+        {
+            // Compute stack attribution and Harmony/plugin caches OUTSIDE _errorLock so threaded
+            // Unity log callbacks never block main-thread OnTick2Hz or concurrent log listeners.
+            string sampleStack = stackTrace ?? string.Empty;
+            if (sampleStack.Length > 2048) sampleStack = sampleStack.Substring(0, 2048);
+
+            bool killsCoro = DiagHeuristics.IsCoroutineKillStack(sampleStack, out string coroMethod);
+            AnalyzeStackAttribution(
+                source,
+                sampleStack,
+                out string attributedAsm,
+                out string topModFrame,
+                out string[] throwingPatchers,
+                out AncestorPatcherInfo[] ancestorPatchers);
+
+            lock (_errorLock)
+            {
+                if (_errors.TryGetValue(key, out var existing))
+                {
+                    existing.Count++;
+                    existing.LastFrame = frame;
+                    existing.LastUtc = DateTime.UtcNow.ToString("O");
+                    countAfter = existing.Count;
+                    createdOrUpdated = existing;
+                    if (!isNoise && (countAfter == 10 || countAfter == 100 || countAfter == 1000))
+                        shouldEmitEvent = true;
+                }
+                else if (_errors.Count < MaxErrorKeys)
+                {
+                    var nb = new ErrorBucket
+                    {
+                        Source = source,
+                        TypeOrPrefix = string.IsNullOrEmpty(prefix) ? kind : prefix,
+                        SampleMessage = firstLine.Length > 512 ? firstLine.Substring(0, 512) : firstLine,
+                        SampleStack = sampleStack,
+                        TopModFrame = topModFrame,
+                        AttributedAssembly = attributedAsm,
+                        IsNoise = isNoise,
+                        KillsCoroutine = killsCoro,
+                        CoroutineMethod = killsCoro ? coroMethod : string.Empty,
+                        ThrowingFramePatchers = throwingPatchers,
+                        AncestorDmdPatchers = ancestorPatchers,
+                        Count = 1,
+                        FirstFrame = frame,
+                        LastFrame = frame,
+                        FirstUtc = DateTime.UtcNow.ToString("O"),
+                        LastUtc = DateTime.UtcNow.ToString("O")
+                    };
+                    _errors[key] = nb;
+                    createdOrUpdated = nb;
+                    shouldEmitEvent = !isNoise;
+                }
+                else
+                {
+                    _droppedDistinctKeys++;
+                }
             }
         }
 

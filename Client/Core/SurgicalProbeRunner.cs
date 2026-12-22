@@ -689,7 +689,7 @@ internal sealed class SurgicalProbeRunner
         return false;
     }
 
-    private static unsafe ulong TryReadNativeRva(MethodBase method)
+    internal static unsafe ulong TryReadNativeRva(MethodBase method)
     {
         try
         {

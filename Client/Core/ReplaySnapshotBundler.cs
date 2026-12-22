@@ -152,7 +152,7 @@ internal static class ReplaySnapshotBundler
         ("bots", "bots.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("mods", "mods.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), true),
         ("configs", "configs.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
-        ("harmony", "harmony.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), true),
+        ("harmony", "harmony.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("leaks", "leaks.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("mipstreaming", "mipstreaming.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
         ("culling", "culling.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["fast"] = "true" }, false),
@@ -1738,8 +1738,8 @@ internal static class ReplaySnapshotBundler
 
         string[] candidates =
         {
-            Path.Combine(gameRootPath, "SPT", "user", "mods"),
             Path.Combine(gameRootPath, "SPT_Runtime", "user", "mods"),
+            Path.Combine(gameRootPath, "SPT", "user", "mods"),
             Path.Combine(gameRootPath, "user", "mods")
         };
 

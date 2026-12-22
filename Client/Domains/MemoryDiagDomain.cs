@@ -275,12 +275,22 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
             }
             catch { }
 
+            int physBodies = -1;
+            bool? canRunSimulate = null;
+            try
+            {
+                physBodies = PhysicsExtensions.UpdateController._rigidbodies?.Count ?? 0;
+                canRunSimulate = PhysicsExtensions.Simulation.CanRunSimulate;
+            }
+            catch { }
+
             return new
             {
                 unity_simulation_mode = Physics.simulationMode.ToString(),
                 fixed_delta_time_ms = Math.Round(Time.fixedDeltaTime * 1000.0, 3),
-                active_cloth_count = activeClothCount,
-                note = "Detailed EFT PhysicsExtensions audit deferred to Phase 3 (EFT 1.3.5.1 domain port)."
+                physics_extensions_rigidbodies = physBodies,
+                physics_extensions_can_simulate = canRunSimulate,
+                active_cloth_count = activeClothCount
             };
         }
         catch (Exception ex)

@@ -70,9 +70,7 @@ internal static class ModOwnership
             var byAsm = new Dictionary<string, (string Guid, string Name, string AssemblyName)>(StringComparer.OrdinalIgnoreCase);
             var byNative = new Dictionary<string, (string Guid, string Name)>(StringComparer.OrdinalIgnoreCase);
 
-            // Known companion native DLL mappings
-            byNative["EngineFixesNative.dll"] = ("com.odt.enginefixes", "ODT-EngineFixes");
-            byNative["SmoothieNative.dll"] = ("com.tominocz.smoothie", "Smoothie");
+            // Telemetry's own native helper (plugin subfolder scan maps companion native DLLs automatically)
             byNative["OdtHangWatch.dll"] = (ModInfo.Guid, ModInfo.Name);
 
             if (plugins != null)
@@ -179,10 +177,10 @@ internal static class ModOwnership
             return new ModOwnerInfo(plug.Guid, plug.Name, plug.AssemblyName, "plugin");
         }
 
-        if (IsGameAssembly(clean)) return new ModOwnerInfo(null, null, clean, "game");
-        if (IsUnityAssembly(clean)) return new ModOwnerInfo(null, null, clean, "unity");
-        if (IsRuntimeAssembly(clean)) return new ModOwnerInfo(null, null, clean, "runtime");
         if (IsFrameworkAssembly(clean)) return new ModOwnerInfo(null, null, clean, "framework");
+        if (IsRuntimeAssembly(clean)) return new ModOwnerInfo(null, null, clean, "runtime");
+        if (IsUnityAssembly(clean)) return new ModOwnerInfo(null, null, clean, "unity");
+        if (IsGameAssembly(clean)) return new ModOwnerInfo(null, null, clean, "game");
 
         return new ModOwnerInfo(null, null, clean, "other");
     }
@@ -277,7 +275,11 @@ internal static class ModOwnership
             || name.StartsWith("bsg.", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("EFT.", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("com.nvidia.reflex", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("Il2Cpp", StringComparison.OrdinalIgnoreCase)
+            || (name.StartsWith("Il2Cpp", StringComparison.OrdinalIgnoreCase)
+                && !name.StartsWith("Il2CppInterop", StringComparison.OrdinalIgnoreCase)
+                && !name.Equals("Il2Cppmscorlib", StringComparison.OrdinalIgnoreCase)
+                && !name.Equals("Il2CppSystem", StringComparison.OrdinalIgnoreCase)
+                && !name.StartsWith("Il2CppSystem.", StringComparison.OrdinalIgnoreCase))
             || name.StartsWith("Sirenix.", StringComparison.OrdinalIgnoreCase)
             || name.Equals("UnityAsyncOperationsExtensions", StringComparison.OrdinalIgnoreCase)
             || name.Equals("NLog", StringComparison.OrdinalIgnoreCase)
@@ -294,6 +296,9 @@ internal static class ModOwnership
     private static bool IsRuntimeAssembly(string name)
     {
         return name.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Il2Cppmscorlib", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Il2CppSystem", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("Il2CppSystem.", StringComparison.OrdinalIgnoreCase)
             || name.Equals("netstandard", StringComparison.OrdinalIgnoreCase)
             || name.Equals("System", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("System.", StringComparison.OrdinalIgnoreCase)

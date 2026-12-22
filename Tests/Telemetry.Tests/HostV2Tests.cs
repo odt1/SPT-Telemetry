@@ -942,9 +942,9 @@ internal static class HostV2Tests
     {
         // 1. UnityExplorerXDX bridge triple-gate security & actions
         string ueCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "UnityExplorerBridgeDomain.cs"), Encoding.UTF8);
-        assert(ueCs.Contains("EnableHttpControlPlane", StringComparison.Ordinal)
-            && ueCs.Contains("EnableRemoteControl", StringComparison.Ordinal)
-            && ueCs.Contains("EnableLiveCSharpEval", StringComparison.Ordinal)
+        assert(ueCs.Contains("Plugin.EffectiveHttpEnabled", StringComparison.Ordinal)
+            && ueCs.Contains("Plugin.EffectiveRemoteControlEnabled", StringComparison.Ordinal)
+            && ueCs.Contains("Plugin.EffectiveLiveCSharpEvalEnabled", StringComparison.Ordinal)
             && ueCs.Contains("throw new UnauthorizedAccessException", StringComparison.Ordinal),
             "UnityExplorerBridgeDomain ue/eval must enforce triple-gate (HTTP + Remote + LiveCSharpEval)");
         foreach (string action in new[] { "\"eval\"", "\"inspect\"", "\"hooks\"", "\"ui\"" })
@@ -1282,5 +1282,45 @@ internal static class HostV2Tests
             && leakCs.Contains("il2cpp_pool_live_delta_from_baseline", StringComparison.Ordinal)
             && leakCs.Contains("GC.Collect(2, GCCollectionMode.Forced", StringComparison.Ordinal),
             "LeakWatchdogDomain must measure PoolLiveCachedCount delta post-GC before flagging IL2CPP_OBJECT_POOL_GROWTH.");
+
+        // 6) Code-review P0/P1 hardening invariants:
+        //    - BotsDomain uses Il2CppStructArray<Plane> (not managed Plane[]) for GeometryUtility frustum planes
+        //    - HudBanner lazily allocates GUIContent on main thread (not static field initializer)
+        //    - Plugin.DevSessionOverride never mutates ConfigEntry.Value on telem.dev on
+        //    - ModOwnership checks IsFrameworkAssembly/IsRuntimeAssembly before IsGameAssembly (Il2CppInterop/Il2CppSystem)
+        //    - SessionHistoryStore contains zero legacy 4.1 com.SPT.* GUIDs
+        //    - Native/OdtAllocProf.{c,dll} and broken 4.1 presets are removed
+        assert(botsCs.Contains("Il2CppStructArray<Plane> _frustumPlanes", StringComparison.Ordinal)
+            && !botsCs.Contains("new Plane[6]", StringComparison.Ordinal),
+            "BotsDomain must store _frustumPlanes as Il2CppStructArray<Plane> to avoid implicit discard conversion.");
+
+        string hudCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "HudBanner.cs"), Encoding.UTF8);
+        assert(!hudCs.Contains("CachedContent = new()", StringComparison.Ordinal)
+            && hudCs.Contains("_cachedContent ??= new GUIContent()", StringComparison.Ordinal),
+            "HudBanner must lazily allocate GUIContent on Unity main thread inside DrawIfActive.");
+
+        assert(pluginCs.Contains("internal static volatile bool DevSessionOverride", StringComparison.Ordinal)
+            && pluginCs.Contains("EffectiveLiveCSharpEvalEnabled", StringComparison.Ordinal),
+            "Plugin.cs must isolate telem.dev in-memory override via DevSessionOverride without mutating ConfigEntry.Value.");
+
+        string ownCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "ModOwnership.cs"), Encoding.UTF8);
+        assert(ownCs.IndexOf("IsFrameworkAssembly(clean)", StringComparison.Ordinal) < ownCs.IndexOf("IsGameAssembly(clean)", StringComparison.Ordinal)
+            && ownCs.Contains("Il2Cppmscorlib", StringComparison.Ordinal),
+            "ModOwnership must classify Framework/Runtime (Il2CppInterop/Il2Cppmscorlib/Il2CppSystem) before Game.");
+
+        string histCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SessionHistoryStore.cs"), Encoding.UTF8);
+        assert(!histCs.Contains("com.SPT.", StringComparison.Ordinal),
+            "SessionHistoryStore must not contain legacy 4.1 com.SPT.* GUID literals.");
+
+        assert(!File.Exists(Path.Combine(modRoot, "Native", "OdtAllocProf.dll"))
+            && !File.Exists(Path.Combine(modRoot, "Native", "OdtAllocProf.c"))
+            && !File.Exists(Path.Combine(modRoot, "Client", "presets", "enginefixes_ab.json")),
+            "Dead 4.1 OdtAllocProf binaries/sources and broken 4.1 presets must remain deleted.");
+
+        string wprp = File.ReadAllText(Path.Combine(modRoot, "tools", "eft_cpu.wprp"), Encoding.UTF8);
+        assert(wprp.Contains("Value=\"0x19\"", StringComparison.Ordinal)
+            && wprp.Contains("Value=\"0x58\"", StringComparison.Ordinal)
+            && wprp.Contains("Value=\"0x98\"", StringComparison.Ordinal),
+            "tools/eft_cpu.wprp must include CoreCLR LoaderKeyword (0x8) and EndEnumeration (0x80) rundown keywords.");
     }
 }

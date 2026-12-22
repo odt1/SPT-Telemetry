@@ -103,7 +103,7 @@ internal static class Program
     private static void TestPresets(string modRoot)
     {
         string presetsDir = Path.Combine(modRoot, "Client", "presets");
-        string[] required = { "sun_shadows.json", "smoothie_odt.json", "enginefixes_ab.json", "derp_scoped.json", "bots_pause_ab.json", "mipstreaming_ab.json" };
+        string[] required = { "unity_shadows_ab.json", "sun_shadows.json", "bots_pause_ab.json" };
         var allPresetPaths = new HashSet<string>(Directory.GetFiles(presetsDir, "*.json", SearchOption.TopDirectoryOnly), StringComparer.OrdinalIgnoreCase);
         foreach (string req in required)
         {
@@ -292,8 +292,8 @@ internal static class Program
             "Plugin.BuildStatus must report control_plane.remote_control_enabled.");
         Assert(pluginSrc.IndexOf("else if (_remoteControlEnabled)", StringComparison.Ordinal) >= 0,
             "Plugin.PollHotkeys must gate Ctrl+F10 preset benchmark starts on _remoteControlEnabled.");
-        Assert(pluginSrc.IndexOf("TelemetryConfig.EnableHttpControlPlane.Value && _server != null && _server.IsRunning", StringComparison.Ordinal) >= 0,
-            "Plugin.PollHotkeys must gate Shift+F10 host watch trigger on EnableHttpControlPlane.");
+        Assert(pluginSrc.IndexOf("EffectiveHttpEnabled && _server != null && _server.IsRunning", StringComparison.Ordinal) >= 0,
+            "Plugin.PollHotkeys must gate Shift+F10 host watch trigger on EffectiveHttpEnabled.");
 
         string serverSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "LoopbackServer.cs"), Encoding.UTF8);
         foreach (string expected in new[]

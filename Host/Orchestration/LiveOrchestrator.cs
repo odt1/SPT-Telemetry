@@ -732,22 +732,31 @@ internal static class LiveOrchestrator
             swUnload.Stop();
 
             string leakNote = "";
+            int leakFindings = 0;
+            int leakAnom = 0;
             if (exited && checkLeaks)
             {
                 Thread.Sleep(5000);
                 string leakRaw = client.GetRaw("/snapshot/leaks?now=1");
-                int survivors = 0;
                 using (var ldoc = JsonDocument.Parse(leakRaw))
                 {
                     var lr = LiveHttpClient.UnwrapData(ldoc.RootElement);
-                    if (lr.TryGetProperty("last_scan", out var ls) && ls.ValueKind == JsonValueKind.Object && ls.TryGetProperty("surviving_total", out var st))
-                        survivors = st.GetInt32();
+                    if (lr.TryGetProperty("last_scan", out var ls) && ls.ValueKind == JsonValueKind.Object)
+                    {
+                        if (ls.TryGetProperty("finding_count", out var fc) && fc.ValueKind == JsonValueKind.Number)
+                            leakFindings = fc.GetInt32();
+                        else if (ls.TryGetProperty("surviving_total", out var st) && st.ValueKind == JsonValueKind.Number)
+                            leakFindings = st.GetInt32();
+                        if (ls.TryGetProperty("anomaly_count", out var ac) && ac.ValueKind == JsonValueKind.Number)
+                            leakAnom = ac.GetInt32();
+                    }
                 }
-                leakNote = $", leak_survivors={survivors}";
+                leakNote = $", leak_findings={leakFindings}, leak_anomalies={leakAnom}";
             }
 
-            sb.AppendLine($"- **Raid {r} (`{map}`)**: load={swLoad.Elapsed.TotalSeconds:F1}s, unload={swUnload.Elapsed.TotalSeconds:F1}s, errors={errTotal}, anomalies(mem={memAnom}, mip={mipAnom}, cull={cullAnom}){leakNote} -> **{(exited && memAnom == 0 ? "PASS" : "WARN")}**");
-            if (!exited) allPass = false;
+            bool raidOk = exited && memAnom == 0 && leakFindings == 0 && leakAnom == 0;
+            sb.AppendLine($"- **Raid {r} (`{map}`)**: load={swLoad.Elapsed.TotalSeconds:F1}s, unload={swUnload.Elapsed.TotalSeconds:F1}s, errors={errTotal}, anomalies(mem={memAnom}, mip={mipAnom}, cull={cullAnom}){leakNote} -> **{(raidOk ? "PASS" : "WARN")}**");
+            if (!exited || leakFindings > 0) allPass = false;
         }
 
         sb.AppendLine();

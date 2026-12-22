@@ -793,18 +793,26 @@ internal static class WaitsAndExplainEngine
         return parsed;
     }
 
-    internal static (int TotalMainSamples, int UnknownSamples, Dictionary<string, int> UnknownIpCounts, Dictionary<string, int> KnownModuleCounts)
+    internal static (
+        int TotalMainSamples,
+        int UnknownSamples,
+        int GameAsmSamples,
+        Dictionary<string, int> UnknownIpCounts,
+        Dictionary<string, int> GameAsmIpCounts,
+        Dictionary<string, int> KnownModuleCounts)
         CollectSampledProfileCounts(string etlPath, int targetTid, long? startUs, long? endUs, out string diagnosticError)
     {
         diagnosticError = null;
         var unknownIps = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var gameAsmIps = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var knownMods = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         int totalMain = 0;
         int unknownTotal = 0;
+        int gameAsmTotal = 0;
 
         string xperf = HostPaths.FindXperfExe();
         if (string.IsNullOrEmpty(xperf) || !File.Exists(etlPath) || targetTid <= 0)
-            return (0, 0, unknownIps, knownMods);
+            return (0, 0, 0, unknownIps, gameAsmIps, knownMods);
 
         var args = new StringBuilder();
         args.Append("-quiet -i \"").Append(etlPath).Append("\" -a dumper");
@@ -836,14 +844,18 @@ internal static class WaitsAndExplainEngine
                 || modPart == "?"
                 || modPart.Equals("***unknown***", StringComparison.OrdinalIgnoreCase);
 
-            // On SPT 5.0 IL2CPP, GameAssembly.dll is a real PE module with no PDB; collect its IPs alongside
-            // unknown/JIT IPs so live Il2CppSymbolResolver breaks down IL2CPP game CPU per interop assembly/method.
-            if ((isUnknown || isGameAssembly) && !string.IsNullOrEmpty(pc))
+            // Keep ***unknown*** (CoreCLR/Mono JIT/caves) and GameAssembly.dll (IL2CPP) in separate buckets
+            // so each scales accurately against its own xperf -a stack -butterfly denominator without double-counting.
+            if (isGameAssembly && !string.IsNullOrEmpty(pc))
             {
-                if (isUnknown) unknownTotal += weight;
+                gameAsmTotal += weight;
+                gameAsmIps[pc] = gameAsmIps.TryGetValue(pc, out int gcur) ? gcur + weight : weight;
+                knownMods["GameAssembly.dll"] = knownMods.TryGetValue("GameAssembly.dll", out int gmcur) ? gmcur + weight : weight;
+            }
+            else if (isUnknown && !string.IsNullOrEmpty(pc))
+            {
+                unknownTotal += weight;
                 unknownIps[pc] = unknownIps.TryGetValue(pc, out int cur) ? cur + weight : weight;
-                if (isGameAssembly)
-                    knownMods["GameAssembly.dll"] = knownMods.TryGetValue("GameAssembly.dll", out int gcur) ? gcur + weight : weight;
             }
             else if (!string.IsNullOrEmpty(modPart))
             {
@@ -854,7 +866,7 @@ internal static class WaitsAndExplainEngine
         if (exitCode != 0 && totalMain == 0)
             diagnosticError = $"xperf SampledProfile dump exited with code {exitCode}: {(stderr ?? string.Empty).Trim()}";
 
-        return (totalMain, unknownTotal, unknownIps, knownMods);
+        return (totalMain, unknownTotal, gameAsmTotal, unknownIps, gameAsmIps, knownMods);
     }
 
     internal static bool GenerateEtwButterflyJson(
@@ -884,22 +896,30 @@ internal static class WaitsAndExplainEngine
             return false;
         }
 
-        // 2. Fast 5s steady-state SampledProfile scan (no -symbols) for live Mono JIT / EngineFixes cave IPs
+        // 2. Fast 5s steady-state SampledProfile scan (no -symbols) for live IL2CPP / JIT / cave IPs
         var (winStart, winEnd, _) = ComputeSteadyStateWindow(captureDurationSec, windowSec: 5.0);
-        var (winMainSamples, winUnkSamples, unkIps, knownModsFallback) =
+        var (winMainSamples, winUnkSamples, winGameAsmSamples, unkIps, gameAsmIps, knownModsFallback) =
             CollectSampledProfileCounts(etlPath, mainTid, winStart, winEnd, out _);
         if (winMainSamples == 0 && winStart.HasValue)
-            (winMainSamples, winUnkSamples, unkIps, knownModsFallback) =
+            (winMainSamples, winUnkSamples, winGameAsmSamples, unkIps, gameAsmIps, knownModsFallback) =
                 CollectSampledProfileCounts(etlPath, mainTid, null, null, out _);
 
-        int jitRequested = unkIps.Count;
+        int jitRequested = unkIps.Count + gameAsmIps.Count;
         int jitResolvedCount = 0;
-        var jitModCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var jitSymCounts = new Dictionary<(string Mod, string Sym), int>();
+        var unkModCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var gameAsmModCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var unkSymCounts = new Dictionary<(string Mod, string Sym), int>();
+        var gameAsmSymCounts = new Dictionary<(string Mod, string Sym), int>();
 
-        if (unkIps.Count > 0 && liveJitResolver != null)
+        if (jitRequested > 0 && liveJitResolver != null)
         {
-            var allAddrs = unkIps.Keys.ToList();
+            var allAddrs = new List<string>(jitRequested);
+            allAddrs.AddRange(unkIps.Keys);
+            foreach (string addr in gameAsmIps.Keys)
+            {
+                if (!unkIps.ContainsKey(addr)) allAddrs.Add(addr);
+            }
+
             var resolvedAll = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var asmAll = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -918,53 +938,63 @@ internal static class WaitsAndExplainEngine
                 catch { }
             }
 
-            foreach (var kv in unkIps)
+            void ClassifyBucket(
+                Dictionary<string, int> ipMap,
+                bool isGameAsmBucket,
+                Dictionary<string, int> modTotals,
+                Dictionary<(string Mod, string Sym), int> symTotals)
             {
-                string addr = kv.Key;
-                int hits = kv.Value;
-                resolvedAll.TryGetValue(addr, out string symRaw);
-                asmAll.TryGetValue(addr, out string asmName);
+                string unresolvedLabel = isGameAsmBucket ? "GameAssembly.dll (unresolved)" : "***unknown***";
+                string resolvedPrefix = isGameAsmBucket ? "IL2CPP" : "MonoJIT";
+                foreach (var kv in ipMap)
+                {
+                    string addr = kv.Key;
+                    int hits = kv.Value;
+                    resolvedAll.TryGetValue(addr, out string symRaw);
+                    asmAll.TryGetValue(addr, out string asmName);
 
-                string mod;
-                string sym;
-                if (string.IsNullOrWhiteSpace(symRaw) || symRaw == "?")
-                {
-                    mod = "***unknown***";
-                    sym = addr;
-                }
-                else if (symRaw.StartsWith("NativeCave!", StringComparison.Ordinal))
-                {
-                    jitResolvedCount++;
-                    mod = !string.IsNullOrEmpty(asmName) ? $"NativeCave:{asmName}" : "NativeCave";
-                    sym = symRaw.Substring("NativeCave!".Length);
-                }
-                else if (symRaw.StartsWith("[Cave] ", StringComparison.Ordinal))
-                {
-                    jitResolvedCount++;
-                    mod = !string.IsNullOrEmpty(asmName) ? $"NativeCave:{asmName}" : "NativeCave";
-                    sym = symRaw.Substring("[Cave] ".Length);
-                }
-                else if (symRaw.StartsWith("DynamicCode!", StringComparison.Ordinal))
-                {
-                    mod = "DynamicCode";
-                    sym = symRaw.Substring("DynamicCode!".Length);
-                }
-                else
-                {
-                    jitResolvedCount++;
-                    bool hasGameAsm = knownModsFallback.ContainsKey("GameAssembly.dll");
-                    string bucketPrefix = hasGameAsm ? "IL2CPP" : "MonoJIT";
-                    mod = !string.IsNullOrEmpty(asmName) ? $"{bucketPrefix}:{asmName}" : bucketPrefix;
-                    sym = symRaw;
-                }
+                    string mod;
+                    string sym;
+                    if (string.IsNullOrWhiteSpace(symRaw) || symRaw == "?")
+                    {
+                        mod = unresolvedLabel;
+                        sym = addr;
+                    }
+                    else if (symRaw.StartsWith("NativeCave!", StringComparison.Ordinal))
+                    {
+                        jitResolvedCount++;
+                        mod = !string.IsNullOrEmpty(asmName) ? $"NativeCave:{asmName}" : "NativeCave";
+                        sym = symRaw.Substring("NativeCave!".Length);
+                    }
+                    else if (symRaw.StartsWith("[Cave] ", StringComparison.Ordinal))
+                    {
+                        jitResolvedCount++;
+                        mod = !string.IsNullOrEmpty(asmName) ? $"NativeCave:{asmName}" : "NativeCave";
+                        sym = symRaw.Substring("[Cave] ".Length);
+                    }
+                    else if (symRaw.StartsWith("DynamicCode!", StringComparison.Ordinal))
+                    {
+                        mod = "DynamicCode";
+                        sym = symRaw.Substring("DynamicCode!".Length);
+                    }
+                    else
+                    {
+                        jitResolvedCount++;
+                        mod = !string.IsNullOrEmpty(asmName) ? $"{resolvedPrefix}:{asmName}" : resolvedPrefix;
+                        sym = symRaw;
+                    }
 
-                jitModCounts[mod] = jitModCounts.TryGetValue(mod, out int curM) ? curM + hits : hits;
-                if (mod != "***unknown***")
-                {
-                    var sk = (mod, sym);
-                    jitSymCounts[sk] = jitSymCounts.TryGetValue(sk, out int curS) ? curS + hits : hits;
+                    modTotals[mod] = modTotals.TryGetValue(mod, out int curM) ? curM + hits : hits;
+                    if (mod != unresolvedLabel)
+                    {
+                        var sk = (mod, sym);
+                        symTotals[sk] = symTotals.TryGetValue(sk, out int curS) ? curS + hits : hits;
+                    }
                 }
             }
+
+            ClassifyBucket(unkIps, isGameAsmBucket: false, unkModCounts, unkSymCounts);
+            ClassifyBucket(gameAsmIps, isGameAsmBucket: true, gameAsmModCounts, gameAsmSymCounts);
         }
 
         // 3. Offline PDB-symbolized native stack butterfly on MainThread
@@ -1003,64 +1033,89 @@ internal static class WaitsAndExplainEngine
             }
         }
 
-        // 4. Split ***unknown*** exclusive bucket using live-resolved Mono JIT / EngineFixes cave breakdown
+        // 4. Split ***unknown*** and GameAssembly.dll exclusive buckets independently so neither double-counts or cross-scales
         double totalMainSamples = parsed.TotalSamples > 0 ? parsed.TotalSamples : winMainSamples;
         var mergedModExcl = new List<ButterflyModuleEntry>();
         double unknownBucketSamples = 0.0;
+        double gameAsmBucketSamples = 0.0;
         foreach (var m in parsed.ModulesExcl)
         {
             if (m.Module.Equals("***unknown***", StringComparison.OrdinalIgnoreCase))
                 unknownBucketSamples += m.Samples;
+            else if (gameAsmModCounts.Count > 0 &&
+                (m.Module.Equals("GameAssembly.dll", StringComparison.OrdinalIgnoreCase)
+                 || m.Module.Equals("GameAssembly", StringComparison.OrdinalIgnoreCase)))
+                gameAsmBucketSamples += m.Samples;
             else
                 mergedModExcl.Add(m);
         }
 
-        double jitScale = (unknownBucketSamples > 0.0 && winUnkSamples > 0)
+        double unkScale = (unknownBucketSamples > 0.0 && winUnkSamples > 0)
             ? unknownBucketSamples / winUnkSamples
-            : 1.0;
+            : (winMainSamples > 0 && totalMainSamples > 0 ? totalMainSamples / winMainSamples : 1.0);
+        double gameAsmScale = (gameAsmBucketSamples > 0.0 && winGameAsmSamples > 0)
+            ? gameAsmBucketSamples / winGameAsmSamples
+            : (winMainSamples > 0 && totalMainSamples > 0 ? totalMainSamples / winMainSamples : 1.0);
 
-        if (jitModCounts.Count > 0)
+        void AppendScaledModules(Dictionary<string, int> modTotals, double scale, double fallbackBucket, string fallbackLabel)
         {
-            foreach (var kv in jitModCounts.OrderByDescending(x => x.Value))
+            if (modTotals.Count > 0)
             {
-                double scaled = Math.Round(kv.Value * jitScale, 1);
-                double pct = totalMainSamples > 0 ? Math.Round(scaled * 100.0 / totalMainSamples, 2) : 0.0;
+                foreach (var kv in modTotals.OrderByDescending(x => x.Value))
+                {
+                    double scaled = Math.Round(kv.Value * scale, 1);
+                    double pct = totalMainSamples > 0 ? Math.Round(scaled * 100.0 / totalMainSamples, 2) : 0.0;
+                    mergedModExcl.Add(new ButterflyModuleEntry { Module = kv.Key, Samples = scaled, Pct = pct });
+                }
+            }
+            else if (fallbackBucket > 0.0)
+            {
                 mergedModExcl.Add(new ButterflyModuleEntry
                 {
-                    Module = kv.Key,
-                    Samples = scaled,
-                    Pct = pct
+                    Module = fallbackLabel,
+                    Samples = fallbackBucket,
+                    Pct = totalMainSamples > 0 ? Math.Round(fallbackBucket * 100.0 / totalMainSamples, 2) : 0.0
                 });
             }
         }
-        else if (unknownBucketSamples > 0.0)
-        {
-            mergedModExcl.Add(new ButterflyModuleEntry
-            {
-                Module = "***unknown***",
-                Samples = unknownBucketSamples,
-                Pct = totalMainSamples > 0 ? Math.Round(unknownBucketSamples * 100.0 / totalMainSamples, 2) : 0.0
-            });
-        }
+
+        AppendScaledModules(unkModCounts, unkScale, unknownBucketSamples, "***unknown***");
+        AppendScaledModules(gameAsmModCounts, gameAsmScale, gameAsmBucketSamples, "GameAssembly.dll");
         mergedModExcl.Sort((a, b) => b.Samples.CompareTo(a.Samples));
 
-        var topJitExcl = jitSymCounts
-            .OrderByDescending(kv => kv.Value)
-            .Take(60)
-            .Select(kv =>
+        var combinedJitSyms = new List<ButterflyFunctionEntry>(unkSymCounts.Count + gameAsmSymCounts.Count);
+        foreach (var kv in unkSymCounts)
+        {
+            double scaled = Math.Round(kv.Value * unkScale, 1);
+            double pct = totalMainSamples > 0 ? Math.Round(scaled * 100.0 / totalMainSamples, 2) : 0.0;
+            combinedJitSyms.Add(new ButterflyFunctionEntry
             {
-                double scaled = Math.Round(kv.Value * jitScale, 1);
-                double pct = totalMainSamples > 0 ? Math.Round(scaled * 100.0 / totalMainSamples, 2) : 0.0;
-                return new ButterflyFunctionEntry
-                {
-                    Name = $"{kv.Key.Mod}!{kv.Key.Sym}",
-                    Module = kv.Key.Mod,
-                    Symbol = kv.Key.Sym,
-                    Exclusive = scaled,
-                    Inclusive = scaled,
-                    Pct = pct
-                };
-            })
+                Name = $"{kv.Key.Mod}!{kv.Key.Sym}",
+                Module = kv.Key.Mod,
+                Symbol = kv.Key.Sym,
+                Exclusive = scaled,
+                Inclusive = scaled,
+                Pct = pct
+            });
+        }
+        foreach (var kv in gameAsmSymCounts)
+        {
+            double scaled = Math.Round(kv.Value * gameAsmScale, 1);
+            double pct = totalMainSamples > 0 ? Math.Round(scaled * 100.0 / totalMainSamples, 2) : 0.0;
+            combinedJitSyms.Add(new ButterflyFunctionEntry
+            {
+                Name = $"{kv.Key.Mod}!{kv.Key.Sym}",
+                Module = kv.Key.Mod,
+                Symbol = kv.Key.Sym,
+                Exclusive = scaled,
+                Inclusive = scaled,
+                Pct = pct
+            });
+        }
+
+        var topJitExcl = combinedJitSyms
+            .OrderByDescending(e => e.Exclusive)
+            .Take(60)
             .ToList();
 
         WriteButterflyJson(
@@ -1232,7 +1287,7 @@ internal static class WaitsAndExplainEngine
             RenderSymbolList(sb, syms, "Symbols", symRx, moduleFilter, callers, callees, topN);
 
         if (r.TryGetProperty("top_jit_exclusive", out var topJit) && topJit.ValueKind == JsonValueKind.Array && topJit.GetArrayLength() > 0)
-            RenderSymbolList(sb, topJit, "Top Mono JIT & Native Cave Hotspots (Exclusive)", symRx, moduleFilter, false, false, topN);
+            RenderSymbolList(sb, topJit, "Top IL2CPP / JIT & Native Cave Hotspots (Exclusive)", symRx, moduleFilter, false, false, topN);
 
         return sb.ToString();
     }

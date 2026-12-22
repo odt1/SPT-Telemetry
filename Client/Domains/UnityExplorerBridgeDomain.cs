@@ -321,9 +321,9 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
     private object SnapshotUnityExplorer(Dictionary<string, string> query)
     {
         var c = ResolveBridge();
-        bool evalGate = TelemetryConfig.EnableLiveCSharpEval != null && TelemetryConfig.EnableLiveCSharpEval.Value;
-        bool remoteGate = TelemetryConfig.EnableRemoteControl != null && TelemetryConfig.EnableRemoteControl.Value;
-        bool httpGate = TelemetryConfig.EnableHttpControlPlane != null && TelemetryConfig.EnableHttpControlPlane.Value;
+        bool evalGate = Plugin.EffectiveLiveCSharpEvalEnabled;
+        bool remoteGate = Plugin.EffectiveRemoteControlEnabled;
+        bool httpGate = Plugin.EffectiveHttpEnabled;
 
         if (c == null)
         {
@@ -408,9 +408,9 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
     // Triple-gated live C# REPL evaluation via UnityExplorerXDX's Mono.CSharp ConsoleScriptEvaluator.
     private object ActionEval(JObject body)
     {
-        bool httpGate = TelemetryConfig.EnableHttpControlPlane != null && TelemetryConfig.EnableHttpControlPlane.Value;
-        bool remoteGate = TelemetryConfig.EnableRemoteControl != null && TelemetryConfig.EnableRemoteControl.Value;
-        bool evalGate = TelemetryConfig.EnableLiveCSharpEval != null && TelemetryConfig.EnableLiveCSharpEval.Value;
+        bool httpGate = Plugin.EffectiveHttpEnabled;
+        bool remoteGate = Plugin.EffectiveRemoteControlEnabled;
+        bool evalGate = Plugin.EffectiveLiveCSharpEvalEnabled;
 
         if (!httpGate || !remoteGate || !evalGate)
         {

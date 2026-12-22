@@ -94,6 +94,11 @@ internal static class PrivacyScrubber
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
+    private static readonly Regex ProfilePathHexRegex = new(
+        @"(?<prefix>user[\\/]+profiles[\\/]+)[0-9a-fA-F]{24}(?<suffix>\.json)?",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexTimeout);
+
     private static readonly HashSet<string> GenericNicknameStopwords = new(StringComparer.OrdinalIgnoreCase)
     {
         "bot", "scav", "usec", "bear", "pmc", "player", "main", "true", "false", "null", "none",
@@ -115,6 +120,8 @@ internal static class PrivacyScrubber
         "sp-tarkov.com",
         "hub.sp-tarkov.com",
         "forge.sp-tarkov.com",
+        "sp-tushonka.com",
+        "nuget.sp-tushonka.com",
         "sp-mod.com",
         "docs.unity3d.com",
         "unity3d.com",
@@ -324,7 +331,8 @@ internal static class PrivacyScrubber
             return m.Groups["prefix"].Value + "<REMOTE_IP>";
         });
 
-        // 7. Structured JSON profile_id / nickname / last_aggressor fields
+        // 7. Structured JSON profile_id / nickname / last_aggressor fields and SPT profile filenames
+        s = SafeReplace(s, ProfilePathHexRegex, "${prefix}<PROFILE_ID>${suffix}");
         s = SafeReplace(s, JsonProfileIdRegex, m =>
         {
             string val = m.Groups["val"].Value;

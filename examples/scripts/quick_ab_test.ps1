@@ -1,19 +1,20 @@
 ﻿<#
 .SYNOPSIS
-    Example scripted PowerShell workflow for a repeatable SPT-Telemetry v2.0 A/B benchmark.
+    Example scripted PowerShell workflow for a repeatable SPT-Telemetry v3.0 (SPT 5.0) A/B benchmark.
 
 .DESCRIPTION
     Demonstrates:
       1. Checking prerequisites and live game connectivity (`doctor --json` + `status`)
-      2. Saving or reloading a named raid camera pose via quote-safe stdin piping
+      2. Saving or reloading a named raid camera pose via key=value shorthand
       3. Validating and running a bracketed interleaved A/B benchmark preset
       4. Generating a self-contained HTML report and comparing against the previous capture
 
-    Run from PowerShell while standing in an active raid (enable Control Plane + Remote Control in BepInEx F12).
+    Run from PowerShell while standing in an active raid (enable Control Plane + Remote Control in BepInEx F12,
+    or run `telem.dev on` in the in-game `~` console for an in-memory dev session).
 #>
 [CmdletBinding()]
 param(
-    [string] $Preset = 'sun_shadows.json',
+    [string] $Preset = 'unity_shadows_ab.json',
     [string] $PoseName = 'test_spot',
     [switch] $SavePose,
     [switch] $ComparePrevious
@@ -39,7 +40,8 @@ if (-not $doc.control_plane.remote_control_enabled) {
 
 $statusJson = & $telem status
 if ($LASTEXITCODE -ne 0) { throw 'telem status failed.' }
-$status = ($statusJson -join "`n") | ConvertFrom-Json
+$statusEnv = ($statusJson -join "`n") | ConvertFrom-Json
+$status = if ($statusEnv.PSObject.Properties['data'] -and $statusEnv.data) { $statusEnv.data } else { $statusEnv }
 if (-not $status.in_raid) {
     throw "Player is currently on '$($status.screen)' (not in raid). Load into a raid first."
 }
@@ -48,11 +50,11 @@ Write-Host ("In raid on '{0}' - p50={1:N1} ms, bots_alive={2}, clouds={3:N2}" -f
 
 if ($SavePose) {
     Write-Host "`n=== 2. Saving pose '$PoseName' ==="
-    @{ save = $PoseName } | ConvertTo-Json -Compress | & $telem action raid/pose --file -
+    & $telem action raid/pose "save=$PoseName"
     if ($LASTEXITCODE -ne 0) { throw "Failed to save pose '$PoseName' (exit code $LASTEXITCODE)." }
 } else {
     Write-Host "`n=== 2. Loading pose '$PoseName' (skip if not saved yet) ==="
-    @{ load = $PoseName } | ConvertTo-Json -Compress | & $telem action raid/pose --file -
+    & $telem action raid/pose "load=$PoseName"
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "Pose '$PoseName' could not be loaded (exit code $LASTEXITCODE); pass -SavePose on the first run to save your current spot."
     }

@@ -1,133 +1,207 @@
-# Workflows & Playbooks
+# Workflows & Playbooks (SPT 5.0 / v3.0)
 
-This guide covers end-to-end recipes for both human developers (manual hotkeys and PowerShell scripts) and LLM coding agents, plus one-time offline symbol setup for deep ETW stack traces.
+Step-by-step guides written for **zero-context usage** by any SPT 5.0 mod developer or AI coding agent: from turning on live tools in 10 seconds to live IL2CPP inspection, shader profiling, leak hunting, automated multi-raid soaks, and deep Windows ETW traces.
 
-## 1. Setting Up Offline Unity and Mono Symbols (Optional, Recommended for `--etw`)
+---
 
-Without PDB symbols, `wpr`/`xperf` shows `UnityPlayer.dll!0x...` for native C++ frames (while live Mono C# JIT methods still resolve via `/jit/resolve`). Caching `UnityPlayer.dll`, `mono-2.0-bdwgc.dll`, and Windows system PDBs once locally makes every ETW capture fast and 100% offline.
+## 1. The 5-Minute Live Mod-Development Loop (No Restart Required)
 
-1. Install **Debugging Tools for Windows** (included in the Windows SDK, `winget install Microsoft.WindowsSDK.10.0.26100`) to get `symchk.exe`.
-2. Create `C:\symbols` and fetch symbols for the SPT client's native engine binaries once:
-   ```powershell
-   $symchk = "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\symchk.exe"
-   $spt = "C:\Games\SPT"
-   New-Item -ItemType Directory -Force -Path C:\symbols | Out-Null
+Traditional IL2CPP modding wastes hours restarting `EscapeFromTarkov.exe` just to check a field value, inspect an object, or test an idea. Use this loop instead:
 
-   & $symchk "$spt\UnityPlayer.dll" /s "srv*C:\symbols*https://symbolserver.unity3d.com"
-   & $symchk "$spt\MonoBleedingEdge\EmbedRuntime\mono-2.0-bdwgc.dll" /s "srv*C:\symbols*https://symbolserver.unity3d.com"
-   & $symchk "$env:SystemRoot\System32\ntdll.dll" /s "srv*C:\symbols*https://msdl.microsoft.com/download/symbols"
-   & $symchk "$env:SystemRoot\System32\d3d11.dll" /s "srv*C:\symbols*https://msdl.microsoft.com/download/symbols"
+1. **Enable dev tools in memory**: In-game, press `~` (EFT console) and type:
+   ```text
+   telem.dev on
    ```
-3. Verify with `.\telem.exe doctor` - `Offline Symbols` should report cached PDBs. If your cache lives elsewhere, set `$env:TELEM_SYMBOLS_PATH = "srv*D:\MySymbols"`.
+   This enables HTTP `:7777`, Remote Control, and Live C# Eval **in memory only** (`DevSessionOverride`). Your `com.odt.telemetry.cfg` is never touched, and everything reverts cleanly to safe `false` defaults on next launch. (Alternatively toggle individual switches live in BepInEx `F12` -> `Control Plane`.)
+2. **Verify connection and discover mounted tools**:
+   ```powershell
+   .\telem.exe doctor --json
+   .\telem.exe caps --summary
+   ```
+3. **Inspect live IL2CPP class layouts and RVAs**:
+   ```powershell
+   .\telem.exe type EFT.Player --filter ManualUpdate
+   .\telem.exe rva 0x6C2000 0x25F0FA0
+   ```
+   Prints live `Il2CppClass*`, instance size, inheritance chain, real native byte offsets (`0x...`), and method RVAs + vtable slots directly from the running IL2CPP VM.
+4. **Point-and-click inspection with `UnityExplorerXDX` (`F7`)**:
+   - Press `F7` in-game, pick any 3D object or UI panel with **Mouse Inspector**, then dump it from your terminal:
+     ```powershell
+     .\telem.exe inspect '@ue' --summary
+     .\telem.exe type '@ue' --no-methods
+     .\telem.exe inspect '@ue[0].transform.position' '@camera.farClipPlane'
+     ```
+   - Or push any object found by Telemetry directly into a UnityExplorer tab:
+     ```powershell
+     .\telem.exe ue inspect '@camera'
+     ```
+5. **Prototype C# expressions live on the Unity main thread (`telem eval`)**:
+   ```powershell
+   @'
+   var cam = EFT.CameraControl.CameraManager.Instance?.Camera;
+   $"{cam?.name} far={cam?.farClipPlane} fov={cam?.fieldOfView}"
+   '@ | .\telem.exe eval
+   ```
+   Add `--inspect` to open the returned object directly in UnityExplorer, or `--using EFT.Visual,RenderStackStructure` to import extra namespaces.
+6. **Hide UnityExplorer before measuring FPS**:
+   ```powershell
+   .\telem.exe ue ui --hide
+   ```
 
-`SPT-Telemetry` always passes `srv*C:\symbols` (without an `https://` upstream) to `xperf -quiet -symbols`, guaranteeing offline post-processing never hangs waiting on remote symbol servers.
+> **Windows PowerShell 5.1 quoting note**: PS 5.1 strips unescaped `"` passed to native `.exe` arguments and treats bare `@` as variable splatting. Always quote `'@ue'` / `'@camera'`, use `key=value` syntax on `telem action`, or pipe JSON/C# via `@' ... '@ | .\telem.exe ...`.
 
-## 2. Manual / Hotkey Workflow (Fast In-Game Debugging)
+---
 
-Best when playing normally and hunting intermittent stutters, hitches, or quick before/after checks:
+## 2. Manual Hotkey Workflow (Everyday Play & Bug Capture)
 
-1. **Instant Hitch Replay (`F10`)**:
-   - Play normally; the zero-alloc ring buffer continuously holds the last 5 minutes (36,000 frames).
-   - Right after a stutter, freeze, or bug, press `F10`. The HUD banner confirms the save: `ODT-Telemetry` flushes the trailing 60 seconds (`Flight Recorder -> Replay Flush Seconds`) and the 1-hour `session_heartbeat.csv` along with `SUMMARY.md`, offline interactive `REPORT.html`, live domain `snapshots/*.json`, head+tail spam-collapsed `logs/`, and a privacy-scrubbed `<capture_id>.zip` archive in `captures/`.
-   - Later, double-click `REPORT.html` inside the `.zip`, drop the `.zip` onto `telem.exe`, or run `.\telem.exe report latest --html` / `.\telem.exe explain latest --top 5` to inspect GC frames, camera spikes, and `PlayerLoop` stage outliers, or batch-triage multiple replays with `.\telem.exe triage path\to\replays_folder\ --html`.
-2. **Zero-Alt-Tab Deep Capture (`Shift+F10`)**:
-   - Enable `Control Plane -> Enable HTTP Control Plane` in BepInEx `F12` (disabled by default for end users).
-   - Open an **Administrator PowerShell** once before launching the game and run:
+Best when playing normally and catching intermittent stutters, freezes, or bugs:
+
+1. **Instant Hitch Replay (`F10`, always active)**:
+   - Play normally; the zero-alloc ring buffer continuously holds the last 5 minutes (36,000 frames) plus a 1-hour 10-second session heartbeat.
+   - Right after a stutter, error, or bug, press **`F10`**. A top-left HUD banner confirms the save: Telemetry writes `SUMMARY.md`, offline interactive `REPORT.html`, `frames.csv`, `session_heartbeat.csv`, `events.jsonl`, `status.json`, all 17 `snapshots/*.json` (plus any `TelemetryBus` `ext_*.json`), head+tail spam-collapsed logs (including `tushonka.log` and sibling server `spt*.log`), and a privacy-scrubbed `<capture_id>.zip` in `BepInEx\plugins\ODT-Telemetry\captures\`.
+   - Open `REPORT.html` directly, drag the `.zip` onto `telem.exe`, or run `.\telem.exe report latest --html` / `.\telem.exe explain latest --top 5`.
+2. **Zero-Alt-Tab Deep ETW + PresentMon Capture (`Shift+F10`)**:
+   - Turn on `Enable HTTP Control Plane` in `F12` (or `telem.dev on` in `~`).
+   - In an **Administrator PowerShell**, start the background listener once:
      ```powershell
      .\telem.exe watch --duration 15 --wpr --presentmon
      ```
-   - Play in fullscreen/borderless. Whenever you encounter a slow spot, press `Shift+F10`. The watch daemon runs WPR + PresentMon + frame capture + live JIT resolve + `SUMMARY.md`/`REPORT.html` bundling while you never leave the game.
+   - Play fullscreen/borderless and press **`Shift+F10`** whenever you hit a slow area.
 3. **One-Key A/B Benchmark (`Ctrl+F10`)**:
-   - Enable `Control Plane -> Enable Remote Control` in BepInEx `F12` (disabled by default for end users).
-   - Set `Hotkeys -> Default Benchmark Preset` in `F12` (defaults to `sun_shadows.json`, or drop your own `.json` into `BepInEx/plugins/ODT-Telemetry/presets/`).
-   - Stand still in raid and press `Ctrl+F10` (press again to abort cleanly and restore all settings).
+   - Turn on `Enable Remote Control` in `F12` (or `telem.dev on` in `~`).
+   - Choose `Hotkeys -> Default Benchmark Preset` (built-in presets: `unity_shadows_ab.json`, `sun_shadows.json`, `bots_pause_ab.json`, or drop your own `.json` into `BepInEx\plugins\ODT-Telemetry\presets\`).
+   - Stand still in raid and press **`Ctrl+F10`** (press again to abort cleanly and roll back all changes).
 
-## 3. Scripted PowerShell Workflow (Repeatable Mod Optimization)
+---
 
-Best when iterating on a mod feature and comparing builds deterministically (enable `Control Plane -> Enable HTTP Control Plane` and `Enable Remote Control` in BepInEx `F12` first):
+## 3. Repeatable Mod A/B Benchmarking (`telem bench`)
 
-1. **Inspect your mod's exact BepInEx config keys**:
+Never trust "feels smoother" numbers. Always compare before/after builds or config toggles with locked weather, locked pose, and interleaved flanking baselines (`Base_0 -> Test_0 -> Base_1`):
+
+1. **Find your mod's exact BepInEx config keys**:
    ```powershell
-   .\telem.exe snap configs --param guid=com.example.mymod
+   .\telem.exe snap configs --guid com.example.mymod
    ```
 2. **Save a reproducible raid spot**:
    ```powershell
-   @'
-   {"save":"streets_lexos_sun"}
-   '@ | .\telem.exe action raid/pose --file -
+   .\telem.exe action raid/pose save=factory_gate_sun
    ```
-3. **Copy and customize [`examples/presets/ab_config_toggle.json`](../examples/presets/ab_config_toggle.json)**:
-   - Keep `"interleave_baselines": true`, `"freeze_cam": true`, `"lock_weather": true`.
-   - Include `"weather": {"cloud_density": -1.0, "fog": 0.0, "rain": 0.0, "hour": 12.0}` for any rendering/lighting/shadow test so clouds cannot cross `0.4` mid-sweep.
-   - Set `settle_sec` long enough for your feature to finish applying (`>= 1.3 s` for weather/sun; `>= 8-10 s` for multi-frame budgeted state machines).
-4. **Validate and run the A/B benchmark**:
+3. **Hide `UnityExplorerXDX`** (prevents `UNITY_EXPLORER_UI_OPEN` IMGUI confound):
    ```powershell
-   .\telem.exe bench --validate examples\presets\ab_config_toggle.json
-   .\telem.exe bench --file examples\presets\ab_config_toggle.json
+   .\telem.exe ue ui --hide
    ```
-5. **Compare two builds or unscoped vs. scoped captures**:
+4. **Customize [examples/presets/ab_config_toggle.json](../examples/presets/ab_config_toggle.json)**:
+   - Keep `"interleave_baselines": true`, `"freeze_cam": true`, `"lock_weather": true`.
+   - Lock clear sky (`"weather": {"cloud_density": -1.0, "fog": 0.0, "rain": 0.0, "hour": 12.0}`) for rendering/shadow tests so clouds cannot cross `0.4` mid-sweep.
+   - Set `"settle_sec"` long enough for your feature to settle (`>= 1.3 s` for weather/sun; `>= 2.0 s` for temporal shaders).
+   - For temporal effects (DLSS, TAA, HBAO, SSR, custom shaders), add `"camera_pan": {"enabled": true, "yaw_deg": 45.0, "pitch_deg": 0.0, "ping_pong": true}` and `"capture_screenshots": true`.
+5. **Validate and run**:
+   ```powershell
+   .\telem.exe bench --validate --file my_ab.json
+   .\telem.exe bench --file my_ab.json
+   ```
+6. **Compare two builds or captures**:
    ```powershell
    .\telem.exe diff latest~1 latest
    ```
-6. See [`examples/scripts/quick_ab_test.ps1`](../examples/scripts/quick_ab_test.ps1) for a complete runnable script and [`examples/scripts/parse_report.py`](../examples/scripts/parse_report.py) for automated pass/fail assertions.
+   See [examples/scripts/quick_ab_test.ps1](../examples/scripts/quick_ab_test.ps1) for a complete runnable script and [examples/scripts/parse_report.py](../examples/scripts/parse_report.py) for automated pass/fail CI gates.
 
-## 4. Autonomous LLM / Coding-Agent Workflow
+---
 
-When working with an AI coding agent in your mod repository:
+## 4. Scenario-Specific Diagnostic Playbooks
 
-1. **Install the skill** (optional, or point the agent straight at `SPT-Telemetry`): copy `skills/spt-telemetry/SKILL.md` into your workspace's agent skills directory, or open your agent in `SPT-Telemetry` / `SPT-Telemetry-Host/` where `AGENTS.md` is auto-discovered.
-2. **Typical agent loop**:
-   - **Orient**: Agent runs `.\telem.exe doctor --json` and `.\telem.exe status` to inspect live state and see whether the current shell is elevated.
-   - **Audit**: Agent runs `snap harmony`, `snap errors`, `snap bots`, `snap shadows`, or `snap configs` (non-elevated) to narrow hypotheses without guessing.
-   - **Targeted probe**: Agent runs `.\telem.exe gpuprobe --duration 4 --camera "FPS Camera"` for GPU/shader passes, or creates a custom `ProbeSpec` JSON targeting your mod's suspect `Update`/`LateUpdate` methods and runs `.\telem.exe probe --file ... --duration 5` to get exact `ms/frame` and top callers with zero permanent overhead.
-   - **Elevated ETW + PresentMon handoff**: Because most agent shells run non-elevated, the agent gives you one copy-paste **Administrator PowerShell** command (`.\telem.exe capture --duration 15 --wpr --presentmon` for lean CPU/CSwitch, or `--wpr-profile deep --presentmon` when Disk/File I/O, hard page faults, `VirtualAlloc`, or CPU frequency/C-state data is needed for `ETWAnalyzer`/WPA). You Alt-Tab to the game, wait for completion, and reply "done".
-   - **Analyze & verify**: Agent runs `.\telem.exe report latest --html`, `.\telem.exe explain latest --top 5`, `.\telem.exe butterfly latest --module UnityPlayer`, or ad-hoc `.\telem.exe sql latest "..."` queries to verify whether gains came from `Main`, `Render`, `Optic`, or `GPU`, implements the fix, and re-runs `diff latest~1 latest` to prove the delta statistically.
+### A. EFT 1.3.5.1 `RenderStack`, Shaders & `ComputeBuffer` Optimization
 
-## 5. Scenario-Specific Playbooks
+1. **Inspect active RenderStack pipelines**:
+   ```powershell
+   .\telem.exe snap scene --summary
+   ```
+   Shows `CameraManagerRs`, `FPS Camera RS` resolution, active upscaler (`DlssUpscaler`, etc.), all `IFeatureRenderer` and `IImageEffect` passes, `RenderStackVolumeSystem` errors, `HiZGpuCulling`, and duplicate `RenderTexture` groups.
+2. **Time every GPU pass and find UAV hazards**:
+   ```powershell
+   .\telem.exe gpuprobe --duration 4 --camera "FPS Camera"
+   ```
+   Breaks down every `[rs]` `RenderStack` stage (`[rs] Image Effects`, `[rs] HBAO`, `[rs] SSR`, `[rs] DLSS Upscaler`, etc.) into RenderThread CPU ms, hardware D3D11 GPU p50/p95 ms, share %, `Dispatch`/`Draw` counts, upload/readback KB, UAV read-after-write hazards, and managed `ComputeBuffer`/`CommandBuffer.DispatchCompute` callers.
+3. **Measure sun shadows & weather cutoffs**:
+   ```powershell
+   .\telem.exe bench --preset sun_shadows.json
+   ```
 
-### Sun Shadows, Culling & PiP Optics
+### B. Hunting Slow C# Methods & CoreCLR / Boehm GC Stutters
 
-- Run `.\telem.exe bench --preset sun_shadows.json` on a clear sunny outdoor spot to separate `DistantShadow`, shadow distance, cascade count, and overcast cutoff costs.
-- For PiP scope optimizations, always benchmark **both unscoped and scoped** (`@' {"aiming":true} '@ | .\telem.exe action raid/ads --file -` or ADS manually before running `derp_scoped.json` / your custom preset), and inspect `optic_total_ms`, `optic_cull_ms`, `optic_draw_ms`, `main_cull_ms`, and `main_draw_ms` in `frames` via `telem sql`.
-- If you record a free-play capture where you ADS on and off, `SUMMARY.md` and `REPORT.html` automatically generate a **Scoped vs. Unscoped Split** summary whenever both states have at least 20 frames.
+1. **Find slow C# methods without editing your code**:
+   ```powershell
+   .\telem.exe probe mods --duration 5
+   .\telem.exe probe bot_update --duration 5
+   .\telem.exe probe physics_casts --duration 5
+   .\telem.exe probe --file examples\presets\probe_custom_mod.json
+   ```
+   Uses time-boxed `ModulePatch` detours with IL2CPP `SharedBodyAttribute` / `[InlinedIntoAttribute]` guards, native RVA deduplication, and `OdtHang_CaptureBacktrace` native caller unwinding. Automatically unpatches when finished (`0%` idle overhead).
+2. **Find CoreCLR `.NET 10` allocation storms and `Il2CppObjectPool` growth**:
+   ```powershell
+   .\telem.exe alloc --duration 8
+   ```
+   Subscribes to `Microsoft-Windows-DotNETRuntime` `GCAllocationTick` / `GCStart` / `ExceptionThrown` strictly during the window and reports top allocating .NET types (`MB/s`), GC pause counts, Boehm GC heap delta, and `Il2CppObjectPool` live wrapper delta.
 
-### Bot AI CPU vs. Bot Rendering Cost
+### C. Post-Raid Memory, Pool, MipStreaming & IL2CPP Wrapper Leaks
 
-- Run `.\telem.exe bench --preset bots_pause_ab.json` at a steady bot count. Because `eft:Bots.PauseAI` pauses AI ticks without despawning bots, `delta median` cleanly isolates AI + raycast CPU from skinning/animator/rendering cost.
-- Follow immediately with `.\telem.exe probe bot_update --duration 5` and `.\telem.exe probe physics_casts --duration 5` to see which mod or vanilla subsystem issues the most `Physics.Raycast`/`SphereCast`/`OverlapSphere` calls per frame.
+1. **Inspect current memory, pools, and mip streaming**:
+   ```powershell
+   .\telem.exe snap memory,il2cpp,mipstreaming,session_raids --summary
+   ```
+2. **Check for leaked `Il2CppObjectBase` raid wrappers after exiting a raid**: Wait ~5-10 seconds after returning to `MainMenu` / `ExitStatus`, then run:
+   ```powershell
+   .\telem.exe snap leaks --param now=true --param resources=true
+   ```
+   Scans every loaded CoreCLR plugin's static fields for retained `Player`, `BotOwner`, `GameWorld`, or destroyed `UnityEngine.Object` wrappers, and verifies post-Gen2-GC `Il2CppObjectPool` live delta.
+3. **Automate a full multi-raid soak test**: From `CharacterSelection` (run `.\telem.exe action menu/select_character` first if on boot screen) or `MainMenu` / `HideoutGame`:
+   ```powershell
+   .\telem.exe smoke --map factory4_day --raids 2 --raid-sec 15 --check-leaks
+   ```
 
-### UI Layout Rebuild Stutters (Main Menu, Inventory, HUD)
+### D. Triaging Player `.zip`s & Native Hard Crashes
 
-- Trigger a 2-second UI rebuild capture while clicking through menus or opening inventory:
-  ```powershell
-  @'
-  {"duration_sec":2.0}
-  '@ | .\telem.exe action ui/capture --file -
-  Start-Sleep -Seconds 2.5
-  .\telem.exe snap ui
-  ```
-- Inspect `rect_transform_setters.redundant_pct` (redundant setter spam writing unchanged values every frame) and `ui_rebuild_hooks.top_callers` to identify which UI mod is triggering `LayoutRebuilder.MarkLayoutForRebuild` every frame.
+1. **One-command player report triage**:
+   ```powershell
+   .\telem.exe report path\to\replay.zip --html
+   .\telem.exe triage path\to\folder_of_zips\ --html
+   ```
+   Check **Key Findings**, **IL2CPP Runtime / Patch Health** (`ModulePatch.Missing`, `SharedBodyGuard` skips, `[InlinedInto]` targets, `CoreCLR` heap, `Il2CppObjectPool`), **What Changed Since Last Clean Session**, **Subsystem Suspects**, and **Top Real Errors** (`COROUTINE_KILLED` first, separating depth <= 1 throwing patchers from depth >= 2 ancestor `DMD` wrappers).
+2. **Native crash & early-boot crash forensics**:
+   ```powershell
+   .\telem.exe crash path\to\CrashReport.zip --html
+   .\telem.exe logs path\to\CrashReport.zip --file tushonka
+   .\telem.exe logs path\to\CrashReport.zip --file Player-prev
+   ```
+   `telem crash` symbolizes `GameAssembly.dll+0xRVA` frames offline via `MethodAddressToToken.db` (or `methods.tsv`), resolves Windows/CoreCLR/native DLL PDBs via `dbghelp.dll`, disassembles the 32 bytes around `RIP` with `Iced`, reads `blackbox.bin` breadcrumbs, and checks Windows Event Log Display Event `4101` for GPU driver TDR resets within `+-10 min`.
+3. **If the game crashed before bundling**:
+   ```powershell
+   .\telem.exe harvest
+   ```
+   Collects `LogOutput.log`, `Player.log`, `Player-prev.log`, `tushonka.log`, `tushonka.fault.*.log`, newest EFT `Logs/log_*/*`, sibling server `spt*.log`, and any pending `crash_raw*.json` with EFT closed.
 
-### Full-Modlist Stability, Harmony Collisions & Post-Raid Leak Audit
+### E. Deep Windows ETW CPU Traces (`--wpr`, Optional Admin PowerShell)
 
-- **Harmony audit**: `.\telem.exe snap harmony --param collisions_only=true --out harmony.json` catches multi-mod prefix short-circuits, stacked transpilers, Mono `gshared` generic traps, and small inlined target methods.
-- **Passive watchdogs**: `.\telem.exe snap errors` shows deduplicated exceptions attributed to plugin assemblies, plus any mod flipping `GarbageCollector.GCMode` or replacing Unity's `PlayerLoop`.
-- **Post-raid leak scan**: `Watchdogs -> Enable Post-Raid Static Leak Scan` defaults to **`false`** so normal play has zero post-raid stutter. To audit leaks after leaving a raid, either enable `Enable Post-Raid Static Leak Scan` in BepInEx `F12` before the raid (wait ~10-15 s on `MainMenu` for `post_raid_auto`, then run `.\telem.exe snap leaks --param resources=true`), or leave auto-scan off and trigger an on-demand scan ~10 s after returning to `MainMenu`:
-  ```powershell
-  .\telem.exe snap leaks --param now=true --param resources=true
-  ```
-  Verify `plugins_scanned == total_assemblies` (every loaded plugin assembly scanned under per-assembly node budgeting) and inspect `leaks[]` for any mod retaining `Player`, `BotOwner`, `GameWorld`, or airdrop references after raid unload. (Avoid calling `--param now=true` after a `post_raid_auto` scan has already completed if you want to preserve its results.)
-
-### Automated Multi-Raid Soak Suite (`smoke`)
-
-From `MainMenu` (or `HideoutGame`) in PowerShell, run:
-
-```powershell
-.\telem.exe smoke --map factory4_day --raids 2 --raid-sec 15 --check-leaks
-```
-
-This single command orchestrates automated multi-raid load, in-raid soak, unload, and post-raid leak verification end-to-end:
-
-1. Triggers `menu/start_raid` for each raid (safely unloading `HideoutGame` if needed) and waits for `in_raid == true`.
-2. Soaks in raid for `--raid-sec` seconds while collecting frame vitals, memory/VRAM/pool growth, and errors.
-3. Calls `menu/leave_raid`, waits for return to `MainMenu`, and runs post-raid static leak verification (`--check-leaks`) to detect surviving `Player`, `BotOwner`, `GameWorld`, or airdrop references across raids.
+1. **Offline PDB cache setup (optional, one-time)**:
+   - On SPT 5.0 IL2CPP, `GameAssembly.dll` symbols resolve automatically with **zero PDBs** via `BepInEx\interop\MethodAddressToToken.db`, and CoreCLR `.NET 10` plugin symbols are captured automatically inside `trace.etl` via `tools/eft_cpu.wprp` (`Microsoft-Windows-DotNETRuntime` `0x19` + `DotNETRuntimeRundown` `0x58`/`0x98`).
+   - Note that EFT's custom `UnityPlayer.dll` has no public Unity symbol server PDB; cache Windows OS + Direct3D PDBs (`ntdll.dll`, `d3d11.dll`, `dxgi.dll`, `coreclr.dll`) once into `C:\symbols` using `symchk.exe` from the Windows SDK:
+     ```powershell
+     $symchk = "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\symchk.exe"
+     New-Item -ItemType Directory -Force -Path C:\symbols | Out-Null
+     & $symchk "$env:SystemRoot\System32\ntdll.dll" /s "srv*C:\symbols*https://msdl.microsoft.com/download/symbols"
+     & $symchk "$env:SystemRoot\System32\d3d11.dll" /s "srv*C:\symbols*https://msdl.microsoft.com/download/symbols"
+     & $symchk "C:\Games\SPT5\dotnet\coreclr.dll" /s "srv*C:\symbols*https://msdl.microsoft.com/download/symbols"
+     ```
+2. **Capture a lean CPU + PresentMon trace (Administrator PowerShell)**:
+   ```powershell
+   Start-Sleep -Seconds 3; .\telem.exe capture --duration 15 --tag streets_etw --wpr --presentmon
+   ```
+   Use `--wpr-profile deep` instead of `--wpr` when you also need DiskIO, FileIO, HardFaults, VirtualAllocation, and CPU Frequency/Power for `ETWAnalyzer` or Windows Performance Analyzer (WPA).
+3. **Analyze ETW results**:
+   ```powershell
+   .\telem.exe butterfly latest --module IL2CPP --top 20
+   .\telem.exe butterfly latest --module UnityPlayer --callers --callees
+   .\telem.exe waits latest --tid main
+   .\telem.exe explain latest --top 5
+   ```
+   `telem.exe` splits `GameAssembly.dll` into `IL2CPP:<Assembly>` buckets and `***unknown***` into CoreCLR/NativeCave buckets independently with zero double-counting, and always passes `-quiet` and strictly offline `_NT_SYMBOL_PATH` (`srv*C:\symbols`) to `xperf`.

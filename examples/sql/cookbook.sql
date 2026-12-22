@@ -1,10 +1,10 @@
--- SPT-Telemetry v2.0 DuckDB SQL Cookbook
+-- SPT-Telemetry v3.0 (SPT 5.0 IL2CPP + CoreCLR .NET 10) DuckDB SQL Cookbook
 -- Run any single query directly against a capture folder OR .zip via:
 --   .\telem.exe sql latest "<QUERY>"
 -- Inspect available views first via:
 --   .\telem.exe sql latest --schema
 -- Views auto-registered by `telem sql` over any capture/.zip:
---   frames (70-column frames.csv), events (events.jsonl), session_heartbeat (session_heartbeat.csv)
+--   frames (70-column frames.csv), events (events.jsonl), session_heartbeat (19-column session_heartbeat.csv)
 
 -- 1. Per-phase frametime, PlayerLoop, camera, and GPU summary (for A/B bench captures)
 SELECT
@@ -61,6 +61,7 @@ SELECT
     ROUND(AVG(optic_cull_ms), 2) AS optic_cull,
     ROUND(AVG(optic_draw_ms), 2) AS optic_draw,
     ROUND(AVG(shadow_casters), 0) AS shadow_casters,
+    ROUND(AVG(setpass), 0) AS setpass_calls,
     ROUND(AVG(draw_calls), 0) AS draw_calls,
     ROUND(AVG(gpu_util_pct), 1) AS gpu_util
 FROM frames
@@ -95,7 +96,7 @@ WHERE is_settle = 0
 GROUP BY 1
 ORDER BY 1;
 
--- 6. Long-horizon 1-hour session heartbeat trend (FPS, RAM, VRAM spillover, AssetBundles, pools, errors)
+-- 6. Long-horizon 1-hour session heartbeat trend (FPS, RAM, Boehm/CoreCLR, Il2CppObjectPool, VRAM, bundles, pools, errors)
 SELECT
     utc,
     ROUND(uptime_s / 60.0, 1) AS uptime_min,
@@ -103,7 +104,9 @@ SELECT
     phase,
     ROUND(fps_p50, 1) AS fps_p50,
     ROUND(ram_private_mb, 0) AS ram_mb,
-    ROUND(mono_used_mb, 0) AS mono_mb,
+    ROUND(mono_used_mb, 0) AS boehm_mb,
+    ROUND(coreclr_heap_mb, 1) AS coreclr_mb,
+    il2cpp_pool_live,
     ROUND(vram_local_mb, 0) AS vram_loc_mb,
     ROUND(vram_nonlocal_mb, 0) AS vram_nonloc_mb,
     asset_bundles,

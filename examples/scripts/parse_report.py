@@ -2,7 +2,7 @@ r"""Zero-dependency Python example: invoke native telem.exe report --json and en
 
 Usage:
     python examples/scripts/parse_report.py latest
-    python examples/scripts/parse_report.py C:\Games\SPT\BepInEx\plugins\ODT-Telemetry\captures\<capture>.zip
+    python examples/scripts/parse_report.py C:\Games\SPT5\BepInEx\plugins\ODT-Telemetry\captures\<capture>.zip
     python examples/scripts/parse_report.py latest --max-p95-ms 20.0 --fail-on-high
 """
 
@@ -44,7 +44,7 @@ def run_report_json(capture: str) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Parse ODT-Telemetry v2 BundleSummary JSON via telem.exe.")
+    parser = argparse.ArgumentParser(description="Parse ODT-Telemetry v3 BundleSummary JSON via telem.exe.")
     parser.add_argument("capture", help="Capture folder, .zip archive, bare name, or 'latest' / 'latest~N'")
     parser.add_argument(
         "--max-p95-ms",
@@ -79,9 +79,17 @@ def main() -> int:
             f"(n={frames.get('count', 0)})"
         )
     if mem.get("process_private_mb") is not None:
+        coreclr = mem.get("coreclr_heap_mb")
+        pool_live = mem.get("il2cpp_pool_live")
+        gc_label = "Boehm" if (coreclr is not None or pool_live is not None) else "Mono"
+        extra = ""
+        if coreclr is not None:
+            extra += f", CoreCLR={coreclr:.1f} MB"
+        if pool_live is not None:
+            extra += f", Il2CppPool={pool_live}"
         print(
             f"Memory    : Private={mem.get('process_private_mb'):.0f} MB, "
-            f"Mono={mem.get('mono_used_mb') or 0:.0f} MB, "
+            f"{gc_label}={mem.get('mono_used_mb') or 0:.0f} MB{extra}, "
             f"DXGI Local={mem.get('dxgi_local_mb') or 0:.0f} MB, "
             f"NonLocal={mem.get('dxgi_nonlocal_mb') or 0:.0f} MB"
         )

@@ -1,15 +1,15 @@
 <#
 .SYNOPSIS
-    Builds ODT-Telemetry v2 (Client + Preloader + NativeAOT Host telem.exe) in Release
+    Builds ODT-Telemetry v3 (Client + Preloader + NativeAOT Host telem.exe) in Release
     and packages dist/SPT-Telemetry-<Version>.zip.
 
 .DESCRIPTION
     Produces a self-contained release archive containing:
       - BepInEx/patchers/ODT-Telemetry.Preloader.dll   (early crash watchdog loader)
-      - BepInEx/plugins/ODT-Telemetry/                 (plugin, Shared DLL, native DLLs, presets)
+      - BepInEx/plugins/ODT-Telemetry/                 (plugin, Shared DLL, OdtHangWatch.dll, presets)
       - SPT-Telemetry-Host/                            (self-contained native telem.exe, WPR profile, docs, skill)
 
-    Pass -SptPath when SPT is not in C:\Games\SPT (or set SPT_PATH, or create Spt.User.props).
+    Pass -SptPath when SPT is not in C:\Games\SPT5 (or set SPT_PATH, or create Spt.User.props).
 #>
 [CmdletBinding()]
 param([string] $SptPath)
@@ -46,10 +46,10 @@ $props = ($propsRaw -join "`n") | ConvertFrom-Json
 $version = $props.Properties.Version
 $pluginStage = Join-Path $stage $props.Properties.SptPackageSubDir
 
-# Stage BepInEx preloader patcher DLL
+# Stage BepInEx 6 preloader patcher DLL (net10.0)
 $patcherStage = Join-Path $stage 'BepInEx\patchers'
 New-Item -ItemType Directory -Force -Path $patcherStage | Out-Null
-$preloaderDll = Join-Path $root 'Preloader\bin\Release\netstandard2.1\ODT-Telemetry.Preloader.dll'
+$preloaderDll = Join-Path $root 'Preloader\bin\Release\net10.0\ODT-Telemetry.Preloader.dll'
 Copy-Item -LiteralPath $preloaderDll -Destination $patcherStage -Force
 
 # Include README + LICENSE inside the plugin folder as well.
@@ -91,7 +91,6 @@ $requiredFiles = @(
     (Join-Path $patcherStage 'ODT-Telemetry.Preloader.dll'),
     (Join-Path $pluginStage 'ODT-Telemetry.dll'),
     (Join-Path $pluginStage 'ODT-Telemetry.Shared.dll'),
-    (Join-Path $pluginStage 'OdtAllocProf.dll'),
     (Join-Path $pluginStage 'OdtHangWatch.dll'),
     (Join-Path $hostStage 'telem.exe'),
     (Join-Path $hostStage 'tools\eft_cpu.wprp')

@@ -549,6 +549,8 @@ internal sealed class CaptureHandle : IDisposable
             if (hangDoc != null) PopulateHangs(summary, hangDoc.RootElement);
         using (var harmDoc = ReadSnapshot("harmony"))
             if (harmDoc != null) PopulateHarmony(summary, harmDoc.RootElement);
+        using (var ilDoc = ReadSnapshot("il2cpp"))
+            if (ilDoc != null) PopulateIl2Cpp(summary, ilDoc.RootElement);
         using (var raidsDoc = ReadSnapshot("session_raids"))
             if (raidsDoc != null) PopulateSessionRaids(summary, raidsDoc.RootElement);
         using (var botsDoc = ReadSnapshot("bots"))
@@ -824,6 +826,31 @@ internal sealed class CaptureHandle : IDisposable
             s.Memory.ActiveClothCount = Int(physMem.Value, "active_cloth_count") ?? s.Memory.ActiveClothCount;
 
         IngestAnomalies(s, root, "memory", "memory");
+    }
+
+    private static void PopulateIl2Cpp(BundleSummary s, JsonElement root)
+    {
+        var clr = Obj(root, "coreclr_gc");
+        if (clr.HasValue)
+            s.Memory.CoreClrHeapMb = Dbl(clr.Value, "total_memory_mb") ?? s.Memory.CoreClrHeapMb;
+
+        var pool = Obj(root, "object_pool");
+        if (pool.HasValue)
+        {
+            int? lc = Int(pool.Value, "live_cached_entries");
+            int? ld = Int(pool.Value, "live_displaced_entries");
+            if (lc.HasValue || ld.HasValue)
+                s.Memory.Il2CppPoolLive = (lc ?? 0) + (ld ?? 0);
+            if (ld.HasValue)
+                s.Memory.Il2CppPoolDisplaced = ld.Value;
+        }
+
+        var ci = Obj(root, "class_injector");
+        if (ci.HasValue)
+        {
+            int? inj = Int(ci.Value, "injected_types_count");
+            if (inj.HasValue && inj.Value >= 0) s.Memory.ClassInjectorCount = inj.Value;
+        }
     }
 
     private static void PopulateMipStreaming(BundleSummary s, JsonElement root)
@@ -1159,6 +1186,28 @@ internal sealed class CaptureHandle : IDisposable
             return b.Owners.Count.CompareTo(a.Owners.Count);
         });
         s.HarmonyCollisions.AddRange(colDtos);
+
+        // SPT 5.0 IL2CPP patch health (ModulePatch.Missing, SharedBodyGuard, [InlinedInto])
+        if (root.TryGetProperty("module_patch_missing", out var mpm) && mpm.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in mpm.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    string v = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(v)) s.ModulePatchMissing.Add(v);
+                }
+            }
+        }
+        if (root.TryGetProperty("shared_body_guards", out var sbg) && sbg.ValueKind == JsonValueKind.Array)
+        {
+            s.SharedBodyGuardActiveCount = sbg.GetArrayLength();
+            int skipped = 0;
+            foreach (var g in sbg.EnumerateArray())
+                skipped += Int(g, "skipped_foreign_calls") ?? 0;
+            s.SharedBodyGuardSkippedCalls = skipped;
+        }
+        s.InlinedPatchedTargetsCount = Int(root, "inline_suspects_count") ?? s.InlinedPatchedTargetsCount;
 
         // v2 all_targets map -> re-classifies with latest DiagHeuristics (slashing "Other" even on older zips!)
         bool hasAllTargets = false;

@@ -217,6 +217,8 @@ internal static class LiveInspector
         bool scanAll = body?.Value<bool?>("scan_all") ?? false;
         string memberPath = body?.Value<string>("member");
         bool includeNonPublic = body?.Value<bool?>("include_non_public") ?? false;
+        bool summaryMode = body?.Value<bool?>("summary") ?? false;
+        string filterPattern = body?.Value<string>("filter")?.Trim();
         int maxItems = Math.Clamp(body?.Value<int?>("max_items") ?? 16, 0, 128);
 
         SplitImplicitMemberChain(ref typeName, ref memberPath);
@@ -224,13 +226,18 @@ internal static class LiveInspector
 
         if (string.IsNullOrWhiteSpace(memberPath))
         {
+            if (summaryMode)
+            {
+                return BuildCompactObjectSummary(rootInstance, rootType, targetLabel);
+            }
             return new
             {
                 op = "get_member",
                 target = targetLabel,
                 target_type = rootType.FullName,
                 include_non_public = includeNonPublic,
-                members = SummarizeObjectMembers(rootInstance, rootType, includeNonPublic, maxItems)
+                filter = string.IsNullOrEmpty(filterPattern) ? null : filterPattern,
+                members = SummarizeObjectMembers(rootInstance, rootType, includeNonPublic, maxItems, filterPattern)
             };
         }
 
@@ -715,10 +722,17 @@ internal static class LiveInspector
     {
         if (string.IsNullOrWhiteSpace(typeName)) return;
 
-        // SPT 5.0 live shorthands: @ue, @camera, @optic, @player, @gameworld, @host
+        // SPT 5.0 live shorthands: @ue, @ue[N], @camera, @optic, @player, @gameworld, @host
         if (typeName.StartsWith("@", StringComparison.Ordinal))
         {
-            int sep = typeName.IndexOfAny(new[] { '.', '[' });
+            // Keep @ue[N] tab index attached to the root alias before peeling any trailing .member or [idx]
+            int scanFrom = 1;
+            if (typeName.StartsWith("@ue[", StringComparison.OrdinalIgnoreCase))
+            {
+                int close = typeName.IndexOf(']', 4);
+                if (close > 4) scanFrom = close + 1;
+            }
+            int sep = scanFrom < typeName.Length ? typeName.IndexOfAny(new[] { '.', '[' }, scanFrom) : -1;
             if (sep > 1)
             {
                 string rootAlias = typeName.Substring(0, sep);
@@ -730,6 +744,38 @@ internal static class LiveInspector
         }
 
         if (CoreDomain.ResolveType(typeName) != null) return;
+
+        // If CLI naively split a namespaced type like "EFT.Player" -> type="EFT", member="Player"
+        // (or "EFT.Weather.WeatherController.Instance" -> type="EFT.Weather.WeatherController", member="Instance"),
+        // try rejoining leading segments of memberPath onto typeName before peeling backward.
+        if (!string.IsNullOrEmpty(memberPath))
+        {
+            string combined = typeName + "." + memberPath;
+            if (CoreDomain.ResolveType(combined) != null)
+            {
+                typeName = combined;
+                memberPath = string.Empty;
+                return;
+            }
+
+            string probeType = typeName;
+            string remaining = memberPath;
+            while (!string.IsNullOrEmpty(remaining))
+            {
+                int sep = remaining.IndexOfAny(new[] { '.', '[' });
+                if (sep == 0) break;
+                string head = sep > 0 ? remaining.Substring(0, sep) : remaining;
+                string tail = sep > 0 ? (remaining[sep] == '.' ? remaining.Substring(sep + 1) : remaining.Substring(sep)) : string.Empty;
+                probeType = probeType + "." + head;
+                remaining = tail;
+                if (CoreDomain.ResolveType(probeType) != null)
+                {
+                    typeName = probeType;
+                    memberPath = remaining;
+                    return;
+                }
+            }
+        }
 
         string candidateType = typeName;
         string prefixMember = memberPath ?? string.Empty;
@@ -801,10 +847,18 @@ internal static class LiveInspector
             label = $"@gameworld({gw.LocationId ?? gw.GetType().Name})";
             return true;
         }
-        if (key == "@ue" || key == "@inspector")
+        if (key == "@ue" || key == "@inspector" || (key.StartsWith("@ue[", StringComparison.Ordinal) && key.EndsWith("]", StringComparison.Ordinal)))
         {
-            if (!UnityExplorerBridgeDomain.TryGetActiveInspectorTarget(out instance, out type, out label))
-                throw new KeyNotFoundException("@ue has no active UnityExplorerXDX Inspector tab (or UnityExplorerXDX is not loaded). Open/select an object in F7 first.");
+            int? tabIdx = null;
+            if (key.StartsWith("@ue[", StringComparison.Ordinal))
+            {
+                string inner = key.Substring(4, key.Length - 5).Trim();
+                if (!int.TryParse(inner, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedIdx) || parsedIdx < 0)
+                    throw new ArgumentException($"Invalid UnityExplorer tab index in '{alias}'. Expected '@ue[0]', '@ue[1]', etc.");
+                tabIdx = parsedIdx;
+            }
+            if (!UnityExplorerBridgeDomain.TryGetInspectorTargetByIndex(tabIdx, out instance, out type, out label))
+                throw new KeyNotFoundException($"{alias} has no matching UnityExplorerXDX Inspector tab (or UnityExplorerXDX is not loaded). Open/select an object in F7 first.");
             return true;
         }
         if (key == "@host")
@@ -1111,7 +1165,89 @@ internal static class LiveInspector
         return false;
     }
 
-    private static Dictionary<string, object> SummarizeObjectMembers(object instance, Type type, bool includeNonPublic, int maxItems)
+    private static object BuildCompactObjectSummary(object instance, Type type, string label)
+    {
+        int? il2cppSize = null;
+        string il2cppClass = null;
+        if (instance is Il2CppObjectBase ilObj && ilObj.Pointer != IntPtr.Zero)
+        {
+            try
+            {
+                IntPtr klass = IL2CPP.il2cpp_object_get_class(ilObj.Pointer);
+                if (klass != IntPtr.Zero)
+                {
+                    il2cppSize = IL2CPP.il2cpp_class_instance_size(klass);
+                    string ns = IL2CPP.il2cpp_class_get_namespace_(klass);
+                    string nm = IL2CPP.il2cpp_class_get_name_(klass);
+                    il2cppClass = string.IsNullOrEmpty(ns) ? nm : $"{ns}.{nm}";
+                }
+            }
+            catch { }
+        }
+
+        GameObject go = instance as GameObject ?? (instance as Component)?.gameObject;
+        if (go != null)
+        {
+            var comps = new List<object>();
+            try
+            {
+                var compArr = go.GetComponents<Component>();
+                if (compArr != null)
+                {
+                    for (int i = 0; i < compArr.Length && i < 64; i++)
+                    {
+                        var comp = compArr[i];
+                        if (comp == null) continue;
+                        object unwrapped = UnwrapIl2CppObject(comp);
+                        Behaviour b = unwrapped as Behaviour ?? comp as Behaviour;
+                        Renderer r = unwrapped as Renderer ?? comp as Renderer;
+                        comps.Add(new
+                        {
+                            type = unwrapped.GetType().FullName,
+                            enabled = b != null ? (bool?)b.enabled : (r != null ? (bool?)r.enabled : null)
+                        });
+                    }
+                }
+            }
+            catch { }
+
+            Transform tr = go.transform;
+            return new
+            {
+                op = "summary",
+                target = label,
+                target_type = type?.FullName,
+                il2cpp_class = il2cppClass,
+                il2cpp_instance_size = il2cppSize,
+                game_object = go.name,
+                path = CoreDomain.GetTransformPath(tr),
+                scene = go.scene.IsValid() ? go.scene.name : null,
+                active_self = go.activeSelf,
+                active_in_hierarchy = go.activeInHierarchy,
+                layer = go.layer,
+                layer_name = LayerMask.LayerToName(go.layer),
+                instance_id = (instance as UnityEngine.Object)?.GetInstanceID() ?? go.GetInstanceID(),
+                child_count = tr != null ? tr.childCount : 0,
+                position = tr != null ? CoreDomain.ToJsonSafeValue(tr.position) : null,
+                rotation_euler = tr != null ? CoreDomain.ToJsonSafeValue(tr.eulerAngles) : null,
+                components_count = comps.Count,
+                components = comps
+            };
+        }
+
+        return new
+        {
+            op = "summary",
+            target = label,
+            target_type = type?.FullName,
+            il2cpp_class = il2cppClass,
+            il2cpp_instance_size = il2cppSize,
+            is_static_type = instance == null,
+            preview = instance != null ? ToInspectValue(instance, type, 12, 0) : null
+        };
+    }
+
+    private static Dictionary<string, object> SummarizeObjectMembers(object instance, Type type, bool includeNonPublic, int maxItems, string filterPattern = null)
     {
         var dict = new Dictionary<string, object>(StringComparer.Ordinal);
         BindingFlags flags = BindingFlags.Public | (includeNonPublic ? BindingFlags.NonPublic : 0) |
@@ -1119,12 +1255,25 @@ internal static class LiveInspector
         int fieldCap = includeNonPublic ? 128 : 64;
         int totalCap = includeNonPublic ? 192 : 96;
 
+        System.Text.RegularExpressions.Regex filterRx = null;
+        if (!string.IsNullOrWhiteSpace(filterPattern))
+        {
+            try { filterRx = new System.Text.RegularExpressions.Regex(filterPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1)); }
+            catch { filterRx = null; }
+        }
+        bool MatchesFilter(string memberName)
+        {
+            if (string.IsNullOrWhiteSpace(filterPattern)) return true;
+            if (filterRx != null) return filterRx.IsMatch(memberName);
+            return memberName.IndexOf(filterPattern, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         for (Type cur = type; cur != null && cur != typeof(object) && cur != typeof(MonoBehaviour); cur = cur.BaseType)
         {
             foreach (var f in cur.GetFields(flags | BindingFlags.DeclaredOnly))
             {
                 if (dict.Count >= fieldCap) break;
-                if (f.Name.StartsWith("<", StringComparison.Ordinal) || dict.ContainsKey(f.Name)) continue;
+                if (f.Name.StartsWith("<", StringComparison.Ordinal) || dict.ContainsKey(f.Name) || !MatchesFilter(f.Name)) continue;
                 try { dict[f.Name] = ToInspectValue(f.GetValue(instance), f.FieldType, maxItems, 1); }
                 catch (Exception ex) { dict[f.Name] = $"<error: {ex.Message}>"; }
             }
@@ -1135,7 +1284,7 @@ internal static class LiveInspector
             foreach (var p in cur.GetProperties(flags | BindingFlags.DeclaredOnly))
             {
                 if (dict.Count >= totalCap) break;
-                if (!p.CanRead || p.GetIndexParameters().Length != 0 || dict.ContainsKey(p.Name)) continue;
+                if (!p.CanRead || p.GetIndexParameters().Length != 0 || dict.ContainsKey(p.Name) || !MatchesFilter(p.Name)) continue;
                 if (IsCloningUnityAssetProperty(instance, p.Name))
                 {
                     dict[p.Name] = "<skipped: clones asset; inspect shared*>";

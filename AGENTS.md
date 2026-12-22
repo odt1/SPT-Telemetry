@@ -1,76 +1,70 @@
 # AGENTS.md - Zero-Context Complete Guide for AI Coding Agents
 
-This document is designed for an AI coding agent arriving with **zero prior context** about `SPT-Telemetry` (also installed as `ODT-Telemetry`). Reading this file alone gives you the complete mental model, architecture, bundle anatomy, all 15 diagnostic domains, all 19 live actions, all mutators and time-boxed runners, every CLI command and help topic, safety rules, and symptom-driven diagnostic workflows.
+This document is designed for an AI coding agent arriving with **zero prior context** about `SPT-Telemetry` v3.0 (installed as `ODT-Telemetry`). Reading this file alone gives you the complete SPT 5.0 IL2CPP mental model, architecture, bundle anatomy, live discovery workflow, RE/debugging shortcuts, safety rules, and build commands.
 
-## 1. What SPT-Telemetry v2.0 Is (Mental Model From Scratch)
+## 1. What SPT-Telemetry v3.0 Is (SPT 5.0 IL2CPP + CoreCLR .NET 10)
 
-`SPT-Telemetry` v2.0 is a universal diagnostics, crash forensics, GPU/shader profiling, and A/B benchmarking toolkit for **Single Player Tarkov (SPT) 4.1.x** (`4.1.7` tested, EFT `0.16.9.40743`, Unity `2022.3.43f1`, Mono BDWGC, BepInEx `5.4.23.5`). It requires **zero third-party mod cooperation**: every signal comes directly from Unity, Mono, the base game, Harmony, BepInEx, D3D11, and OS ground truth.
+`SPT-Telemetry` v3.0 is a universal diagnostics, crash forensics, IL2CPP/CoreCLR profiling, live RE/REPL prototyping, and A/B benchmarking platform for **Single Player Tarkov (SPT) 5.0.x** (EFT `1.3.5.1.48982+` IL2CPP, Unity `6000.5.7f1`, `BepInXDX` / BepInEx 6, CoreCLR `.NET 10`), with full backwards-compatible offline forensics for legacy SPT 4.1 bundles.
 
-It consists of four binaries built around one shared C# analysis library (`Shared/Telemetry.Shared.csproj`, compiled to both `netstandard2.1` and `net10.0`):
+It consists of four binaries built around one shared `net10.0` analysis library (`Shared/Telemetry.Shared.csproj`):
 
-1. **`BepInEx/patchers/ODT-Telemetry.Preloader.dll`** (Early-Boot Preloader): Loads before any BepInEx plugin initializes, loads `OdtHangWatch.dll`, opens the 64 KB file-backed memory-mapped `blackbox.bin` flight recorder, and records every plugin load (`Loading [Name Version]`) so even early-boot and Wine/Proton startup crashes produce actionable crash reports.
-2. **`BepInEx/plugins/ODT-Telemetry/ODT-Telemetry.dll` + `ODT-Telemetry.Shared.dll`**: The in-game plugin. Runs a zero-allocation 70-column frame flight recorder (`RingRecorder`, 36,000 frames / ~5 min), a 1-hour 10-second `SessionHeartbeatRing` (~30 KB), 11 pluggable diagnostic domains, 4 time-boxed active profilers/runners, a privacy-scrubbing `F10` bundler (which generates both `SUMMARY.md` and self-contained offline `REPORT.html`), and an opt-in loopback HTTP control plane (`127.0.0.1:7777`).
-3. **`BepInEx/plugins/ODT-Telemetry/OdtHangWatch.dll` & `OdtAllocProf.dll`** (Native C Win32 helpers): `OdtHangWatch.dll` runs the off-thread freeze/hitch/low-FPS-burst sampler, the `SetUnhandledExceptionFilter` crash handler (strictly never VEH or VCH, so Mono's normal handled `NullReferenceException`s stay untouched), the `blackbox.bin` mmap ring, and the 4-frame non-stalling D3D11 GPU timestamp + `ID3D11DeviceContext` vtable profiler. `OdtAllocProf.dll` provides time-boxed Mono BDWGC live allocation profiling (`MB/s` by type and stack) with 0% idle overhead when detached.
-4. **`telem.exe`** (Self-Contained NativeAOT `win-x64` CLI): Runs natively with **zero Python, zero .NET runtime, and zero DuckDB required** (copied automatically to the repo/workspace root on every NativeAOT publish). Works in two modes:
-   - **Offline forensics** (no game running, no admin needed): Reads player `.zip` archives, extracted capture directories, raw-log-only folders/zips, `CrashReport-*.zip`, `crash_raw.json`, bare capture names, or `latest[~N]` aliases directly without mandatory extraction. Dropping any `.zip`, folder, or `crash_raw.json` onto `telem.exe` in Windows Explorer generates and opens `REPORT.html` immediately.
-   - **Live control plane** (game running with F12 toggles enabled): Connects to `http://127.0.0.1:7777` for live multi-domain snapshots, batched C#/Unity runtime inspection, control actions, GPU/shader probes, surgical Harmony probes, Mono allocation profiling, bracketed A/B benchmarks, multi-raid soak tests, and optional elevated WPR ETW + PresentMon captures.
+1. **`BepInEx/patchers/ODT-Telemetry.Preloader.dll`** (BepInEx 6 `BasePatcher`): Loads before plugins initialize, loads `OdtHangWatch.dll`, arms the 64 KB mmap `blackbox.bin` flight recorder, and records early-boot plugin loads.
+2. **`BepInEx/plugins/ODT-Telemetry/ODT-Telemetry.dll` + `ODT-Telemetry.Shared.dll`**: In-game `BasePlugin` + `MonoBehaviour(IntPtr)` host. Runs the zero-alloc 70-column frame flight recorder (`RingRecorder` with Unity 6 PlayerLoop stages + Boehm & CoreCLR GC tracking), 19-column 1-hour `SessionHeartbeatRing` (including `coreclr_heap_mb` and `il2cpp_pool_live`), `Il2CppSymbolResolver` (zero-PDB `GameAssembly.dll` resolution via `MethodAddressToToken.db`), soft-coupled `UnityExplorerXDX` bridge (`ue` domain + triple-gated `ue/eval` REPL), public `TelemetryBus` extensibility API for companion mods, `F10` privacy-scrubbed bundler (`SUMMARY.md` + `REPORT.html` + `tushonka.log`), `~` console commands (`telem.dev`, `telem.status`, `telem.ue`, `telem.flush`, `telem.bench`), and opt-in loopback HTTP control plane (`127.0.0.1:7777`).
+3. **`BepInEx/plugins/ODT-Telemetry/OdtHangWatch.dll`** (Native Win32 UCRT64 C helper, zero `msvcrt.dll` imports): Off-thread freeze/hitch/low-FPS-burst sampler, chained `SetUnhandledExceptionFilter` crash handler (strictly never VEH or VCH), `blackbox.bin` mmap ring, `OdtHang_CaptureBacktrace` native caller unwind helper, DXGI VRAM + NVML GPU telemetry, and 4-frame non-stalling D3D11 GPU timestamp + `ID3D11DeviceContext` vtable profiler. Live managed allocation profiling uses CoreCLR `.NET 10` `EventListener` directly (no `OdtAllocProf.dll`).
+4. **`telem.exe`** (Self-Contained NativeAOT `win-x64` CLI): Zero Python/.NET/DuckDB required. Works offline on any `.zip`, capture directory, raw logs, or `crash_raw.json` (including offline `MethodAddressToToken.db` + `System.Reflection.Metadata` symbolization of `GameAssembly.dll`) and live against `http://127.0.0.1:7777` (configurable via `--port` or `TELEM_PORT` / `TELEM_HOST`).
 
 ## 2. Cold-Start Bootstrap (Always Run First)
 
-Always run `doctor --json` before guessing whether the game is alive, which optional tools exist, or whether your shell is elevated:
+Always check environment + live mounted capabilities before calling any live endpoint so you never hit an unmounted domain:
 
 ```powershell
 .\telem.exe doctor --json
+.\telem.exe caps --summary
 ```
 
-Read these fields from `doctor --json`:
+Read these fields from `doctor --json` and `caps --summary`:
 
-- `control_plane.reachable`, `control_plane.version`, `control_plane.remote_control_enabled`: Whether `EscapeFromTarkov.exe` is running with `Enable HTTP Control Plane` (`:7777`) and `Enable Remote Control` turned on in BepInEx `F12` (both default to `false` for 24/7 player safety and toggle live without restarting).
-- `is_admin`: Only `--wpr` and `--presentmon` require an Administrator PowerShell. Every offline command, every live read/snapshot, and `inspect`, `action`, `gpuprobe`, `probe`, `alloc`, `bench`, `smoke`, and frametime-only `capture` run in a **normal non-elevated shell**.
-- `tools.duckdb.found`, `tools.wpr.found`, `tools.xperf.found`, `tools.presentmon.found`: All four external tools are **strictly optional** in v2.0 (`duckdb.exe` is only needed for ad-hoc `telem sql`; `wpr`/`xperf`/`PresentMon` are only needed for `--wpr` / `--presentmon`, `telem waits`, and `telem butterfly`).
-- `spt_root`, `captures_dir`, `symbols_path`: Auto-resolved from `TELEM_SPT_PATH` / `SPT_PATH`, parent directory detection, or `C:\Games\SPT` (with `TELEM_SYMBOLS_PATH` defaulting to `srv*C:\symbols`).
+- `control_plane.reachable`, `control_plane.version`, `control_plane.remote_control_enabled`: Whether `EscapeFromTarkov.exe` is running with `Enable HTTP Control Plane` (`:7777`) and `Enable Remote Control` turned on (all control-plane toggles default to `false` for 24/7 player safety). In-game `~` console shortcut `telem.dev on` enables HTTP + Remote + Live Eval in memory ONLY (`SaveOnConfigSet = false`, auto-reverts on next launch).
+- `is_admin`: Only `--wpr` and `--presentmon` require Administrator PowerShell. All offline commands and all live snapshots, `inspect`, `type`, `rva`, `eval`, `ue`, `action`, `gpuprobe`, `probe`, `alloc`, `bench`, and frametime `capture` run non-elevated.
+- `il2cpp_maps`: Auto-discovered `BepInEx\interop\MethodAddressToToken.db` and optional RE workspace `methods.tsv`.
+- `caps --summary`: Exact list of currently mounted domains, snapshots, actions, mutators, probe presets, and `TelemetryBus` contributors.
 
-### Built-In On-Demand CLI Help Topics
-
-Never guess flags, domain names, action payloads, or mutator syntax. `telem.exe` embeds complete reference docs offline:
+### Built-In On-Demand CLI Help & SPT 5.0 RE Shortcuts
 
 ```powershell
-.\telem.exe --help              # Overview of all offline & live commands + target resolution
-.\telem.exe help <command>      # Detailed usage, flags, and examples (or: telem <cmd> --help)
-.\telem.exe help domains        # In-depth guide to all 15 snapshot domains, params, and anomalies
-.\telem.exe help actions        # All 19 live actions with exact JSON bodies & PS 5.1 examples
-.\telem.exe help mutators       # All mutator namespaces + ExperimentSpec & ProbeSpec JSON schemas
-.\telem.exe help env            # Environment variables, safe F12 defaults, elevation, PS 5.1 rules
+.\telem.exe --help                          # Overview of all offline & live commands
+.\telem.exe help <command>                  # Detailed usage, flags, and PS 5.1 examples
+.\telem.exe type EFT.Player --filter Update # Live IL2CPP field offsets (0x...), method RVAs & vtable slots
+.\telem.exe type '@ue' --no-methods         # Dump IL2CPP layout of the object selected in F7 UnityExplorer
+.\telem.exe rva 0x6C2000 0x25F0FA0          # Resolve GameAssembly.dll RVAs (live, with offline fallback)
+.\telem.exe inspect '@ue' --summary         # Compact GameObject/Component/Transform summary of F7 selection
+.\telem.exe action il2cpp/dump_type type=EFT.Player method_filter=Update  # Zero-quote key=value action syntax
+@'
+UnityEngine.Time.frameCount
+'@ | .\telem.exe eval                       # Auto-reads piped stdin (exit code 2 on compile/runtime error)
 ```
 
 ## 3. Hard Operational Rules & Safety Guardrails
 
-1. **Windows PowerShell 5.1 quote stripping**: Windows PowerShell 5.1 strips unescaped `"` passed to native `.exe` arguments. Whenever passing JSON bodies to `action`, `bench`, or `probe`, ALWAYS pipe via stdin (`@' {...} '@ | .\telem.exe action <domain>/<verb> --file -`) or pass `--file body.json`. Never rely on inline double-quoted `--json '{"k":"v"}'` in PS 5.1.
-2. **Never run `xperf` without `-quiet`**: Unquiet `xperf` writes directly to `CONOUT$` and corrupts interactive terminals. `telem.exe` always enforces `-quiet` and strictly offline `_NT_SYMBOL_PATH` (`srv*C:\symbols`, no `https://` upstream) automatically.
-3. **Never kill a running game or server**: Never stop `EscapeFromTarkov.exe` or `SPT.Server.exe` unless you started it. When building `Client/` while EFT is running, always pass `-p:SptDeploy=false`.
-4. **Never permanently mutate user configs**: `core/set_config` defaults to `"persist": false`. `BenchRunner` disables `SaveOnConfigSet` during sweeps and restores every mutated config, weather, camera, and bot state automatically on finish, abort, or disconnect.
-5. **Control confounds in A/B benchmarks & shader profiling**:
-   - Check `GPU_CLOCK_CONFOUND` / `GPU_CLOCK_DRIFT` warnings (>8% median GPU clock drift) before trusting small GPU timing deltas.
-   - Lock clear sun (`"lock_weather": true`, `"weather": {"cloud_density": -1.0, "fog": 0.0, "rain": 0.0, "hour": 12.0}`) for any rendering/lighting/shadow test because EFT disables sun shadows whenever `cloud_density >= 0.4`.
-   - Use `"camera_pan"` for temporal shaders (`XeGTAO + NRD`, TAA, DLSS, FSR) so temporal history buffers are exercised realistically, and `"capture_screenshots": true` for paired visual QA across phases.
-   - Always run `.\telem.exe bench --validate <preset>` against the live game before running a sweep to confirm every `bepinex:` mutator key still exists.
-6. **Privacy guarantee**: `PrivacyScrubber` automatically redacts Windows/Linux/Wine usernames, install paths, machine names, profile IDs/nicknames, session tokens, sensitive config values, and non-loopback server URLs/IPs across every artifact inside `.zip` archives (`SUMMARY.md`, `REPORT.html`, `configs.json`, `crash_raw.json`, and all logs).
-7. **24/7 safe defaults**: `Enable HTTP Control Plane`, `Enable Remote Control`, `Auto Save Freeze Dumps To Disk`, and `Enable Post-Raid Static Leak Scan` all default to `false` in BepInEx `F12`.
+1. **Windows PowerShell 5.1 quoting**: PS 5.1 strips unescaped `"` passed to native `.exe` arguments and treats bare `@` as splatting. Quote `@` shorthands (`'@ue'`, `'@camera'`), use `key=value` syntax on `telem action`, or pipe stdin directly (`@' {...} '@ | .\telem.exe action ...` - stdin is read automatically without needing `--file -`).
+2. **Never run `xperf` without `-quiet`**: `telem.exe` enforces `-quiet` and offline `_NT_SYMBOL_PATH` automatically; `tools/eft_cpu.wprp` includes CoreCLR `Microsoft-Windows-DotNETRuntime` JIT/Loader rundown events.
+3. **Never kill a running game or server you did not start**: Pass `-p:SptDeploy=false` when building `Client/` while EFT is running.
+4. **Never permanently mutate user configs**: `core/set_config` defaults to `"persist": false`, `telem.dev on` never writes to disk, and `BenchRunner` restores all mutated state automatically on finish, abort, or disconnect.
+5. **Control confounds in A/B benchmarks**: Check `UNITY_EXPLORER_UI_OPEN` (hide UnityExplorer via `F7` or `telem ue ui --hide` before measuring), `GPU_CLOCK_CONFOUND` (>8% clock drift), `SCREEN_CHANGE_CONFOUND`, and `BOT_DRIFT_CONFOUND`. Run `.\telem.exe bench --validate <preset>` first (`unity_shadows_ab.json` works with zero mod dependencies).
+6. **24/7 player-safe defaults & privacy**: `Enable HTTP Control Plane`, `Enable Remote Control`, `Enable Live C# Eval`, `Auto Save Freeze Dumps`, and `Enable Post-Raid Static Leak Scan` all default to `false`. `PrivacyScrubber` redacts PII, paths, tokens, and remote hosts across every `.zip` artifact.
+7. **SPT 5.0 patching discipline**: All dynamic patches use `SPTushonka.Reflection.Patching.ModulePatch` (`0` `SPT0014` warnings) and skip `[SharedBodyAttribute]` and zero-direct-call `[InlinedIntoAttribute]` methods.
 
 ## 4. What Lives Inside Every Capture / Replay `.zip`
 
-Every `F10` replay `.zip`, `telem capture`, `CrashReport-*.zip`, or `telem harvest` folder uses one unified layout (`CaptureHandle` reads directories, `.zip` archives, raw-log bundles, bare names, and `latest[~N]` seamlessly, auto-stripping UTF-8 BOMs and unwrapping HTTP envelopes):
+Every `F10` replay `.zip`, `telem capture`, `CrashReport-*.zip`, or `telem harvest` folder uses one unified layout (`CaptureHandle` reads directories, `.zip` archives, raw logs, bare names, and `latest[~N]` seamlessly):
 
-- **`SUMMARY.md`**: Concise inverted-pyramid plain-English diagnostic summary (Findings, Session Delta, Hardware/Config, Frametime & Signal Anomalies, Memory/VRAM/Pools, Subsystem Suspects, Top Real Errors, Freeze/Hitch Watchdog, Crash Summary).
-- **`REPORT.html`**: Single-file self-contained dark-mode interactive dashboard (zero CDN/network calls, symptom filter, SVG frametime + 1-hour session heartbeat charts, searchable full configs, Harmony overlap browser, Discord/GitHub copy box).
-- **`frames.csv`**: 70-column QPC-aligned per-frame table (`qpc_ticks`, `frame`, `time_s`, `phase_idx`, `is_settle`, `dt_ms`, `main_thread_ms`, `render_thread_ms`, `draw_calls`, `setpass`, `shadow_casters`, `batches`, `skinned_meshes`, `cam_count`, `main_*/optic_*/other_cams_ms`, `stage_early/fixed/update/prelate/postlate/present_wait_ms`, `gc_gen0_delta`, `mono_heap_mb`, `gc_mode`, `is_scoped`, `cam_turn_deg`, `clouds`, `bots_alive/active/combat/visible/dormant`, `ragdolls_active`, `animators_active`, `distant_shadow_rem`, `vram_local/nonlocal/budget_mb`, `gpu_util_pct/clock_mhz/temp_c/throttle_mask`, `physics_bodies`, `physics_sim_active`, `first_chance_exc_rate`).
-- **`session_heartbeat.csv`**: 17-column, 1-hour 10-second rolling session log (360 rows, ~30 KB) capturing slow multi-raid FPS/RAM/VRAM/AssetBundle/pool/mip/bot/physics/error degradation even if it started 30 minutes before pressing `F10`.
-- **`events.jsonl`**: QPC-stamped discrete events (config changes via `ConfigFile.SettingChanged`, raid transitions, watchdog alerts, custom ETW markers).
-- **`status.json`**: Hardware, OS/Wine/Proton, CPU affinity mask & active cores, EFT graphics/game settings, display resolution, FPS cap, client/server mod counts, and `SessionDeltaSummary` ("What Changed Since Last Clean Session" from `session_history.jsonl`).
-- **`snapshots/*.json`**: Live snapshots of all diagnostic domains (`mods`, `configs`, `player_state`, `shadows`, `scene`, `mipstreaming`, `culling`, `memory`, `bots`, `harmony`, `leaks`, `errors`, `hangs`, `session_raids`, `ui`, plus optional `gpuprobe.json`).
-- **`logs/`**: Head+tail spam-collapsed `LogOutput.log`, `Player.log`, `Player-prev.log` (checked for prior-session crashes), nested `logs/eft/log_*/*`, and sibling SPT server `logs/server/spt*.log`.
-- **`crash_raw.json`** (on hard crashes): Native crash dump written directly from Win32 `OdtHangWatch.dll` (exception code, fault address, registers, unwound stack, loaded modules with PDB GUIDs, 64 bytes around `RIP`, `D3D11 DeviceRemovedReason`, and last `blackbox.bin` breadcrumbs).
-- **Optional deep streams**: `trace.etl` + `etw_butterfly.json` + `etw_samples.csv` (from `--wpr`, lean `ODT_EFT_CPU` by default or opt-in `--wpr-profile deep` = `ODT_EFT_DEEP` adding DiskIO/FileIO/HardFaults/VirtualAllocation/CPU Frequency & Power for ETWAnalyzer/WPA), `presentmon.csv` (from `--presentmon`), `capture.duckdb` (legacy/optional), and paired per-phase PNG screenshots (from `bench` with `"capture_screenshots": true`).
+- **`SUMMARY.md`** & **`REPORT.html`**: Self-contained offline summary and interactive HTML dashboard including `IL2CPP Runtime / Patch Health` (`ModulePatch.Missing`, `SharedBodyGuard` skips, `[InlinedInto]` targets, `CoreCLR` heap, `Il2CppObjectPool`, `ClassInjector`), Unity 6 `SetPass` fallback when `DrawCalls == -1`, Findings, Session Delta, Subsystem Suspects, and Top Real Errors.
+- **`frames.csv`**: 70-column QPC-aligned per-frame table (Unity 6 PlayerLoop stages, Boehm + CoreCLR GC tracking, SetPass/ShadowCasters/SkinnedMeshes, per-camera timings, DXGI VRAM, NVML GPU clock/util/temp/throttle).
+- **`session_heartbeat.csv`**: 19-column, 1-hour 10-second rolling session log (360 rows, ~32 KB) including SPT 5.0 additive `coreclr_heap_mb` and `il2cpp_pool_live` (backwards-compatible with legacy 17-column 4.1 CSVs).
+- **`events.jsonl`** & **`status.json`**: QPC-stamped discrete events, hardware/OS/EFT/SPT 5.0 state, and `SessionDeltaSummary`.
+- **`snapshots/*.json`**: Dynamically captured mounted domains (`mods`, `configs`, `player_state`, `memory`, `harmony`, `errors`, `hangs`, `il2cpp`, `ue`, `session_raids`, `ext_<mod>.json` from `TelemetryBus.RegisterSnapshot`, plus Phase 3 gameplay/RenderStack domains when mounted).
+- **`logs/`**: Head+tail spam-collapsed `LogOutput.log`, `Player.log`, `Player-prev.log`, SPT 5.0 **`tushonka.log` & `tushonka.fault.*.log`** (queryable via `telem logs <cap> --file tushonka`), `logs/eft/log_*/*`, and `logs/server/spt*.log`.
+- **`crash_raw.json`**: Native crash dump from `OdtHangWatch.dll` (symbolized offline via `MethodAddressToToken.db` + `System.Reflection.Metadata` / `methods.tsv` + `dbghelp.dll` + Iced x64 disasm + Display Event 4101 TDR).
 
 ## 5. All 15 Snapshot Domains Explained In Depth
 
@@ -231,11 +225,14 @@ dotnet build Client\Telemetry.Client.csproj -c Debug -p:SptDeploy=false
 # Publish self-contained NativeAOT telem.exe (requires MSVC linker via VS devshell; auto-copies to root)
 devshell; dotnet publish Host\Telem.Cli.csproj -c Release -r win-x64
 
-# Rebuild native DLLs (OdtAllocProf.dll + OdtHangWatch.dll) via MSYS2 UCRT64 gcc
+# Rebuild native DLL (OdtHangWatch.dll) via MSYS2 UCRT64 gcc
 # Enforces -O2 -Wall -Wextra -Werror and verifies zero msvcrt.dll imports
 & 'C:\Program Files\Git\bin\bash.exe' Native/build.sh
 
-# Run full offline C# + Shared + Host + PrivacyScrubber + NativeAOT golden-zip test suite (35 checks)
+# Static IL2CPP port/safety audit (zero ConfirmedTrap / warnings)
+just port-scan Client\bin\Debug\net10.0\ODT-Telemetry.dll --fail-on warn
+
+# Run full offline C# + Shared + Host + PrivacyScrubber + NativeAOT golden-zip test suite
 dotnet run --project Tests\Telemetry.Tests\Telemetry.Tests.csproj
 
 # Package release ZIP -> dist/SPT-Telemetry-<version>.zip

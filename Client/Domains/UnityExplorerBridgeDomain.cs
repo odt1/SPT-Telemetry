@@ -98,6 +98,9 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
     }
 
     internal static bool TryGetActiveInspectorTarget(out object target, out Type targetType, out string label)
+        => TryGetInspectorTargetByIndex(null, out target, out targetType, out label);
+
+    internal static bool TryGetInspectorTargetByIndex(int? tabIndex, out object target, out Type targetType, out string label)
     {
         target = null;
         targetType = null;
@@ -108,21 +111,41 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
 
         try
         {
-            object active = c.ActiveInspectorProp?.GetValue(null);
-            if (active == null) return false;
+            object inspector = null;
+            if (tabIndex.HasValue)
+            {
+                if (tabIndex.Value < 0) return false;
+                if (c.InspectorsField?.GetValue(null) is IEnumerable inspectors)
+                {
+                    int cur = 0;
+                    foreach (object item in inspectors)
+                    {
+                        if (item == null) continue;
+                        if (cur == tabIndex.Value) { inspector = item; break; }
+                        cur++;
+                    }
+                }
+            }
+            else
+            {
+                inspector = c.ActiveInspectorProp?.GetValue(null);
+            }
+
+            if (inspector == null) return false;
 
             const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-            Type it = active.GetType();
-            object rawTarget = it.GetProperty("Target", anyInst)?.GetValue(active);
-            Type declaredTargetType = it.GetProperty("TargetType", anyInst)?.GetValue(active) as Type;
+            Type it = inspector.GetType();
+            object rawTarget = it.GetProperty("Target", anyInst)?.GetValue(inspector);
+            Type declaredTargetType = it.GetProperty("TargetType", anyInst)?.GetValue(inspector) as Type;
 
             if (rawTarget == null && declaredTargetType == null) return false;
+            string prefix = tabIndex.HasValue ? $"@ue[{tabIndex.Value}]" : "@ue";
 
             if (rawTarget is Type staticType)
             {
                 target = null;
                 targetType = staticType;
-                label = $"@ue({staticType.FullName})";
+                label = $"{prefix}({staticType.FullName})";
                 return true;
             }
 
@@ -132,13 +155,13 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
                 target = rawTarget;
                 targetType = rawTarget.GetType();
                 string name = rawTarget is UnityEngine.Object uo && uo != null ? uo.name : targetType.Name;
-                label = $"@ue({name})";
+                label = $"{prefix}({name})";
                 return true;
             }
 
             target = null;
             targetType = declaredTargetType;
-            label = $"@ue({declaredTargetType.FullName})";
+            label = $"{prefix}({declaredTargetType.FullName})";
             return true;
         }
         catch
@@ -450,8 +473,20 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
 
         var initMi = evalType.GetMethod("Initialize", instFlags, null, Type.EmptyTypes, null);
         var clearMi = evalType.GetMethod("ClearOutput", instFlags, null, Type.EmptyTypes, null);
-        var compileMi = evalType.GetMethod("Compile", instFlags, null, new[] { typeof(string) }, null)
-            ?? throw new InvalidOperationException("ConsoleScriptEvaluator.Compile(string) method not found.");
+        MethodInfo compileOutMi = null;
+        foreach (var m in evalType.GetMethods(instFlags))
+        {
+            if (m.Name != "Compile") continue;
+            var ps = m.GetParameters();
+            if (ps.Length == 2 && ps[0].ParameterType == typeof(string) && ps[1].IsOut)
+            {
+                compileOutMi = m;
+                break;
+            }
+        }
+        var compileSingleMi = evalType.GetMethod("Compile", instFlags, null, new[] { typeof(string) }, null);
+        if (compileOutMi == null && compileSingleMi == null)
+            throw new InvalidOperationException("ConsoleScriptEvaluator.Compile method not found.");
 
         initMi?.Invoke(evaluator, null);
         clearMi?.Invoke(evaluator, null);
@@ -459,10 +494,20 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
         int errorsBefore = ReadReportPrinterErrorsCount(c);
         var sw = Stopwatch.StartNew();
 
-        object compiledDelegate;
+        object compiledDelegate = null;
+        string incompleteRemainder = null;
         try
         {
-            compiledDelegate = compileMi.Invoke(evaluator, new object[] { code });
+            if (compileOutMi != null)
+            {
+                object[] cArgs = new object[] { code, null };
+                incompleteRemainder = compileOutMi.Invoke(evaluator, cArgs) as string;
+                compiledDelegate = cArgs[1];
+            }
+            else
+            {
+                compiledDelegate = compileSingleMi.Invoke(evaluator, new object[] { code });
+            }
         }
         catch (TargetInvocationException tie)
         {
@@ -485,10 +530,30 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
         {
             sw.Stop();
             bool hadErrors = errorsAfter > errorsBefore;
+            bool isIncomplete = !hadErrors && !string.IsNullOrEmpty(incompleteRemainder);
+            if (isIncomplete)
+            {
+                // Auto-reset wedged Mono.CSharp partial input state so the next eval call succeeds cleanly.
+                try { c.ResetConsoleBoolMethod?.Invoke(consoleInst, new object[] { false }); } catch { }
+                EventBus.Emit("ue_eval", "ue", new { kind = "incomplete", ok = false, elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2) });
+                return new
+                {
+                    ok = false,
+                    stage = "compile",
+                    kind = "incomplete",
+                    incomplete = true,
+                    repl_reset = true,
+                    elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 3),
+                    compiler_output = compilerOutput,
+                    error = "Incomplete C# expression or statement (missing closing delimiter or semicolon). REPL input buffer was automatically reset."
+                };
+            }
+
             EventBus.Emit("ue_eval", "ue", new { kind = "statement", ok = !hadErrors, elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2) });
             return new
             {
                 ok = !hadErrors,
+                stage = hadErrors ? "compile" : null,
                 kind = "statement",
                 elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 3),
                 compiler_output = compilerOutput,
@@ -611,21 +676,50 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
             throw new ArgumentException($"ue/hooks op '{op}' requires non-negative 'index'.");
 
         var current = ReadHooks(c);
-        if (idx.Value >= current.Count)
+        if (c.CurrentHooksField?.GetValue(null) is not OrderedDictionary dict || idx.Value >= dict.Count)
             throw new ArgumentOutOfRangeException(nameof(idx), $"Hook index {idx.Value} out of range (count={current.Count}).");
 
+        object hookObj = dict[idx.Value];
+        if (hookObj == null)
+            throw new InvalidOperationException($"Hook entry at index {idx.Value} is null.");
+
+        const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
         if (op == "toggle")
         {
-            c.ToggleHookMethod?.Invoke(null, new object[] { idx.Value });
+            var toggleMi = hookObj.GetType().GetMethod("TogglePatch", anyInst, null, Type.EmptyTypes, null);
+            if (toggleMi != null) toggleMi.Invoke(hookObj, null);
+            else c.ToggleHookMethod?.Invoke(null, new object[] { idx.Value });
         }
         else if (op == "delete" || op == "unhook")
         {
-            c.DeleteHookMethod?.Invoke(null, new object[] { idx.Value });
+            var unpatchMi = hookObj.GetType().GetMethod("Unpatch", anyInst, null, Type.EmptyTypes, null);
+            if (unpatchMi != null)
+            {
+                unpatchMi.Invoke(hookObj, null);
+                dict.RemoveAt(idx.Value);
+            }
+            else
+            {
+                c.DeleteHookMethod?.Invoke(null, new object[] { idx.Value });
+            }
         }
         else
         {
             throw new ArgumentException($"Unsupported ue/hooks op '{op}'. Expected 'list', 'toggle', or 'delete'.");
         }
+
+        // Refresh Hook Manager UI pool only if it has already been initialized (avoids NRE before F7 Hooks tab opens).
+        try
+        {
+            var scrollField = c.HookListType?.GetField("HooksScrollPool", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            object scrollPool = scrollField?.GetValue(null);
+            if (scrollPool != null)
+            {
+                var refreshMi = scrollPool.GetType().GetMethod("Refresh", anyInst, null, new[] { typeof(bool), typeof(bool) }, null);
+                refreshMi?.Invoke(scrollPool, new object[] { true, false });
+            }
+        }
+        catch { }
 
         var after = ReadHooks(c);
         return new { op, index = idx.Value, count = after.Count, hooks = after };

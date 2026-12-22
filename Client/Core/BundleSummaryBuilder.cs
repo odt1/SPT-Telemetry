@@ -181,7 +181,9 @@ internal static class BundleSummaryBuilder
 
     internal static string RenderReportHtml(BundleSummary summary, bool scrub, ScrubContext scrubCtx)
     {
-        string rawJson = JsonConvert.SerializeObject(summary ?? new BundleSummary(), Formatting.None, SnakeCompactSettings);
+        string rawJson = System.Text.Json.JsonSerializer.Serialize(
+            summary ?? new BundleSummary(),
+            OdtTelemetry.Shared.Serialization.TelemetryCompactJsonContext.Default.BundleSummary);
         string safeJson = scrub ? PrivacyScrubber.ScrubText(rawJson, scrubCtx, isJson: true) : rawJson;
         return ReportHtmlRenderer.RenderFromJson(safeJson);
     }
@@ -824,6 +826,50 @@ internal static class BundleSummaryBuilder
                         if (c["owners"] is JArray oa) foreach (var x in oa) if (x != null) dto.Owners.Add(x.ToString());
                         summary.HarmonyCollisions.Add(dto);
                     }
+                }
+
+                // SPT 5.0 IL2CPP patch health (ModulePatch.Missing, SharedBodyGuard, [InlinedInto])
+                if (harmObj["module_patch_missing"] is JArray mpm)
+                {
+                    foreach (var x in mpm)
+                    {
+                        string ms = x?.ToString();
+                        if (!string.IsNullOrWhiteSpace(ms)) summary.ModulePatchMissing.Add(ms);
+                    }
+                }
+                if (harmObj["shared_body_guards"] is JArray sbg)
+                {
+                    summary.SharedBodyGuardActiveCount = sbg.Count;
+                    int skipped = 0;
+                    foreach (var g in sbg.OfType<JObject>())
+                        skipped += g.Value<int?>("skipped_foreign_calls") ?? 0;
+                    summary.SharedBodyGuardSkippedCalls = skipped;
+                }
+                summary.InlinedPatchedTargetsCount = harmObj.Value<int?>("inline_suspects_count") ?? 0;
+            }
+            catch { }
+        }
+
+        // il2cpp.json (SPT 5.0 CoreCLR heap, Il2CppObjectPool, ClassInjector)
+        if (TryGet("il2cpp", out var ilObj))
+        {
+            try
+            {
+                if (ilObj["coreclr_gc"] is JObject clr)
+                    summary.Memory.CoreClrHeapMb = clr.Value<double?>("total_memory_mb") ?? summary.Memory.CoreClrHeapMb;
+                if (ilObj["object_pool"] is JObject pool)
+                {
+                    int? liveCached = pool.Value<int?>("live_cached_entries");
+                    int? liveDisplaced = pool.Value<int?>("live_displaced_entries");
+                    if (liveCached.HasValue || liveDisplaced.HasValue)
+                        summary.Memory.Il2CppPoolLive = (liveCached ?? 0) + (liveDisplaced ?? 0);
+                    if (liveDisplaced.HasValue)
+                        summary.Memory.Il2CppPoolDisplaced = liveDisplaced.Value;
+                }
+                if (ilObj["class_injector"] is JObject ci)
+                {
+                    int? inj = ci.Value<int?>("injected_types_count");
+                    if (inj.HasValue && inj.Value >= 0) summary.Memory.ClassInjectorCount = inj.Value;
                 }
             }
             catch { }

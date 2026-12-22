@@ -1001,8 +1001,87 @@ internal static class HostV2Tests
 
         string pluginCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
         assert(pluginCs.Contains("\"telem.ue\"", StringComparison.Ordinal)
-            && pluginCs.Contains("\"telem.bench\"", StringComparison.Ordinal),
-            "Plugin.cs must register telem.ue and telem.bench console commands");
+            && pluginCs.Contains("\"telem.bench\"", StringComparison.Ordinal)
+            && pluginCs.Contains("\"telem.dev\"", StringComparison.Ordinal),
+            "Plugin.cs must register telem.ue, telem.bench, and non-persisted telem.dev console commands");
+
+        // 5b. Critic-hardening invariants: native backtrace, Il2CppSymbolResolver cache/RVA split, RingRecorder pointer identity + Boehm GC,
+        // TelemetryBus BCL unwrapping + built-in guard, UE incomplete-eval reset + hook safety, WPR CoreCLR JIT, and package.ps1
+        string hangC = File.ReadAllText(Path.Combine(modRoot, "Native", "OdtHangWatch.c"), Encoding.UTF8);
+        assert(hangC.Contains("OdtHang_CaptureBacktrace", StringComparison.Ordinal), "OdtHangWatch.c must export OdtHang_CaptureBacktrace");
+
+        string resolverCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "Il2CppSymbolResolver.cs"), Encoding.UTF8);
+        assert(resolverCs.Contains("(long BaseRva, bool IncludeSignature)", StringComparison.Ordinal)
+            && resolverCs.Contains("bool allowRawRva", StringComparison.Ordinal)
+            && resolverCs.Contains("NativeCave!", StringComparison.Ordinal)
+            && resolverCs.Contains("TryCaptureNativeCaller", StringComparison.Ordinal),
+            "Il2CppSymbolResolver must key cache by (BaseRva, IncludeSignature), gate raw RVAs, use NativeCave! prefix, and expose TryCaptureNativeCaller");
+
+        string ringCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "RingRecorder.cs"), Encoding.UTF8);
+        assert(ringCs.Contains("_camPtrStack", StringComparison.Ordinal)
+            && ringCs.Contains("boehmGcHit", StringComparison.Ordinal),
+            "RingRecorder must key camera stack by native IntPtr Pointer and track Boehm GC pauses");
+
+        assert(busCs.Contains("UnwrapTokenToBcl", StringComparison.Ordinal)
+            && busCs.Contains("RegisterExternalSnapshot", StringComparison.Ordinal)
+            && busCs.Contains("Records.Clear()", StringComparison.Ordinal),
+            "TelemetryBus must unwrap Newtonsoft tokens to BCL, protect built-in keys, and clear Records on Detach");
+
+        assert(ueCs.Contains("incompleteRemainder", StringComparison.Ordinal)
+            && ueCs.Contains("HooksScrollPool", StringComparison.Ordinal)
+            && ueCs.Contains("TryGetInspectorTargetByIndex", StringComparison.Ordinal),
+            "UnityExplorerBridgeDomain must handle incomplete C# eval reset, null HooksScrollPool, and @ue[N] tab lookup");
+
+        string pkgPs1 = File.ReadAllText(Path.Combine(modRoot, "tools", "package.ps1"), Encoding.UTF8);
+        assert(pkgPs1.Contains(@"Preloader\bin\Release\net10.0\ODT-Telemetry.Preloader.dll", StringComparison.Ordinal)
+            && !pkgPs1.Contains("OdtAllocProf.dll", StringComparison.Ordinal),
+            "tools/package.ps1 must stage net10.0 Preloader and omit removed OdtAllocProf.dll");
+
+        string wprp = File.ReadAllText(Path.Combine(modRoot, "tools", "eft_cpu.wprp"), Encoding.UTF8);
+        assert(wprp.Contains("Microsoft-Windows-DotNETRuntime", StringComparison.Ordinal)
+            && wprp.Contains("Microsoft-Windows-DotNETRuntimeRundown", StringComparison.Ordinal),
+            "tools/eft_cpu.wprp must capture CoreCLR .NET 10 JIT/Loader rundown events");
+
+        foreach (string cmd in new[] { "type", "rva" })
+        {
+            string h = CliHelp.GetHelpText(cmd);
+            assert(!string.IsNullOrWhiteSpace(h) && h.Contains("USAGE", StringComparison.Ordinal), $"CliHelp missing help for '{cmd}'");
+            assert(!h.Contains('\u2014') && !h.Contains('\u2013'), $"CliHelp for '{cmd}' contains em/en dash");
+        }
+
+        // 5c. Behavioral test: key=value action coercion
+        string kvJson = OdtTelemetry.Host.Program.BuildJsonFromKeyValuePairs(new[]
+        {
+            "type=EFT.Player",
+            "max_methods=10",
+            "include_inherited=true",
+            "threshold=0.5",
+            "rva=0x6C2000"
+        });
+        assert(kvJson == "{\"type\":\"EFT.Player\",\"max_methods\":10,\"include_inherited\":true,\"threshold\":0.5,\"rva\":\"0x6C2000\"}",
+            $"Unexpected BuildJsonFromKeyValuePairs output: {kvJson}");
+
+        // 5d. Behavioral test: KnownIssuesEngine SPT 5.0 IL2CPP patch-health findings + SummaryMarkdownRenderer
+        var ilSum = new BundleSummary();
+        ilSum.Memory.ProcessPrivateMb = 3200;
+        ilSum.Memory.MonoUsedMb = 400;
+        ilSum.Memory.CoreClrHeapMb = 68.5;
+        ilSum.Memory.Il2CppPoolLive = 4200;
+        ilSum.Memory.ClassInjectorCount = 9;
+        ilSum.ModulePatchMissing.Add("BrokenModPatch");
+        ilSum.SharedBodyGuardActiveCount = 2;
+        ilSum.SharedBodyGuardSkippedCalls = 14;
+        ilSum.InlinedPatchedTargetsCount = 3;
+        KnownIssuesEngine.EvaluateInto(ilSum, new KnownIssuesCatalog());
+        assert(ilSum.Findings.Any(f => f.Id == "IL2CPP_MODULE_PATCH_MISSING")
+            && ilSum.Findings.Any(f => f.Id == "IL2CPP_SHARED_BODY_GUARD_SKIPPED")
+            && ilSum.Findings.Any(f => f.Id == "IL2CPP_INLINED_PATCH_TARGETS"),
+            "KnownIssuesEngine must emit SPT 5.0 ModulePatch.Missing, SharedBodyGuard, and InlinedTargets findings");
+        string ilMd = SummaryMarkdownRenderer.Render(ilSum);
+        assert(ilMd.Contains("CoreCLR=68.5 MB", StringComparison.Ordinal)
+            && ilMd.Contains("Il2CppPool=4200", StringComparison.Ordinal)
+            && ilMd.Contains("IL2CPP Runtime / Patch Health", StringComparison.Ordinal),
+            $"SummaryMarkdownRenderer missing SPT 5.0 IL2CPP metrics:\n{ilMd}");
 
         // 6. Behavioral test: BenchRunner UNITY_EXPLORER_UI_OPEN confound + Unity 6 SetPass fallback when Draws == -1
         string tmp25 = Path.Combine(Path.GetTempPath(), "odt_telem_p25_" + Guid.NewGuid().ToString("N"));
@@ -1062,6 +1141,48 @@ internal static class HostV2Tests
                 var rows17 = cap17.ReadHeartbeat();
                 assert(rows17.Count == 1 && rows17[0].CoreClrHeapMb < 0 && rows17[0].Il2CppPoolLive == -1,
                     "Legacy 17-col heartbeat must default CoreClrHeapMb and Il2CppPoolLive to -1");
+            }
+
+            // 8. Behavioral test: Offline MethodAddressToToken.db + MetadataReader symbolization & tushonka.log matching
+            string dbDir = Path.Combine(tmp25, "interop_sim");
+            Directory.CreateDirectory(dbDir);
+            string sharedDllSrc = typeof(BundleSummary).Assembly.Location;
+            string sharedAsmName = typeof(BundleSummary).Assembly.GetName().Name!;
+            File.Copy(sharedDllSrc, Path.Combine(dbDir, sharedAsmName + ".dll"), overwrite: true);
+            var sampleMethod = typeof(KnownIssuesEngine).GetMethod(nameof(KnownIssuesEngine.EvaluateInto))!;
+            int sampleToken = sampleMethod.MetadataToken;
+            string fakeDb = Path.Combine(dbDir, "MethodAddressToToken.db");
+            using (var fs = new FileStream(fakeDb, FileMode.Create, FileAccess.Write))
+            using (var bw = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: false))
+            {
+                bw.Write(0x4D544D55); // Magic UMTM
+                bw.Write(1);          // Version
+                bw.Write(1);          // NumAssemblies
+                bw.Write(2);          // NumMethods (2 shared entries at same RVA!)
+                bw.Write(0);          // placeholder DataOffset
+                bw.Write($"{sharedAsmName}, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null");
+                int dataOffset = (int)fs.Position;
+                bw.Write(0x25F000L);
+                bw.Write(0x25F000L);
+                bw.Write(sampleToken); bw.Write(0);
+                bw.Write(sampleToken); bw.Write(0);
+                fs.Seek(16, SeekOrigin.Begin);
+                bw.Write(dataOffset);
+            }
+            bool okDb = CrashSymbolizer.TryResolveFromMethodTokenDb(fakeDb, 0x25F018UL, out string dbSym, out string dbAsm);
+            assert(okDb && dbAsm == sharedAsmName
+                && dbSym.Contains("KnownIssuesEngine.EvaluateInto", StringComparison.Ordinal)
+                && dbSym.Contains("(+1 shared)+0x18", StringComparison.Ordinal),
+                $"Expected offline MethodAddressToToken.db resolution with (+1 shared)+0x18, got ok={okDb}, sym='{dbSym}', asm='{dbAsm}'");
+
+            string tushLogDir = Path.Combine(tmp25, "tush_cap");
+            Directory.CreateDirectory(Path.Combine(tushLogDir, "logs"));
+            File.WriteAllText(Path.Combine(tushLogDir, "logs", "tushonka.log"), "[info] boot ok\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(tushLogDir, "logs", "tushonka.fault.1234.log"), "[fault] crash\n", Encoding.UTF8);
+            using (var tCap = CaptureHandle.Open(tushLogDir))
+            {
+                var matched = LogAndTimelineQuery.ResolveLogFiles(tCap, "tushonka");
+                assert(matched.Count == 2, $"Expected tushonka selector to match 2 loader logs, got {matched.Count}");
             }
         }
         finally

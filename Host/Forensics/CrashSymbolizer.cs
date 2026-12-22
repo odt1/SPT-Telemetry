@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -123,12 +126,16 @@ internal static class CrashSymbolizer
             crash.Disassembly = DisassembleAroundRip(crash.RipCodeHex, rip, crash.RipCodeOffset);
         }
 
-        // 2. Offline SPT 5.0 IL2CPP GameAssembly.dll+RVA symbolization via methods.tsv (zero PDB required)
+        // 2. Offline SPT 5.0 IL2CPP GameAssembly.dll+RVA symbolization (methods.tsv OR BepInEx/interop/MethodAddressToToken.db)
         if (crash.Stack.Count > 0)
         {
             string methodsTsv = HostPaths.FindIl2CppMethodsTsv();
             if (!string.IsNullOrEmpty(methodsTsv))
                 SymbolizeGameAssemblyFramesFromTsv(crash.Stack, methodsTsv);
+
+            string methodDb = HostPaths.FindMethodAddressToTokenDb(root);
+            if (!string.IsNullOrEmpty(methodDb))
+                SymbolizeGameAssemblyFramesFromDb(crash.Stack, methodDb);
         }
 
         // 3. Offline PDB symbolization via dbghelp.dll on Windows (for UnityPlayer, OS, drivers, native plugins)
@@ -205,24 +212,17 @@ internal static class CrashSymbolizer
         var unique = items.Where(x => !string.IsNullOrWhiteSpace(x.Module) && !string.IsNullOrWhiteSpace(x.RvaHex)).Distinct().ToList();
         if (unique.Count == 0) return map;
 
-        // First resolve any GameAssembly.dll+RVA entries offline from methods.tsv
-        string methodsTsv = HostPaths.FindIl2CppMethodsTsv();
-        if (!string.IsNullOrEmpty(methodsTsv))
+        // First resolve any GameAssembly.dll+RVA entries offline via methods.tsv or MethodAddressToToken.db
+        var gaEntries = unique.Where(u => u.Module.Equals("GameAssembly.dll", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (gaEntries.Count > 0)
         {
-            var gaEntries = unique.Where(u => u.Module.Equals("GameAssembly.dll", StringComparison.OrdinalIgnoreCase)).ToList();
-            if (gaEntries.Count > 0)
+            string rootForDb = string.IsNullOrWhiteSpace(sptRoot) ? HostPaths.ResolveSptRoot() : sptRoot;
+            foreach (var (mod, rvaHex) in gaEntries)
             {
-                var table = LoadIl2CppTsvCached(methodsTsv);
-                if (table.Length > 0)
-                {
-                    foreach (var (mod, rvaHex) in gaEntries)
-                    {
-                        ulong rva = ParseHex(rvaHex);
-                        if (rva == 0) continue;
-                        if (TryResolveIl2CppRva(table, rva, out string sym))
-                            map[$"{mod}+{rvaHex}"] = sym;
-                    }
-                }
+                ulong rva = ParseHex(rvaHex);
+                if (rva == 0) continue;
+                if (TryResolveOfflineIl2CppRva(rva, rootForDb, out string sym, out _))
+                    map[$"{mod}+{rvaHex}"] = sym;
             }
         }
 
@@ -445,6 +445,216 @@ internal static class CrashSymbolizer
             if (TryResolveIl2CppRva(entries, rva, out string sym))
                 frame.Symbol = sym;
         }
+    }
+
+    // NativeAOT-safe offline MethodAddressToToken.db + System.Reflection.Metadata reader (works on any player SPT 5.0 install)
+    private sealed class MethodTokenDbCache
+    {
+        public string DbPath;
+        public string InteropDir;
+        public string[] AssemblyNames = Array.Empty<string>();
+        public long[] SortedRvas = Array.Empty<long>();
+        public int[] Tokens = Array.Empty<int>();
+        public int[] AssemblyIndices = Array.Empty<int>();
+        public readonly Dictionary<string, Dictionary<int, string>> MethodNameCacheByAsm = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static readonly object MethodDbLock = new();
+    private static MethodTokenDbCache _cachedMethodDb;
+
+    private static MethodTokenDbCache LoadMethodTokenDbCached(string dbPath)
+    {
+        if (string.IsNullOrWhiteSpace(dbPath) || !File.Exists(dbPath)) return null;
+        lock (MethodDbLock)
+        {
+            if (_cachedMethodDb != null && string.Equals(_cachedMethodDb.DbPath, dbPath, StringComparison.OrdinalIgnoreCase))
+                return _cachedMethodDb;
+
+            try
+            {
+                using var fs = new FileStream(dbPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var br = new BinaryReader(fs, Encoding.UTF8, leaveOpen: false);
+                int magic = br.ReadInt32();
+                int version = br.ReadInt32();
+                int numAssemblies = br.ReadInt32();
+                int numMethods = br.ReadInt32();
+                int dataOffset = br.ReadInt32();
+                if (magic != 0x4D544D55 || version != 1 || numAssemblies < 0 || numMethods <= 0 || dataOffset < 20)
+                    return null;
+
+                var asmNames = new string[numAssemblies];
+                for (int i = 0; i < numAssemblies; i++)
+                {
+                    string raw = br.ReadString();
+                    int comma = raw.IndexOf(',');
+                    asmNames[i] = comma > 0 ? raw.Substring(0, comma).Trim() : raw;
+                }
+
+                fs.Seek(dataOffset, SeekOrigin.Begin);
+                var rvas = new long[numMethods];
+                for (int i = 0; i < numMethods; i++) rvas[i] = br.ReadInt64();
+                var tokens = new int[numMethods];
+                var asmIdx = new int[numMethods];
+                for (int i = 0; i < numMethods; i++)
+                {
+                    tokens[i] = br.ReadInt32();
+                    asmIdx[i] = br.ReadInt32();
+                }
+
+                _cachedMethodDb = new MethodTokenDbCache
+                {
+                    DbPath = dbPath,
+                    InteropDir = Path.GetDirectoryName(dbPath) ?? string.Empty,
+                    AssemblyNames = asmNames,
+                    SortedRvas = rvas,
+                    Tokens = tokens,
+                    AssemblyIndices = asmIdx
+                };
+                return _cachedMethodDb;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    private static Dictionary<int, string> LoadInteropAssemblyMethodNames(MethodTokenDbCache cache, string asmName)
+    {
+        if (cache == null || string.IsNullOrWhiteSpace(asmName)) return null;
+        lock (MethodDbLock)
+        {
+            if (cache.MethodNameCacheByAsm.TryGetValue(asmName, out var existing))
+                return existing;
+        }
+
+        var map = new Dictionary<int, string>();
+        try
+        {
+            string dllPath = Path.Combine(cache.InteropDir, asmName + ".dll");
+            if (File.Exists(dllPath))
+            {
+                using var fs = new FileStream(dllPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var pe = new PEReader(fs);
+                if (pe.HasMetadata)
+                {
+                    var mr = pe.GetMetadataReader();
+                    foreach (var tdHandle in mr.TypeDefinitions)
+                    {
+                        var td = mr.GetTypeDefinition(tdHandle);
+                        string ns = mr.GetString(td.Namespace);
+                        string tn = mr.GetString(td.Name);
+                        string fullType = string.IsNullOrEmpty(ns) ? tn : $"{ns}.{tn}";
+                        foreach (var mdHandle in td.GetMethods())
+                        {
+                            var md = mr.GetMethodDefinition(mdHandle);
+                            int tok = MetadataTokens.GetToken(mdHandle);
+                            string mn = mr.GetString(md.Name);
+                            map[tok] = $"{fullType}.{mn}";
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        lock (MethodDbLock)
+        {
+            cache.MethodNameCacheByAsm[asmName] = map;
+        }
+        return map;
+    }
+
+    internal static bool TryResolveFromMethodTokenDb(string dbPath, ulong targetRva, out string symbol, out string assemblyName)
+    {
+        symbol = null;
+        assemblyName = null;
+        if (targetRva == 0 || targetRva > long.MaxValue) return false;
+        var db = LoadMethodTokenDbCached(dbPath);
+        if (db == null || db.SortedRvas.Length == 0) return false;
+
+        long target = (long)targetRva;
+        int lo = 0, hi = db.SortedRvas.Length - 1, ans = -1;
+        while (lo <= hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if (db.SortedRvas[mid] <= target) { ans = mid; lo = mid + 1; }
+            else hi = mid - 1;
+        }
+        if (ans < 0) return false;
+
+        long baseRva = db.SortedRvas[ans];
+        ulong delta = (ulong)(target - baseRva);
+        if (delta > MaxIl2CppBodyDeltaBytes) return false;
+
+        int firstIdx = ans;
+        while (firstIdx > 0 && db.SortedRvas[firstIdx - 1] == baseRva) firstIdx--;
+        int lastIdx = ans;
+        while (lastIdx + 1 < db.SortedRvas.Length && db.SortedRvas[lastIdx + 1] == baseRva) lastIdx++;
+        int sharedCount = (lastIdx - firstIdx) + 1;
+
+        int tok = db.Tokens[firstIdx];
+        int aIdx = db.AssemblyIndices[firstIdx];
+        string asmName = (aIdx >= 0 && aIdx < db.AssemblyNames.Length) ? db.AssemblyNames[aIdx] : null;
+        assemblyName = asmName;
+
+        string name = null;
+        if (!string.IsNullOrEmpty(asmName))
+        {
+            var mMap = LoadInteropAssemblyMethodNames(db, asmName);
+            if (mMap != null) mMap.TryGetValue(tok, out name);
+        }
+        if (string.IsNullOrEmpty(name))
+            name = !string.IsNullOrEmpty(asmName) ? $"{asmName}!token_0x{tok:X8}" : $"sub_{baseRva:X}";
+
+        string sharedTag = sharedCount > 1 ? $" (+{sharedCount - 1} shared)" : string.Empty;
+        symbol = $"GameAssembly.dll!{name}{sharedTag}+0x{delta:X}";
+        return true;
+    }
+
+    internal static void SymbolizeGameAssemblyFramesFromDb(List<CrashFrameDto> stack, string dbPath)
+    {
+        if (stack == null || stack.Count == 0 || string.IsNullOrWhiteSpace(dbPath)) return;
+        bool anyGa = stack.Any(f => string.IsNullOrEmpty(f.Symbol) &&
+            string.Equals(f.Module, "GameAssembly.dll", StringComparison.OrdinalIgnoreCase));
+        if (!anyGa) return;
+
+        foreach (var frame in stack)
+        {
+            if (!string.IsNullOrEmpty(frame.Symbol)) continue;
+            if (!string.Equals(frame.Module, "GameAssembly.dll", StringComparison.OrdinalIgnoreCase)) continue;
+            ulong rva = ParseHex(frame.RvaHex);
+            if (rva == 0) continue;
+            if (TryResolveFromMethodTokenDb(dbPath, rva, out string sym, out _))
+                frame.Symbol = sym;
+        }
+    }
+
+    public static bool TryResolveOfflineIl2CppRva(ulong rva, string sptRoot, out string symbol, out string source)
+    {
+        symbol = null;
+        source = null;
+        if (rva == 0) return false;
+
+        string methodsTsv = HostPaths.FindIl2CppMethodsTsv();
+        if (!string.IsNullOrEmpty(methodsTsv))
+        {
+            var table = LoadIl2CppTsvCached(methodsTsv);
+            if (TryResolveIl2CppRva(table, rva, out symbol))
+            {
+                source = "methods.tsv";
+                return true;
+            }
+        }
+
+        string dbPath = HostPaths.FindMethodAddressToTokenDb(sptRoot);
+        if (!string.IsNullOrEmpty(dbPath) && TryResolveFromMethodTokenDb(dbPath, rva, out symbol, out _))
+        {
+            source = "MethodAddressToToken.db";
+            return true;
+        }
+
+        return false;
     }
 
     private static void TryLookupMonoGcDescriptor(CrashRawRecord crash, string r14Hex, string sptRoot)

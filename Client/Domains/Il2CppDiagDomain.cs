@@ -493,7 +493,7 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
         }
 
         bool sig = body?.Value<bool?>("signature") ?? true;
-        return Il2CppSymbolResolver.ResolveBatch(list, sig);
+        return Il2CppSymbolResolver.ResolveBatch(list, sig, allowRawRva: true);
     }
 
     private static object InspectTushonkaLogs()

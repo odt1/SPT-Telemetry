@@ -359,6 +359,11 @@ public sealed class MemorySummaryDto
     public ulong? MipUploadsTotal { get; set; }
     public int? DuplicateRtGroups { get; set; }
     public int? ActiveClothCount { get; set; }
+    // SPT 5.0 IL2CPP + CoreCLR .NET 10 runtime memory metrics
+    public double? CoreClrHeapMb { get; set; }
+    public int? Il2CppPoolLive { get; set; }
+    public int? Il2CppPoolDisplaced { get; set; }
+    public int? ClassInjectorCount { get; set; }
 }
 
 public sealed class RaidLedgerRowDto
@@ -589,6 +594,11 @@ public sealed class BundleSummary
     public List<RaidLedgerRowDto> SessionRaids { get; set; } = new();
     public List<SubsystemSuspectsDto> SubsystemSuspects { get; set; } = new();
     public List<HarmonyCollisionSummaryDto> HarmonyCollisions { get; set; } = new();
+    // SPT 5.0 IL2CPP patch health (ModulePatch.Missing, SharedBodyGuard, [InlinedInto])
+    public List<string> ModulePatchMissing { get; set; } = new();
+    public int SharedBodyGuardActiveCount { get; set; }
+    public int SharedBodyGuardSkippedCalls { get; set; }
+    public int InlinedPatchedTargetsCount { get; set; }
     public List<ModEntryDto> Mods { get; set; } = new();
     public List<ConfigEntryDto> Configs { get; set; } = new();
     public List<SessionHeartbeatRow> SessionHeartbeat { get; set; } = new();

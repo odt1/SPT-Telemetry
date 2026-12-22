@@ -2921,5 +2921,16 @@ ODT_EXPORT int32_t OdtHang_QueryGpuInfo(OdtGpuInfo *out_info) {
     return poll_nvml_hardware_and_cache(qpc_now(), out_info);
 }
 
+ODT_EXPORT uint32_t OdtHang_CaptureBacktrace(uint32_t skip_frames, uint64_t *out_ips, uint32_t max_frames) {
+    if (!out_ips || max_frames == 0u) return 0u;
+    if (max_frames > 64u) max_frames = 64u;
+    void *frames[64];
+    USHORT captured = RtlCaptureStackBackTrace((ULONG)(skip_frames + 1u), (ULONG)max_frames, frames, NULL);
+    for (USHORT i = 0; i < captured; ++i) {
+        out_ips[i] = (uint64_t)(uintptr_t)frames[i];
+    }
+    return (uint32_t)captured;
+}
+
 #include "hangwatch_crash.c"
 #include "hangwatch_gpu.c"

@@ -10,13 +10,24 @@ namespace OdtTelemetry.Host.Store;
 
 internal sealed class LiveHttpClient : IDisposable
 {
+    internal static int? DefaultPortOverride;
     private readonly HttpClient _http;
     public string BaseUrl { get; }
 
-    public LiveHttpClient(string host = HostPaths.DefaultHost, int port = HostPaths.DefaultPort, double timeoutSec = 10.0)
+    public LiveHttpClient(string host = null, int? port = null, double timeoutSec = 10.0)
     {
-        BaseUrl = $"http://{host}:{port}";
+        string effHost = !string.IsNullOrWhiteSpace(host)
+            ? host
+            : (Environment.GetEnvironmentVariable("TELEM_HOST") ?? HostPaths.DefaultHost);
+        int effPort = port ?? DefaultPortOverride ?? ResolveEnvPort() ?? HostPaths.DefaultPort;
+        BaseUrl = $"http://{effHost}:{effPort}";
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(timeoutSec) };
+    }
+
+    private static int? ResolveEnvPort()
+    {
+        string raw = Environment.GetEnvironmentVariable("TELEM_PORT");
+        return int.TryParse(raw, out int p) && p is >= 1 and <= 65535 ? p : null;
     }
 
     public string GetRaw(string path)
@@ -27,6 +38,8 @@ internal sealed class LiveHttpClient : IDisposable
             throw new InvalidOperationException($"HTTP {(int)resp.StatusCode} from GET {path}: {body}");
         return body;
     }
+
+    public JsonDocument GetJson(string path) => JsonDocument.Parse(GetRaw(path));
 
     public string PostJsonRaw(string path, string jsonBody)
     {

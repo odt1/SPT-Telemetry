@@ -745,6 +745,25 @@ public sealed class Plugin : BasePlugin
         return true;
     }
 
+    internal string SetDevSessionNonPersisted(bool enable)
+    {
+        bool prevSave = Config.SaveOnConfigSet;
+        Config.SaveOnConfigSet = false;
+        try
+        {
+            TelemetryConfig.EnableHttpControlPlane.Value = enable;
+            TelemetryConfig.EnableRemoteControl.Value = enable;
+            TelemetryConfig.EnableLiveCSharpEval.Value = enable;
+        }
+        finally
+        {
+            Config.SaveOnConfigSet = prevSave;
+        }
+        return enable
+            ? "ODT-Telemetry DEV session -> ON (HTTP + Remote + Live Eval enabled in memory ONLY; not saved to .cfg)."
+            : "ODT-Telemetry DEV session -> OFF (HTTP + Remote + Live Eval disabled in memory).";
+    }
+
     internal string BuildConsoleStatusLine()
     {
         string http = _server != null && _server.IsRunning ? $"http=127.0.0.1:{_server.Port}" : "http=off";
@@ -979,35 +998,69 @@ internal sealed class TelemetryConsoleCommands
         ConsoleScreen.Log(inst != null ? inst.BuildConsoleStatusLine() : "ODT-Telemetry not initialized.");
     }
 
-    [ConsoleCommand("telem.http", "Toggle HTTP control plane (on/off)")]
-    public static void ToggleHttp([ConsoleArgument("on", "on or off")] string mode)
+    [ConsoleCommand("telem.dev", "Toggle non-persisted dev session (HTTP + Remote + Live Eval) in memory (on/off/status)")]
+    public static void ToggleDevSession([ConsoleArgument("status", "on, off, or status")] string mode)
     {
-        bool enable = string.Equals(mode, "on", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mode, "true", StringComparison.OrdinalIgnoreCase)
-            || mode == "1";
+        var inst = Plugin.Instance;
+        if (inst == null) { ConsoleScreen.LogError("ODT-Telemetry not initialized."); return; }
+        if (IsStatusQuery(mode))
+        {
+            ConsoleScreen.Log(
+                $"ODT-Telemetry dev gates: HTTP={(TelemetryConfig.EnableHttpControlPlane.Value ? "ON" : "OFF")}, " +
+                $"Remote={(TelemetryConfig.EnableRemoteControl.Value ? "ON" : "OFF")}, " +
+                $"Eval={(TelemetryConfig.EnableLiveCSharpEval.Value ? "ON" : "OFF")}");
+            return;
+        }
+        ConsoleScreen.Log(inst.SetDevSessionNonPersisted(ParseToggleOn(mode)));
+    }
+
+    [ConsoleCommand("telem.http", "Toggle HTTP control plane (on/off/status)")]
+    public static void ToggleHttp([ConsoleArgument("status", "on, off, or status")] string mode)
+    {
+        if (IsStatusQuery(mode))
+        {
+            ConsoleScreen.Log($"ODT-Telemetry HTTP control plane is {(TelemetryConfig.EnableHttpControlPlane.Value ? "ON" : "OFF")}");
+            return;
+        }
+        bool enable = ParseToggleOn(mode);
         TelemetryConfig.EnableHttpControlPlane.Value = enable;
         ConsoleScreen.Log($"ODT-Telemetry HTTP control plane -> {(enable ? "ON" : "OFF")}");
     }
 
-    [ConsoleCommand("telem.remote", "Toggle Remote Control (on/off)")]
-    public static void ToggleRemote([ConsoleArgument("on", "on or off")] string mode)
+    [ConsoleCommand("telem.remote", "Toggle Remote Control (on/off/status)")]
+    public static void ToggleRemote([ConsoleArgument("status", "on, off, or status")] string mode)
     {
-        bool enable = string.Equals(mode, "on", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mode, "true", StringComparison.OrdinalIgnoreCase)
-            || mode == "1";
+        if (IsStatusQuery(mode))
+        {
+            ConsoleScreen.Log($"ODT-Telemetry Remote Control is {(TelemetryConfig.EnableRemoteControl.Value ? "ON" : "OFF")}");
+            return;
+        }
+        bool enable = ParseToggleOn(mode);
         TelemetryConfig.EnableRemoteControl.Value = enable;
         ConsoleScreen.Log($"ODT-Telemetry Remote Control -> {(enable ? "ON" : "OFF")}");
     }
 
-    [ConsoleCommand("telem.eval", "Toggle Live C# Eval triple-gate (on/off)")]
-    public static void ToggleEval([ConsoleArgument("off", "on or off")] string mode)
+    [ConsoleCommand("telem.eval", "Toggle Live C# Eval triple-gate (on/off/status)")]
+    public static void ToggleEval([ConsoleArgument("status", "on, off, or status")] string mode)
     {
-        bool enable = string.Equals(mode, "on", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mode, "true", StringComparison.OrdinalIgnoreCase)
-            || mode == "1";
+        if (IsStatusQuery(mode))
+        {
+            ConsoleScreen.Log($"ODT-Telemetry Live C# Eval is {(TelemetryConfig.EnableLiveCSharpEval.Value ? "ON" : "OFF")}");
+            return;
+        }
+        bool enable = ParseToggleOn(mode);
         TelemetryConfig.EnableLiveCSharpEval.Value = enable;
         ConsoleScreen.Log($"ODT-Telemetry Live C# Eval -> {(enable ? "ON" : "OFF")}");
     }
+
+    private static bool IsStatusQuery(string mode)
+        => string.IsNullOrWhiteSpace(mode)
+        || string.Equals(mode.Trim(), "status", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ParseToggleOn(string mode)
+        => string.Equals(mode?.Trim(), "on", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(mode?.Trim(), "true", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(mode?.Trim(), "1", StringComparison.Ordinal);
 
     [ConsoleCommand("telem.flush", "Flush instant replay bundle now")]
     public static void FlushReplay([ConsoleArgument(60f, "Trailing seconds to flush")] float seconds)

@@ -70,6 +70,22 @@
       </Keywords>
     </EventProvider>
 
+    <!-- CoreCLR .NET 10 JIT & Loader symbols for BepInEx 6 / SPT 5.0 plugins in WPA/ETWAnalyzer -->
+    <EventProvider Id="EventProvider_DotNETRuntime" Name="Microsoft-Windows-DotNETRuntime" Level="4">
+      <Keywords>
+        <Keyword Value="0x11"/>
+      </Keywords>
+    </EventProvider>
+
+    <EventProvider Id="EventProvider_DotNETRuntimeRundown" Name="Microsoft-Windows-DotNETRuntimeRundown" Level="4">
+      <Keywords>
+        <Keyword Value="0x50"/>
+      </Keywords>
+      <CaptureStateOnSave>
+        <Keyword Value="0x50"/>
+      </CaptureStateOnSave>
+    </EventProvider>
+
     <EventProvider Id="EventProvider_KernelProcessorPower" Name="Microsoft-Windows-Kernel-Processor-Power" NonPagedMemory="true" Level="255">
       <Keywords>
         <Keyword Value="0x2ff"/>
@@ -101,6 +117,8 @@
         <EventCollectorId Value="EventCollector_ODT_Telemetry">
           <EventProviders>
             <EventProviderId Value="EventProvider_ODT_Telemetry"/>
+            <EventProviderId Value="EventProvider_DotNETRuntime"/>
+            <EventProviderId Value="EventProvider_DotNETRuntimeRundown"/>
           </EventProviders>
         </EventCollectorId>
       </Collectors>
@@ -122,6 +140,8 @@
         <EventCollectorId Value="EventCollector_ODT_Telemetry_DEEP">
           <EventProviders>
             <EventProviderId Value="EventProvider_ODT_Telemetry"/>
+            <EventProviderId Value="EventProvider_DotNETRuntime"/>
+            <EventProviderId Value="EventProvider_DotNETRuntimeRundown"/>
             <EventProviderId Value="EventProvider_KernelProcessorPower"/>
             <EventProviderId Value="EventProvider_KernelPower"/>
           </EventProviders>

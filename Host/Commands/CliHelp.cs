@@ -68,41 +68,43 @@ OFFLINE FORENSICS & COMPARISON (no game required, no admin required)
                 (alias: spikes)
   waits         Analyze off-CPU ETW CSwitch/wait chains from trace.etl (requires optional xperf)
   butterfly     Query ETW CPU hotspot butterfly rollups from etw_butterfly.json
-  logs          Search logs inside any .zip/dir (LogOutput, Player, Player-prev, eft:*, spt server)
+  logs          Search logs inside any .zip/dir (LogOutput, Player, Player-prev, tushonka, eft:*, spt)
   timeline      Print merged chronological frame-transition, GC, spike, and event timeline
   errors        Query deduplicated errors (prioritizes COROUTINE_KILLED, splits throwing vs DMD)
   harmony       Search Harmony patches, collisions, type overlaps, or 18-subsystem Suspects
   configs       Search full BepInEx configs.json (or legacy configs_changed.json) offline
   snap          Read one or more live OR offline (--from <cap>) domain snapshots cleanly
   sql           Run read-only SQL over frames/events/session_heartbeat (requires optional duckdb)
-  crash         Symbolize crash_raw.json/.zip via dbghelp PDBs + Iced x64 disasm + Event 4101 TDR
+  crash         Symbolize crash_raw.json/.zip via MethodAddressToToken.db/dbghelp + Iced x64 + TDR
+  rva           Resolve GameAssembly.dll RVAs/VAs live or offline via MethodAddressToToken.db/tsv
 
 LIVE CONTROL PLANE & PROFILING (requires Enable HTTP Control Plane in F12; actions/benches/probes
 also require Enable Remote Control in F12; [ADMIN] = Administrator PowerShell needed for --wpr/--presentmon)
   doctor        Check admin state, SPT/captures/symbols paths, optional tools, and :7777 health
   status        Fetch live /status JSON (map, screen, FPS, bots, weather, control plane flags)
-  caps          Fetch live /capabilities JSON (all registered domains, actions, mutators, presets)
+  caps          Fetch live /capabilities JSON (or --summary Markdown) of mounted domains & actions
   flush         Flush trailing flight-recorder ring + snapshots + logs + REPORT.html to a .zip
-  inspect       Batched runtime Unity/C# type/object/member inspector (non-public, indexing, hints)
+  inspect       Batched runtime Unity/C# inspector (@ue, @camera, --summary, --filter, IL2CPP collections)
+  type          Dump live IL2CPP class layout (field offsets 0x..., method RVAs, vtable slots)
   eval          [TRIPLE-GATED] Evaluate live C# snippet via UnityExplorerXDX REPL (ue/eval)
   ue            Control UnityExplorerXDX bridge (status, inspect <target>, hooks, ui/mouse inspect)
-  action        Execute any live domain/verb control action (pose, weather, bots, raid, menu, UI)
+  action        Execute any live domain/verb action (supports key=value shorthand or piped stdin)
   gpuprobe      Time-boxed 4-frame D3D11 GPU timestamp + RT CPU + vtable + ComputeBuffer profiler
-  probe         Time-boxed surgical Harmony C# method profiler (4 built-in presets or custom spec)
+  probe         Time-boxed surgical ModulePatch C# method profiler (presets or custom spec)
   alloc         Time-boxed CoreCLR .NET 10 EventListener + IL2CPP Boehm GC allocation profiler
   bench         List, validate, or run bracketed interleaved A/B sweeps (camera_pan + screenshots)
   capture       Live QPC-aligned capture [ADMIN for --wpr / --presentmon] with SUMMARY + REPORT.html
   smoke         Automated multi-raid load/soak/unload + optional post-raid static leak soak test
   watch         Background loopback listener (:7778) for zero-Alt-Tab Shift+F10 captures [ADMIN w/ --wpr]
-  harvest       Offline log + crash_raw.json harvester (works even when the game is closed)
+  harvest       Offline log + tushonka.log + crash_raw.json harvester (works when game is closed)
 
 DEEP-DIVE REFERENCE TOPICS (run these for zero-context onboarding!)
   telem help <command>     Detailed flags, behavior, and copy-paste examples for any command above
   telem <command> --help   Same as 'telem help <command>'
-  telem help domains       In-depth guide to all 15 snapshot domains, query params, and anomalies
-  telem help actions       All 19 live actions with exact JSON bodies and PowerShell 5.1 examples
-  telem help mutators      All mutator keys (bepinex/unity/eft) + ExperimentSpec & ProbeSpec JSON
-  telem help env           Environment variables, F12 safe defaults, elevation, and PS 5.1 quoting
+  telem help domains       In-depth guide to all 17 snapshot domains, query params, and anomalies
+  telem help actions       All 25 live actions with exact JSON bodies, key=value, and PS 5.1 examples
+  telem help mutators      All mutator keys (bepinex/unity/eft/ext) + ExperimentSpec & ProbeSpec JSON
+  telem help env           Environment variables (TELEM_PORT/HOST), F12 safe defaults, PS 5.1 quoting
 """;
 
     public static string GetHelpText(string topic)
@@ -509,12 +511,12 @@ DESCRIPTION
 
             "caps" => """
 USAGE
-  telem caps [-o <file>]
+  telem caps [--summary] [--port N] [-o <file>]
 
 DESCRIPTION
-  Fetches live GET /capabilities from 127.0.0.1:7777: lists all registered snapshot domains and
-  query parameters, all registered domain/verb actions, all mutator prefixes, built-in probe presets,
-  and discovered benchmark presets on disk.
+  Fetches live GET /capabilities from 127.0.0.1:7777 (or TELEM_PORT/--port): lists all currently
+  mounted snapshot domains, actions, mutator prefixes, probe presets, and TelemetryBus contributors.
+  Pass --summary for a compact Markdown inventory ideal for quick terminal scans and AI agents.
 """,
 
             "flush" => """
@@ -537,22 +539,21 @@ EXAMPLES
 
             "inspect" => """
 USAGE
-  telem inspect <Type.Member> [Type2.Member2 ...] [--non-public] [--max-items 20]
-                [--instance-id N] [--scene <name>] [-o <file>]
+  telem inspect <Type.Member|@ue|@ue[N]|@camera> [...] [--summary] [--filter <rx>]
+                [--non-public] [--max-items 20] [--instance-id N] [--scene <name>] [-o <file>]
 
 DESCRIPTION
   Batched live runtime Unity/C# inspector backed by POST /action/core/inspect (up to 64 queries in
-  one main-thread round-trip). Supports SPT 5.0 live root shorthands (@ue for UnityExplorerXDX's
-  active Inspector tab, @camera, @optic, @player, @gameworld, @host), nested member chains, bracket
-  indexing (List[0].Field, Dict["key"] across both BCL and Il2CppSystem.Collections.Generic),
-  non-public fields/properties, IL2CPP derived-type unwrapping, Unity fake-null detection, and
-  fuzzy member-name suggestions. Requires Enable Remote Control in F12.
-
-  For advanced ops (find_objects, set_member, or per-query heterogeneous options), call
-  'telem action core/inspect --file -' directly (see 'telem help actions').
+  one main-thread round-trip). Supports SPT 5.0 live root shorthands (@ue / @ue[N] for
+  UnityExplorerXDX Inspector tabs, @camera, @optic, @player, @gameworld, @host), nested member
+  chains, bracket indexing across BCL and Il2CppSystem.Collections.Generic, non-public members,
+  IL2CPP derived-type unwrapping, Unity fake-null detection, and fuzzy member-name suggestions.
+  Returns exit code 2 if all queries fail. Requires Enable Remote Control in F12.
 
 OPTIONS
   <Type.Member...>  One or more Type.MemberPath or @shorthand expressions (e.g. @ue.transform.position)
+  --summary         Compact GameObject/Component/Transform/IL2CPP-size summary instead of full member dump
+  --filter <rx>     Regex/substring filter for member names when dumping an object or static type
   --non-public      Include private/protected/internal fields and properties
   --max-items N     Max elements previewed per collection/dictionary (default: 20)
   --instance-id N   Target a specific Unity Object by GetInstanceID()
@@ -560,9 +561,53 @@ OPTIONS
   -o, --out <file>  Write JSON result to a file
 
 EXAMPLES
-  telem inspect @ue @camera.farClipPlane --non-public
-  telem inspect EFT.GameWorld.MainPlayer.Location Camera.main.farClipPlane --non-public
-  telem inspect UnityEngine.QualitySettings.shadowDistance UnityEngine.QualitySettings.streamingMipmapsActive
+  telem inspect @ue --summary
+  telem inspect @ue[0].transform.position @camera.farClipPlane
+  telem inspect EFT.Player --filter Movement --non-public
+""",
+
+            "type" => """
+USAGE
+  telem type <TypeName|@ue|@camera|@player> [--filter <substr>] [--no-methods]
+             [--declared-only] [--inherited-methods] [--max-methods 80] [--json] [-o <file>]
+
+DESCRIPTION
+  Queries POST /action/il2cpp/dump_type on the running SPT 5.0 IL2CPP VM and renders a compact
+  Markdown table of live Il2CppClass*, instance size, inheritance chain, every field with its live
+  native byte offset (0x...), and methods with live GameAssembly.dll+0xRVA and vtable slots.
+
+OPTIONS
+  --filter <substr>    Filter fields and methods by case-insensitive substring
+  --no-methods         Skip method table (faster, fields only)
+  --declared-only      Show only fields declared directly on the type (skip base classes)
+  --inherited-methods  Also include inherited base-class methods
+  --max-methods N      Max methods returned (default: 80)
+  --json               Emit raw JSON response instead of Markdown tables
+  -o, --out <file>     Write output to a file
+
+EXAMPLES
+  telem type EFT.Player --filter ManualUpdate
+  telem type @ue --no-methods
+""",
+
+            "rva" => """
+USAGE
+  telem rva <0xRVA|0xVA> [0xRVA2 ...] [--no-sig] [--offline] [--json] [-o <file>]
+
+DESCRIPTION
+  Resolves one or more hex GameAssembly.dll RVAs or virtual addresses to C# methods. Automatically
+  uses the live game's Il2CppSymbolResolver (POST /action/il2cpp/resolve_rva) when reachable and
+  falls back offline to methods.tsv or BepInEx/interop/MethodAddressToToken.db + MetadataReader.
+
+OPTIONS
+  --no-sig          Omit parameter type signatures in live mode
+  --offline         Skip live HTTP probe and resolve strictly offline
+  --json            Emit JSON output
+  -o, --out <file>  Write output to a file
+
+EXAMPLES
+  telem rva 0x6C2000 0x25F0FA0
+  telem rva 0x25F0FA0 --offline
 """,
 
             "eval" => """
@@ -620,30 +665,29 @@ EXAMPLES
 
             "action" => """
 USAGE
-  telem action <domain>/<verb> [--json '<json>' | --file <path|->] [-o <file>]
-  telem action <domain> <verb> [--json '<json>' | --file <path|->] [-o <file>]
+  telem action <domain>/<verb> [key=value ...] [--json '<json>' | --file <path|->] [-o <file>]
+  telem action <domain> <verb> [key=value ...] [--json '<json>' | --file <path|->] [-o <file>]
 
 DESCRIPTION
   Executes any live control action on POST /action/<domain>/<verb>. Requires Enable Remote Control
-  in BepInEx F12. Run 'telem help actions' for the complete list of all 25 actions and JSON schemas.
+  in BepInEx F12. Run 'telem help actions' for all 25 actions, or 'telem caps --summary' to see
+  currently mounted actions. Piped stdin is read automatically even without '--file -'.
 
-  POWERSHELL 5.1 QUOTING WARNING:
+  POWERSHELL 5.1 QUOTING TIPS:
     Windows PowerShell 5.1 strips unescaped double quotes passed to native .exe arguments.
-    Always pass JSON via stdin ('--file -') or a file ('--file body.json') instead of inline --json.
+    Prefer 'key=value' shorthand (auto-coerced to JSON) or pipe stdin ('@' {...} '@' | telem action ...).
 
 OPTIONS
+  key=value         Coerced JSON key/value pair (bool/int/float/null/string; zero JSON quoting!)
   --file <path|->   Read JSON request body from file path, or '-' to read UTF-8 stdin
   --json '<json>'   Inline JSON request body (safe in pwsh/bash; avoid in PS 5.1)
   -o, --out <file>  Write JSON response to a file
 
 EXAMPLES (PowerShell 5.1 safe)
-  @'
-  {"save":"lexos_sun"}
-  '@ | telem action raid/pose --file -
-
+  telem action il2cpp/dump_type type=EFT.Player method_filter=Update max_methods=10
   @'
   {"cloud_density":-1.0,"fog":0.0,"rain":0.0,"hour":12.0}
-  '@ | telem action weather/set --file -
+  '@ | telem action weather/set
 """,
 
             "gpuprobe" => """

@@ -123,9 +123,13 @@ internal sealed class TelemetryRegistry
     private readonly List<ITelemetryDomain> _domains = new();
     private readonly Dictionary<string, Func<Dictionary<string, string>, object>> _snapshots =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _builtInSnapshots =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string[]> _snapshotParams =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Func<JObject, object>> _actions =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _builtInActions =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string[]> _actionParams =
         new(StringComparer.OrdinalIgnoreCase);
@@ -145,6 +149,16 @@ internal sealed class TelemetryRegistry
     internal void RegisterSnapshot(string name, Func<Dictionary<string, string>, object> handler, params string[] paramNames)
     {
         _snapshots[name] = handler ?? throw new ArgumentNullException(nameof(handler));
+        _builtInSnapshots.Add(name);
+        if (paramNames != null && paramNames.Length > 0)
+            _snapshotParams[name] = paramNames;
+    }
+
+    internal void RegisterExternalSnapshot(string name, Func<Dictionary<string, string>, object> handler, params string[] paramNames)
+    {
+        if (_builtInSnapshots.Contains(name))
+            throw new InvalidOperationException($"Cannot overwrite built-in Telemetry snapshot '{name}' from TelemetryBus.");
+        _snapshots[name] = handler ?? throw new ArgumentNullException(nameof(handler));
         if (paramNames != null && paramNames.Length > 0)
             _snapshotParams[name] = paramNames;
     }
@@ -153,8 +167,45 @@ internal sealed class TelemetryRegistry
     {
         string key = $"{domain}/{verb}";
         _actions[key] = handler ?? throw new ArgumentNullException(nameof(handler));
+        _builtInActions.Add(key);
         if (paramNames != null && paramNames.Length > 0)
             _actionParams[key] = paramNames;
+    }
+
+    internal void RegisterExternalAction(string domain, string verb, Func<JObject, object> handler, params string[] paramNames)
+    {
+        string key = $"{domain}/{verb}";
+        if (_builtInActions.Contains(key))
+            throw new InvalidOperationException($"Cannot overwrite built-in Telemetry action '{key}' from TelemetryBus.");
+        _actions[key] = handler ?? throw new ArgumentNullException(nameof(handler));
+        if (paramNames != null && paramNames.Length > 0)
+            _actionParams[key] = paramNames;
+    }
+
+    internal static void PruneEphemeralModulePatchMissing(string patchClassName)
+    {
+        if (string.IsNullOrEmpty(patchClassName)) return;
+        try
+        {
+            var f = typeof(SPTushonka.Reflection.Patching.ModulePatch).GetField(
+                "Missing",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            if (f?.GetValue(null) is List<string> missing)
+            {
+                lock (missing)
+                {
+                    for (int i = missing.Count - 1; i >= 0; i--)
+                    {
+                        if (string.Equals(missing[i], patchClassName, StringComparison.Ordinal))
+                        {
+                            missing.RemoveAt(i);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
     }
 
     internal void RegisterMutator(IMutatorHandler handler)

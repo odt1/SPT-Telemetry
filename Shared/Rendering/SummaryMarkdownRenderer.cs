@@ -175,11 +175,27 @@ public static class SummaryMarkdownRenderer
         if (mem.ProcessPrivateMb.HasValue || mem.DxgiLocalMb.HasValue)
         {
             sb.Append("- **Memory / VRAM**: Private=").Append(FmtOpt(mem.ProcessPrivateMb)).Append(" MB, Mono=").Append(FmtOpt(mem.MonoUsedMb))
-                .Append(" MB, GC=").Append(OrQ(mem.GcMode)).Append(", DXGI Local=").Append(FmtOpt(mem.DxgiLocalMb)).Append('/').Append(FmtOpt(mem.DxgiBudgetMb))
+                .Append(" MB");
+            if (mem.CoreClrHeapMb.HasValue) sb.Append(", CoreCLR=").Append(FmtOpt(mem.CoreClrHeapMb)).Append(" MB");
+            if (mem.Il2CppPoolLive.HasValue) sb.Append(", Il2CppPool=").Append(mem.Il2CppPoolLive.Value);
+            sb.Append(", GC=").Append(OrQ(mem.GcMode)).Append(", DXGI Local=").Append(FmtOpt(mem.DxgiLocalMb)).Append('/').Append(FmtOpt(mem.DxgiBudgetMb))
                 .Append(" MB, NonLocal=").Append(FmtOpt(mem.DxgiNonlocalMb)).Append(" MB");
             if (mem.AssetBundlesLoaded.HasValue) sb.Append(", Bundles=").Append(mem.AssetBundlesLoaded.Value);
             if (mem.ObjectsFactoryPoolsTotal.HasValue)
                 sb.Append(", Pools=").Append(mem.ObjectsFactoryPoolsTotal.Value).Append(" (stale=").Append(mem.ObjectsFactoryStaleCrossRaid ?? 0).Append(", zombie=").Append(mem.ObjectsFactoryZombies ?? 0).Append(')');
+            sb.Append('\n');
+        }
+
+        if ((s.ModulePatchMissing != null && s.ModulePatchMissing.Count > 0)
+            || s.SharedBodyGuardActiveCount > 0
+            || s.InlinedPatchedTargetsCount > 0
+            || mem.ClassInjectorCount.HasValue)
+        {
+            sb.Append("- **IL2CPP Runtime / Patch Health**: ModulePatch.Missing=").Append(s.ModulePatchMissing?.Count ?? 0)
+                .Append(", SharedBodyGuards=").Append(s.SharedBodyGuardActiveCount)
+                .Append(" (skipped=").Append(s.SharedBodyGuardSkippedCalls)
+                .Append("), InlinedTargets=").Append(s.InlinedPatchedTargetsCount);
+            if (mem.ClassInjectorCount.HasValue) sb.Append(", ClassInjectorTypes=").Append(mem.ClassInjectorCount.Value);
             sb.Append('\n');
         }
 

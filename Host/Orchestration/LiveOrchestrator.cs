@@ -173,15 +173,44 @@ internal static class LiveOrchestrator
 
         if (!string.IsNullOrEmpty(capDir) && Directory.Exists(capDir))
         {
-            // Grab companion snapshots & status cleanly (including mods/harmony/configs/shadows/session_raids/ui
-            // so SUMMARY.md, REPORT.html, and offline CLI commands have full parity with F10 replays).
+            // Discover mounted snapshots dynamically from /capabilities so SPT 5.0 domains (il2cpp, ue,
+            // TelemetryBus external snapshots) are captured cleanly without 404s on unmounted domains.
             string snapsDir = Path.Combine(capDir, "snapshots");
             Directory.CreateDirectory(snapsDir);
             SaveLiveEndpoint(client, "/status", Path.Combine(capDir, "status.json"));
-            foreach (string dom in new[] { "mods", "configs", "harmony", "errors", "memory", "hangs", "bots", "session_raids", "ui" })
-                SaveLiveEndpoint(client, $"/snapshot/{dom}", Path.Combine(snapsDir, $"{dom}.json"));
-            foreach (string dom in new[] { "scene", "mipstreaming", "culling", "shadows" })
-                SaveLiveEndpoint(client, $"/snapshot/{dom}?fast=true", Path.Combine(snapsDir, $"{dom}.json"));
+
+            var fastDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "scene", "mipstreaming", "culling", "shadows" };
+            var mountedSnapshots = new List<string>();
+            try
+            {
+                using var capsDoc = client.GetJson("/capabilities");
+                var data = LiveHttpClient.UnwrapData(capsDoc.RootElement);
+                if (data.TryGetProperty("snapshots", out var snArr) && snArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in snArr.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            string sName = item.GetString();
+                            if (!string.IsNullOrWhiteSpace(sName) &&
+                                !string.Equals(sName, "player_state", StringComparison.OrdinalIgnoreCase))
+                                mountedSnapshots.Add(sName);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (mountedSnapshots.Count == 0)
+            {
+                mountedSnapshots.AddRange(new[] { "mods", "configs", "harmony", "errors", "memory", "hangs", "il2cpp", "ue", "session_raids" });
+            }
+
+            foreach (string dom in mountedSnapshots)
+            {
+                string route = fastDomains.Contains(dom) ? $"/snapshot/{dom}?fast=true" : $"/snapshot/{dom}";
+                SaveLiveEndpoint(client, route, Path.Combine(snapsDir, $"{dom}.json"));
+            }
 
             if (runGpuProbe)
             {
@@ -869,6 +898,21 @@ internal static class LiveOrchestrator
         TryCopy(Path.Combine(unityDir, "Player.log"), Path.Combine(logsDir, "Player.log"));
         TryCopy(Path.Combine(unityDir, "Player-prev.log"), Path.Combine(logsDir, "Player-prev.log"));
         TryCopy(Path.Combine(sptRoot, "BepInEx", "LogOutput.log"), Path.Combine(logsDir, "LogOutput.log"));
+
+        // Harvest SPT 5.0 native loader logs (tushonka.log + tushonka.fault.*.log)
+        foreach (string loaderDir in new[] { Path.Combine(sptRoot, "BepInEx"), sptRoot })
+        {
+            if (!Directory.Exists(loaderDir)) continue;
+            string tLog = Path.Combine(loaderDir, "tushonka.log");
+            if (File.Exists(tLog) && !File.Exists(Path.Combine(logsDir, "tushonka.log")))
+                TryCopy(tLog, Path.Combine(logsDir, "tushonka.log"));
+            try
+            {
+                foreach (var f in new DirectoryInfo(loaderDir).GetFiles("tushonka.fault.*.log").OrderByDescending(x => x.LastWriteTimeUtc).Take(3))
+                    TryCopy(f.FullName, Path.Combine(logsDir, f.Name));
+            }
+            catch { }
+        }
 
         string eftLogs = Path.Combine(sptRoot, "Logs");
         if (Directory.Exists(eftLogs))

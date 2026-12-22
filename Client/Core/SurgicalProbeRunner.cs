@@ -157,9 +157,10 @@ internal sealed class SurgicalProbeRunner
         int patchedCount = 0;
         try
         {
-            // Seed generic-definition + parameter-signature map from ALL already-patched Harmony methods
-            // to prevent Mono gshared closed-generic trampoline collisions with other mods or sibling targets.
+            // Seed generic-definition + native RVA maps from ALL already-patched Harmony methods
+            // to prevent gshared or COMDAT-folded native RVA collisions with other mods or sibling targets.
             var seenGenericBodies = new Dictionary<string, MethodBase>(StringComparer.Ordinal);
+            var seenNativeRvas = new Dictionary<ulong, MethodBase>();
             try
             {
                 foreach (var existing in Harmony.GetAllPatchedMethods())
@@ -170,16 +171,20 @@ internal sealed class SurgicalProbeRunner
                     {
                         seenGenericBodies[existingKey] = existing;
                     }
+                    ulong existingRva = TryReadNativeRva(existing);
+                    if (existingRva != 0 && !seenNativeRvas.ContainsKey(existingRva))
+                    {
+                        seenNativeRvas[existingRva] = existing;
+                    }
                 }
             }
             catch (Exception ex)
             {
-                _warnings.Add($"Could not seed gshared guard from Harmony.GetAllPatchedMethods: {ex.Message}");
+                _warnings.Add($"Could not seed gshared/RVA guard from Harmony.GetAllPatchedMethods: {ex.Message}");
             }
 
             var buckets = new List<MethodBucket>(resolvedMethods.Count);
             var bucketByMethod = new Dictionary<MethodBase, MethodBucket>(resolvedMethods.Count);
-            var seenNativeRvas = new Dictionary<ulong, MethodBase>();
 
             foreach (var (method, label) in resolvedMethods)
             {
@@ -264,6 +269,7 @@ internal sealed class SurgicalProbeRunner
                 catch (Exception ex)
                 {
                     try { patch?.Disable(); } catch { }
+                    TelemetryRegistry.PruneEphemeralModulePatchMissing(nameof(DynamicProbePatch));
                     _warnings.Add($"Failed to patch {bucket.FullName}: {ex.Message}");
                 }
             }
@@ -1115,6 +1121,10 @@ internal sealed class SurgicalProbeRunner
                 continue;
             }
             return $"{fn}.{m.Name}";
+        }
+        if (Il2CppSymbolResolver.TryCaptureNativeCaller(out string nativeSym, out _))
+        {
+            return nativeSym;
         }
         return "(unknown)";
     }

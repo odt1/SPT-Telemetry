@@ -829,15 +829,21 @@ internal static class WaitsAndExplainEngine
             string imgFunc = cols[7].Trim();
             int bang = imgFunc.IndexOf('!');
             string modPart = (bang > 0 ? imgFunc.Substring(0, bang) : imgFunc).Trim().Trim('"');
+            bool isGameAssembly = modPart.Equals("GameAssembly.dll", StringComparison.OrdinalIgnoreCase)
+                || modPart.Equals("GameAssembly", StringComparison.OrdinalIgnoreCase);
             bool isUnknown = bang <= 0
                 || modPart.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
                 || modPart == "?"
                 || modPart.Equals("***unknown***", StringComparison.OrdinalIgnoreCase);
 
-            if (isUnknown && !string.IsNullOrEmpty(pc))
+            // On SPT 5.0 IL2CPP, GameAssembly.dll is a real PE module with no PDB; collect its IPs alongside
+            // unknown/JIT IPs so live Il2CppSymbolResolver breaks down IL2CPP game CPU per interop assembly/method.
+            if ((isUnknown || isGameAssembly) && !string.IsNullOrEmpty(pc))
             {
-                unknownTotal += weight;
+                if (isUnknown) unknownTotal += weight;
                 unknownIps[pc] = unknownIps.TryGetValue(pc, out int cur) ? cur + weight : weight;
+                if (isGameAssembly)
+                    knownMods["GameAssembly.dll"] = knownMods.TryGetValue("GameAssembly.dll", out int gcur) ? gcur + weight : weight;
             }
             else if (!string.IsNullOrEmpty(modPart))
             {
@@ -932,6 +938,12 @@ internal static class WaitsAndExplainEngine
                     mod = !string.IsNullOrEmpty(asmName) ? $"NativeCave:{asmName}" : "NativeCave";
                     sym = symRaw.Substring("NativeCave!".Length);
                 }
+                else if (symRaw.StartsWith("[Cave] ", StringComparison.Ordinal))
+                {
+                    jitResolvedCount++;
+                    mod = !string.IsNullOrEmpty(asmName) ? $"NativeCave:{asmName}" : "NativeCave";
+                    sym = symRaw.Substring("[Cave] ".Length);
+                }
                 else if (symRaw.StartsWith("DynamicCode!", StringComparison.Ordinal))
                 {
                     mod = "DynamicCode";
@@ -940,7 +952,9 @@ internal static class WaitsAndExplainEngine
                 else
                 {
                     jitResolvedCount++;
-                    mod = !string.IsNullOrEmpty(asmName) ? $"MonoJIT:{asmName}" : "MonoJIT";
+                    bool hasGameAsm = knownModsFallback.ContainsKey("GameAssembly.dll");
+                    string bucketPrefix = hasGameAsm ? "IL2CPP" : "MonoJIT";
+                    mod = !string.IsNullOrEmpty(asmName) ? $"{bucketPrefix}:{asmName}" : bucketPrefix;
                     sym = symRaw;
                 }
 

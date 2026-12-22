@@ -147,10 +147,12 @@ internal sealed class RingRecorder
     private ProfilerRecorder _recShadowCasters;
     private ProfilerRecorder _recBatches;
     private ProfilerRecorder _recSkinnedMeshes;
+    private ProfilerRecorder _recGcCollect;
+    private long _lastBoehmUsedBytes;
 
-    // Nested camera stack (depth 16, zero alloc)
+    // Nested camera stack (depth 16, zero alloc, keyed by native IL2CPP Pointer to avoid wrapper identity mismatch)
     private const int MaxCamDepth = 16;
-    private readonly Camera[] _camStack = new Camera[MaxCamDepth];
+    private readonly IntPtr[] _camPtrStack = new IntPtr[MaxCamDepth];
     private readonly byte[] _camKindStack = new byte[MaxCamDepth]; // 1=Main, 2=Optic, 3=Other
     private readonly long[] _camPreCullTicks = new long[MaxCamDepth];
     private readonly long[] _camPreRenderTicks = new long[MaxCamDepth];
@@ -318,7 +320,21 @@ internal sealed class RingRecorder
         _lastFrameQpc = nowQpc;
 
         int curGc0 = GC.CollectionCount(0);
-        int gcDelta = Math.Max(0, curGc0 - _pendingGcGen0);
+        int coreClrGcDelta = Math.Max(0, curGc0 - _pendingGcGen0);
+        long boehmUsedBytesNow = 0L;
+        bool hasBoehmNow = Il2CppSymbolResolver.TryReadBoehmGcBytes(out boehmUsedBytesNow, out _, out _);
+        int boehmGcHit = 0;
+        if (_recGcCollect.Valid && _recGcCollect.Count > 0 && _recGcCollect.LastValue > 0)
+        {
+            boehmGcHit = 1;
+        }
+        else if (hasBoehmNow && _lastBoehmUsedBytes > 0 && (boehmUsedBytesNow + 1_048_576L) < _lastBoehmUsedBytes)
+        {
+            // >1 MB downward step on IL2CPP Boehm heap indicates a game-heap GC collection on this frame
+            boehmGcHit = 1;
+        }
+        if (hasBoehmNow) _lastBoehmUsedBytes = boehmUsedBytesNow;
+        int gcDelta = boehmGcHit + coreClrGcDelta;
 
         long stageEarly = _pendingStageEarlyTicks;
         long stageFixed = _pendingStageFixedTicks;
@@ -368,7 +384,7 @@ internal sealed class RingRecorder
             StagePostLateMs = hasLoopSample ? (float)(stagePostLate * TicksToMs) : -1f,
 
             GcGen0Delta = gcDelta,
-            MonoHeapMb = (float)Il2CppSymbolResolver.GetBoehmUsedMb(),
+            MonoHeapMb = hasBoehmNow ? (float)(boehmUsedBytesNow / 1048576.0) : (float)Il2CppSymbolResolver.GetBoehmUsedMb(),
             GcModeEnabled = GarbageCollector.GCMode == GarbageCollector.Mode.Enabled ? (byte)1 : (byte)0,
 
             IsScoped = (_scalars.IsScoped || _accOpticTotalTicks > 0) ? (byte)1 : (byte)0,
@@ -511,7 +527,7 @@ internal sealed class RingRecorder
         _accCamCount = 0;
         for (int i = 0; i < _camDepth; i++)
         {
-            _camStack[i] = null;
+            _camPtrStack[i] = IntPtr.Zero;
             _camChildCullTicks[i] = 0;
             _camChildDrawTicks[i] = 0;
         }
@@ -869,6 +885,7 @@ internal sealed class RingRecorder
             _recShadowCasters = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Shadow Casters Count", 15);
             _recBatches = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Batches Count", 15);
             _recSkinnedMeshes = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Visible Skinned Meshes Count", 15);
+            try { _recGcCollect = ProfilerRecorder.StartNew(ProfilerCategory.Scripts, "GC.Collect", 15); } catch { }
             HookCameras(true);
         }
         else
@@ -880,6 +897,7 @@ internal sealed class RingRecorder
             if (_recShadowCasters.Valid) _recShadowCasters.Dispose();
             if (_recBatches.Valid) _recBatches.Dispose();
             if (_recSkinnedMeshes.Valid) _recSkinnedMeshes.Dispose();
+            if (_recGcCollect.Valid) _recGcCollect.Dispose();
             HookCameras(false);
         }
     }
@@ -902,7 +920,7 @@ internal sealed class RingRecorder
             if (_onPreCullCb != null) Camera.onPreCull -= _onPreCullCb;
             if (_onPreRenderCb != null) Camera.onPreRender -= _onPreRenderCb;
             if (_onPostRenderCb != null) Camera.onPostRender -= _onPostRenderCb;
-            Array.Clear(_camStack, 0, MaxCamDepth);
+            Array.Clear(_camPtrStack, 0, MaxCamDepth);
             Array.Clear(_camChildCullTicks, 0, MaxCamDepth);
             Array.Clear(_camChildDrawTicks, 0, MaxCamDepth);
             _camDepth = 0;
@@ -912,12 +930,6 @@ internal sealed class RingRecorder
     private byte ClassifyCamera(Camera cam)
     {
         if (cam == null) return 3;
-        if (CameraManager.Exist && CameraManager.Instance != null)
-        {
-            var mgr = CameraManager.Instance;
-            if (ReferenceEquals(cam, mgr.Camera)) return 1;
-            if (mgr.OpticCameraManager != null && ReferenceEquals(cam, mgr.OpticCameraManager.Camera)) return 2;
-        }
 
         int id = cam.GetInstanceID();
         if (_camKindCache.TryGetValue(id, out byte cached))
@@ -930,10 +942,30 @@ internal sealed class RingRecorder
             _camKindCache.Clear();
         }
 
-        string name = cam.name;
         byte kind = 3;
-        if (string.Equals(name, "FPS Camera", StringComparison.Ordinal)) kind = 1;
-        else if (string.Equals(name, "BaseOpticCamera", StringComparison.Ordinal)) kind = 2;
+        IntPtr camPtr = cam.Pointer;
+        try
+        {
+            if (CameraManager.Exist && CameraManager.Instance != null)
+            {
+                var mgr = CameraManager.Instance;
+                var mainCam = mgr.Camera;
+                if (mainCam != null && mainCam.Pointer == camPtr) kind = 1;
+                else
+                {
+                    var opticCam = mgr.OpticCameraManager?.Camera;
+                    if (opticCam != null && opticCam.Pointer == camPtr) kind = 2;
+                }
+            }
+        }
+        catch { }
+
+        if (kind == 3)
+        {
+            string name = cam.name;
+            if (string.Equals(name, "FPS Camera", StringComparison.Ordinal)) kind = 1;
+            else if (string.Equals(name, "BaseOpticCamera", StringComparison.Ordinal)) kind = 2;
+        }
 
         _camKindCache[id] = kind;
         return kind;
@@ -959,7 +991,7 @@ internal sealed class RingRecorder
 
         if (_camDepth < MaxCamDepth)
         {
-            _camStack[_camDepth] = cam;
+            _camPtrStack[_camDepth] = cam.Pointer;
             _camKindStack[_camDepth] = kind;
             _camPreCullTicks[_camDepth] = now;
             _camPreRenderTicks[_camDepth] = 0;
@@ -973,9 +1005,10 @@ internal sealed class RingRecorder
     {
         if (cam == null || _camDepth <= 0) return;
         long now = QpcClock.Now();
+        IntPtr camPtr = cam.Pointer;
         for (int i = _camDepth - 1; i >= 0; i--)
         {
-            if (ReferenceEquals(_camStack[i], cam))
+            if (_camPtrStack[i] == camPtr)
             {
                 _camPreRenderTicks[i] = now;
                 return;
@@ -987,10 +1020,11 @@ internal sealed class RingRecorder
     {
         if (cam == null || _camDepth <= 0) return;
         long now = QpcClock.Now();
+        IntPtr camPtr = cam.Pointer;
         int idx = -1;
         for (int i = _camDepth - 1; i >= 0; i--)
         {
-            if (ReferenceEquals(_camStack[i], cam))
+            if (_camPtrStack[i] == camPtr)
             {
                 idx = i;
                 break;
@@ -1022,10 +1056,10 @@ internal sealed class RingRecorder
             draw = total;
         }
 
-        // Pop stack back to idx and clear strong Camera refs (handles nested ShadowmapCamera cleanly).
+        // Pop stack back to idx (handles nested ShadowmapCamera cleanly).
         for (int i = idx; i < _camDepth; i++)
         {
-            _camStack[i] = null;
+            _camPtrStack[i] = IntPtr.Zero;
             _camChildCullTicks[i] = 0;
             _camChildDrawTicks[i] = 0;
         }

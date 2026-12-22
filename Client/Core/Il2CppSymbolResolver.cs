@@ -55,8 +55,11 @@ internal static class Il2CppSymbolResolver
     private static readonly object InitLock = new();
     private static readonly object CaveLock = new();
     private static readonly List<CaveRange> RegisteredCaves = new();
-    private static readonly ConcurrentDictionary<long, (string Symbol, string AssemblyName)> MethodCache = new();
+    private static readonly ConcurrentDictionary<(long BaseRva, bool IncludeSignature), (string Symbol, string AssemblyName)> MethodCache = new();
     private static readonly ConcurrentDictionary<string, Assembly> LoadedAssemblyCache = new(StringComparer.OrdinalIgnoreCase);
+
+    [DllImport("OdtHangWatch.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern uint OdtHang_CaptureBacktrace(uint skipFrames, [Out] ulong[] outIps, uint maxFrames);
 
     private static bool _initialized;
     private static bool _ready;
@@ -237,13 +240,20 @@ internal static class Il2CppSymbolResolver
         return _gameAssemblyBase != 0 && ip >= _gameAssemblyBase && ip < _gameAssemblyEnd;
     }
 
+    internal static bool TryResolveVirtualAddress(ulong address, bool includeSignature, out string symbol, out string assemblyName)
+        => TryResolveAddress(address, includeSignature, allowRawRva: false, out symbol, out assemblyName);
+
     internal static bool TryResolveAddress(ulong address, bool includeSignature, out string symbol, out string assemblyName)
+        => TryResolveAddress(address, includeSignature, allowRawRva: false, out symbol, out assemblyName);
+
+    internal static bool TryResolveAddress(ulong address, bool includeSignature, bool allowRawRva, out string symbol, out string assemblyName)
     {
         symbol = null;
         assemblyName = null;
         EnsureInitialized();
 
-        // 1. Registered native code-cave ranges (e.g. future native engine fixes)
+        // 1. Registered native code-cave ranges (e.g. future native engine fixes).
+        // Uses the canonical "NativeCave!" prefix expected by Host WaitsAndExplainEngine.
         lock (CaveLock)
         {
             for (int i = 0; i < RegisteredCaves.Count; i++)
@@ -252,7 +262,7 @@ internal static class Il2CppSymbolResolver
                 if (address >= c.Start && address < c.End)
                 {
                     ulong delta = address - c.Start;
-                    symbol = delta == 0 ? $"[Cave] {c.Name}" : $"[Cave] {c.Name}+0x{delta:X}";
+                    symbol = delta == 0 ? $"NativeCave!{c.Name}" : $"NativeCave!{c.Name}+0x{delta:X}";
                     assemblyName = c.AssemblyName;
                     return true;
                 }
@@ -266,8 +276,9 @@ internal static class Il2CppSymbolResolver
             return TryResolveRva(rva, includeSignature, out symbol, out assemblyName);
         }
 
-        // 3. Direct RVA (small offset < GameAssemblySize) when caller passes an RVA directly
-        if (_ready && _gameAssemblyEnd > _gameAssemblyBase && address > 0 && address < (_gameAssemblyEnd - _gameAssemblyBase))
+        // 3. Direct RVA (small offset < GameAssemblySize) ONLY when caller explicitly allows raw RVAs
+        // (e.g. il2cpp/resolve_rva). Never enabled for raw stack unwinds so garbage low pointers do not misresolve.
+        if (allowRawRva && _ready && _gameAssemblyEnd > _gameAssemblyBase && address > 0 && address < (_gameAssemblyEnd - _gameAssemblyBase))
         {
             return TryResolveRva(address, includeSignature, out symbol, out assemblyName);
         }
@@ -290,21 +301,34 @@ internal static class Il2CppSymbolResolver
         ulong delta = (ulong)(target - baseRva);
         if (delta > MaxMethodBodyDeltaBytes) return false;
 
-        // If the map has multiple identical RVAs (COMDAT-folded shared bodies), pick the first non-null resolved method.
-        if (!MethodCache.TryGetValue(baseRva, out var cached))
+        var cacheKey = (baseRva, includeSignature);
+        if (!MethodCache.TryGetValue(cacheKey, out var cached))
         {
-            int token = _tokens[idx];
-            int asmIndex = _assemblyIndices[idx];
+            // Count COMDAT-folded duplicate entries sharing the same baseRva in _sortedRvas
+            int firstIdx = idx;
+            while (firstIdx > 0 && _sortedRvas[firstIdx - 1] == baseRva) firstIdx--;
+            int lastIdx = idx;
+            while (lastIdx + 1 < _sortedRvas.Length && _sortedRvas[lastIdx + 1] == baseRva) lastIdx++;
+            int sharedCount = (lastIdx - firstIdx) + 1;
+
+            int token = _tokens[firstIdx];
+            int asmIndex = _assemblyIndices[firstIdx];
             string asmName = (asmIndex >= 0 && asmIndex < _assemblyNames.Length) ? _assemblyNames[asmIndex] : null;
-            string resolvedName = ResolveTokenToName(asmName, token, includeSignature);
+            string resolvedName = ResolveTokenToName(asmName, token, includeSignature, out int attrSharedCount);
+            if (attrSharedCount > sharedCount) sharedCount = attrSharedCount;
+
             if (string.IsNullOrEmpty(resolvedName))
             {
                 resolvedName = !string.IsNullOrEmpty(asmName)
                     ? $"{asmName}!token_0x{token:X8}"
                     : $"GameAssembly+0x{baseRva:X}";
             }
+            if (sharedCount > 1)
+            {
+                resolvedName = $"{resolvedName} (+{sharedCount - 1} shared)";
+            }
             cached = (resolvedName, asmName);
-            MethodCache[baseRva] = cached;
+            MethodCache[cacheKey] = cached;
         }
 
         assemblyName = cached.AssemblyName;
@@ -312,7 +336,52 @@ internal static class Il2CppSymbolResolver
         return true;
     }
 
-    internal static Il2CppResolveBatchResult ResolveBatch(IList<string> addresses, bool includeSignature)
+    internal static bool TryCaptureNativeCaller(out string symbol, out string assemblyName, int skipManagedNativeFrames = 2, int maxFrames = 32)
+    {
+        symbol = null;
+        assemblyName = null;
+        if (!HangWatchdog.IsNativeLoaded) return false;
+        EnsureInitialized();
+        if (!_ready) return false;
+
+        try
+        {
+            int cap = Math.Clamp(maxFrames, 4, 64);
+            var ips = new ulong[cap];
+            uint n = OdtHang_CaptureBacktrace((uint)Math.Max(0, skipManagedNativeFrames), ips, (uint)cap);
+            for (int i = 0; i < n; i++)
+            {
+                ulong ip = ips[i];
+                if (ip == 0) continue;
+                if (!TryResolveVirtualAddress(ip, includeSignature: false, out string sym, out string asm))
+                    continue;
+                // Skip thin UnityEngine / Il2CppInterop bridge stubs when searching for the EFT caller
+                if (!string.IsNullOrEmpty(asm) &&
+                    (asm.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase) ||
+                     asm.StartsWith("Il2Cppmscorlib", StringComparison.OrdinalIgnoreCase) ||
+                     asm.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)))
+                {
+                    // Remember as fallback in case no higher EFT frame is present
+                    if (symbol == null)
+                    {
+                        symbol = sym;
+                        assemblyName = asm;
+                    }
+                    continue;
+                }
+                symbol = sym;
+                assemblyName = asm;
+                return true;
+            }
+            return symbol != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static Il2CppResolveBatchResult ResolveBatch(IList<string> addresses, bool includeSignature, bool allowRawRva = false)
     {
         var sw = Stopwatch.StartNew();
         EnsureInitialized();
@@ -343,12 +412,12 @@ internal static class Il2CppSymbolResolver
             }
 
             bool isGa = _gameAssemblyBase != 0 && addr >= _gameAssemblyBase && addr < _gameAssemblyEnd;
-            if (TryResolveAddress(addr, includeSignature, out string sym, out string asmName))
+            if (TryResolveAddress(addr, includeSignature, allowRawRva, out string sym, out string asmName))
             {
                 result.Resolved[raw] = sym;
                 if (!string.IsNullOrEmpty(asmName)) result.Assemblies[raw] = asmName;
                 result.ResolvedCount++;
-                if (isGa || (addr > 0 && addr < GameAssemblySize)) result.GameAssemblyHits++;
+                if (isGa || (allowRawRva && addr > 0 && addr < GameAssemblySize)) result.GameAssemblyHits++;
                 else result.CaveHits++;
             }
             else
@@ -383,8 +452,9 @@ internal static class Il2CppSymbolResolver
         return ans;
     }
 
-    private static string ResolveTokenToName(string asmName, int token, bool includeSignature)
+    private static string ResolveTokenToName(string asmName, int token, bool includeSignature, out int sharedBodyCount)
     {
+        sharedBodyCount = 1;
         if (string.IsNullOrEmpty(asmName) || token == 0) return null;
         Assembly asm = FindLoadedAssembly(asmName);
         if (asm == null) return null;
@@ -393,6 +463,12 @@ internal static class Il2CppSymbolResolver
         {
             MethodBase mb = asm.ManifestModule.ResolveMethod(token);
             if (mb == null) return null;
+            try
+            {
+                var sbAttr = mb.GetCustomAttribute<Il2CppInterop.Common.Attributes.SharedBodyAttribute>();
+                if (sbAttr != null && sbAttr.Count > 1) sharedBodyCount = sbAttr.Count;
+            }
+            catch { }
             string typeName = mb.DeclaringType?.FullName ?? mb.DeclaringType?.Name ?? "(global)";
             if (!includeSignature)
             {

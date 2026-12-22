@@ -49,6 +49,14 @@ internal static class Program
                 }
             }
 
+            // Honor global --port <N> for all live HTTP commands (watch uses --port for its own listener).
+            if (cmd != "watch")
+            {
+                int? portOpt = GetOptIntNullable(rest, "--port");
+                if (portOpt.HasValue && portOpt.Value is >= 1 and <= 65535)
+                    LiveHttpClient.DefaultPortOverride = portOpt.Value;
+            }
+
             // Dispatch known subcommands BEFORE drag-and-drop path check so running `telem logs latest`
             // from a directory containing a `Logs\` subfolder is never hijacked as a drag-and-drop path.
             switch (cmd)
@@ -72,9 +80,11 @@ internal static class Program
                 case "sql": return CmdSql(rest);
                 case "crash": return CmdCrash(rest);
                 case "status": return CmdLiveGet("/status", rest);
-                case "caps": return CmdLiveGet("/capabilities", rest);
+                case "caps": return CmdCaps(rest);
                 case "action": return CmdAction(rest);
                 case "inspect": return CmdInspect(rest);
+                case "type": return CmdType(rest);
+                case "rva": return CmdRva(rest);
                 case "eval": return CmdEval(rest);
                 case "ue": return CmdUe(rest);
                 case "flush": return CmdFlush(rest);
@@ -487,26 +497,34 @@ internal static class Program
             return 0;
         }
 
+        if (!summary)
+        {
+            var js = new StringBuilder("{\n");
+            for (int i = 0; i < domains.Length; i++)
+            {
+                string d = domains[i];
+                string raw = client.GetRaw($"/snapshot/{Uri.EscapeDataString(d)}{querySuffix}");
+                js.Append("  ").Append(JsonStr(d)).Append(": ").Append(raw.Trim());
+                js.Append(i + 1 < domains.Length ? ",\n" : "\n");
+            }
+            js.Append("}\n");
+            WriteOutput(js.ToString(), outPath);
+            return 0;
+        }
+
         var sb = new StringBuilder();
         foreach (string d in domains)
         {
             string raw = client.GetRaw($"/snapshot/{Uri.EscapeDataString(d)}{querySuffix}");
-            if (!summary)
+            sb.Append("## `").Append(d).Append("`\n");
+            using var doc = JsonDocument.Parse(raw);
+            var inner = LiveHttpClient.UnwrapData(doc.RootElement);
+            if (inner.ValueKind == JsonValueKind.Object)
             {
-                sb.Append($"=== {d} ===\n").Append(raw).Append('\n');
+                foreach (var p in inner.EnumerateObject().Take(12))
+                    sb.Append("- `").Append(p.Name).Append("`: ").Append(p.Value.ValueKind == JsonValueKind.Object || p.Value.ValueKind == JsonValueKind.Array ? $"({p.Value.ValueKind})" : p.Value.ToString()).Append('\n');
             }
-            else
-            {
-                sb.Append("## `").Append(d).Append("`\n");
-                using var doc = JsonDocument.Parse(raw);
-                var inner = LiveHttpClient.UnwrapData(doc.RootElement);
-                if (inner.ValueKind == JsonValueKind.Object)
-                {
-                    foreach (var p in inner.EnumerateObject().Take(12))
-                        sb.Append("- `").Append(p.Name).Append("`: ").Append(p.Value.ValueKind == JsonValueKind.Object || p.Value.ValueKind == JsonValueKind.Array ? $"({p.Value.ValueKind})" : p.Value.ToString()).Append('\n');
-                }
-                sb.Append('\n');
-            }
+            sb.Append('\n');
         }
         WriteOutput(sb.ToString(), outPath);
         return 0;
@@ -647,34 +665,127 @@ internal static class Program
         return 0;
     }
 
+    private static int CmdCaps(string[] args)
+    {
+        string outPath = GetOpt(args, "--out", "-o");
+        bool summary = HasFlag(args, "--summary");
+        using var client = new LiveHttpClient();
+        string raw = client.GetRaw("/capabilities");
+        if (!summary)
+        {
+            WriteOutput(raw, outPath);
+            return 0;
+        }
+
+        using var doc = JsonDocument.Parse(raw);
+        var d = LiveHttpClient.UnwrapData(doc.RootElement);
+        string StrList(string prop)
+        {
+            if (!d.TryGetProperty(prop, out var arr) || arr.ValueKind != JsonValueKind.Array) return "(none)";
+            var items = arr.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()).ToArray();
+            return items.Length > 0 ? string.Join(", ", items) : "(none)";
+        }
+
+        var sb = new StringBuilder();
+        string ver = d.TryGetProperty("version", out var vp) ? vp.GetString() : "?";
+        bool rc = d.TryGetProperty("remote_control_enabled", out var rcp) && rcp.ValueKind == JsonValueKind.True;
+        sb.AppendLine($"# ODT-Telemetry {ver} Live Capabilities (remote_control={(rc ? "ON" : "OFF")})");
+        sb.AppendLine($"- **Domains**: {StrList("domains")}");
+        sb.AppendLine($"- **Snapshots**: {StrList("snapshots")}");
+        sb.AppendLine($"- **Actions**: {StrList("actions")}");
+        sb.AppendLine($"- **Probe Presets**: {StrList("probe_presets")}");
+        if (d.TryGetProperty("mutators", out var muts) && muts.ValueKind == JsonValueKind.Array)
+        {
+            var prefixes = muts.EnumerateArray()
+                .Where(m => m.ValueKind == JsonValueKind.Object && m.TryGetProperty("prefix", out _))
+                .Select(m => m.GetProperty("prefix").GetString())
+                .ToArray();
+            sb.AppendLine($"- **Mutators**: {(prefixes.Length > 0 ? string.Join(", ", prefixes) : "(none)")}");
+        }
+        if (d.TryGetProperty("bus", out var bus) && bus.ValueKind == JsonValueKind.Object)
+        {
+            int cnt = bus.TryGetProperty("registered_count", out var bc) && bc.TryGetInt32(out int n) ? n : 0;
+            sb.AppendLine($"- **TelemetryBus Contributors**: {cnt}");
+        }
+        WriteOutput(sb.ToString(), outPath);
+        return 0;
+    }
+
     private static int CmdAction(string[] args)
     {
-        string first = GetPositional(args, 0, jsonTakesValue: true) ?? throw new ArgumentException("Usage: telem action <domain>/<verb> [--json '{...}' | --file path|-]");
+        var pos = GetAllPositionals(args, jsonTakesValue: true);
+        if (pos.Count == 0)
+            throw new ArgumentException("Usage: telem action <domain>/<verb> [key=value ...] [--json '{...}' | --file path|-]");
+        string first = pos[0];
         string route;
+        int kvStart;
         if (first.Contains('/'))
         {
             route = "/action/" + first.TrimStart('/');
+            kvStart = 1;
         }
         else
         {
-            string verb = GetPositional(args, 1, jsonTakesValue: true) ?? throw new ArgumentException("Missing action verb.");
-            route = $"/action/{first}/{verb}";
+            if (pos.Count < 2) throw new ArgumentException("Missing action verb.");
+            route = $"/action/{first}/{pos[1]}";
+            kvStart = 2;
         }
 
-        string body = ReadBodyArg(args);
+        string body;
+        var kvPairs = pos.Skip(kvStart).Where(p => p.Contains('=')).ToList();
+        if (kvPairs.Count > 0 && GetOpt(args, "--file") == null && GetOpt(args, "--json") == null)
+        {
+            body = BuildJsonFromKeyValuePairs(kvPairs);
+        }
+        else
+        {
+            body = ReadBodyArg(args);
+        }
         string outPath = GetOpt(args, "--out", "-o");
         using var client = new LiveHttpClient(timeoutSec: 30.0);
         WriteOutput(client.PostJsonRaw(route, body), outPath);
         return 0;
     }
 
+    internal static string BuildJsonFromKeyValuePairs(IReadOnlyList<string> pairs)
+    {
+        var sb = new StringBuilder("{");
+        for (int i = 0; i < pairs.Count; i++)
+        {
+            int eq = pairs[i].IndexOf('=');
+            if (eq <= 0) continue;
+            string key = pairs[i].Substring(0, eq).Trim();
+            string rawVal = pairs[i].Substring(eq + 1).Trim();
+            if (sb.Length > 1) sb.Append(',');
+            sb.Append(JsonStr(key)).Append(':').Append(FormatCoercedJsonValue(rawVal));
+        }
+        sb.Append('}');
+        return sb.ToString();
+    }
+
+    private static string FormatCoercedJsonValue(string raw)
+    {
+        if (string.Equals(raw, "null", StringComparison.OrdinalIgnoreCase)) return "null";
+        if (string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase)) return "true";
+        if (string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase)) return "false";
+        if (!raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
+            long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long i64))
+            return i64.ToString(CultureInfo.InvariantCulture);
+        if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double f64) &&
+            !double.IsNaN(f64) && !double.IsInfinity(f64) && (raw.Contains('.') || raw.Contains('e') || raw.Contains('E')))
+            return f64.ToString(CultureInfo.InvariantCulture);
+        return JsonStr(raw);
+    }
+
     private static int CmdInspect(string[] args)
     {
         var targets = GetAllPositionals(args);
         if (targets.Count == 0)
-            throw new ArgumentException("Usage: telem inspect <Type.Member> [Type2.Member2 ...] [--non-public] [--max-items 20] [--instance-id N] [--scene name]");
+            throw new ArgumentException("Usage: telem inspect <Type.Member|@ue|@camera> [...] [--summary] [--filter <rx>] [--non-public] [--max-items 20] [--instance-id N] [--scene name]");
 
         bool nonPub = HasFlag(args, "--non-public");
+        bool summary = HasFlag(args, "--summary");
+        string filter = GetOpt(args, "--filter");
         int maxItems = GetIntOpt(args, "--max-items", 20);
         int? instId = GetOptIntNullable(args, "--instance-id");
         string scene = GetOpt(args, "--scene");
@@ -688,7 +799,8 @@ internal static class Program
             string typeName = dot > 0 ? spec.Substring(0, dot) : spec;
             string member = dot > 0 ? spec.Substring(dot + 1) : string.Empty;
             if (i > 0) sb.Append(',');
-            sb.Append($"{{\"op\":\"get_member\",\"type\":{JsonStr(typeName)},\"member\":{JsonStr(member)},\"include_non_public\":{(nonPub ? "true" : "false")},\"max_items\":{maxItems}");
+            sb.Append($"{{\"op\":\"get_member\",\"type\":{JsonStr(typeName)},\"member\":{JsonStr(member)},\"include_non_public\":{(nonPub ? "true" : "false")},\"summary\":{(summary ? "true" : "false")},\"max_items\":{maxItems}");
+            if (!string.IsNullOrEmpty(filter)) sb.Append($",\"filter\":{JsonStr(filter)}");
             if (instId.HasValue) sb.Append($",\"instance_id\":{instId.Value}");
             if (!string.IsNullOrEmpty(scene)) sb.Append($",\"scene\":{JsonStr(scene)}");
             sb.Append('}');
@@ -696,7 +808,182 @@ internal static class Program
         sb.Append("]}");
 
         using var client = new LiveHttpClient(timeoutSec: 15.0);
-        WriteOutput(client.PostJsonRaw("/action/core/inspect", sb.ToString()), outPath);
+        string raw = client.PostJsonRaw("/action/core/inspect", sb.ToString());
+        WriteOutput(raw, outPath);
+
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var d = LiveHttpClient.UnwrapData(doc.RootElement);
+            if (d.TryGetProperty("results", out var res) && res.ValueKind == JsonValueKind.Array && res.GetArrayLength() > 0)
+            {
+                bool anyOk = false;
+                foreach (var item in res.EnumerateArray())
+                {
+                    if (item.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True)
+                    {
+                        anyOk = true;
+                        break;
+                    }
+                }
+                if (!anyOk) return 2;
+            }
+        }
+        catch { }
+        return 0;
+    }
+
+    private static int CmdType(string[] args)
+    {
+        string target = GetPositional(args, 0)
+            ?? throw new ArgumentException("Usage: telem type <TypeName|@ue|@camera|@player> [--filter <substr>] [--no-methods] [--inherited-methods] [--declared-only] [--max-methods 80] [--json]");
+        string filter = GetOpt(args, "--filter", "--method-filter");
+        bool includeInherited = !HasFlag(args, "--declared-only");
+        bool includeMethods = !HasFlag(args, "--no-methods");
+        bool includeInheritedMethods = HasFlag(args, "--inherited-methods");
+        int maxMethods = GetIntOpt(args, "--max-methods", 80);
+        bool asJson = HasFlag(args, "--json");
+        string outPath = GetOpt(args, "--out", "-o");
+
+        var req = new StringBuilder("{");
+        req.Append($"\"type\":{JsonStr(target)}");
+        req.Append($",\"include_inherited\":{(includeInherited ? "true" : "false")}");
+        req.Append($",\"include_methods\":{(includeMethods ? "true" : "false")}");
+        req.Append($",\"include_inherited_methods\":{(includeInheritedMethods ? "true" : "false")}");
+        req.Append($",\"max_methods\":{maxMethods}");
+        if (!string.IsNullOrEmpty(filter)) req.Append($",\"method_filter\":{JsonStr(filter)}");
+        req.Append('}');
+
+        using var client = new LiveHttpClient(timeoutSec: 20.0);
+        string raw = client.PostJsonRaw("/action/il2cpp/dump_type", req.ToString());
+        if (asJson)
+        {
+            WriteOutput(raw, outPath);
+            return 0;
+        }
+
+        using var doc = JsonDocument.Parse(raw);
+        var d = LiveHttpClient.UnwrapData(doc.RootElement);
+        string S(JsonElement el, string name) => el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : "";
+        int I(JsonElement el, string name) => el.TryGetProperty(name, out var v) && v.TryGetInt32(out int n) ? n : 0;
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"# IL2CPP Type Layout: `{S(d, "class_name")}` (`{S(d, "assembly")}`)");
+        sb.AppendLine($"- **Class Ptr**: `{S(d, "class_ptr")}` | **Token**: `{S(d, "type_token")}` | **Instance Size**: `{I(d, "instance_size")}` bytes (`{S(d, "instance_size_hex")}`)");
+        if (d.TryGetProperty("inheritance", out var inh) && inh.ValueKind == JsonValueKind.Array)
+        {
+            var chain = inh.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()).ToArray();
+            if (chain.Length > 0) sb.AppendLine($"- **Inheritance**: `{string.Join(" -> ", chain)}`");
+        }
+
+        if (d.TryGetProperty("instance_fields", out var flds) && flds.ValueKind == JsonValueKind.Array)
+        {
+            var rows = flds.EnumerateArray().ToList();
+            if (!string.IsNullOrEmpty(filter))
+                rows = rows.Where(f => S(f, "name").IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0 || S(f, "type").IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0).ToList();
+            sb.AppendLine();
+            sb.AppendLine($"## Instance Fields ({rows.Count} shown / {I(d, "instance_fields_count")} total)");
+            if (rows.Count > 0)
+            {
+                sb.AppendLine("| Offset | Field | Type | Declaring |");
+                sb.AppendLine("|---|---|---|---|");
+                foreach (var f in rows.Take(80))
+                    sb.AppendLine($"| `{S(f, "offset_hex")}` | `{S(f, "name")}` | `{S(f, "type")}` | `{S(f, "declaring_type")}` |");
+                if (rows.Count > 80) sb.AppendLine($"*(+{rows.Count - 80} more fields; pass `--filter` or `--json`)*");
+            }
+        }
+
+        if (includeMethods && d.TryGetProperty("methods", out var meths) && meths.ValueKind == JsonValueKind.Array && meths.GetArrayLength() > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"## Methods ({meths.GetArrayLength()} shown / {I(d, "methods_matched")} matched)");
+            sb.AppendLine("| RVA | Slot | Token | Signature |");
+            sb.AppendLine("|---|---:|---|---|");
+            foreach (var m in meths.EnumerateArray())
+            {
+                string rva = S(m, "rva");
+                string slot = m.TryGetProperty("vtable_slot", out var sv) && sv.TryGetInt32(out int sn) ? sn.ToString() : "-";
+                sb.AppendLine($"| `{(string.IsNullOrEmpty(rva) ? "-" : rva)}` | {slot} | `{S(m, "token")}` | `{S(m, "signature")}` |");
+            }
+        }
+
+        WriteOutput(sb.ToString(), outPath);
+        return 0;
+    }
+
+    private static int CmdRva(string[] args)
+    {
+        var addrs = GetAllPositionals(args);
+        if (addrs.Count == 0)
+            throw new ArgumentException("Usage: telem rva <0xRVA|0xVA> [0xRVA2 ...] [--no-sig] [--offline] [--json]");
+        bool sig = !HasFlag(args, "--no-sig");
+        bool offlineOnly = HasFlag(args, "--offline");
+        bool asJson = HasFlag(args, "--json");
+        string outPath = GetOpt(args, "--out", "-o");
+
+        if (!offlineOnly)
+        {
+            try
+            {
+                var req = new StringBuilder("{\"signature\":");
+                req.Append(sig ? "true" : "false").Append(",\"addresses\":[");
+                for (int i = 0; i < addrs.Count; i++)
+                {
+                    if (i > 0) req.Append(',');
+                    req.Append(JsonStr(addrs[i]));
+                }
+                req.Append("]}");
+                using var client = new LiveHttpClient(timeoutSec: 5.0);
+                string raw = client.PostJsonRaw("/action/il2cpp/resolve_rva", req.ToString());
+                if (asJson)
+                {
+                    WriteOutput(raw, outPath);
+                    return 0;
+                }
+                using var doc = JsonDocument.Parse(raw);
+                var d = LiveHttpClient.UnwrapData(doc.RootElement);
+                var sb = new StringBuilder();
+                if (d.TryGetProperty("Resolved", out var res) || d.TryGetProperty("resolved", out res))
+                {
+                    foreach (var prop in res.EnumerateObject())
+                        sb.AppendLine($"{prop.Name} -> {prop.Value.GetString()}  [live]");
+                }
+                WriteOutput(sb.ToString(), outPath);
+                return 0;
+            }
+            catch
+            {
+                // Fall back cleanly to offline MethodAddressToToken.db / methods.tsv resolution
+            }
+        }
+
+        string sptRoot = HostPaths.ResolveSptRoot();
+        var outSb = new StringBuilder();
+        if (asJson) outSb.Append("{\n  \"mode\": \"offline\",\n  \"resolved\": {\n");
+        for (int i = 0; i < addrs.Count; i++)
+        {
+            string rawA = addrs[i].Trim();
+            string clean = rawA.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? rawA.Substring(2) : rawA;
+            string sym = "?";
+            string src = "unresolved";
+            if (ulong.TryParse(clean, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong rva) &&
+                CrashSymbolizer.TryResolveOfflineIl2CppRva(rva, sptRoot, out string foundSym, out string foundSrc))
+            {
+                sym = foundSym;
+                src = foundSrc;
+            }
+            if (asJson)
+            {
+                outSb.Append("    ").Append(JsonStr(rawA)).Append(": ").Append(JsonStr(sym));
+                outSb.Append(i + 1 < addrs.Count ? ",\n" : "\n");
+            }
+            else
+            {
+                outSb.AppendLine($"{rawA} -> {sym}  [offline:{src}]");
+            }
+        }
+        if (asJson) outSb.Append("  }\n}\n");
+        WriteOutput(outSb.ToString(), outPath);
         return 0;
     }
 
@@ -727,7 +1014,9 @@ internal static class Program
         else
         {
             var pos = GetAllPositionals(args);
-            code = pos.Count > 0 ? string.Join(" ", pos) : string.Empty;
+            if (pos.Count > 0) code = string.Join(" ", pos);
+            else if (Console.IsInputRedirected) code = Console.In.ReadToEnd();
+            else code = string.Empty;
         }
 
         if (string.IsNullOrWhiteSpace(code) && !reset)
@@ -752,7 +1041,17 @@ internal static class Program
         sb.Append('}');
 
         using var client = new LiveHttpClient(timeoutSec: 30.0);
-        WriteOutput(client.PostJsonRaw("/action/ue/eval", sb.ToString()), outPath);
+        string raw = client.PostJsonRaw("/action/ue/eval", sb.ToString());
+        WriteOutput(raw, outPath);
+
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var d = LiveHttpClient.UnwrapData(doc.RootElement);
+            if (d.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.False)
+                return 2;
+        }
+        catch { }
         return 0;
     }
 
@@ -855,8 +1154,9 @@ internal static class Program
             return 0;
         }
 
-        bool hasCustomSpec = GetOpt(args, "--file") != null || GetOpt(args, "--json") != null;
-        string preset = GetPositional(args, 0, jsonTakesValue: true) ?? "mods";
+        string posPreset = GetPositional(args, 0, jsonTakesValue: true);
+        bool hasCustomSpec = GetOpt(args, "--file") != null || GetOpt(args, "--json") != null || (posPreset == null && Console.IsInputRedirected);
+        string preset = posPreset ?? "mods";
         double dur = Math.Clamp(GetDoubleOpt(args, "--duration", 5.0), 0.5, 60.0);
         bool callers = !HasFlag(args, "--no-callers");
         bool noSave = HasFlag(args, "--no-save");
@@ -867,8 +1167,7 @@ internal static class Program
             : $"{{\"preset\":{JsonStr(preset)},\"duration_sec\":{dur.ToString("F2", CultureInfo.InvariantCulture)},\"capture_callers\":{(callers ? "true" : "false")}}}";
         string label = hasCustomSpec ? "custom" : preset;
         client.PostJsonRaw("/probe/run", body);
-        System.Threading.Thread.Sleep((int)((dur + 1.0) * 1000));
-        string result = client.GetRaw("/probe/status");
+        string result = PollUntilNotRunning(client, "/probe/status", dur + 15.0);
 
         if (!noSave)
         {
@@ -880,6 +1179,27 @@ internal static class Program
         }
         WriteOutput(result, outPath);
         return 0;
+    }
+
+    private static string PollUntilNotRunning(LiveHttpClient client, string statusPath, double maxWaitSec)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(Math.Max(2.0, maxWaitSec));
+        string lastRaw = "{}";
+        System.Threading.Thread.Sleep(250);
+        while (DateTime.UtcNow < deadline)
+        {
+            lastRaw = client.GetRaw(statusPath);
+            try
+            {
+                using var doc = JsonDocument.Parse(lastRaw);
+                var d = LiveHttpClient.UnwrapData(doc.RootElement);
+                if (d.TryGetProperty("running", out var r) && r.ValueKind == JsonValueKind.False)
+                    return lastRaw;
+            }
+            catch { }
+            System.Threading.Thread.Sleep(250);
+        }
+        return lastRaw;
     }
 
     private static int CmdGpuProbe(string[] args)
@@ -939,8 +1259,7 @@ internal static class Program
         string outPath = GetOpt(args, "--out", "-o");
         using var client = new LiveHttpClient(timeoutSec: 30.0);
         client.PostJsonRaw("/alloc/run", $"{{\"duration_sec\":{dur.ToString("F2", CultureInfo.InvariantCulture)}}}");
-        System.Threading.Thread.Sleep((int)((dur + 1.0) * 1000));
-        WriteOutput(client.GetRaw("/alloc/status"), outPath);
+        WriteOutput(PollUntilNotRunning(client, "/alloc/status", dur + 15.0), outPath);
         return 0;
     }
 
@@ -1010,9 +1329,46 @@ internal static class Program
                     existingKeys.Add($"bepinex:{g}:{sec}:{k}");
                 }
             }
+            var registeredPrefixes = new List<string>();
+            try
+            {
+                using var capsDoc = client.GetJson("/capabilities");
+                var capsData = LiveHttpClient.UnwrapData(capsDoc.RootElement);
+                if (capsData.TryGetProperty("mutators", out var mutArr) && mutArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var m in mutArr.EnumerateArray())
+                    {
+                        if (m.TryGetProperty("prefix", out var pf) && pf.ValueKind == JsonValueKind.String)
+                            registeredPrefixes.Add(pf.GetString());
+                    }
+                }
+            }
+            catch { }
+
             using var pDoc = JsonDocument.Parse(presetText);
             int checkedCount = 0;
             int missing = 0;
+            void ValidateTarget(string target)
+            {
+                if (string.IsNullOrWhiteSpace(target)) return;
+                checkedCount++;
+                if (target.StartsWith("bepinex:", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!existingKeys.Contains(target))
+                    {
+                        Console.Error.WriteLine($"[INVALID KEY] {target} not found in live /snapshot/configs");
+                        missing++;
+                    }
+                    return;
+                }
+                if (registeredPrefixes.Count > 0 &&
+                    !registeredPrefixes.Any(p => target.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+                {
+                    Console.Error.WriteLine($"[UNMOUNTED MUTATOR] {target} (registered prefixes: {string.Join(", ", registeredPrefixes)})");
+                    missing++;
+                }
+            }
+
             if (pDoc.RootElement.TryGetProperty("phases", out var phases) && phases.ValueKind == JsonValueKind.Array)
             {
                 foreach (var ph in phases.EnumerateArray())
@@ -1024,37 +1380,19 @@ internal static class Program
                         {
                             if (m.ValueKind != JsonValueKind.Object) continue;
                             string target = m.TryGetProperty("target", out var tp) ? tp.GetString() : null;
-                            if (!string.IsNullOrEmpty(target) && target.StartsWith("bepinex:", StringComparison.OrdinalIgnoreCase))
-                            {
-                                checkedCount++;
-                                if (!existingKeys.Contains(target))
-                                {
-                                    Console.Error.WriteLine($"[INVALID KEY] {target} not found in live /snapshot/configs");
-                                    missing++;
-                                }
-                            }
+                            ValidateTarget(target);
                         }
                     }
                     else if (muts.ValueKind == JsonValueKind.Object)
                     {
                         foreach (var m in muts.EnumerateObject())
-                        {
-                            if (m.Name.StartsWith("bepinex:", StringComparison.OrdinalIgnoreCase))
-                            {
-                                checkedCount++;
-                                if (!existingKeys.Contains(m.Name))
-                                {
-                                    Console.Error.WriteLine($"[INVALID KEY] {m.Name} not found in live /snapshot/configs");
-                                    missing++;
-                                }
-                            }
-                        }
+                            ValidateTarget(m.Name);
                     }
                 }
             }
             Console.WriteLine(missing == 0
-                ? $"[OK] All {checkedCount} BepInEx mutator key(s) in '{displayName}' exist live."
-                : $"[FAIL] {missing} of {checkedCount} BepInEx key(s) stale/missing.");
+                ? $"[OK] All {checkedCount} mutator target(s) in '{displayName}' are valid live."
+                : $"[FAIL] {missing} of {checkedCount} mutator target(s) stale/unmounted.");
             return missing == 0 ? 0 : 1;
         }
 
@@ -1079,7 +1417,14 @@ internal static class Program
         string file = GetOpt(args, "--file");
         if (file == "-") return Console.In.ReadToEnd();
         if (!string.IsNullOrEmpty(file)) return File.ReadAllText(file, Encoding.UTF8);
-        return GetOpt(args, "--json") ?? "{}";
+        string inline = GetOpt(args, "--json");
+        if (inline != null) return inline;
+        if (Console.IsInputRedirected)
+        {
+            string piped = Console.In.ReadToEnd();
+            if (!string.IsNullOrWhiteSpace(piped)) return piped;
+        }
+        return "{}";
     }
 
     private static void WriteOutput(string text, string outPath)
@@ -1149,7 +1494,7 @@ internal static class Program
             "--around-frame", "--around-time", "--last-sec", "--since-frame", "--target", "--owner",
             "--from", "--section", "--param", "--symbols", "--seconds", "--tag", "--duration",
             "--max-items", "--instance-id", "--scene", "--camera", "--probe", "--map", "--raids", "--raid-sec",
-            "--port", "--preset"
+            "--port", "--preset", "--using", "--mouse", "--wpr-profile", "--method-filter", "--max-methods"
         };
         if (jsonTakesValue) optsWithVal.Add("--json");
         for (int i = 0; i < args.Length; i++)

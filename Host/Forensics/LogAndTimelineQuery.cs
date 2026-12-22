@@ -49,6 +49,11 @@ internal static class LogAndTimelineQuery
             results.AddRange(allFiles.Where(f => MatchExact(f, "Player-prev.log")));
         if (sel is "spt" or "server" or "all")
             results.AddRange(allFiles.Where(f => f.EndsWith(".log", StringComparison.OrdinalIgnoreCase) && f.IndexOf("spt", StringComparison.OrdinalIgnoreCase) >= 0 && f.IndexOf("logs/", StringComparison.OrdinalIgnoreCase) >= 0));
+        if (sel is "tushonka" or "loader" or "all")
+            results.AddRange(allFiles.Where(f =>
+                f.EndsWith(".log", StringComparison.OrdinalIgnoreCase) &&
+                (MatchExact(f, "tushonka.log") ||
+                 f.IndexOf("tushonka.fault.", StringComparison.OrdinalIgnoreCase) >= 0)));
 
         if (sel.StartsWith("eft:", StringComparison.OrdinalIgnoreCase) || sel == "all")
         {

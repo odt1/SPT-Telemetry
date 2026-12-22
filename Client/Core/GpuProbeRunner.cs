@@ -287,7 +287,7 @@ internal sealed class GpuProbeRunner
                                      firstCam.depthTextureMode != DepthTextureMode.None;
             for (int pi = 0; pi < planned.Count; pi++)
             {
-                if (!ReferenceEquals(planned[pi].Cam, firstCam)) continue;
+                if (planned[pi].Cam == null || planned[pi].Cam.Pointer != firstCam.Pointer) continue;
                 var ev = planned[pi].Evt;
                 if (ev < frameBeginEvt && (depthStagesActive || ev >= CameraEvent.BeforeGBuffer))
                     frameBeginEvt = ev;
@@ -427,9 +427,11 @@ internal sealed class GpuProbeRunner
 
     private ModifiedCamEvent FindOrAddMod(Camera cam, CameraEvent evt)
     {
+        IntPtr camPtr = cam != null ? cam.Pointer : IntPtr.Zero;
         for (int i = 0; i < _modifiedEvents.Count; i++)
         {
-            if (ReferenceEquals(_modifiedEvents[i].Camera, cam) && _modifiedEvents[i].Evt == evt)
+            var curCam = _modifiedEvents[i].Camera;
+            if (curCam != null && curCam.Pointer == camPtr && _modifiedEvents[i].Evt == evt)
                 return _modifiedEvents[i];
         }
         var mod = new ModifiedCamEvent { Camera = cam, Evt = evt };
@@ -739,6 +741,7 @@ internal sealed class GpuProbeRunner
         catch
         {
             try { patch?.Disable(); } catch { }
+            if (patch != null) TelemetryRegistry.PruneEphemeralModulePatchMissing(patch.GetType().Name);
             return false;
         }
     }
@@ -965,6 +968,12 @@ internal sealed class GpuProbeRunner
             }
         }
         catch { }
+
+        if (caller == "(unknown)" && Il2CppSymbolResolver.TryCaptureNativeCaller(out string nativeSym, out string nativeAsm))
+        {
+            ownerAsm = !string.IsNullOrEmpty(nativeAsm) ? $"IL2CPP:{nativeAsm}" : "GameAssembly.dll";
+            caller = nativeSym;
+        }
 
         string key = $"{ownerAsm}|{caller}|{op}";
         var bucket = BufferBuckets.GetOrAdd(key, _ => new ManagedBufferBucket

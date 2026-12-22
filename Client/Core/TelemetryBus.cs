@@ -53,17 +53,38 @@ public static class TelemetryBus
             => !string.IsNullOrEmpty(target) && target.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase);
 
         public object Get(string target) => _get(target);
-        public void Set(string target, JToken value) => _set(target, value?.ToObject<object>());
+        public void Set(string target, JToken value) => _set(target, UnwrapTokenToBcl(value));
         public void Restore(string target, object savedState) => _restore(target, savedState);
     }
 
     private static readonly object Sync = new();
     private static readonly List<Action<TelemetryRegistry>> PendingRegistrations = new();
-    private static readonly ConcurrentBag<ExternalContributorRecord> Records = new();
+    private static readonly List<ExternalContributorRecord> Records = new();
     private static TelemetryRegistry _registry;
     private static bool _reflectionDiscoveryRun;
 
     public static bool IsAttached => _registry != null;
+
+    private static object UnwrapTokenToBcl(JToken token)
+    {
+        if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Undefined) return null;
+        if (token is JValue jv) return jv.Value;
+        if (token is JObject jo)
+        {
+            var dict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            foreach (var prop in jo.Properties())
+                dict[prop.Name] = UnwrapTokenToBcl(prop.Value);
+            return dict;
+        }
+        if (token is JArray ja)
+        {
+            var list = new List<object>(ja.Count);
+            for (int i = 0; i < ja.Count; i++)
+                list.Add(UnwrapTokenToBcl(ja[i]));
+            return list;
+        }
+        return token.ToString();
+    }
 
     internal static void Attach(TelemetryRegistry registry)
     {
@@ -88,6 +109,8 @@ public static class TelemetryBus
         {
             _registry = null;
             _reflectionDiscoveryRun = false;
+            PendingRegistrations.Clear();
+            Records.Clear();
         }
     }
 
@@ -109,7 +132,7 @@ public static class TelemetryBus
                 Type t = inst.GetType();
                 string modGuid = kv.Value?.Metadata?.GUID ?? kv.Key;
 
-                // Optional convention: public static void RegisterTelemetrySnapshots(Action<string, Func<Dictionary<string, string>, object>> register)
+                bool registeredSnapshots = false;
                 try
                 {
                     var m = t.GetMethod(
@@ -123,12 +146,39 @@ public static class TelemetryBus
                             Action<string, Func<Dictionary<string, string>, object>> regCb =
                                 (snapName, handler) => RegisterSnapshot(snapName, handler, modGuid);
                             m.Invoke(m.IsStatic ? null : inst, new object[] { regCb });
+                            registeredSnapshots = true;
                         }
                     }
                 }
                 catch (Exception ex)
                 {
                     Plugin.Log?.LogWarning($"[ODT-Telemetry] TelemetryBus discovery on '{modGuid}' failed: {ex.Message}");
+                }
+
+                if (!registeredSnapshots)
+                {
+                    try
+                    {
+                        var gm = t.GetMethod(
+                            "GetTelemetryState",
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance,
+                            null,
+                            Type.EmptyTypes,
+                            null);
+                        if (gm != null && gm.ReturnType != typeof(void))
+                        {
+                            string snapName = RingRecorder.SanitizeToken(kv.Value?.Metadata?.Name ?? modGuid).ToLowerInvariant();
+                            if (!string.IsNullOrEmpty(snapName))
+                            {
+                                object targetInst = gm.IsStatic ? null : inst;
+                                RegisterSnapshot(snapName, _ => gm.Invoke(targetInst, null), modGuid);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log?.LogWarning($"[ODT-Telemetry] TelemetryBus GetTelemetryState discovery on '{modGuid}' failed: {ex.Message}");
+                    }
                 }
             }
         }
@@ -146,9 +196,11 @@ public static class TelemetryBus
 
         string cleanName = name.Trim();
         string src = string.IsNullOrWhiteSpace(sourceMod) ? "external" : sourceMod.Trim();
-        Records.Add(new ExternalContributorRecord { Source = src, Kind = "snapshot", Name = cleanName });
-
-        ApplyOrQueue(r => r.RegisterSnapshot(cleanName, handler, paramNames));
+        ApplyOrQueue(r =>
+        {
+            r.RegisterExternalSnapshot(cleanName, handler, paramNames);
+            RecordContributor(src, "snapshot", cleanName);
+        });
     }
 
     public static void RegisterAction(
@@ -165,19 +217,20 @@ public static class TelemetryBus
         string d = domain.Trim();
         string v = verb.Trim();
         string src = string.IsNullOrWhiteSpace(sourceMod) ? "external" : sourceMod.Trim();
-        Records.Add(new ExternalContributorRecord { Source = src, Kind = "action", Name = $"{d}/{v}" });
-
-        ApplyOrQueue(r => r.RegisterAction(
-            d,
-            v,
-            body =>
-            {
-                var dict = body != null
-                    ? body.ToObject<Dictionary<string, object>>() ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
-                    : new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-                return handler(dict);
-            },
-            paramNames));
+        ApplyOrQueue(r =>
+        {
+            r.RegisterExternalAction(
+                d,
+                v,
+                body =>
+                {
+                    var dict = UnwrapTokenToBcl(body) as Dictionary<string, object>
+                        ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                    return handler(dict);
+                },
+                paramNames);
+            RecordContributor(src, "action", $"{d}/{v}");
+        });
     }
 
     public static void RegisterMutator(
@@ -191,15 +244,18 @@ public static class TelemetryBus
         if (string.IsNullOrWhiteSpace(prefix)) throw new ArgumentException("Mutator prefix must not be empty.", nameof(prefix));
         string src = string.IsNullOrWhiteSpace(sourceMod) ? "external" : sourceMod.Trim();
         var mutator = new DelegateMutatorHandler(prefix.Trim(), description, get, set, restore);
-        Records.Add(new ExternalContributorRecord { Source = src, Kind = "mutator", Name = mutator.Prefix });
-        ApplyOrQueue(r => r.RegisterMutator(mutator));
+        ApplyOrQueue(r =>
+        {
+            r.RegisterMutator(mutator);
+            RecordContributor(src, "mutator", mutator.Prefix);
+        });
     }
 
     public static void RegisterCaveRange(string name, ulong startAddress, ulong endAddress, string assemblyName = null, string sourceMod = "external")
     {
         if (string.IsNullOrWhiteSpace(name) || endAddress <= startAddress) return;
         string src = string.IsNullOrWhiteSpace(sourceMod) ? "external" : sourceMod.Trim();
-        Records.Add(new ExternalContributorRecord { Source = src, Kind = "cave", Name = $"{name} (0x{startAddress:X}-0x{endAddress:X})" });
+        RecordContributor(src, "cave", $"{name} (0x{startAddress:X}-0x{endAddress:X})");
         Il2CppSymbolResolver.RegisterCaveRange(name, startAddress, endAddress, assemblyName);
     }
 
@@ -215,28 +271,54 @@ public static class TelemetryBus
         EtwEmitter.Emit(kind.Trim(), detail ?? string.Empty);
     }
 
+    private static void RecordContributor(string source, string kind, string name)
+    {
+        lock (Sync)
+        {
+            for (int i = 0; i < Records.Count; i++)
+            {
+                if (string.Equals(Records[i].Kind, kind, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(Records[i].Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    Records[i].Source = source;
+                    return;
+                }
+            }
+            Records.Add(new ExternalContributorRecord { Source = source, Kind = kind, Name = name });
+        }
+    }
+
     internal static string[] GetRegisteredExternalSnapshotNames()
     {
-        return Records
-            .Where(r => string.Equals(r.Kind, "snapshot", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(r.Name))
-            .Select(r => r.Name)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        lock (Sync)
+        {
+            return Records
+                .Where(r => string.Equals(r.Kind, "snapshot", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(r.Name))
+                .Select(r => r.Name)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
     }
 
     internal static object GetSummary()
     {
-        var items = Records
-            .OrderBy(r => r.Source, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(r => r.Kind, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(r => new { source = r.Source, kind = r.Kind, name = r.Name })
-            .ToArray();
+        object[] items;
+        bool attached;
+        lock (Sync)
+        {
+            attached = _registry != null;
+            items = Records
+                .OrderBy(r => r.Source, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(r => r.Kind, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(r => (object)new { source = r.Source, kind = r.Kind, name = r.Name })
+                .ToArray();
+        }
 
         return new
         {
-            attached = _registry != null,
+            attached,
             registered_count = items.Length,
             registrations = items
         };

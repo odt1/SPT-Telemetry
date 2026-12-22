@@ -1,0 +1,35 @@
+{
+  "name": "unity_shadows_ab",
+  "description": "SPT 5.0 / Unity 6 pure-Unity QualitySettings shadow distance & cascade A/B sweep (zero EFT/mod mutator dependencies; works in menu, hideout, or raid).",
+  "settle_sec": 1.0,
+  "measure_sec": 4.0,
+  "interleave_baselines": true,
+  "lock_weather": false,
+  "freeze_cam": false,
+  "enable_player_loop": true,
+  "phases": [
+    {
+      "name": "ShadowDist_40_C2",
+      "baseline": false,
+      "mutations": [
+        { "target": "unity:QualitySettings.shadowDistance", "value": 40 },
+        { "target": "unity:QualitySettings.shadowCascades", "value": 2 }
+      ]
+    },
+    {
+      "name": "ShadowDist_100_C4",
+      "baseline": false,
+      "mutations": [
+        { "target": "unity:QualitySettings.shadowDistance", "value": 100 },
+        { "target": "unity:QualitySettings.shadowCascades", "value": 4 }
+      ]
+    },
+    {
+      "name": "Shadows_Disable",
+      "baseline": false,
+      "mutations": [
+        { "target": "unity:QualitySettings.shadows", "value": "Disable" }
+      ]
+    }
+  ]
+}

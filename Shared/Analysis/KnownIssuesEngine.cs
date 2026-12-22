@@ -358,6 +358,49 @@ public static class KnownIssuesEngine
                 Recommendation = "Use the Subsystem Suspects table or 'telem harmony' to inspect exact patch order and active configs."
             });
         }
+
+        if (summary.ModulePatchMissing != null && summary.ModulePatchMissing.Count > 0)
+        {
+            var distinct = summary.ModulePatchMissing.Distinct(StringComparer.Ordinal).ToList();
+            add(new Finding
+            {
+                Id = "IL2CPP_MODULE_PATCH_MISSING",
+                Severity = FindingSeverity.High,
+                Category = "conflict",
+                Domain = "harmony",
+                Title = $"SPT 5.0 ModulePatch failed to apply ({distinct.Count} missing patch(es))",
+                Detail = $"Failed patches: {string.Join(", ", distinct.Take(10))}{(distinct.Count > 10 ? $" (+{distinct.Count - 10} more)" : "")}.",
+                Recommendation = "An EFT update or mod version mismatch broke one or more ModulePatch targets. Check BepInEx/LogOutput.log for [Error:SPTushonka] entries."
+            });
+        }
+
+        if (summary.SharedBodyGuardSkippedCalls > 0)
+        {
+            add(new Finding
+            {
+                Id = "IL2CPP_SHARED_BODY_GUARD_SKIPPED",
+                Severity = FindingSeverity.Medium,
+                Category = "conflict",
+                Domain = "harmony",
+                Title = $"Il2CppInterop SharedBodyGuard skipped {summary.SharedBodyGuardSkippedCalls} cross-method call(s) across {summary.SharedBodyGuardActiveCount} guarded patch(es)",
+                Detail = "A mod patched a COMDAT-folded native method body shared by multiple C# methods; SharedBodyGuard had to filter out foreign callers at runtime.",
+                Recommendation = "Inspect 'telem snap harmony' shared_body_guards to verify the mod targets a non-shared caller instead of a COMDAT-folded body."
+            });
+        }
+
+        if (summary.InlinedPatchedTargetsCount > 0)
+        {
+            add(new Finding
+            {
+                Id = "IL2CPP_INLINED_PATCH_TARGETS",
+                Severity = FindingSeverity.Info,
+                Category = "conflict",
+                Domain = "harmony",
+                Title = $"{summary.InlinedPatchedTargetsCount} patched IL2CPP method(s) have [InlinedInto] or CallerCount(0)",
+                Detail = "Native GameAssembly.dll callers may have inlined these methods and bypass Harmony/ModulePatch detours.",
+                Recommendation = "Inspect inline_suspects in 'telem snap harmony' if a mod feature silently fails to trigger."
+            });
+        }
     }
 
     private static bool MatchesModRequirements(List<ModRequirement> reqs, List<ModEntryDto> mods, List<string> matchedOut)

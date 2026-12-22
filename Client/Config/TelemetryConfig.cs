@@ -161,7 +161,7 @@ internal static class TelemetryConfig
         DefaultBenchPreset = config.Bind(
             SectionHotkeys,
             "Default Benchmark Preset",
-            "sun_shadows.json",
+            "unity_shadows_ab.json",
             "JSON preset filename under plugins/ODT-Telemetry/presets/ triggered by the benchmark hotkey.");
 
         EnablePassiveWatchdogs = config.Bind(

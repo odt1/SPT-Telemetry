@@ -6,7 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using BepInEx;
-using BepInEx.Bootstrap;
+using BepInEx.Unity.IL2CPP;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Serialization;
 using OdtTelemetry.Shared.Contracts;
@@ -145,11 +145,15 @@ internal sealed class SessionHistoryStore
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            foreach (var kv in Chainloader.PluginInfos)
+            var plugins = IL2CPPChainloader.Instance?.Plugins;
+            if (plugins != null)
             {
-                var meta = kv.Value?.Metadata;
-                if (meta != null && !string.IsNullOrEmpty(meta.GUID))
-                    map[meta.GUID] = meta.Version?.ToString() ?? "0.0.0";
+                foreach (var kv in plugins)
+                {
+                    var meta = kv.Value?.Metadata;
+                    if (meta != null && !string.IsNullOrEmpty(meta.GUID))
+                        map[meta.GUID] = meta.Version?.ToString() ?? "0.0.0";
+                }
             }
         }
         catch { }
@@ -160,14 +164,18 @@ internal sealed class SessionHistoryStore
     {
         if (modVersions != null)
         {
-            string[] keys = { "com.SPT.core", "com.SPT.custom", "com.SPT.singleplayer", "com.SPT.common" };
+            string[] keys =
+            {
+                "com.sptushonka.core", "com.sptushonka.custom", "com.sptushonka.singleplayer", "com.sptushonka.debugging",
+                "com.SPT.core", "com.SPT.custom", "com.SPT.singleplayer", "com.SPT.common"
+            };
             for (int i = 0; i < keys.Length; i++)
             {
                 if (modVersions.TryGetValue(keys[i], out string v) && !string.IsNullOrWhiteSpace(v) && v != "0.0.0")
                     return v;
             }
         }
-        return "4.1.x";
+        return "5.0.x";
     }
 
     private static Dictionary<string, string> CollectConfigHashes(string cfgDir)

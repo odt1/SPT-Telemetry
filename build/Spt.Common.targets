@@ -27,9 +27,9 @@
 
   <Target Name="SptValidateMod" BeforeTargets="BeforeBuild;CoreCompile">
     <Error Condition="'$(ModName)' == '' or '$(ModAuthor)' == '' or '$(ModGuid)' == '' or '$(Version)' == ''"
-           Text="SPT mod projects need ModName, ModAuthor, ModGuid and Version (set them in Directory.Build.props)." />
-    <Error Condition="!Exists('$(SptRoot)EscapeFromTarkov.exe') or !Exists('$(SptRoot)SPT_Runtime\SPT.Server.exe')"
-           Text="SptPath '$(SptRoot)' is not an SPT 4.x install. Pass -p:SptPath=&quot;D:\Games\SPT&quot;, set SPT_PATH, or create $(SptRepoRoot)Spt.User.props." />
+           Text="SPT 5.0 mod projects need ModName, ModAuthor, ModGuid and Version (set them in Directory.Build.props)." />
+    <Error Condition="('$(SptDeploy)' == 'true' or '$(SptUseLocalRefs)' == 'true') and (!Exists('$(SptRoot)EscapeFromTarkov.exe') or !Exists('$(SptRoot)GameAssembly.dll') or !Exists('$(SptRoot)SPT_Runtime\SPT.Server.exe'))"
+           Text="SptPath '$(SptRoot)' does not look like an SPT 5.0 IL2CPP install (expected EscapeFromTarkov.exe, GameAssembly.dll, and SPT_Runtime\SPT.Server.exe). Pass -p:SptPath=&quot;D:\Games\SPT5&quot;, set SPT_PATH, or create $(SptRepoRoot)Spt.User.props." />
   </Target>
 
   <!--

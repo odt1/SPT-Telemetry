@@ -318,6 +318,11 @@ internal static class BundleSummaryBuilder
                 ReplaySnapshotBundler.CopyLogFileSafe(playerPrevLogPath, Path.Combine(logsDir, "Player-prev.log"), "unity_player_prev_log", 2L * 1024L * 1024L, out _);
             if (!string.IsNullOrWhiteSpace(bepInExLogPath) && File.Exists(bepInExLogPath))
                 ReplaySnapshotBundler.CopyLogFileSafe(bepInExLogPath, Path.Combine(logsDir, "LogOutput.log"), "bepinex_log", 2L * 1024L * 1024L, out _);
+            ReplaySnapshotBundler.HarvestTushonkaLogs(
+                gameRootPath,
+                !string.IsNullOrWhiteSpace(bepInExLogPath) ? Path.GetDirectoryName(bepInExLogPath) : null,
+                logsDir,
+                copied: null);
 
             string summaryMd = RenderSummaryMarkdown(summary);
             File.WriteAllText(Path.Combine(reportDir, "SUMMARY.md"), summaryMd, Utf8NoBom);

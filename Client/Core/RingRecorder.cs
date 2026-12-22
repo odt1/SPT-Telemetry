@@ -6,6 +6,8 @@ using System.IO;
 using System.Text;
 using System.Threading.Tasks;
 using EFT.CameraControl;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using Newtonsoft.Json;
 using Unity.Profiling;
 using UnityEngine;
@@ -158,6 +160,10 @@ internal sealed class RingRecorder
     private int _camDepth;
     private bool _camerasHooked;
     private bool _sceneHooked;
+    private Camera.CameraCallback _onPreCullCb;
+    private Camera.CameraCallback _onPreRenderCb;
+    private Camera.CameraCallback _onPostRenderCb;
+    private readonly List<PlayerLoopSystem.UpdateFunction> _retainedLoopDelegates = new();
 
     private long _accMainTotalTicks;
     private long _accMainCullTicks;
@@ -362,7 +368,7 @@ internal sealed class RingRecorder
             StagePostLateMs = hasLoopSample ? (float)(stagePostLate * TicksToMs) : -1f,
 
             GcGen0Delta = gcDelta,
-            MonoHeapMb = (float)(UnityEngine.Profiling.Profiler.GetMonoUsedSizeLong() / (1024.0 * 1024.0)),
+            MonoHeapMb = (float)Il2CppSymbolResolver.GetBoehmUsedMb(),
             GcModeEnabled = GarbageCollector.GCMode == GarbageCollector.Mode.Enabled ? (byte)1 : (byte)0,
 
             IsScoped = (_scalars.IsScoped || _accOpticTotalTicks > 0) ? (byte)1 : (byte)0,
@@ -884,15 +890,18 @@ internal sealed class RingRecorder
         _camerasHooked = on;
         if (on)
         {
-            Camera.onPreCull += OnCameraPreCull;
-            Camera.onPreRender += OnCameraPreRender;
-            Camera.onPostRender += OnCameraPostRender;
+            _onPreCullCb ??= (Camera.CameraCallback)OnCameraPreCull;
+            _onPreRenderCb ??= (Camera.CameraCallback)OnCameraPreRender;
+            _onPostRenderCb ??= (Camera.CameraCallback)OnCameraPostRender;
+            Camera.onPreCull += _onPreCullCb;
+            Camera.onPreRender += _onPreRenderCb;
+            Camera.onPostRender += _onPostRenderCb;
         }
         else
         {
-            Camera.onPreCull -= OnCameraPreCull;
-            Camera.onPreRender -= OnCameraPreRender;
-            Camera.onPostRender -= OnCameraPostRender;
+            if (_onPreCullCb != null) Camera.onPreCull -= _onPreCullCb;
+            if (_onPreRenderCb != null) Camera.onPreRender -= _onPreRenderCb;
+            if (_onPostRenderCb != null) Camera.onPostRender -= _onPostRenderCb;
             Array.Clear(_camStack, 0, MaxCamDepth);
             Array.Clear(_camChildCullTicks, 0, MaxCamDepth);
             Array.Clear(_camChildDrawTicks, 0, MaxCamDepth);
@@ -1074,16 +1083,31 @@ internal sealed class RingRecorder
         TryAttachPlayerLoop();
     }
 
+    private static Il2CppSystem.Type GetLoopMarkerType()
+        => Il2CppType.Of<TelemetryHostBehaviour>();
+
+    private static bool IsOwnLoopMarker(PlayerLoopSystem step, Il2CppSystem.Type markerType)
+    {
+        var st = step?.type;
+        if (st == null || markerType == null) return false;
+        return string.Equals(st.FullName, markerType.FullName, StringComparison.Ordinal);
+    }
+
     private void DetachPlayerLoopSurgical()
     {
         try
         {
+            var markerType = GetLoopMarkerType();
             var loop = PlayerLoop.GetCurrentPlayerLoop();
             var phases = loop.subSystemList;
-            if (phases == null || phases.Length == 0) return;
+            if (phases == null || phases.Length == 0)
+            {
+                _retainedLoopDelegates.Clear();
+                return;
+            }
 
             bool modified = false;
-            var updated = new PlayerLoopSystem[phases.Length];
+            var updated = new Il2CppReferenceArray<PlayerLoopSystem>(phases.Length);
             for (int i = 0; i < phases.Length; i++)
             {
                 var phase = phases[i];
@@ -1097,7 +1121,7 @@ internal sealed class RingRecorder
                 int ownCount = 0;
                 for (int s = 0; s < steps.Length; s++)
                 {
-                    if (steps[s].type == typeof(RingRecorder)) ownCount++;
+                    if (IsOwnLoopMarker(steps[s], markerType)) ownCount++;
                 }
 
                 if (ownCount == 0)
@@ -1107,11 +1131,11 @@ internal sealed class RingRecorder
                 }
 
                 modified = true;
-                var filtered = new PlayerLoopSystem[steps.Length - ownCount];
+                var filtered = new Il2CppReferenceArray<PlayerLoopSystem>(steps.Length - ownCount);
                 int dst = 0;
                 for (int s = 0; s < steps.Length; s++)
                 {
-                    if (steps[s].type == typeof(RingRecorder)) continue;
+                    if (IsOwnLoopMarker(steps[s], markerType)) continue;
                     filtered[dst++] = steps[s];
                 }
                 phase.subSystemList = filtered;
@@ -1123,6 +1147,7 @@ internal sealed class RingRecorder
                 loop.subSystemList = updated;
                 PlayerLoop.SetPlayerLoop(loop);
             }
+            _retainedLoopDelegates.Clear();
         }
         catch (Exception ex)
         {
@@ -1134,27 +1159,31 @@ internal sealed class RingRecorder
     {
         try
         {
+            var markerType = GetLoopMarkerType();
             var loop = PlayerLoop.GetCurrentPlayerLoop();
-            var phases = loop.subSystemList ?? Array.Empty<PlayerLoopSystem>();
-            var wrapped = new PlayerLoopSystem[phases.Length];
+            var phases = loop.subSystemList;
+            int phaseCount = phases?.Length ?? 0;
+            var wrapped = new Il2CppReferenceArray<PlayerLoopSystem>(phaseCount);
+            var newDelegates = new List<PlayerLoopSystem.UpdateFunction>(16);
 
             bool foundFinishRender = false;
-            for (int i = 0; i < phases.Length; i++)
+            for (int i = 0; i < phaseCount; i++)
             {
                 var phase = phases[i];
                 int slot = MapPhaseSlot(phase.type?.Name);
-                var steps = phase.subSystemList ?? Array.Empty<PlayerLoopSystem>();
+                var steps = phase.subSystemList;
+                int stepCount = steps?.Length ?? 0;
                 if (slot < 0)
                 {
                     wrapped[i] = phase;
                     continue;
                 }
 
-                var list = new List<PlayerLoopSystem>(steps.Length + 6);
-                list.Add(MakeLoopMarker(slot));
-                for (int s = 0; s < steps.Length; s++)
+                var list = new List<PlayerLoopSystem>(stepCount + 6);
+                list.Add(MakeLoopMarker(markerType, slot, newDelegates));
+                for (int s = 0; s < stepCount; s++)
                 {
-                    if (steps[s].type == typeof(RingRecorder)) continue;
+                    if (IsOwnLoopMarker(steps[s], markerType)) continue;
                     string stepName = steps[s].type?.Name;
                     bool isFinishOrPresent = slot == 4 &&
                         (string.Equals(stepName, "FinishFrameRendering", StringComparison.Ordinal) ||
@@ -1162,22 +1191,27 @@ internal sealed class RingRecorder
                     if (isFinishOrPresent)
                     {
                         foundFinishRender = true;
-                        list.Add(MakeFinishRenderBeginMarker());
+                        list.Add(MakeFinishRenderBeginMarker(markerType, newDelegates));
                         list.Add(steps[s]);
-                        list.Add(MakeFinishRenderEndMarker());
+                        list.Add(MakeFinishRenderEndMarker(markerType, newDelegates));
                     }
                     else
                     {
                         list.Add(steps[s]);
                     }
                 }
-                list.Add(MakeLoopMarker(-1));
-                phase.subSystemList = list.ToArray();
+                list.Add(MakeLoopMarker(markerType, -1, newDelegates));
+
+                var arr = new Il2CppReferenceArray<PlayerLoopSystem>(list.Count);
+                for (int k = 0; k < list.Count; k++) arr[k] = list[k];
+                phase.subSystemList = arr;
                 wrapped[i] = phase;
             }
 
             loop.subSystemList = wrapped;
             PlayerLoop.SetPlayerLoop(loop);
+            _retainedLoopDelegates.Clear();
+            _retainedLoopDelegates.AddRange(newDelegates);
             _playerLoopActive = true;
             _hasFinishRenderMarkers = foundFinishRender;
             _activeLoopPhase = -1;
@@ -1202,10 +1236,12 @@ internal sealed class RingRecorder
         return -1;
     }
 
-    private PlayerLoopSystem MakeLoopMarker(int slot) => new()
+    private PlayerLoopSystem MakeLoopMarker(
+        Il2CppSystem.Type markerType,
+        int slot,
+        List<PlayerLoopSystem.UpdateFunction> retained)
     {
-        type = typeof(RingRecorder),
-        updateDelegate = () =>
+        PlayerLoopSystem.UpdateFunction del = new Action(() =>
         {
             long now = QpcClock.Now();
             if (_activeLoopPhase >= 0 && _activeLoopPhase < 5)
@@ -1214,22 +1250,28 @@ internal sealed class RingRecorder
             }
             _activeLoopPhase = slot;
             _loopPhaseStartQpc = now;
-        }
-    };
+        });
+        retained.Add(del);
+        return new PlayerLoopSystem(markerType, null, del, IntPtr.Zero, IntPtr.Zero);
+    }
 
-    private PlayerLoopSystem MakeFinishRenderBeginMarker() => new()
+    private PlayerLoopSystem MakeFinishRenderBeginMarker(
+        Il2CppSystem.Type markerType,
+        List<PlayerLoopSystem.UpdateFunction> retained)
     {
-        type = typeof(RingRecorder),
-        updateDelegate = () =>
+        PlayerLoopSystem.UpdateFunction del = new Action(() =>
         {
             _finishRenderStartQpc = QpcClock.Now();
-        }
-    };
+        });
+        retained.Add(del);
+        return new PlayerLoopSystem(markerType, null, del, IntPtr.Zero, IntPtr.Zero);
+    }
 
-    private PlayerLoopSystem MakeFinishRenderEndMarker() => new()
+    private PlayerLoopSystem MakeFinishRenderEndMarker(
+        Il2CppSystem.Type markerType,
+        List<PlayerLoopSystem.UpdateFunction> retained)
     {
-        type = typeof(RingRecorder),
-        updateDelegate = () =>
+        PlayerLoopSystem.UpdateFunction del = new Action(() =>
         {
             long start = _finishRenderStartQpc;
             _finishRenderStartQpc = 0;
@@ -1238,8 +1280,10 @@ internal sealed class RingRecorder
                 long dt = QpcClock.Now() - start;
                 if (dt > 0) _finishRenderTicks += dt;
             }
-        }
-    };
+        });
+        retained.Add(del);
+        return new PlayerLoopSystem(markerType, null, del, IntPtr.Zero, IntPtr.Zero);
+    }
 
     private void CheckPlayerLoopAlive(bool markersAlive)
     {

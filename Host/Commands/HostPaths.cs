@@ -55,7 +55,46 @@ internal static class HostPaths
             dir = Directory.GetParent(dir)?.FullName;
         }
 
-        return @"C:\Games\SPT";
+        return Directory.Exists(@"C:\Games\SPT5") ? @"C:\Games\SPT5" : @"C:\Games\SPT";
+    }
+
+    public static string FindMethodAddressToTokenDb(string sptRoot = null)
+    {
+        string root = string.IsNullOrWhiteSpace(sptRoot) ? ResolveSptRoot() : sptRoot;
+        if (string.IsNullOrWhiteSpace(root)) return null;
+        string cand = Path.Combine(root, "BepInEx", "interop", "MethodAddressToToken.db");
+        return File.Exists(cand) ? cand : null;
+    }
+
+    public static string FindIl2CppMethodsTsv()
+    {
+        string env = Environment.GetEnvironmentVariable("TELEM_IL2CPP_METHODS_TSV")?.Trim();
+        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
+
+        string[] roots = { Environment.CurrentDirectory, AppContext.BaseDirectory };
+        foreach (string start in roots)
+        {
+            string dir = start;
+            for (int depth = 0; depth < 6 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                string reDir = Path.Combine(dir, "re");
+                if (Directory.Exists(reDir))
+                {
+                    try
+                    {
+                        var best = Directory.GetDirectories(reDir, "EFT-*")
+                            .Select(d => Path.Combine(d, "names", "methods.tsv"))
+                            .Where(File.Exists)
+                            .OrderByDescending(File.GetLastWriteTimeUtc)
+                            .FirstOrDefault();
+                        if (best != null) return best;
+                    }
+                    catch { }
+                }
+                dir = Directory.GetParent(dir)?.FullName;
+            }
+        }
+        return null;
     }
 
     public static string ResolveCapturesDir(string sptRoot = null)

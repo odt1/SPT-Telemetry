@@ -2,11 +2,11 @@
 // Universal 3-layer Windows & Wine/Proton Crash Watchdog + File-Backed Memory-Mapped Black Box.
 //
 // Invariants:
-// - NEVER installs a first-chance VEH (Mono uses first-chance 0xC0000005 for managed NREs).
-// - Uses ONLY chained SetUnhandledExceptionFilter (re-chained after Unity/Mono init).
-//   NEVER installs VEH or VCH because Mono's VEH catches managed NullReferenceException
-//   signals and returns EXCEPTION_CONTINUE_EXECUTION, which triggers VCH on handled NREs.
-// - Zero malloc, zero Mono calls, zero loader-lock APIs inside the crash handler path.
+// - NEVER installs a first-chance VEH (IL2CPP and CoreCLR both use first-chance exceptions internally).
+// - Uses ONLY chained SetUnhandledExceptionFilter (re-chained after Unity/IL2CPP/CoreCLR init).
+//   NEVER installs VEH or VCH because handled managed NullReferenceException signals return
+//   EXCEPTION_CONTINUE_EXECUTION, which triggers VCH on normal handled exceptions.
+// - Zero malloc, zero runtime calls, zero loader-lock APIs inside the crash handler path.
 // - Strictly standard Win32 APIs (100% Wine/Proton compatible; zero msvcrt.dll imports).
 
 #ifndef ODT_HANGWATCH_CRASH_INCLUDED
@@ -16,8 +16,8 @@
 #define ODT_BB_VERSION       2u
 #define ODT_BB_LOG_SLOTS     128u
 #define ODT_BB_LOG_LEN       192u
-#define ODT_CRASH_MOD_CAP    384u
-#define ODT_CRASH_JSON_CAP   (160u * 1024u)
+#define ODT_CRASH_MOD_CAP    512u
+#define ODT_CRASH_JSON_CAP   (192u * 1024u)
 
 typedef struct OdtBlackBox {
     uint32_t      magic;

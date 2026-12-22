@@ -174,6 +174,8 @@ internal static class HudBanner
 // ensuring zero OnGUI overhead per frame when idle.
 internal sealed class HudBannerHost : MonoBehaviour
 {
+    public HudBannerHost(IntPtr pointer) : base(pointer) { }
+
     private void Awake()
     {
         useGUILayout = false;

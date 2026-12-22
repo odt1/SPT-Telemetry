@@ -695,7 +695,7 @@ internal sealed class HangWatchdog
         var events = envelope["events"] as JArray;
         if (events == null || events.Count == 0) return;
 
-        // Collect all JIT/unnamed IPs across drained events and resolve in a single fast JitResolver batch.
+        // Collect all GameAssembly.dll / JIT / unnamed IPs across drained events and resolve in one fast batch.
         var jitAddrs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var tok in events)
         {
@@ -716,7 +716,9 @@ internal sealed class HangWatchdog
                         bool isJit = fObj.Value<bool?>("is_jit") ?? false;
                         string mod = fObj.Value<string>("module");
                         string ip = fObj.Value<string>("ip");
-                        if (!string.IsNullOrEmpty(ip) && (isJit || string.IsNullOrEmpty(mod)))
+                        bool isGameAsm = !string.IsNullOrEmpty(mod) &&
+                            string.Equals(mod, "GameAssembly.dll", StringComparison.OrdinalIgnoreCase);
+                        if (!string.IsNullOrEmpty(ip) && (isJit || isGameAsm || string.IsNullOrEmpty(mod)))
                         {
                             jitAddrs.Add(ip);
                         }
@@ -731,7 +733,7 @@ internal sealed class HangWatchdog
         {
             try
             {
-                var batch = JitResolver.ResolveBatch(jitAddrs.ToList(), includeSignature: false);
+                var batch = Il2CppSymbolResolver.ResolveBatch(jitAddrs.ToList(), includeSignature: false);
                 resolvedMap = batch?.Resolved;
                 assemblyMap = batch?.Assemblies;
             }
@@ -935,7 +937,10 @@ internal sealed class HangWatchdog
 
                         bool isNoise = cat == "os" || cat == "runtime" ||
                             sym.StartsWith("(wrapper ", StringComparison.Ordinal) ||
-                            (mod != null && mod.Equals("mono-2.0-bdwgc.dll", StringComparison.OrdinalIgnoreCase));
+                            (mod != null && (
+                                mod.Equals("mono-2.0-bdwgc.dll", StringComparison.OrdinalIgnoreCase) ||
+                                mod.Equals("coreclr.dll", StringComparison.OrdinalIgnoreCase) ||
+                                mod.Equals("clrjit.dll", StringComparison.OrdinalIgnoreCase)));
 
                         if (!string.IsNullOrEmpty(guid) && !isNoise)
                         {
@@ -1133,9 +1138,11 @@ internal sealed class HangWatchdog
 
             if (bestNonOs == null) bestNonOs = sym;
 
-            bool isMonoRuntime = mod.Equals("mono-2.0-bdwgc.dll", StringComparison.OrdinalIgnoreCase);
+            bool isRuntimeDll = mod.Equals("mono-2.0-bdwgc.dll", StringComparison.OrdinalIgnoreCase)
+                || mod.Equals("coreclr.dll", StringComparison.OrdinalIgnoreCase)
+                || mod.Equals("clrjit.dll", StringComparison.OrdinalIgnoreCase);
             bool isWrapper = sym.StartsWith("(wrapper ", StringComparison.Ordinal);
-            if (isMonoRuntime || isWrapper) continue;
+            if (isRuntimeDll || isWrapper) continue;
 
             if (bestNonRuntime == null) bestNonRuntime = sym;
 

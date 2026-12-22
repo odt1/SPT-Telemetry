@@ -3,8 +3,8 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
-using BepInEx.Bootstrap;
 using BepInEx.Configuration;
+using BepInEx.Unity.IL2CPP;
 using Comfort.Common;
 using EFT;
 using OdtTelemetry.Core;
@@ -51,7 +51,7 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         var infoNotes = new List<string>();
 
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
-        bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
+        bool inRaid = Il2CppSymbolResolver.IsGameWorldInRaid(gw);
         bool isLoading = !inRaid && UnityEngine.SceneManagement.SceneManager.sceneCount > 1;
 
         object managedAndNative = InspectManagedAndNative(anomalies);
@@ -266,61 +266,6 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
     {
         try
         {
-            bool updateCtrlEnabled = PhysicsExtensions.UpdateController._enabled;
-            bool canRunSim = PhysicsExtensions.Simulation.CanRunSimulate;
-            string updateMode = PhysicsExtensions.Simulation.UpdateMode.ToString();
-            double avgSimDtMs = Math.Round(PhysicsExtensions.Simulation.SimulationAVGDeltaTime * 1000.0, 3);
-            var rbs = PhysicsExtensions.UpdateController._rigidbodies;
-            int regCount = rbs?.Count ?? 0;
-            int unseenPlaceLive = 0;
-            int activeRagdolls = 0;
-            var ownerSummary = new List<object>();
-
-            if (rbs != null)
-            {
-                for (int i = 0; i < rbs.Count; i++)
-                {
-                    var rb = rbs[i].rigidbody;
-                    if (rb == null) continue;
-                    string rootName = rb.transform.root != null ? rb.transform.root.name : rb.name;
-                    string cat = rootName.IndexOf("btr", StringComparison.OrdinalIgnoreCase) >= 0 ? "BTR"
-                        : (rootName.IndexOf("tripwire", StringComparison.OrdinalIgnoreCase) >= 0 ? "Tripwire"
-                        : (rootName.IndexOf("airdrop", StringComparison.OrdinalIgnoreCase) >= 0 ? "Airdrop"
-                        : (rootName.IndexOf("corpse", StringComparison.OrdinalIgnoreCase) >= 0 || rootName.IndexOf("ragdoll", StringComparison.OrdinalIgnoreCase) >= 0 || rootName.IndexOf("player", StringComparison.OrdinalIgnoreCase) >= 0 ? "Corpse/Ragdoll" : "Other")));
-                    if (cat == "Corpse/Ragdoll") activeRagdolls++;
-
-                    Vector3 pos = rb.transform.position;
-                    float? springSpan = null;
-                    try
-                    {
-                        var sj = rb.GetComponent<SpringJoint>();
-                        if (sj != null && sj.connectedBody != null)
-                            springSpan = Vector3.Distance(pos, sj.connectedBody.transform.position);
-                    }
-                    catch { }
-
-                    if (OdtTelemetry.Shared.Analysis.DiagHeuristics.IsPooledPrefabLivePhysics(pos.y, springSpan))
-                        unseenPlaceLive++;
-
-                    if (ownerSummary.Count < 15)
-                    {
-                        ownerSummary.Add(new
-                        {
-                            name = rb.name,
-                            root = rootName,
-                            category = cat,
-                            pos_y = Math.Round(pos.y, 1),
-                            spring_span_m = springSpan.HasValue ? Math.Round(springSpan.Value, 1) : (double?)null
-                        });
-                    }
-                }
-            }
-
-            if (OdtTelemetry.Shared.Analysis.DiagHeuristics.IsPhysicsSimulateIdleLeak(inRaid, canRunSim, regCount, activeRagdolls))
-                anomalies.Add($"PHYSICS_SIMULATE_ACTIVE_NO_RAGDOLLS:{regCount}");
-            if (unseenPlaceLive > 0)
-                anomalies.Add($"POOLED_PREFAB_LIVE_PHYSICS:{unseenPlaceLive}");
-
             int activeClothCount = 0;
             try
             {
@@ -332,16 +277,10 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
 
             return new
             {
-                update_controller_enabled = updateCtrlEnabled,
-                can_run_simulate = canRunSim,
-                update_mode = updateMode,
                 unity_simulation_mode = Physics.simulationMode.ToString(),
                 fixed_delta_time_ms = Math.Round(Time.fixedDeltaTime * 1000.0, 3),
-                avg_sim_dt_ms = avgSimDtMs,
-                registered_rigidbodies_count = regCount,
-                unseen_place_live_bodies = unseenPlaceLive,
                 active_cloth_count = activeClothCount,
-                owners_summary = ownerSummary
+                note = "Detailed EFT PhysicsExtensions audit deferred to Phase 3 (EFT 1.3.5.1 domain port)."
             };
         }
         catch (Exception ex)
@@ -385,9 +324,27 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
 
     private static object InspectManagedAndNative(List<string> anomalies)
     {
-        double gcTotalMb = Math.Round(GC.GetTotalMemory(false) / BytesPerMb, 2);
-        double monoUsedMb = Math.Round(Profiler.GetMonoUsedSizeLong() / BytesPerMb, 2);
-        double monoHeapMb = Math.Round(Profiler.GetMonoHeapSizeLong() / BytesPerMb, 2);
+        // Layer 1: IL2CPP Boehm GC (game heap)
+        bool hasBoehm = Il2CppSymbolResolver.TryReadBoehmGcBytes(out long boehmUsedBytes, out long boehmHeapBytes, out bool boehmDisabled);
+        double boehmUsedMb = Math.Round(Il2CppSymbolResolver.GetBoehmUsedMb(), 2);
+        double boehmHeapMb = Math.Round(Il2CppSymbolResolver.GetBoehmHeapMb(), 2);
+
+        // Layer 2: CoreCLR .NET 10 GC (BepInEx plugins / managed interop)
+        double coreClrTotalMb = Math.Round(GC.GetTotalMemory(false) / BytesPerMb, 2);
+        var gcInfo = GC.GetGCMemoryInfo();
+        double coreClrHeapSizeMb = Math.Round(gcInfo.HeapSizeBytes / BytesPerMb, 2);
+        double coreClrCommittedMb = Math.Round(gcInfo.TotalCommittedBytes / BytesPerMb, 2);
+        double coreClrFragmentedMb = Math.Round(gcInfo.FragmentedBytes / BytesPerMb, 2);
+        double coreClrPausePct = Math.Round(gcInfo.PauseTimePercentage, 2);
+
+        // Layer 3: Il2CppObjectPool wrapper pressure
+        bool hasPool = Il2CppSymbolResolver.TryReadObjectPoolStats(
+            out int poolCached, out int poolLiveCached, out int poolDisplaced, out int poolLiveDisplaced);
+        if (hasPool && poolLiveCached > 50000)
+        {
+            anomalies.Add($"IL2CPP_OBJECT_POOL_HIGH:{poolLiveCached}");
+        }
+
         double unityAllocMb = Math.Round(Profiler.GetTotalAllocatedMemoryLong() / BytesPerMb, 2);
         double unityReservedMb = Math.Round(Profiler.GetTotalReservedMemoryLong() / BytesPerMb, 2);
         double unityUnusedReservedMb = Math.Round(Profiler.GetTotalUnusedReservedMemoryLong() / BytesPerMb, 2);
@@ -425,9 +382,37 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
 
         return new
         {
-            gc_total_memory_mb = gcTotalMb,
-            mono_used_mb = monoUsedMb,
-            mono_heap_mb = monoHeapMb,
+            // Legacy fields preserved for Shared/telem compatibility (mapped to Boehm game heap + CoreCLR GC)
+            gc_total_memory_mb = coreClrTotalMb,
+            mono_used_mb = boehmUsedMb,
+            mono_heap_mb = boehmHeapMb,
+            // SPT 5.0 tri-layer breakdown
+            il2cpp_boehm = new
+            {
+                available = hasBoehm,
+                used_mb = boehmUsedMb,
+                heap_mb = boehmHeapMb,
+                disabled = boehmDisabled
+            },
+            coreclr = new
+            {
+                total_memory_mb = coreClrTotalMb,
+                heap_size_mb = coreClrHeapSizeMb,
+                committed_mb = coreClrCommittedMb,
+                fragmented_mb = coreClrFragmentedMb,
+                pause_time_pct = coreClrPausePct,
+                gen0_collections = GC.CollectionCount(0),
+                gen1_collections = GC.CollectionCount(1),
+                gen2_collections = GC.CollectionCount(2)
+            },
+            il2cpp_object_pool = new
+            {
+                available = hasPool,
+                cached_entries = poolCached,
+                live_cached_entries = poolLiveCached,
+                displaced_entries = poolDisplaced,
+                live_displaced_entries = poolLiveDisplaced
+            },
             unity_total_allocated_mb = unityAllocMb,
             unity_total_reserved_mb = unityReservedMb,
             unity_unused_reserved_mb = unityUnusedReservedMb,
@@ -446,7 +431,8 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         int gen0Collections = GC.CollectionCount(0);
 
         object raidGcController = null;
-        if (Chainloader.PluginInfos.TryGetValue("com.odt.enginefixes", out var info) && info?.Instance != null)
+        var plugins = IL2CPPChainloader.Instance?.Plugins;
+        if (plugins != null && plugins.TryGetValue("com.odt.enginefixes", out var info) && info?.Instance != null)
         {
             try
             {
@@ -591,7 +577,8 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
 
     private static object InspectEngineFixesHealth(List<string> anomalies)
     {
-        if (!Chainloader.PluginInfos.TryGetValue("com.odt.enginefixes", out var info) || info?.Instance == null)
+        var plugins = IL2CPPChainloader.Instance?.Plugins;
+        if (plugins == null || !plugins.TryGetValue("com.odt.enginefixes", out var info) || info?.Instance == null)
         {
             return new { loaded = false };
         }

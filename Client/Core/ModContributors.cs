@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
-using BepInEx.Bootstrap;
+using BepInEx.Unity.IL2CPP;
 
 namespace OdtTelemetry.Core;
 
@@ -17,7 +17,9 @@ internal static class ModContributors
         var result = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            foreach (var kv in Chainloader.PluginInfos)
+            var plugins = IL2CPPChainloader.Instance?.Plugins;
+            if (plugins == null) return result;
+            foreach (var kv in plugins)
             {
                 var inst = kv.Value?.Instance;
                 if (inst == null) continue;

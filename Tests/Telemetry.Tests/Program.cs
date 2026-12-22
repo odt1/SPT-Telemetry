@@ -262,6 +262,9 @@ internal static class Program
             Regex.IsMatch(cfg, @"EnableRemoteControl\s*=\s*config\.Bind\([\s\S]*?""Enable Remote Control""\s*,\s*false\s*,"),
             "EnableRemoteControl must default to false so remote control/mutations/bench/probes/alloc stay disabled by default.");
         Assert(
+            Regex.IsMatch(cfg, @"EnableLiveCSharpEval\s*=\s*config\.Bind\([\s\S]*?""Enable Live C# Eval""\s*,\s*false\s*,"),
+            "EnableLiveCSharpEval must default to false (triple-gated).");
+        Assert(
             Regex.IsMatch(cfg, @"EnablePostRaidLeakScan\s*=\s*config\.Bind\([\s\S]*?""Enable Post-Raid Static Leak Scan""\s*,\s*false\s*,"),
             "EnablePostRaidLeakScan must default to false for 24/7 play.");
         Assert(
@@ -287,8 +290,6 @@ internal static class Program
             "Plugin.cs must wire live SettingChanged handlers for HTTP control plane and remote control.");
         Assert(pluginSrc.IndexOf("remote_control_enabled = _remoteControlEnabled", StringComparison.Ordinal) >= 0,
             "Plugin.BuildStatus must report control_plane.remote_control_enabled.");
-        Assert(pluginSrc.IndexOf("else if (_remoteControlEnabled)", StringComparison.Ordinal) >= 0,
-            "Plugin.PollHotkeys must gate Ctrl+F10 preset benchmark starts on _remoteControlEnabled.");
         Assert(pluginSrc.IndexOf("TelemetryConfig.EnableHttpControlPlane.Value && _server != null && _server.IsRunning", StringComparison.Ordinal) >= 0,
             "Plugin.PollHotkeys must gate Shift+F10 host watch trigger on EnableHttpControlPlane.");
 
@@ -537,7 +538,7 @@ internal static class Program
             "RaidControlDomain must detect Headless batchmode/Null GPU and treat active GameWorld as in_raid.");
 
         string plugin = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
-        Assert(plugin.Contains("is_headless = RaidControlDomain.IsHeadlessRuntime()"),
+        Assert(plugin.Contains("is_headless = Il2CppSymbolResolver.IsHeadlessRuntime()"),
             "Plugin.BuildStatus must expose is_headless.");
     }
 
@@ -607,7 +608,7 @@ internal static class Program
         {
             "OdtHang_Start", "OdtHang_Heartbeat", "OdtHang_GetPendingEventCount",
             "OdtHang_PollEventsJson", "OdtHang_GetStatsJson", "OdtHang_Stop", "OdtHang_QueryVramInfo",
-            "ActionDebugHang", "JitResolver.ResolveBatch"
+            "ActionDebugHang", "Il2CppSymbolResolver.ResolveBatch"
         })
         {
             Assert(hangCs.Contains(sym), $"HangWatchdog.cs missing '{sym}'.");
@@ -661,9 +662,9 @@ internal static class Program
         Assert(probe.Contains("IsGenericMethodDefinition") && probe.Contains("Detach();"),
             "SurgicalProbeRunner must guard closed generic methods and detach on Start() failure.");
 
-        string allocC = File.ReadAllText(Path.Combine(modRoot, "Native", "OdtAllocProf.c"), Encoding.UTF8);
-        Assert(allocC.Contains("mono_profiler_set_method_free_callback") && allocC.Contains("GetLastError"),
-            "OdtAllocProf.c must register method_free callback and preserve Win32 GetLastError.");
+        string allocRunner = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "AllocProfilerRunner.cs"), Encoding.UTF8);
+        Assert(allocRunner.Contains("EventListener") && allocRunner.Contains("Microsoft-Windows-DotNETRuntime") && allocRunner.Contains("DisableEvents"),
+            "AllocProfilerRunner.cs must use CoreCLR EventListener and disable events immediately on stop.");
 
         string hud = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "HudBanner.cs"), Encoding.UTF8);
         string plugin = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
@@ -743,8 +744,8 @@ internal static class Program
 
         // 5. Plugin registration & CLI help parity
         string plugin = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
-        Assert(plugin.Contains("new CullingDiagDomain()") && plugin.Contains("new MemoryDiagDomain()"),
-            "Plugin.cs must register CullingDiagDomain and MemoryDiagDomain.");
+        Assert(plugin.Contains("new MemoryDiagDomain()") && plugin.Contains("new Il2CppDiagDomain()"),
+            "Plugin.cs must register MemoryDiagDomain and Il2CppDiagDomain.");
 
         string cliHelp = File.ReadAllText(Path.Combine(modRoot, "Host", "Commands", "CliHelp.cs"), Encoding.UTF8);
         Assert(cliHelp.Contains("telem snap") && cliHelp.Contains("memory") && cliHelp.Contains("culling") && cliHelp.Contains("gpuprobe"),

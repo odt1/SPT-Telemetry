@@ -1,10 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- References (game, BepInEx, SPT modules from the install), deploy and packaging come from build/Spt.Client.targets. -->
+  <!-- References (BepInXDX, GameLibs, SPTushonka.Modules, Analyzers), deploy and packaging come from build/Spt.Client.targets. -->
   <PropertyGroup>
     <SptModKind>Client</SptModKind>
-    <SptPublicize>true</SptPublicize>
-    <TargetFramework>netstandard2.1</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
     <RootNamespace>OdtTelemetry</RootNamespace>
     <AssemblyName>ODT-Telemetry</AssemblyName>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -12,16 +13,35 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Shared\Telemetry.Shared.csproj" />
+    <!-- Own managed Newtonsoft.Json on CoreCLR .NET 10 (never reference the game's hollowed Il2CppNewtonsoft.Json). -->
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" GeneratePathProperty="true" />
+    <None Include="$(PkgNewtonsoft_Json)\lib\net6.0\Newtonsoft.Json.dll" CopyToOutputDirectory="PreserveNewest" Link="Newtonsoft.Json.dll" />
+  </ItemGroup>
+
+  <!-- Phase 2 & Phase 3 files kept in git for reference and excluded until their phase ports them cleanly to EFT 1.3.5.1 / IL2CPP. -->
+  <ItemGroup>
+    <Compile Remove="Core\JitResolver.cs" />
+    <Compile Remove="Core\BenchRunner.cs" />
+    <Compile Remove="Core\GpuProbeRunner.cs" />
+    <Compile Remove="Core\SurgicalProbeRunner.cs" />
+    <Compile Remove="Core\ReflectionBridge.cs" />
+    <Compile Remove="Domains\BotsDomain.cs" />
+    <Compile Remove="Domains\CullingDiagDomain.cs" />
+    <Compile Remove="Domains\LeakWatchdogDomain.cs" />
+    <Compile Remove="Domains\MenuAutomationDomain.cs" />
+    <Compile Remove="Domains\MipStreamingDomain.cs" />
+    <Compile Remove="Domains\RaidControlDomain.cs" />
+    <Compile Remove="Domains\RenderShadowsDomain.cs" />
+    <Compile Remove="Domains\UiDiagDomain.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <None Include="presets\*.json" CopyToOutputDirectory="PreserveNewest" Link="presets\%(Filename)%(Extension)" Condition="Exists('presets')" />
-    <None Include="..\Native\OdtAllocProf.dll" CopyToOutputDirectory="PreserveNewest" Link="OdtAllocProf.dll" Condition="Exists('..\Native\OdtAllocProf.dll')" />
     <None Include="..\Native\OdtHangWatch.dll" CopyToOutputDirectory="PreserveNewest" Link="OdtHangWatch.dll" Condition="Exists('..\Native\OdtHangWatch.dll')" />
   </ItemGroup>
 
   <Target Name="SptValidateNativeDlls" BeforeTargets="BeforeBuild" Condition="'$(Configuration)' == 'Release'">
-    <Error Condition="!Exists('..\Native\OdtAllocProf.dll') or !Exists('..\Native\OdtHangWatch.dll')"
-           Text="Release builds require Native\OdtAllocProf.dll and Native\OdtHangWatch.dll. Build them first with Native/build.sh (MSYS2 UCRT64 gcc)." />
+    <Error Condition="!Exists('..\Native\OdtHangWatch.dll')"
+           Text="Release builds require Native\OdtHangWatch.dll. Build it first with Native/build.sh (MSYS2 UCRT64 gcc)." />
   </Target>
 </Project>

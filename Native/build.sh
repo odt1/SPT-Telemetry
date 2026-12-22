@@ -43,5 +43,6 @@ build_dll() {
     echo "Built $out ($(wc -c < "$out") bytes)"
 }
 
-build_dll "OdtAllocProf.dll" "OdtAllocProf.c"
+# SPT 5.0 (IL2CPP + CoreCLR .NET 10) uses CoreCLR EventListener for live allocation profiling;
+# only OdtHangWatch.dll is required natively.
 build_dll "OdtHangWatch.dll" "OdtHangWatch.c"

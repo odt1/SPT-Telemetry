@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Threading;
-using BepInEx.Bootstrap;
+using BepInEx.Unity.IL2CPP;
 
 namespace OdtTelemetry.Core;
 
@@ -55,14 +55,14 @@ internal static class ModOwnership
 
     private static CacheSnapshot GetSnapshot()
     {
-        var plugins = Chainloader.PluginInfos;
+        var plugins = IL2CPPChainloader.Instance?.Plugins;
         int count = plugins?.Count ?? 0;
         var snap = Volatile.Read(ref _snapshot);
         if (snap.PluginCount == count) return snap;
 
         lock (CacheLock)
         {
-            plugins = Chainloader.PluginInfos;
+            plugins = IL2CPPChainloader.Instance?.Plugins;
             count = plugins?.Count ?? 0;
             snap = _snapshot;
             if (snap.PluginCount == count) return snap;
@@ -74,7 +74,6 @@ internal static class ModOwnership
             byNative["EngineFixesNative.dll"] = ("com.odt.enginefixes", "ODT-EngineFixes");
             byNative["SmoothieNative.dll"] = ("com.tominocz.smoothie", "Smoothie");
             byNative["OdtHangWatch.dll"] = (ModInfo.Guid, ModInfo.Name);
-            byNative["OdtAllocProf.dll"] = (ModInfo.Guid, ModInfo.Name);
 
             if (plugins != null)
             {
@@ -197,11 +196,31 @@ internal static class ModOwnership
             return new ModOwnerInfo(plug.Guid, plug.Name, clean, "plugin");
         }
 
+        if (clean.Equals("GameAssembly.dll", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ModOwnerInfo(null, null, clean, "game");
+        }
+
+        if (clean.Equals("coreclr.dll", StringComparison.OrdinalIgnoreCase) ||
+            clean.Equals("clrjit.dll", StringComparison.OrdinalIgnoreCase) ||
+            clean.Equals("hostfxr.dll", StringComparison.OrdinalIgnoreCase) ||
+            clean.Equals("hostpolicy.dll", StringComparison.OrdinalIgnoreCase) ||
+            clean.Equals("System.Private.CoreLib.dll", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ModOwnerInfo(null, null, clean, "runtime");
+        }
+
         if (clean.Equals("UnityPlayer.dll", StringComparison.OrdinalIgnoreCase) ||
             clean.Equals("mono-2.0-bdwgc.dll", StringComparison.OrdinalIgnoreCase) ||
             clean.Equals("EscapeFromTarkov.exe", StringComparison.OrdinalIgnoreCase))
         {
             return new ModOwnerInfo(null, null, clean, "engine");
+        }
+
+        if (clean.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) ||
+            clean.Equals("version.dll", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ModOwnerInfo(null, null, clean, "framework");
         }
 
         if (clean.Equals("ntdll.dll", StringComparison.OrdinalIgnoreCase) ||
@@ -234,12 +253,26 @@ internal static class ModOwnership
     {
         return name.Equals("Assembly-CSharp", StringComparison.OrdinalIgnoreCase)
             || name.Equals("Assembly-CSharp-firstpass", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("Comfort", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("GameAssembly", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("RenderStack", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("CoreServices", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("GlobalEvents", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("PlayerEnums", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("ObjectCulling", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("PoolTools", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("ProfilingTools", StringComparison.OrdinalIgnoreCase)
             || name.Equals("CommonAssets", StringComparison.OrdinalIgnoreCase)
             || name.Equals("ItemComponent.Types", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Comfort", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("Comfort.", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("PerfectCulling", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("AnimationSystem.", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("FastAnimatorController.", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("Diz.", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("bsg.", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("EFT.", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("com.nvidia.reflex", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("Il2Cpp", StringComparison.OrdinalIgnoreCase)
             || name.Equals("NLog", StringComparison.OrdinalIgnoreCase)
             || name.Equals("Newtonsoft.Json", StringComparison.OrdinalIgnoreCase);
     }
@@ -257,6 +290,7 @@ internal static class ModOwnership
             || name.Equals("netstandard", StringComparison.OrdinalIgnoreCase)
             || name.Equals("System", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("System.", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("Mono.", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -264,6 +298,8 @@ internal static class ModOwnership
     {
         return name.Equals("BepInEx", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("BepInEx.", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("Il2CppInterop", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("SPTushonka.", StringComparison.OrdinalIgnoreCase)
             || name.Equals("0Harmony", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("MonoMod", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("spt-", StringComparison.OrdinalIgnoreCase)

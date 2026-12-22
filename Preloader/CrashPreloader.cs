@@ -1,25 +1,23 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using BepInEx;
 using BepInEx.Logging;
-using Mono.Cecil;
+using BepInEx.Preloader.Core.Patching;
 
 namespace OdtTelemetry.Preloader;
 
 /// <summary>
-/// Lightweight BepInEx 5 preloader patcher (`BepInEx/patchers/ODT-Telemetry.Preloader.dll`).
-/// Runs BEFORE Chainloader loads ANY plugin (`A..Z`, including EngineFixes), loads OdtHangWatch.dll
-/// by explicit full path so Preloader and Plugin share one module handle, opens blackbox.bin +
-/// native crash handlers, detects Wine/Proton, and records startup plugin breadcrumbs via public
-/// BepInEx ILogListener (zero fragile Chainloader Harmony patching).
+/// Lightweight BepInEx 6 IL2CPP preloader patcher (`BepInEx/patchers/ODT-Telemetry.Preloader.dll`).
+/// Runs BEFORE IL2CPPChainloader loads ANY plugin, loads OdtHangWatch.dll by explicit full path so
+/// Preloader and Plugin share one module handle, opens blackbox.bin + native SetUnhandledExceptionFilter
+/// crash handler (strictly never VEH/VCH so IL2CPP and CoreCLR exception handling remain untouched),
+/// detects Wine/Proton, and records startup plugin breadcrumbs via public BepInEx ILogListener.
 /// </summary>
-public static class CrashPreloader
+[PatcherPluginInfo("com.odt.telemetry.preloader", "ODT-Telemetry Preloader", "3.0.0")]
+public sealed class CrashPreloader : BasePatcher
 {
-    public static IEnumerable<string> TargetDLLs { get; } = Array.Empty<string>();
-
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibraryW(string lpLibFileName);
 
@@ -37,12 +35,7 @@ public static class CrashPreloader
     private static volatile bool _nativeReady;
     private static StartupBreadcrumbListener _listener;
 
-    public static void Patch(AssemblyDefinition assembly)
-    {
-        // Zero IL modifications required.
-    }
-
-    public static void Initialize()
+    public override void Initialize()
     {
         try
         {
@@ -57,13 +50,7 @@ public static class CrashPreloader
             if (LoadLibraryW(dllPath) == IntPtr.Zero)
             {
                 int err = Marshal.GetLastWin32Error();
-                try
-                {
-                    var log = Logger.CreateLogSource("ODT-Telemetry.Preloader");
-                    log.LogWarning($"Failed to load OdtHangWatch.dll (Win32={err}): {dllPath}");
-                    Logger.Sources.Remove(log);
-                }
-                catch { }
+                Log.LogWarning($"Failed to load OdtHangWatch.dll (Win32={err}): {dllPath}");
                 return;
             }
 
@@ -75,21 +62,23 @@ public static class CrashPreloader
             if (rc == 0)
             {
                 _nativeReady = true;
-                OdtCrash_SetBreadcrumb("preloader_init", "BepInEx preloader initialized");
+                OdtCrash_SetBreadcrumb("preloader_init", "BepInEx 6 IL2CPP preloader initialized");
+                Log.LogInfo("Crash watchdog + blackbox.bin armed (early boot).");
             }
         }
-        catch
+        catch (Exception ex)
         {
             _nativeReady = false;
+            Log.LogWarning($"Preloader init skipped: {ex.Message}");
         }
     }
 
-    public static void Finish()
+    public override void Finalizer()
     {
         if (!_nativeReady) return;
         try
         {
-            OdtCrash_SetBreadcrumb("chainloader_start", "Starting BepInEx plugin Chainloader");
+            OdtCrash_SetBreadcrumb("chainloader_start", "Starting BepInEx 6 IL2CPP plugin chainloader");
             OdtCrash_RefreshModules();
             _listener = new StartupBreadcrumbListener();
             Logger.Listeners.Add(_listener);
@@ -105,6 +94,8 @@ public static class CrashPreloader
 
         private volatile bool _chainloaderDone;
 
+        public LogLevel LogLevelFilter => LogLevel.All;
+
         public void LogEvent(object sender, LogEventArgs eventArgs)
         {
             if (!_nativeReady || _chainloaderDone || eventArgs == null) return;
@@ -118,12 +109,12 @@ public static class CrashPreloader
                 var m = LoadingRx.Match(msg);
                 if (m.Success)
                 {
-                    OdtCrash_SetBreadcrumb("plugin_awake", m.Groups[1].Value.Trim());
+                    OdtCrash_SetBreadcrumb("plugin_load", m.Groups[1].Value.Trim());
                 }
                 else if (msg.IndexOf("Chainloader startup complete", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     _chainloaderDone = true;
-                    OdtCrash_SetBreadcrumb("chainloader_complete", "All plugins loaded");
+                    OdtCrash_SetBreadcrumb("chainloader_complete", "All IL2CPP plugins loaded");
                     OdtCrash_RefreshModules();
                     try { Logger.Listeners.Remove(this); } catch { }
                     _listener = null;

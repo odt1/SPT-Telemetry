@@ -6,6 +6,7 @@ using Newtonsoft.Json.Linq;
 
 namespace OdtTelemetry.Core;
 
+#pragma warning disable CS0649
 internal struct WorldScalars
 {
     // Player & pose

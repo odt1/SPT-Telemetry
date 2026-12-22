@@ -9,15 +9,16 @@ using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
 using BepInEx;
-using BepInEx.Bootstrap;
 using BepInEx.Configuration;
+using BepInEx.Unity.IL2CPP;
+using Comfort.Common;
+using EFT;
 using HarmonyLib;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Config;
 using OdtTelemetry.Core;
 using UnityEngine;
-using UnityEngine.Rendering.PostProcessing;
 using UnityEngine.SceneManagement;
 
 namespace OdtTelemetry.Domains;
@@ -89,6 +90,40 @@ internal sealed class CoreDomain : ITelemetryDomain
             InstallGlobalConfigWatchers();
         }
 
+        // Core 2 Hz gameplay & quality scalars (keeps frames.csv / status / session_heartbeat live even before Phase 3 domains)
+        try
+        {
+            GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+            bool inHideout = gw is HideoutGameWorld;
+            bool inRaid = Il2CppSymbolResolver.IsGameWorldInRaid(gw);
+            scalars.InHideout = inHideout;
+            scalars.InRaid = inRaid;
+            scalars.MapId = inHideout ? "hideout" : (inRaid ? (gw.LocationId ?? "raid") : "menu");
+            scalars.BotsAlive = gw?.AllAlivePlayersList?.Count ?? 0;
+
+            Player mp = gw != null ? gw.MainPlayer : null;
+            if (mp != null)
+            {
+                Vector3 pos = mp.Position;
+                Vector2 rot = mp.Rotation;
+                scalars.PosX = pos.x;
+                scalars.PosY = pos.y;
+                scalars.PosZ = pos.z;
+                scalars.Yaw = rot.x;
+                scalars.Pitch = rot.y;
+                scalars.IsScoped = mp.ProceduralWeaponAnimation != null && mp.ProceduralWeaponAnimation.IsAiming;
+            }
+            else
+            {
+                scalars.IsScoped = false;
+            }
+
+            scalars.ShadowCascades = QualitySettings.shadowCascades;
+            scalars.ShadowDist = QualitySettings.shadowDistance;
+            scalars.LodBias = QualitySettings.lodBias;
+        }
+        catch { }
+
         // 2 Hz DXGI 1.4 local/non-local VRAM & optional NVML GPU telemetry (~15 us, zero admin).
         if (HangWatchdog.TryQueryVramInfo(out double localMb, out double budgetMb, out double nonlocalMb, out _))
         {
@@ -121,26 +156,19 @@ internal sealed class CoreDomain : ITelemetryDomain
 
     internal static void CapturePluginEnabledMapOnMainThread()
     {
-        var plugins = Chainloader.PluginInfos;
+        var plugins = IL2CPPChainloader.Instance?.Plugins;
         if (plugins == null) return;
         var activeKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in plugins)
         {
-            var inst = kv.Value?.Instance;
+            object inst = kv.Value?.Instance;
             if (inst == null)
             {
                 PluginEnabledCache.TryRemove(kv.Key, out _);
                 continue;
             }
-            try
-            {
-                PluginEnabledCache[kv.Key] = inst.enabled;
-                activeKeys.Add(kv.Key);
-            }
-            catch
-            {
-                PluginEnabledCache.TryRemove(kv.Key, out _);
-            }
+            PluginEnabledCache[kv.Key] = true;
+            activeKeys.Add(kv.Key);
         }
         foreach (var staleKey in PluginEnabledCache.Keys)
         {
@@ -150,6 +178,9 @@ internal sealed class CoreDomain : ITelemetryDomain
             }
         }
     }
+
+    private static ConfigFile GetPluginConfig(PluginInfo info)
+        => (info?.Instance as BasePlugin)?.Config;
 
     public void OnShutdown()
     {
@@ -161,12 +192,12 @@ internal sealed class CoreDomain : ITelemetryDomain
         _globalConfigHooksInstalled = true;
         try
         {
-            var plugins = Chainloader.PluginInfos;
+            var plugins = IL2CPPChainloader.Instance?.Plugins;
             if (plugins == null) return;
             foreach (var kv in plugins)
             {
                 string guid = kv.Key;
-                var cfg = kv.Value?.Instance?.Config;
+                var cfg = GetPluginConfig(kv.Value);
                 if (cfg == null) continue;
                 EventHandler<SettingChangedEventArgs> handler = (_, e) =>
                 {
@@ -307,8 +338,8 @@ internal sealed class CoreDomain : ITelemetryDomain
         var pluginInfo = FindPluginInfo(guid)
             ?? throw new KeyNotFoundException($"BepInEx plugin '{guid}' is not loaded.");
 
-        config = pluginInfo.Instance?.Config
-            ?? throw new InvalidOperationException($"Plugin '{guid}' has no instantiated BaseUnityPlugin/Config.");
+        config = GetPluginConfig(pluginInfo)
+            ?? throw new InvalidOperationException($"Plugin '{guid}' has no instantiated BasePlugin/Config.");
 
         int secondColon = sectionAndKey.IndexOf(':');
         if (secondColon > 0 && secondColon < sectionAndKey.Length - 1)
@@ -341,7 +372,7 @@ internal sealed class CoreDomain : ITelemetryDomain
 
     private static PluginInfo FindPluginInfo(string guid)
     {
-        var plugins = Chainloader.PluginInfos;
+        var plugins = IL2CPPChainloader.Instance?.Plugins;
         if (plugins == null || string.IsNullOrWhiteSpace(guid)) return null;
 
         if (plugins.TryGetValue(guid, out var exact)) return exact;
@@ -496,7 +527,7 @@ internal sealed class CoreDomain : ITelemetryDomain
 
     private object SnapshotMods(Dictionary<string, string> query)
     {
-        var plugins = Chainloader.PluginInfos;
+        var plugins = IL2CPPChainloader.Instance?.Plugins;
         var list = new List<object>(plugins?.Count ?? 0);
         var knownPluginPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -544,7 +575,7 @@ internal sealed class CoreDomain : ITelemetryDomain
                     product_version = productVersion,
                     file_version = fileVersion,
                     location,
-                    config_count = info?.Instance?.Config?.Count ?? 0,
+                    config_count = GetPluginConfig(info)?.Count ?? 0,
                     has_instance = hasInstance,
                     enabled
                 });
@@ -689,13 +720,29 @@ internal sealed class CoreDomain : ITelemetryDomain
         {
             try
             {
-                string acPath = Path.Combine(gameRoot, "EscapeFromTarkov_Data", "Managed", "Assembly-CSharp.dll");
-                if (File.Exists(acPath))
+                // SPT 5.0 IL2CPP: hash first 4 MB + file length of GameAssembly.dll (fast, ~3 ms, uniquely identifies EFT build)
+                string gaPath = Path.Combine(gameRoot, "GameAssembly.dll");
+                if (File.Exists(gaPath))
                 {
                     using var sha = SHA256.Create();
-                    using var fs = new FileStream(acPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                    byte[] h = sha.ComputeHash(fs);
-                    _cachedAssemblyCSharpHash = BitConverter.ToString(h, 0, 8).Replace("-", "").ToLowerInvariant();
+                    using var fs = new FileStream(gaPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    byte[] prefix = new byte[Math.Min(4 * 1024 * 1024, fs.Length)];
+                    int read = fs.Read(prefix, 0, prefix.Length);
+                    sha.TransformBlock(prefix, 0, read, null, 0);
+                    byte[] lenBytes = BitConverter.GetBytes(fs.Length);
+                    sha.TransformFinalBlock(lenBytes, 0, lenBytes.Length);
+                    _cachedAssemblyCSharpHash = BitConverter.ToString(sha.Hash, 0, 8).Replace("-", "").ToLowerInvariant();
+                }
+                else
+                {
+                    string acPath = Path.Combine(gameRoot, "EscapeFromTarkov_Data", "Managed", "Assembly-CSharp.dll");
+                    if (File.Exists(acPath))
+                    {
+                        using var sha = SHA256.Create();
+                        using var fs = new FileStream(acPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        byte[] h = sha.ComputeHash(fs);
+                        _cachedAssemblyCSharpHash = BitConverter.ToString(h, 0, 8).Replace("-", "").ToLowerInvariant();
+                    }
                 }
             }
             catch { _cachedAssemblyCSharpHash = string.Empty; }
@@ -706,6 +753,7 @@ internal sealed class CoreDomain : ITelemetryDomain
             in_onedrive = inOneDrive,
             in_program_files = inProgramFiles,
             free_disk_gb = freeDiskGb,
+            game_assembly_sha256_prefix = string.IsNullOrEmpty(_cachedAssemblyCSharpHash) ? null : _cachedAssemblyCSharpHash,
             assembly_csharp_sha256_prefix = string.IsNullOrEmpty(_cachedAssemblyCSharpHash) ? null : _cachedAssemblyCSharpHash,
             duplicate_dlls = duplicateDlls,
             warnings
@@ -820,7 +868,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         // Collect candidate lifecycle methods grouped by plugin GUID so round-robin selection prevents
         // large early-alphabet plugins from starving late-alphabet mods (SAIN, ORBIT, Waypoints) or Harmony patches.
         var lifecycleByMod = new List<Queue<ProbeTargetSpec>>();
-        var plugins = Chainloader.PluginInfos;
+        var plugins = IL2CPPChainloader.Instance?.Plugins;
         if (plugins != null)
         {
             var scannedAsms = new HashSet<Assembly>();
@@ -950,7 +998,7 @@ internal sealed class CoreDomain : ITelemetryDomain
 
     private object SnapshotConfigs(Dictionary<string, string> query)
     {
-        var plugins = Chainloader.PluginInfos;
+        var plugins = IL2CPPChainloader.Instance?.Plugins;
         if (plugins == null)
         {
             return new { count = 0, entries = Array.Empty<object>() };
@@ -980,7 +1028,7 @@ internal sealed class CoreDomain : ITelemetryDomain
                 continue;
             }
 
-            var cfg = kv.Value?.Instance?.Config;
+            var cfg = GetPluginConfig(kv.Value);
             if (cfg == null) continue;
 
             var cfgDict = (IDictionary<ConfigDefinition, ConfigEntryBase>)cfg;
@@ -1086,7 +1134,7 @@ internal sealed class CoreDomain : ITelemetryDomain
 
         var pluginInfo = FindPluginInfo(guid)
             ?? throw new KeyNotFoundException($"BepInEx plugin '{guid}' is not loaded.");
-        var config = pluginInfo.Instance?.Config
+        var config = GetPluginConfig(pluginInfo)
             ?? throw new InvalidOperationException($"Plugin '{guid}' has no active Config.");
 
         if (!TryFindConfigEntry(config, section, key, out var entry))
@@ -1206,7 +1254,8 @@ internal sealed class CoreDomain : ITelemetryDomain
     {
         bool? headless = body?.Value<bool?>("headless");
         var pluginInfo = FindPluginInfo(ModProfilerGuid);
-        if (pluginInfo?.Instance?.Config == null)
+        var config = GetPluginConfig(pluginInfo);
+        if (config == null)
         {
             return new
             {
@@ -1215,8 +1264,6 @@ internal sealed class CoreDomain : ITelemetryDomain
                 error = "com.maschine.ModProfiler is not installed or has no active Config."
             };
         }
-
-        var config = pluginInfo.Instance.Config;
         if (!TryFindConfigEntry(config, "Capture", "Headless", out var entry))
         {
             return new

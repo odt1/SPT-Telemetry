@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -48,10 +49,7 @@ internal sealed class LoopbackServer
     private readonly MainThreadQueue _mainThread;
     private readonly TelemetryRegistry _registry;
     private readonly RingRecorder _recorder;
-    private readonly BenchRunner _bench;
-    private readonly SurgicalProbeRunner _probes;
     private readonly AllocProfilerRunner _alloc;
-    private readonly GpuProbeRunner _gpuProbe;
     private readonly string _capturesRoot;
     private readonly Func<object> _statusProvider;
     private readonly Func<bool> _isRemoteControlEnabled;
@@ -88,14 +86,11 @@ internal sealed class LoopbackServer
         MainThreadQueue mainThread,
         TelemetryRegistry registry,
         RingRecorder recorder,
-        BenchRunner bench,
-        SurgicalProbeRunner probes,
         AllocProfilerRunner alloc,
         string capturesRoot,
         Func<object> statusProvider,
         Func<bool> isRemoteControlEnabled = null,
         HangWatchdog hangWatchdog = null,
-        GpuProbeRunner gpuProbe = null,
         Func<List<OdtTelemetry.Shared.Contracts.SessionHeartbeatRow>> heartbeatProvider = null,
         Func<OdtTelemetry.Shared.Contracts.SessionDeltaSummary> sessionDeltaProvider = null,
         Func<string> previousSessionNoteProvider = null)
@@ -104,10 +99,7 @@ internal sealed class LoopbackServer
         _mainThread = mainThread;
         _registry = registry;
         _recorder = recorder;
-        _bench = bench;
-        _probes = probes;
         _alloc = alloc;
-        _gpuProbe = gpuProbe;
         _capturesRoot = capturesRoot;
         _statusProvider = statusProvider;
         _isRemoteControlEnabled = isRemoteControlEnabled;
@@ -203,6 +195,8 @@ internal sealed class LoopbackServer
         }
     }
 
+    private static readonly HttpClient HostWatchHttp = new() { Timeout = TimeSpan.FromMilliseconds(2500) };
+
     internal static void TriggerHostWatchAsync(int hostWatchPort, string mapId, string tag = "hotkey")
     {
         if (hostWatchPort < 1 || hostWatchPort > 65535)
@@ -212,24 +206,19 @@ internal sealed class LoopbackServer
             return;
         }
 
-        Task.Run(() =>
+        Task.Run(async () =>
         {
             try
             {
-                var req = (HttpWebRequest)WebRequest.Create($"http://127.0.0.1:{hostWatchPort}/trigger");
-                req.Method = "POST";
-                req.ContentType = "application/json";
-                req.Timeout = 2500;
-                req.ReadWriteTimeout = 2500;
                 string payload = JsonConvert.SerializeObject(new
                 {
                     map = mapId ?? "unknown",
                     tag,
                     qpc_ticks = QpcClock.Now()
                 });
-                byte[] bytes = Encoding.UTF8.GetBytes(payload);
-                using (var s = req.GetRequestStream()) s.Write(bytes, 0, bytes.Length);
-                using var resp = (HttpWebResponse)req.GetResponse();
+                using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+                using var resp = await HostWatchHttp.PostAsync($"http://127.0.0.1:{hostWatchPort}/trigger", content).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
                 HudBanner.Flash("Host deep capture triggered!", 2.5f);
             }
             catch (Exception ex)
@@ -361,24 +350,12 @@ internal sealed class LoopbackServer
                     {
                         var stopResult = await _mainThread.RunAsync(() =>
                         {
-                            if (_bench.IsRunning)
-                            {
-                                return (Conflict: true, Handle: (CaptureHandle)null, Snapshot: (FrameSample[])null);
-                            }
                             var h = _recorder.StopCaptureSnapshot(out var snap);
-                            return (Conflict: false, Handle: h, Snapshot: snap);
+                            return (Handle: h, Snapshot: snap);
                         }).ConfigureAwait(false);
 
-                        if (stopResult.Conflict)
-                        {
-                            statusCode = 409;
-                            payload = new { error = "Benchmark is active; use POST /bench/abort instead." };
-                        }
-                        else
-                        {
-                            await Task.Run(() => RingRecorder.WriteFramesCsv(stopResult.Handle.FramesCsvPath, stopResult.Snapshot)).ConfigureAwait(false);
-                            payload = stopResult.Handle;
-                        }
+                        await Task.Run(() => RingRecorder.WriteFramesCsv(stopResult.Handle.FramesCsvPath, stopResult.Snapshot)).ConfigureAwait(false);
+                        payload = stopResult.Handle;
                     }
                     else if (method == "POST" && path == "/capture/flush")
                     {
@@ -426,71 +403,19 @@ internal sealed class LoopbackServer
                         }
                         else
                         {
-                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                            string preset = body.Value<string>("preset");
-                            string tagOverride = body.Value<string>("tag");
-                            if (!string.IsNullOrEmpty(preset))
-                            {
-                                string presetsRoot = Path.GetFullPath(Path.Combine(Plugin.PluginDir, "presets"));
-                                string presetPath = ResolveConfinedPresetPath(preset, presetsRoot);
-                                var benchRes = await _mainThread.RunAsync(() =>
-                                {
-                                    EnsureRemoteControlEnabled(method, path);
-                                    if (_gpuProbe != null && _gpuProbe.IsRunning)
-                                        return (Conflict: true, Data: (object)null);
-                                    return (Conflict: false, Data: _bench.StartFromPresetFile(presetPath, _capturesRoot, tagOverride));
-                                }).ConfigureAwait(false);
-                                if (benchRes.Conflict)
-                                {
-                                    statusCode = 409;
-                                    payload = new { error = "GPU probe is active; wait for it to finish or stop it before starting a benchmark." };
-                                }
-                                else
-                                {
-                                    payload = benchRes.Data;
-                                }
-                            }
-                            else
-                            {
-                                var spec = body.ToObject<ExperimentSpec>();
-                                var benchRes = await _mainThread.RunAsync(() =>
-                                {
-                                    EnsureRemoteControlEnabled(method, path);
-                                    if (_gpuProbe != null && _gpuProbe.IsRunning)
-                                        return (Conflict: true, Data: (object)null);
-                                    return (Conflict: false, Data: _bench.Start(spec, _capturesRoot, tagOverride));
-                                }).ConfigureAwait(false);
-                                if (benchRes.Conflict)
-                                {
-                                    statusCode = 409;
-                                    payload = new { error = "GPU probe is active; wait for it to finish or stop it before starting a benchmark." };
-                                }
-                                else
-                                {
-                                    payload = benchRes.Data;
-                                }
-                            }
+                            await _mainThread.RunAsync(() => { EnsureRemoteControlEnabled(method, path); return true; }).ConfigureAwait(false);
+                            statusCode = 501;
+                            payload = new { error = "A/B BenchRunner is scheduled for SPT 5.0 Phase 2.", code = "not_implemented_phase1" };
                         }
                     }
                     else if (method == "POST" && path == "/bench/abort")
                     {
-                        JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                        string reason = body.Value<string>("reason") ?? "http_abort";
-                        var abortResult = await _mainThread.RunAsync(() =>
-                        {
-                            object res = _bench.Abort(reason);
-                            return (Result: res, WriteTask: _bench.CurrentWriteTask);
-                        }).ConfigureAwait(false);
-
-                        if (abortResult.WriteTask != null)
-                        {
-                            await abortResult.WriteTask.ConfigureAwait(false);
-                        }
-                        payload = abortResult.Result;
+                        statusCode = 501;
+                        payload = new { error = "A/B BenchRunner is scheduled for SPT 5.0 Phase 2.", code = "not_implemented_phase1" };
                     }
                     else if (method == "GET" && path == "/bench/status")
                     {
-                        payload = await _mainThread.RunAsync(() => _bench.GetStatus()).ConfigureAwait(false);
+                        payload = new { running = false, available = false, note = "A/B BenchRunner scheduled for SPT 5.0 Phase 2." };
                     }
                     else if (method == "POST" && path == "/probe/run")
                     {
@@ -501,57 +426,14 @@ internal sealed class LoopbackServer
                         }
                         else
                         {
-                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                            string preset = body.Value<string>("preset");
-                            string explicitSaveDir = ResolveConfinedSaveDir(body.Value<string>("save_dir"), _capturesRoot);
-                            var probeResult = await _mainThread.RunAsync(() =>
-                            {
-                                EnsureRemoteControlEnabled(method, path);
-                                if (_bench.IsRunning)
-                                {
-                                    return (Conflict: true, Data: (object)null);
-                                }
-
-                                ProbeSpec spec;
-                                if (!string.IsNullOrEmpty(preset))
-                                {
-                                    if (!_registry.TryCreateProbePreset(preset, out spec))
-                                        throw new ArgumentException($"Unknown probe preset '{preset}'");
-                                    float? dur = body.Value<float?>("duration_sec");
-                                    if (dur.HasValue) spec.DurationSec = dur.Value;
-                                    bool? callers = body.Value<bool?>("capture_callers");
-                                    if (callers.HasValue) spec.CaptureCallers = callers.Value;
-                                    int? maxWalks = body.Value<int?>("max_stack_walks");
-                                    if (maxWalks.HasValue) spec.MaxStackWalks = maxWalks.Value;
-                                }
-                                else
-                                {
-                                    spec = body.ToObject<ProbeSpec>();
-                                }
-
-                                if (spec != null && spec.CaptureCallers && spec.MaxStackWalks <= 0)
-                                {
-                                    spec.MaxStackWalks = 4000;
-                                }
-
-                                string saveDir = explicitSaveDir ?? _recorder.ActiveCapture?.Directory;
-                                return (Conflict: false, Data: _probes.Start(spec, saveDir));
-                            }).ConfigureAwait(false);
-
-                            if (probeResult.Conflict)
-                            {
-                                statusCode = 409;
-                                payload = new { error = "Benchmark is active; wait for it to finish or abort before starting a probe." };
-                            }
-                            else
-                            {
-                                payload = probeResult.Data;
-                            }
+                            await _mainThread.RunAsync(() => { EnsureRemoteControlEnabled(method, path); return true; }).ConfigureAwait(false);
+                            statusCode = 501;
+                            payload = new { error = "SurgicalProbeRunner is scheduled for SPT 5.0 Phase 2.", code = "not_implemented_phase1" };
                         }
                     }
                     else if (method == "GET" && path == "/probe/status")
                     {
-                        payload = await _mainThread.RunAsync(() => _probes.GetStatus()).ConfigureAwait(false);
+                        payload = new { running = false, available = false, note = "SurgicalProbeRunner scheduled for SPT 5.0 Phase 2." };
                     }
                     else if (method == "POST" && path == "/gpuprobe/run")
                     {
@@ -560,61 +442,21 @@ internal sealed class LoopbackServer
                             statusCode = 403;
                             payload = BuildRemoteControlDisabledPayload(method, path);
                         }
-                        else if (_gpuProbe == null)
-                        {
-                            statusCode = 503;
-                            payload = new { error = "GPU probe runner not initialized." };
-                        }
                         else
                         {
-                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                            float dur = body?.Value<float?>("duration_sec") ?? 3.0f;
-                            bool trackBuffers = body?.Value<bool?>("track_compute_buffers") ?? true;
-                            bool hookD3d = body?.Value<bool?>("hook_d3d_context") ?? true;
-                            string camFilter = body?.Value<string>("camera");
-                            var gpuRes = await _mainThread.RunAsync(() =>
-                            {
-                                EnsureRemoteControlEnabled(method, path);
-                                if (_bench.IsRunning)
-                                    return (Conflict: true, Msg: "Benchmark is active; wait for it to finish or abort before starting a GPU probe.", Data: (object)null);
-                                if (_probes != null && _probes.IsRunning)
-                                    return (Conflict: true, Msg: "Surgical Harmony probe is active; wait for it to finish before starting a GPU probe.", Data: (object)null);
-                                if (_gpuProbe.IsRunning)
-                                    return (Conflict: true, Msg: "A GPU probe is already running.", Data: (object)null);
-                                return (Conflict: false, Msg: (string)null, Data: _gpuProbe.Start(dur, trackBuffers, hookD3d, camFilter));
-                            }).ConfigureAwait(false);
-                            if (gpuRes.Conflict)
-                            {
-                                statusCode = 409;
-                                payload = new { error = gpuRes.Msg };
-                            }
-                            else
-                            {
-                                payload = gpuRes.Data;
-                            }
+                            await _mainThread.RunAsync(() => { EnsureRemoteControlEnabled(method, path); return true; }).ConfigureAwait(false);
+                            statusCode = 501;
+                            payload = new { error = "GpuProbeRunner is scheduled for SPT 5.0 Phase 2.", code = "not_implemented_phase1" };
                         }
                     }
                     else if (method == "POST" && path == "/gpuprobe/stop")
                     {
-                        if (_gpuProbe == null)
-                        {
-                            statusCode = 503;
-                            payload = new { error = "GPU probe runner not initialized." };
-                        }
-                        else
-                        {
-                            payload = await _mainThread.RunAsync(() =>
-                            {
-                                _gpuProbe.StopEarly();
-                                return _gpuProbe.GetStatus();
-                            }).ConfigureAwait(false);
-                        }
+                        statusCode = 501;
+                        payload = new { error = "GpuProbeRunner is scheduled for SPT 5.0 Phase 2.", code = "not_implemented_phase1" };
                     }
                     else if (method == "GET" && path == "/gpuprobe/status")
                     {
-                        payload = _gpuProbe != null
-                            ? await _mainThread.RunAsync(() => _gpuProbe.GetStatus()).ConfigureAwait(false)
-                            : new { running = false, native_ready = false };
+                        payload = new { running = false, native_ready = false, available = false, note = "GpuProbeRunner scheduled for SPT 5.0 Phase 2." };
                     }
                     else if (method == "POST" && path == "/alloc/run")
                     {
@@ -638,8 +480,6 @@ internal sealed class LoopbackServer
                             var allocResult = await _mainThread.RunAsync(() =>
                             {
                                 EnsureRemoteControlEnabled(method, path);
-                                if (_bench.IsRunning)
-                                    return (Conflict: true, Msg: "Benchmark is active; wait for it to finish or abort first.", Data: (object)null);
                                 if (_alloc.IsRunning)
                                     return (Conflict: true, Msg: "An allocation profiler run is already active.", Data: (object)null);
 
@@ -667,16 +507,16 @@ internal sealed class LoopbackServer
                     {
                         payload = await _mainThread.RunAsync(() => _alloc.StopEarly()).ConfigureAwait(false);
                     }
-                    else if (method == "POST" && path == "/jit/resolve")
+                    else if (method == "POST" && (path == "/jit/resolve" || path == "/il2cpp/resolve"))
                     {
                         JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
                         var addrs = body["addresses"]?.ToObject<List<string>>() ?? new List<string>();
                         if (addrs.Count > MaxJitResolveAddresses)
                         {
-                            throw new ArgumentException($"Too many addresses in /jit/resolve request ({addrs.Count} > {MaxJitResolveAddresses}).");
+                            throw new ArgumentException($"Too many addresses in {path} request ({addrs.Count} > {MaxJitResolveAddresses}).");
                         }
                         bool sig = body.Value<bool?>("signature") ?? false;
-                        payload = await _mainThread.RunAsync(() => JitResolver.ResolveBatch(addrs, sig), timeoutMs: 30000).ConfigureAwait(false);
+                        payload = await _mainThread.RunAsync(() => Il2CppSymbolResolver.ResolveBatch(addrs, sig), timeoutMs: 30000).ConfigureAwait(false);
                     }
                     else if (method == "POST" && path == "/etw/marker")
                     {

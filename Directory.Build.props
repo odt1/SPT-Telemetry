@@ -1,13 +1,14 @@
 <Project>
   <!--
-    Self-contained SPT 4.1 client mod build configuration.
+    Self-contained SPT 5.0 IL2CPP client mod & NativeAOT host build configuration.
     Nothing above this repository is imported.
 
-    Where SPT is installed (the folder with EscapeFromTarkov.exe and SPT_Runtime), resolved in order:
-      1. -p:SptPath=D:\Games\SPT on the command line
+    Where SPT 5.0 is installed (the folder with EscapeFromTarkov.exe, GameAssembly.dll, and SPT_Runtime),
+    resolved in order:
+      1. -p:SptPath=D:\Games\SPT5 on the command line
       2. Spt.User.props next to this file (git-ignored; copy from Spt.User.props.example)
       3. the SPT_PATH environment variable
-      4. C:\Games\SPT
+      4. C:\Games\SPT5
   -->
   <Import Project="$(MSBuildThisFileDirectory)Spt.User.props" Condition="Exists('$(MSBuildThisFileDirectory)Spt.User.props')" />
 
@@ -19,23 +20,28 @@
     <ModName>Telemetry</ModName>
     <ModAuthor>ODT</ModAuthor>
     <ModGuid>com.odt.telemetry</ModGuid>
-    <Version>2.0.3</Version>
+    <Version>3.0.0-alpha.1</Version>
     <ModLicense>MIT</ModLicense>
   </PropertyGroup>
 
   <PropertyGroup>
-    <!--
-      The SPT release this mod is built against. The client references the install's own spt-*.dll.
-    -->
-    <SptVersion>4.1.7</SptVersion>
+    <!-- SPT 5.0 package pins. Keep in sync with nuget.sp-tushonka.com. -->
+    <SptVersion>5.0.0</SptVersion>
+    <SptBepInExVersion>6.0.0-be.94</SptBepInExVersion>
+    <SptGameLibsVersion>1.3.5.1-48982.8</SptGameLibsVersion>
+    <SptDoctorAnalyzersVersion>1.0.1</SptDoctorAnalyzersVersion>
 
     <SptPath Condition="'$(SptPath)' == '' and '$(SPT_PATH)' != ''">$(SPT_PATH)</SptPath>
-    <SptPath Condition="'$(SptPath)' == ''">C:\Games\SPT</SptPath>
+    <SptPath Condition="'$(SptPath)' == ''">C:\Games\SPT5</SptPath>
     <!-- Normalized copy used by build/*.targets. SptPath itself cannot be rewritten when passed as -p:SptPath=... -->
     <SptRoot>$([MSBuild]::EnsureTrailingSlash('$(SptPath)'))</SptRoot>
 
     <!-- Copy Debug builds into the install on every build. Release builds only stage for packaging. -->
     <SptDeploy Condition="'$(SptDeploy)' == ''">true</SptDeploy>
+    <!-- false = NuGet-first client refs (recommended); true = direct references from SptRoot\BepInEx\interop. -->
+    <SptUseLocalRefs Condition="'$(SptUseLocalRefs)' == ''">false</SptUseLocalRefs>
+    <!-- true = attach SptIl2CppDoctor.Analyzers alongside SPTushonka.Analyzers.IL2CPP in auto coexistence mode. -->
+    <SptEnableDoctorAnalyzers Condition="'$(SptEnableDoctorAnalyzers)' == ''">true</SptEnableDoctorAnalyzers>
 
     <SptToolchainDir>$(MSBuildThisFileDirectory)build\</SptToolchainDir>
     <SptRepoRoot>$(MSBuildThisFileDirectory)</SptRepoRoot>

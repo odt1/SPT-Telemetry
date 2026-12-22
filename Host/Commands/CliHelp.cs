@@ -38,11 +38,12 @@ internal static class CliHelp
     }
 
     public static string GetOverviewText() => """
-ODT-Telemetry v2.0 CLI (self-contained native win-x64 executable, zero Python/.NET runtime required)
+ODT-Telemetry v3.0 CLI (self-contained native win-x64 executable, zero Python/.NET runtime required)
 
 WHAT IT IS
-  Universal diagnostics, crash forensics, GPU/shader profiling, and A/B benchmarking suite for
-  SPT 4.1.x / Unity 2022.3.43f1 / BepInEx 5. Works in two modes:
+  Universal diagnostics, crash forensics, IL2CPP/CoreCLR profiling, and A/B benchmarking suite for
+  SPT 5.0 (EFT 1.3.5.1+ IL2CPP / Unity 6000.5.7f1 / BepInEx 6 / CoreCLR .NET 10), with full
+  backwards-compatible offline forensics for legacy SPT 4.1 bundles. Works in two modes:
     1) Offline forensics on any player .zip, extracted capture dir, raw-log dir, or crash_raw.json
        (zero game connection, zero external tools required).
     2) Live control plane against a running client on http://127.0.0.1:7777 (opt-in in BepInEx F12).
@@ -86,7 +87,7 @@ also require Enable Remote Control in F12; [ADMIN] = Administrator PowerShell ne
   action        Execute any live domain/verb control action (pose, weather, bots, raid, menu, UI)
   gpuprobe      Time-boxed 4-frame D3D11 GPU timestamp + RT CPU + vtable + ComputeBuffer profiler
   probe         Time-boxed surgical Harmony C# method profiler (4 built-in presets or custom spec)
-  alloc         Time-boxed native Mono BDWGC allocation profiler (OdtAllocProf.dll, MB/s + stacks)
+  alloc         Time-boxed CoreCLR .NET 10 EventListener + IL2CPP Boehm GC allocation profiler
   bench         List, validate, or run bracketed interleaved A/B sweeps (camera_pan + screenshots)
   capture       Live QPC-aligned capture [ADMIN for --wpr / --presentmon] with SUMMARY + REPORT.html
   smoke         Automated multi-raid load/soak/unload + optional post-raid static leak soak test
@@ -424,9 +425,9 @@ USAGE
 
 DESCRIPTION
   Reads one or more diagnostic domain snapshots either LIVE from http://127.0.0.1:7777 or OFFLINE
-  from a capture/zip (--from <cap>). Run 'telem help domains' for an in-depth guide to all 15 domains:
-    mods, configs, player_state, shadows, scene, mipstreaming, culling, memory, bots, harmony,
-    leaks, errors, hangs, session_raids, ui
+  from a capture/zip (--from <cap>). Run 'telem help domains' for an in-depth guide to all 16 domains:
+    mods, configs, player_state, il2cpp, shadows, scene, mipstreaming, culling, memory, bots,
+    harmony, leaks, errors, hangs, session_raids, ui
 
 OPTIONS
   <d1,d2,...>       One or more comma-separated domain names
@@ -475,11 +476,12 @@ USAGE
 
 DESCRIPTION
   Offline native crash forensic resolver for OdtHangWatch crash dumps:
-    1) Symbolizes native module+RVA stack frames via WDK dbghelp.dll against offline PDBs
-    2) Disassembles the faulting code bytes around RIP in-process via Iced (works for PE, Mono JIT,
-       and native code caves)
-    3) Queries Windows System Event Log for Display Event 4101 GPU TDR resets within +/- 10 minutes
-    4) Optionally resolves Mono BDWGC bitmap descriptor in R14 if gcdescr.exe is available
+    1) Symbolizes GameAssembly.dll+RVA IL2CPP frames offline via methods.tsv (zero PDB required)
+    2) Symbolizes native module+RVA stack frames via WDK dbghelp.dll against offline PDBs
+    3) Disassembles the faulting code bytes around RIP in-process via Iced (works for IL2CPP, PE,
+       CoreCLR/Mono JIT, and native code caves)
+    4) Queries Windows System Event Log for Display Event 4101 GPU TDR resets within +/- 10 minutes
+    5) Optionally resolves legacy SPT 4.1 Mono BDWGC bitmap descriptors in R14 if gcdescr.exe exists
 
 OPTIONS
   <target>          Path to crash_raw.json, CrashReport-*.zip, or capture directory
@@ -489,7 +491,7 @@ OPTIONS
   -o, --out <file>  Write Markdown/JSON output to a file
 
 EXAMPLES
-  telem crash C:\Games\SPT\BepInEx\plugins\ODT-Telemetry\captures\CrashReport-20261213.zip --html
+  telem crash C:\Games\SPT5\BepInEx\plugins\ODT-Telemetry\captures\CrashReport-20261222.zip --html
   telem crash crash_raw.json --symbols srv*C:\symbols --html
 """,
 
@@ -650,9 +652,10 @@ USAGE
   telem alloc [--duration 5] [-o <file>]
 
 DESCRIPTION
-  Time-boxed native Mono BDWGC allocation profiler backed by OdtAllocProf.dll. Measures exact live
-  allocation MB/s broken down by managed type and call stack, then completely detaches its runtime
-  hooks when finished so idle overhead returns to 0%. Requires Enable Remote Control in F12.
+  Time-boxed CoreCLR .NET 10 EventListener + IL2CPP Boehm GC allocation profiler (zero native DLL).
+  Subscribes to Microsoft-Windows-DotNETRuntime GCAllocationTick/GCStart/ExceptionThrown strictly
+  during the profiling window, records Boehm GC heap & Il2CppObjectPool deltas, and detaches cleanly
+  on finish so idle overhead returns to 0%. Requires Enable Remote Control in F12.
 
 OPTIONS
   --duration SEC    Profiling window in seconds, clamped to 0.5..60.0 (default: 5.0)
@@ -928,6 +931,12 @@ Combine multiple domains in one call: `telem snap mods,errors,memory,mipstreamin
     Captures: Root Unity Canvas inventory (with owner_mod_guid attribution), Canvas.willRenderCanvases
               subscribers, and results of the latest timed ui/capture rebuild audit (redundant
               RectTransform setter percentage and top LayoutRebuilder.MarkLayoutForRebuild callers).
+
+16. il2cpp  (Il2CppDiagDomain - SPT 5.0)
+    Params  : (none)
+    Captures: IL2CPP Boehm GC vs CoreCLR .NET 10 GC heaps, Il2CppObjectPool live wrapper counts,
+              MethodAddressToToken.db zero-PDB GameAssembly.dll symbolizer status, loaded interop
+              assembly count, UnityExplorerXDX detection, and tushonka.log / tushonka.fault.*.log.
 """;
 
     private static string GetActionsHelp() => """
@@ -997,6 +1006,10 @@ WATCHDOGS, UI & DEBUG DOMAINS
                         Body: {"ms":2500,"mode":"managed"}
   debug/burst           Trigger an on-demand OdtHangWatch stack-sampling burst.
                         Body: {"samples":20,"interval_ms":30}
+
+IL2CPP DOMAIN (SPT 5.0)
+  il2cpp/resolve_rva    Resolve one or more hex GameAssembly.dll RVAs or VAs live via MethodAddressToToken.db.
+                        Body: {"rva":"0x6C2000","signature":true} | {"addresses":["0x..."]}
 """;
 
     private static string GetMutatorsHelp() => """
@@ -1084,7 +1097,8 @@ ODT-TELEMETRY v2.0 - MUTATORS, EXPERIMENT SPEC & PROBE SPEC
 ODT-TELEMETRY v2.0 - ENVIRONMENT, SAFE DEFAULTS & OPERATIONAL RULES
 
 1. ENVIRONMENT VARIABLES (all optional)
-   TELEM_SPT_PATH / SPT_PATH   SPT install root (auto-detected from parent dir, else C:\Games\SPT)
+   TELEM_SPT_PATH / SPT_PATH   SPT install root (auto-detected from parent dir, else C:\Games\SPT5)
+   TELEM_IL2CPP_METHODS_TSV    Optional path to offline EFT methods.tsv for GameAssembly.dll crash symbols
    TELEM_CAPTURES_DIR          Captures root for latest[~N] and list (default: <SPT>\BepInEx\plugins\ODT-Telemetry\captures)
    TELEM_SYMBOLS_PATH          Offline _NT_SYMBOL_PATH for xperf & crash PDBs (default: srv*C:\symbols)
    TELEM_DUCKDB_EXE            Override path to optional duckdb.exe (needed only for 'telem sql')

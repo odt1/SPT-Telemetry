@@ -49,8 +49,7 @@ internal sealed class SessionHeartbeatRing
         }
         catch { }
 
-        double monoMb = 0.0;
-        try { monoMb = Profiler.GetMonoUsedSizeLong() / BytesPerMb; } catch { }
+        double monoMb = Il2CppSymbolResolver.GetBoehmUsedMb();
 
         // AssetBundle.GetAllLoadedAssetBundles() allocates a managed array across all loaded bundles;
         // sample at 10 s in menu/hideout and throttle to 60 s during active raid gameplay.

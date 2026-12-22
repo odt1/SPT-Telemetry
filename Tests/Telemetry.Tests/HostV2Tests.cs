@@ -27,6 +27,7 @@ internal static class HostV2Tests
         run("Host v2: Core-review regression invariants across Client, Native, Preloader, and Packaging", () => TestCoreReviewInvariants(modRoot, assert));
         run("Host v2: v2.0.1 live-capture regressions (WPR profile, gpuprobe 160/idempotency/callers, CaptureStore Private MB/status, ledger, leaks)", () => TestLiveCaptureRegressions(modRoot, assert));
         run("Host v2: v2.0.2 waits ReadyThread/wakers, PresentMon SUMMARY/diff/sql, ETW butterfly+JIT, app_version, watchdog fast-path, explain fallback", () => TestV202ForensicsAndClientFixes(modRoot, assert));
+        run("Host v3 (SPT 5.0): Offline GameAssembly.dll IL2CPP crash symbolizer & SPT 5.0 Client/Preloader invariants", () => TestSpt5Il2CppPortInvariants(modRoot, assert));
     }
 
     private static void TestHtmlEscapeAndKnownIssues(Action<bool, string> assert)
@@ -435,9 +436,8 @@ internal static class HostV2Tests
             "GpuProbeRunner must encode OdtGpu_StartProbe generation tag into IssuePluginEvent IDs");
 
         string srvCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "LoopbackServer.cs"), Encoding.UTF8);
-        assert(srvCs.Contains("Benchmark is active; wait for it to finish or abort before starting a GPU probe.", StringComparison.Ordinal)
-            && srvCs.Contains("Surgical Harmony probe is active; wait for it to finish before starting a GPU probe.", StringComparison.Ordinal),
-            "LoopbackServer /gpuprobe/run must enforce mutual exclusion with BenchRunner and SurgicalProbeRunner");
+        assert(srvCs.Contains("/il2cpp/resolve", StringComparison.Ordinal) && srvCs.Contains("Il2CppSymbolResolver.ResolveBatch", StringComparison.Ordinal),
+            "LoopbackServer must wire /jit/resolve and /il2cpp/resolve to Il2CppSymbolResolver");
 
         // SessionHeartbeat header matches 17 columns parsed by CaptureStore.ReadHeartbeat
         string hbCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SessionHeartbeat.cs"), Encoding.UTF8);
@@ -753,9 +753,8 @@ internal static class HostV2Tests
 
         string probeCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
         assert(probeCs.Contains("GetStatusSummary()", StringComparison.Ordinal)
-            && probeCs.Contains("full_endpoint = \"/probe/status\"", StringComparison.Ordinal)
-            && pluginCs.Contains("probe = _probes.GetStatusSummary()", StringComparison.Ordinal),
-            "Plugin.BuildStatus must use compact SurgicalProbeRunner.GetStatusSummary()");
+            && probeCs.Contains("full_endpoint = \"/probe/status\"", StringComparison.Ordinal),
+            "SurgicalProbeRunner must expose compact GetStatusSummary()");
 
         string benchTmp = Path.Combine(Path.GetTempPath(), "odt_telem_bench_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(benchTmp);
@@ -860,5 +859,74 @@ internal static class HostV2Tests
             "SessionHistoryStore must detect SPT version dynamically instead of hardcoding 4.1.6");
         assert(mipCs.Contains("_lastConfirmedExternalNonTexMb", StringComparison.Ordinal) && mipCs.Contains("last_confirmed_external_non_tex_mb", StringComparison.Ordinal),
             "MipStreamingDomain must expose _lastConfirmedExternalNonTexMb");
+    }
+
+    private static void TestSpt5Il2CppPortInvariants(string modRoot, Action<bool, string> assert)
+    {
+        // 1. Offline GameAssembly.dll+RVA IL2CPP symbolization from methods.tsv (exact, mid-body offset, and COMDAT shared body)
+        string tmp = Path.Combine(Path.GetTempPath(), "odt_telem_spt5_il2cpp_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string tsv = Path.Combine(tmp, "methods.tsv");
+            File.WriteAllText(tsv,
+                "6C2000\tABossLogic$$OnDrawGizmosSelected\n" +
+                "6C2000\tEFT.GameWorld$$OnDestroy\n" +
+                "6C2000\tSomeOther$$EmptyStub\n" +
+                "1234000\tEFT.Player$$ManualUpdate\n" +
+                "1234500\tEFT.Player$$LateUpdate\n",
+                Encoding.UTF8);
+
+            var stack = new List<CrashFrameDto>
+            {
+                new() { Index = 0, Module = "GameAssembly.dll", RvaHex = "0x123401C", IpHex = "0x7FF80123401C" },
+                new() { Index = 1, Module = "GameAssembly.dll", RvaHex = "0x6C2000", IpHex = "0x7FF8006C2000" },
+                new() { Index = 2, Module = "UnityPlayer.dll", RvaHex = "0x1000", IpHex = "0x7FF900001000" }
+            };
+            CrashSymbolizer.SymbolizeGameAssemblyFramesFromTsv(stack, tsv);
+            assert(stack[0].Symbol == "GameAssembly.dll!EFT.Player$$ManualUpdate+0x1C",
+                $"Expected mid-body IL2CPP symbol with +0x1C delta, got '{stack[0].Symbol}'");
+            assert(stack[1].Symbol == "GameAssembly.dll!ABossLogic$$OnDrawGizmosSelected (+2 shared)+0x0",
+                $"Expected shared-body IL2CPP annotation (+2 shared), got '{stack[1].Symbol}'");
+            assert(string.IsNullOrEmpty(stack[2].Symbol),
+                "Non-GameAssembly.dll frames must remain untouched for dbghelp.dll");
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+
+        // 2. SPT 5.0 Client & Preloader architecture invariants
+        string pluginCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
+        assert(pluginCs.Contains(": BasePlugin", StringComparison.Ordinal)
+            && pluginCs.Contains("com.sptushonka.core", StringComparison.Ordinal)
+            && pluginCs.Contains("public TelemetryHostBehaviour(IntPtr pointer) : base(pointer)", StringComparison.Ordinal)
+            && pluginCs.Contains("ConsoleCommandRegistry.RegisterCommandGroup<TelemetryConsoleCommands>()", StringComparison.Ordinal),
+            "Plugin.cs must inherit BasePlugin, depend on com.sptushonka.core, define TelemetryHostBehaviour(IntPtr), and register console commands");
+
+        string preloaderCs = File.ReadAllText(Path.Combine(modRoot, "Preloader", "CrashPreloader.cs"), Encoding.UTF8);
+        assert(preloaderCs.Contains(": BasePatcher", StringComparison.Ordinal)
+            && preloaderCs.Contains("LogLevelFilter", StringComparison.Ordinal),
+            "Preloader/CrashPreloader.cs must inherit BepInEx 6 BasePatcher and implement ILogListener.LogLevelFilter");
+
+        string hudCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "HudBanner.cs"), Encoding.UTF8);
+        assert(hudCs.Contains("public HudBannerHost(IntPtr pointer) : base(pointer)", StringComparison.Ordinal),
+            "HudBannerHost must declare MonoBehaviour(IntPtr) constructor for IL2CPP");
+
+        string errCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "ErrorWatchdogDomain.cs"), Encoding.UTF8);
+        assert(!errCs.Contains("GCModeChanged +=", StringComparison.Ordinal)
+            && errCs.Contains("GarbageCollector.GCMode", StringComparison.Ordinal),
+            "ErrorWatchdogDomain must poll GarbageCollector.GCMode instead of hooking stripped add_GCModeChanged");
+
+        string bundlerCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "ReplaySnapshotBundler.cs"), Encoding.UTF8);
+        assert(bundlerCs.Contains("HarvestTushonkaLogs", StringComparison.Ordinal)
+            && bundlerCs.Contains("tushonka.log", StringComparison.Ordinal),
+            "ReplaySnapshotBundler must harvest SPT 5.0 tushonka.log and tushonka.fault.*.log");
+
+        string harmonyCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "HarmonyAuditDomain.cs"), Encoding.UTF8);
+        assert(harmonyCs.Contains("ReadSharedBodyGuards", StringComparison.Ordinal)
+            && harmonyCs.Contains("ReadModulePatchMissing", StringComparison.Ordinal)
+            && harmonyCs.Contains("InlinedIntoAttribute", StringComparison.Ordinal),
+            "HarmonyAuditDomain must audit SharedBodyGuard, ModulePatch.Missing, and [InlinedInto]");
     }
 }

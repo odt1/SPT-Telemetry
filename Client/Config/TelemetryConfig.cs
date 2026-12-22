@@ -1,5 +1,7 @@
 using BepInEx.Configuration;
+using BepInEx.Unity.IL2CPP.Configuration;
 using UnityEngine;
+using KeyboardShortcut = BepInEx.Unity.IL2CPP.Configuration.KeyboardShortcut;
 
 namespace OdtTelemetry.Config;
 
@@ -12,6 +14,7 @@ internal static class TelemetryConfig
 
     internal static ConfigEntry<bool> EnableHttpControlPlane;
     internal static ConfigEntry<bool> EnableRemoteControl;
+    internal static ConfigEntry<bool> EnableLiveCSharpEval;
     internal static ConfigEntry<int> ListenPort;
     internal static ConfigEntry<int> HostWatchPort;
     internal static ConfigEntry<bool> EnableFlightRecorder;
@@ -53,7 +56,13 @@ internal static class TelemetryConfig
             SectionServer,
             "Enable Remote Control",
             false,
-            "Off by default for safe end-user play. Enable to allow remote-control actions (/action/*: teleport, bots, weather, raid/menu control, config/member edits), A/B benchmarks (/bench/run and Ctrl+F10), surgical Harmony probes (/probe/run), and live Mono allocation profiling (/alloc/run). Toggleable live in F12.");
+            "Off by default for safe end-user play. Enable to allow remote-control actions (/action/*: config/member edits, RVA resolution, screenshots), A/B benchmarks (/bench/run and Ctrl+F10), surgical probes (/probe/run), and live CoreCLR allocation profiling (/alloc/run). Toggleable live in F12.");
+
+        EnableLiveCSharpEval = config.Bind(
+            SectionServer,
+            "Enable Live C# Eval",
+            false,
+            "Off by default (triple-gated behind HTTP Control Plane + Remote Control + this toggle). Allows live C# REPL evaluation via the UnityExplorerXDX bridge (Phase 2).");
 
         ListenPort = config.Bind(
             SectionServer,

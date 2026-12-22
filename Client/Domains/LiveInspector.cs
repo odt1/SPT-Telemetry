@@ -4,12 +4,15 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
-using BepInEx.Bootstrap;
+using Comfort.Common;
+using EFT;
+using EFT.CameraControl;
 using HarmonyLib;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.InteropTypes;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 using UnityEngine;
-using UnityEngine.Rendering.PostProcessing;
 using UnityEngine.SceneManagement;
 
 namespace OdtTelemetry.Domains;
@@ -144,8 +147,10 @@ internal static class LiveInspector
             throw new ArgumentException("Unfiltered find_objects on UnityEngine.GameObject can scan >1,000,000 scene objects and stall the game. Specify a narrower 'type', 'name_contains', 'scene', or pass 'allow_unfiltered': true.");
         }
 
+        var il2cppType = Il2CppType.From(targetType, throwOnFailure: false)
+            ?? throw new ArgumentException($"Type '{targetType.FullName}' is not registered in IL2CPP.");
         UnityEngine.Object[] found = UnityEngine.Object.FindObjectsByType(
-            targetType,
+            il2cppType,
             includeInactive ? FindObjectsInactive.Include : FindObjectsInactive.Exclude,
             FindObjectsSortMode.None);
         var results = new List<object>(Math.Min(found.Length, maxResults));
@@ -529,6 +534,21 @@ internal static class LiveInspector
     private static void SplitImplicitMemberChain(ref string typeName, ref string memberPath)
     {
         if (string.IsNullOrWhiteSpace(typeName)) return;
+
+        // SPT 5.0 live shorthands: @camera, @optic, @player, @gameworld, @host
+        if (typeName.StartsWith("@", StringComparison.Ordinal))
+        {
+            int dot = typeName.IndexOf('.');
+            if (dot > 1)
+            {
+                string rootAlias = typeName.Substring(0, dot);
+                string rest = typeName.Substring(dot + 1);
+                typeName = rootAlias;
+                memberPath = string.IsNullOrEmpty(memberPath) ? rest : (rest + "." + memberPath);
+            }
+            return;
+        }
+
         if (CoreDomain.ResolveType(typeName) != null) return;
 
         string candidateType = typeName;
@@ -549,6 +569,71 @@ internal static class LiveInspector
         }
     }
 
+    private static bool TryResolveShorthand(string alias, out object instance, out Type type, out string label)
+    {
+        instance = null;
+        type = null;
+        label = null;
+        if (string.IsNullOrWhiteSpace(alias) || alias[0] != '@') return false;
+
+        string key = alias.Trim().ToLowerInvariant();
+        if (key == "@camera" || key == "@cam")
+        {
+            Camera cam = null;
+            try { if (CameraManager.Exist && CameraManager.Instance != null) cam = CameraManager.Instance.Camera; } catch { }
+            if (cam == null) cam = Camera.main;
+            if (cam == null)
+            {
+                var all = Camera.allCameras;
+                if (all != null && all.Length > 0) cam = all[0];
+            }
+            if (cam == null) throw new KeyNotFoundException("@camera could not find an active Unity Camera.");
+            instance = cam;
+            type = cam.GetType();
+            label = $"@camera({cam.name})";
+            return true;
+        }
+        if (key == "@optic")
+        {
+            Camera cam = null;
+            try { if (CameraManager.Exist && CameraManager.Instance?.OpticCameraManager != null) cam = CameraManager.Instance.OpticCameraManager.Camera; } catch { }
+            if (cam == null) throw new KeyNotFoundException("@optic camera is not currently instantiated.");
+            instance = cam;
+            type = cam.GetType();
+            label = $"@optic({cam.name})";
+            return true;
+        }
+        if (key == "@player")
+        {
+            var mp = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance?.MainPlayer : null;
+            if (mp == null) throw new KeyNotFoundException("@player is null (not currently in raid/hideout).");
+            instance = mp;
+            type = mp.GetType();
+            label = $"@player({mp.Profile?.Nickname ?? mp.name})";
+            return true;
+        }
+        if (key == "@gameworld" || key == "@gw")
+        {
+            var gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+            if (gw == null) throw new KeyNotFoundException("@gameworld is not currently instantiated.");
+            instance = gw;
+            type = gw.GetType();
+            label = $"@gameworld({gw.LocationId ?? gw.GetType().Name})";
+            return true;
+        }
+        if (key == "@host")
+        {
+            var host = Plugin.HostObject;
+            if (host == null) throw new KeyNotFoundException("@host GameObject is not available.");
+            instance = host;
+            type = host.GetType();
+            label = $"@host({host.name})";
+            return true;
+        }
+
+        throw new ArgumentException($"Unknown inspect shorthand '{alias}'. Supported: @camera, @optic, @player, @gameworld, @host.");
+    }
+
     private static void ResolveInspectRoot(
         string typeName,
         string path,
@@ -559,6 +644,12 @@ internal static class LiveInspector
         out Type type,
         out string label)
     {
+        if (!string.IsNullOrWhiteSpace(typeName) && typeName[0] == '@' &&
+            TryResolveShorthand(typeName, out instance, out type, out label))
+        {
+            return;
+        }
+
         Type resolvedType = !string.IsNullOrWhiteSpace(typeName) ? CoreDomain.ResolveType(typeName) : null;
         if (!string.IsNullOrWhiteSpace(typeName) && resolvedType == null)
             throw new TypeLoadException($"Type '{typeName}' could not be resolved.");
@@ -572,8 +663,10 @@ internal static class LiveInspector
             {
                 throw new ArgumentException("instance_id lookup requires a concrete UnityEngine.Object 'type' (e.g. GameObject, Camera) or explicit 'scan_all': true to avoid scanning every loaded Unity object.");
             }
+            var il2cppSearch = Il2CppType.From(searchType, throwOnFailure: false)
+                ?? throw new ArgumentException($"Type '{searchType.FullName}' is not registered in IL2CPP.");
             UnityEngine.Object hit = null;
-            foreach (var obj in Resources.FindObjectsOfTypeAll(searchType))
+            foreach (var obj in Resources.FindObjectsOfTypeAll(il2cppSearch))
             {
                 if (obj != null && obj.GetInstanceID() == instanceId.Value)
                 {
@@ -613,7 +706,9 @@ internal static class LiveInspector
 
         if (typeof(Component).IsAssignableFrom(resolvedType))
         {
-            var comp = go.GetComponent(resolvedType);
+            var il2cppCompType = Il2CppType.From(resolvedType, throwOnFailure: false)
+                ?? throw new ArgumentException($"Component type '{resolvedType.FullName}' is not registered in IL2CPP.");
+            var comp = go.GetComponent(il2cppCompType);
             if (comp == null)
                 throw new KeyNotFoundException($"Component '{resolvedType.FullName}' not found on GameObject '{path}'.");
             instance = comp;
@@ -642,7 +737,6 @@ internal static class LiveInspector
         string rootName = slashIdx >= 0 ? normalized.Substring(0, slashIdx) : normalized;
         string childPath = slashIdx >= 0 ? normalized.Substring(slashIdx + 1) : null;
 
-        var roots = new List<GameObject>(64);
         int sceneCount = SceneManager.sceneCount;
         for (int i = 0; i < sceneCount; i++)
         {
@@ -650,17 +744,17 @@ internal static class LiveInspector
             if (!string.IsNullOrEmpty(sceneFilter) &&
                 scene.name.IndexOf(sceneFilter, StringComparison.OrdinalIgnoreCase) < 0)
                 continue;
-            var hit = FindInSceneByPath(scene, rootName, childPath, roots);
+            var hit = FindInSceneByPath(scene, rootName, childPath);
             if (hit != null) return hit;
         }
 
         if (string.IsNullOrEmpty(sceneFilter) ||
             "DontDestroyOnLoad".IndexOf(sceneFilter, StringComparison.OrdinalIgnoreCase) >= 0)
         {
-            var mgr = Chainloader.ManagerObject;
+            var mgr = Plugin.HostObject;
             if (mgr != null && mgr.scene.IsValid())
             {
-                var ddolHit = FindInSceneByPath(mgr.scene, rootName, childPath, roots);
+                var ddolHit = FindInSceneByPath(mgr.scene, rootName, childPath);
                 if (ddolHit != null) return ddolHit;
             }
         }
@@ -668,13 +762,13 @@ internal static class LiveInspector
         return null;
     }
 
-    private static GameObject FindInSceneByPath(Scene scene, string rootName, string childPath, List<GameObject> rootsBuffer)
+    private static GameObject FindInSceneByPath(Scene scene, string rootName, string childPath)
     {
         if (!scene.IsValid() || !scene.isLoaded) return null;
-        rootsBuffer.Clear();
-        scene.GetRootGameObjects(rootsBuffer);
+        var rootsBuffer = scene.GetRootGameObjects();
+        if (rootsBuffer == null) return null;
 
-        for (int i = 0; i < rootsBuffer.Count; i++)
+        for (int i = 0; i < rootsBuffer.Length; i++)
         {
             var root = rootsBuffer[i];
             if (root == null || !string.Equals(root.name, rootName, StringComparison.Ordinal)) continue;
@@ -684,7 +778,7 @@ internal static class LiveInspector
         }
 
         string[] segments = childPath != null ? childPath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries) : null;
-        for (int i = 0; i < rootsBuffer.Count; i++)
+        for (int i = 0; i < rootsBuffer.Length; i++)
         {
             var root = rootsBuffer[i];
             if (root == null || !string.Equals(root.name, rootName, StringComparison.OrdinalIgnoreCase)) continue;
@@ -828,7 +922,6 @@ internal static class LiveInspector
         if (instance == null) return false;
         if (instance is Renderer && (propName == "material" || propName == "materials")) return true;
         if (instance is MeshFilter && propName == "mesh") return true;
-        if (instance is PostProcessVolume && propName == "profile") return true;
         return false;
     }
 

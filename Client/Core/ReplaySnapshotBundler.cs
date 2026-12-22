@@ -17,6 +17,7 @@ using EFT.Settings.Graphics;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Domains;
+using SPTushonka.Reflection.Il2Cpp;
 using UnityEngine;
 using UnityEngine.Profiling;
 using UnityEngine.SceneManagement;
@@ -139,10 +140,13 @@ internal static class ReplaySnapshotBundler
         ReferenceLoopHandling = ReferenceLoopHandling.Ignore
     };
 
+    internal static RenderTexture[] SharedRenderTexturesForBundle;
+
     private static readonly (string SnapshotName, string FileName, Dictionary<string, string> Query, bool BackgroundSafe)[] DomainSnapshots =
     {
         ("errors", "errors.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("hangs", "hangs.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
+        ("il2cpp", "il2cpp.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("session_raids", "session_raids.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("bots", "bots.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("mods", "mods.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), true),
@@ -209,14 +213,14 @@ internal static class ReplaySnapshotBundler
 
             if (registry != null)
             {
-                // Share a single Resources.FindObjectsOfTypeAll<RenderTexture>() scan across mipstreaming + scene.
+                // Share a single Resources.FindObjectsOfTypeAll<RenderTexture>() scan across domains.
                 try
                 {
-                    RenderShadowsDomain.SharedRenderTexturesForBundle = Resources.FindObjectsOfTypeAll<RenderTexture>();
+                    SharedRenderTexturesForBundle = Resources.FindObjectsOfTypeAll<RenderTexture>();
                 }
                 catch
                 {
-                    RenderShadowsDomain.SharedRenderTexturesForBundle = null;
+                    SharedRenderTexturesForBundle = null;
                 }
 
                 try
@@ -267,7 +271,7 @@ internal static class ReplaySnapshotBundler
                 }
                 finally
                 {
-                    RenderShadowsDomain.SharedRenderTexturesForBundle = null;
+                    SharedRenderTexturesForBundle = null;
                 }
             }
         }
@@ -979,7 +983,7 @@ internal static class ReplaySnapshotBundler
         }
         catch { }
 
-        bool isHeadless = RaidControlDomain.IsHeadlessRuntime();
+        bool isHeadless = Il2CppSymbolResolver.IsHeadlessRuntime();
         string qualityName = null;
         try
         {
@@ -997,9 +1001,10 @@ internal static class ReplaySnapshotBundler
                 var g = Singleton<SettingsManager>.Instance?.Graphics?.Settings;
                 if (g != null)
                 {
+                    var gq = g.GraphicsQuality?.Value;
                     eftGraphics = new
                     {
-                        graphics_quality = g.GraphicsQuality?.Value,
+                        graphics_quality = (gq != null && gq.HasValue) ? (int?)gq.Value : null,
                         texture_quality = g.TextureQuality?.Value,
                         shadows_quality = g.ShadowsQuality?.Value,
                         clouds_quality = g.CloudsQuality?.Value.ToString(),
@@ -1013,7 +1018,6 @@ internal static class ReplaySnapshotBundler
                         anisotropic_filtering = g.AnisotropicFiltering?.Value.ToString(),
                         overall_visibility = g.OverallVisibility?.Value,
                         lod_bias = g.LodBias?.Value,
-                        mip_streaming = g.MipStreaming?.Value,
                         mip_streaming_buffer_size = g.MipStreamingBufferSize?.Value,
                         mip_streaming_io_count = g.MipStreamingIOCount?.Value,
                         ssao = g.Ssao?.Value.ToString(),
@@ -1022,8 +1026,9 @@ internal static class ReplaySnapshotBundler
                         nvidia_reflex = g.NVidiaReflex?.Value.ToString(),
                         high_quality_fog = g.HighQualityFog?.Value,
                         grass_shadow = g.GrassShadow?.Value,
+                        area_lights_instancing = g.AreaLightsInstancing?.Value,
                         high_quality_color = g.HighQualityColor?.Value,
-                        volumetric_light = g.VolumetricLight?.Value,
+                        volumetric_light = g.VolumetricLight?.Value.ToString(),
                         dlss_mode = g.DLSSMode?.Value.ToString(),
                         dlss_preset = g.DLSSPreset?.Value.ToString(),
                         fsr2_mode = g.FSR2Mode?.Value.ToString(),
@@ -1105,9 +1110,12 @@ internal static class ReplaySnapshotBundler
                 dxgi_vram_nonlocal_budget_mb = dxgiVramNonlocalBudgetMb,
                 unity_total_allocated_mb = Math.Round(Profiler.GetTotalAllocatedMemoryLong() / mb, 2),
                 unity_total_reserved_mb = Math.Round(Profiler.GetTotalReservedMemoryLong() / mb, 2),
-                mono_used_mb = Math.Round(Profiler.GetMonoUsedSizeLong() / mb, 2),
-                mono_heap_mb = Math.Round(Profiler.GetMonoHeapSizeLong() / mb, 2),
+                mono_used_mb = Math.Round(Il2CppSymbolResolver.GetBoehmUsedMb(), 2),
+                mono_heap_mb = Math.Round(Il2CppSymbolResolver.GetBoehmHeapMb(), 2),
+                boehm_used_mb = Math.Round(Il2CppSymbolResolver.GetBoehmUsedMb(), 2),
+                boehm_heap_mb = Math.Round(Il2CppSymbolResolver.GetBoehmHeapMb(), 2),
                 gc_total_mb = Math.Round(GC.GetTotalMemory(false) / mb, 2),
+                coreclr_heap_mb = Math.Round(GC.GetTotalMemory(false) / mb, 2),
                 gc_mode = GarbageCollector.GCMode.ToString(),
                 gc_incremental = GarbageCollector.isIncremental,
                 gc_gen0_count = GC.CollectionCount(0),
@@ -1210,7 +1218,7 @@ internal static class ReplaySnapshotBundler
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         bool inHideout = gw is HideoutGameWorld;
         Player mp = gw != null ? gw.MainPlayer : null;
-        bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
+        bool inRaid = Il2CppSymbolResolver.IsGameWorldInRaid(gw);
 
         object mainPlayerDto = null;
         if (mp != null)
@@ -1304,7 +1312,7 @@ internal static class ReplaySnapshotBundler
 
         var syncProc = gw?.SynchronizableObjectLogicProcessor;
         var syncByType = new Dictionary<string, int>(StringComparer.Ordinal);
-        void CountSync(List<EFT.SynchronizableObjects.SynchronizableObject> list)
+        void CountSync(Il2CppSystem.Collections.Generic.List<EFT.SynchronizableObjects.SynchronizableObject> list)
         {
             if (list == null) return;
             for (int i = 0; i < list.Count; i++)
@@ -1327,7 +1335,7 @@ internal static class ReplaySnapshotBundler
             location_id = gw.LocationId,
             registered_players = gw.RegisteredPlayers?.Count ?? 0,
             alive_players = gw.AllAlivePlayersList?.Count ?? 0,
-            all_players_ever_existed = gw._allPlayersEverExisted?.Count ?? 0,
+            all_players_ever_existed = gw._allPlayersEverExistedByProfileId?.Count ?? 0,
             active_sync_objects = syncProc?._activeSynchronizableObjects?.Count ?? 0,
             static_sync_objects = syncProc?._staticSynchronizableObjects?.Count ?? 0,
             sync_objects_by_type = syncByType
@@ -1341,7 +1349,7 @@ internal static class ReplaySnapshotBundler
             loaded_scenes = loadedScenes,
             game_world = gameWorldDto,
             main_player = mainPlayerDto,
-            notable_mods = ReflectionBridge.GetGraphicsModStates()
+            notable_mods = (object)null
         };
     }
 
@@ -1358,6 +1366,9 @@ internal static class ReplaySnapshotBundler
             copied.Add(CopyLogFileSafe(payload.UnityPlayerPrevLogPath, Path.Combine(logsDir, "Player-prev.log"), "unity_player_prev_log", MaxPrevLogBytes));
         }
         copied.Add(CopyLogFileSafe(payload.BepInExLogPath, Path.Combine(logsDir, "LogOutput.log"), "bepinex_log", MaxMainLogBytes));
+
+        // SPT 5.0 native loader / fault logs (tushonka.log & tushonka.fault.*.log)
+        HarvestTushonkaLogs(payload.GameRootPath, Path.GetDirectoryName(payload.BepInExLogPath), logsDir, copied);
 
         string latestEftDirName = null;
         var eftCopied = new List<object>();
@@ -1456,6 +1467,43 @@ internal static class ReplaySnapshotBundler
         catch { }
 
         return logsManifest;
+    }
+
+    internal static void HarvestTushonkaLogs(string gameRootPath, string bepInExRootPath, string logsDir, List<object> copied)
+    {
+        var searchDirs = new List<string>(2);
+        if (!string.IsNullOrWhiteSpace(bepInExRootPath) && Directory.Exists(bepInExRootPath)) searchDirs.Add(bepInExRootPath);
+        if (!string.IsNullOrWhiteSpace(gameRootPath) && Directory.Exists(gameRootPath)) searchDirs.Add(gameRootPath);
+
+        bool foundMain = false;
+        for (int i = 0; i < searchDirs.Count && !foundMain; i++)
+        {
+            string candidate = Path.Combine(searchDirs[i], "tushonka.log");
+            if (File.Exists(candidate))
+            {
+                copied?.Add(CopyLogFileSafe(candidate, Path.Combine(logsDir, "tushonka.log"), "tushonka_log", MaxMainLogBytes));
+                foundMain = true;
+            }
+        }
+
+        // Also harvest the most recent native fault report (tushonka.fault.*.log) if present
+        try
+        {
+            FileInfo latestFault = null;
+            for (int i = 0; i < searchDirs.Count; i++)
+            {
+                foreach (var f in new DirectoryInfo(searchDirs[i]).GetFiles("tushonka.fault.*.log"))
+                {
+                    if (latestFault == null || f.LastWriteTimeUtc > latestFault.LastWriteTimeUtc)
+                        latestFault = f;
+                }
+            }
+            if (latestFault != null)
+            {
+                copied?.Add(CopyLogFileSafe(latestFault.FullName, Path.Combine(logsDir, latestFault.Name), "tushonka_fault_log", MaxPrevLogBytes));
+            }
+        }
+        catch { }
     }
 
     private static object CopyLogFileSafe(string srcPath, string destPath, string kind, long maxBytes)

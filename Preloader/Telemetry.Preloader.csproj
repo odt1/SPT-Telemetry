@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>netstandard2.1</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>ODT-Telemetry.Preloader</AssemblyName>
     <RootNamespace>OdtTelemetry.Preloader</RootNamespace>
     <LangVersion>latest</LangVersion>
@@ -8,6 +8,7 @@
     <Nullable>disable</Nullable>
     <Deterministic>true</Deterministic>
     <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
     <DebugType Condition="'$(Configuration)' != 'Release'">portable</DebugType>
   </PropertyGroup>
 
@@ -16,15 +17,14 @@
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
 
-  <ItemGroup>
-    <Reference Include="$(SptRoot)BepInEx\core\BepInEx.dll" Private="false" />
-    <Reference Include="$(SptRoot)BepInEx\core\Mono.Cecil.dll" Private="false" />
+  <ItemGroup Condition="'$(SptUseLocalRefs)' != 'true'">
+    <PackageReference Include="BepInEx.Preloader.Core" Version="$(SptBepInExVersion)" IncludeAssets="compile" PrivateAssets="all" />
   </ItemGroup>
 
-  <Target Name="SptValidatePreloader" BeforeTargets="BeforeBuild;CoreCompile">
-    <Error Condition="!Exists('$(SptRoot)BepInEx\core\BepInEx.dll') or !Exists('$(SptRoot)BepInEx\core\Mono.Cecil.dll')"
-           Text="BepInEx core assemblies not found under '$(SptRoot)BepInEx\core\'. Pass -p:SptPath=&quot;D:\Games\SPT&quot;, set SPT_PATH, or create $(SptRepoRoot)Spt.User.props." />
-  </Target>
+  <ItemGroup Condition="'$(SptUseLocalRefs)' == 'true'">
+    <Reference Include="$(SptRoot)BepInEx\core\BepInEx.Core.dll" Private="false" />
+    <Reference Include="$(SptRoot)BepInEx\core\BepInEx.Preloader.Core.dll" Private="false" />
+  </ItemGroup>
 
   <Target Name="SptDeploy" AfterTargets="Build"
           Condition="'$(SptDeploy)' == 'true' and '$(Configuration)' == 'Debug' and '$(DesignTimeBuild)' != 'true'">

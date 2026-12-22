@@ -1,11 +1,16 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using BepInEx.Bootstrap;
+using System.Runtime.InteropServices;
+using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
+using Il2CppInterop.Common;
+using Il2CppInterop.Common.Attributes;
 using OdtTelemetry.Core;
+using SPTushonka.Reflection.Patching;
 
 namespace OdtTelemetry.Domains;
 
@@ -40,6 +45,8 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
         var perOwnerCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         var collisions = new List<(int OwnerCount, string Target, object Entry)>();
         var inlineSuspects = new List<(int IlSize, string Target, object Entry)>();
+        var sharedBodyPatched = new List<object>();
+        var rvaToTargets = new Dictionary<ulong, List<(string Target, string[] Owners)>>();
         var asyncTranspilerHazards = new List<object>();
         var allTargets = includeTargets ? new Dictionary<string, string[]>(StringComparer.Ordinal) : null;
         var typeOwners = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
@@ -150,20 +157,75 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
                 });
             }
 
-            // Detect Mono JIT inlining risk on small non-virtual, non-abstract methods (excluding NoInlining)
+            // SPT 5.0 IL2CPP native audit: inspect [CallerCount], [InlinedInto], [SharedBody], and native GameAssembly RVA.
             int ilSize = 0;
-            bool noInlining = false;
+            int? callerCount = null;
+            string[] inlinedIntoCallers = null;
+            int? sharedBodyCount = null;
+            ulong nativeRva = 0;
+
             try
             {
-                noInlining = (method.GetMethodImplementationFlags() & MethodImplAttributes.NoInlining) != 0;
+                var ccAttr = method.GetCustomAttribute<CallerCountAttribute>();
+                if (ccAttr != null) callerCount = ccAttr.Count;
             }
             catch { }
 
-            if (!method.IsVirtual && !method.IsAbstract)
+            try
             {
-                try { ilSize = method.GetMethodBody()?.GetILAsByteArray()?.Length ?? 0; }
-                catch { ilSize = 0; }
+                var inlAttr = method.GetCustomAttribute<InlinedIntoAttribute>();
+                if (inlAttr != null)
+                {
+                    inlinedIntoCallers = inlAttr.Callers ?? Array.Empty<string>();
+                }
+            }
+            catch { }
 
+            try
+            {
+                var sbAttr = method.GetCustomAttribute<SharedBodyAttribute>();
+                if (sbAttr != null)
+                {
+                    sharedBodyCount = sbAttr.Count;
+                    sharedBodyPatched.Add(new
+                    {
+                        target,
+                        shared_count = sbAttr.Count,
+                        sample_methods = sbAttr.Methods ?? Array.Empty<string>(),
+                        owners
+                    });
+                }
+            }
+            catch { }
+
+            nativeRva = TryReadNativeMethodRva(method);
+            if (nativeRva != 0)
+            {
+                if (!rvaToTargets.TryGetValue(nativeRva, out var rvaList))
+                {
+                    rvaList = new List<(string, string[])>();
+                    rvaToTargets[nativeRva] = rvaList;
+                }
+                rvaList.Add((target, owners));
+            }
+
+            if (inlinedIntoCallers != null || (callerCount.HasValue && callerCount.Value == 0))
+            {
+                inlineSuspects.Add((callerCount ?? 0, target, new
+                {
+                    target,
+                    caller_count = callerCount,
+                    inlined_into = inlinedIntoCallers ?? Array.Empty<string>(),
+                    native_rva = nativeRva != 0 ? $"0x{nativeRva:X}" : null,
+                    is_static = method.IsStatic,
+                    owners
+                }));
+            }
+            else if (!method.IsVirtual && !method.IsAbstract && !IsIl2CppWrapperMethod(method))
+            {
+                bool noInlining = false;
+                try { noInlining = (method.GetMethodImplementationFlags() & MethodImplAttributes.NoInlining) != 0; } catch { }
+                try { ilSize = method.GetMethodBody()?.GetILAsByteArray()?.Length ?? 0; } catch { ilSize = 0; }
                 if (!noInlining && ilSize > 0 && ilSize <= InlineSuspectIlBytes)
                 {
                     inlineSuspects.Add((ilSize, target, new
@@ -315,9 +377,21 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             .Select(s => s.Entry)
             .ToArray();
 
-        string[] depErrors = Chainloader.DependencyErrors != null
-            ? Chainloader.DependencyErrors.ToArray()
+        string[] depErrors = IL2CPPChainloader.Instance?.DependencyErrors != null
+            ? IL2CPPChainloader.Instance.DependencyErrors.ToArray()
             : Array.Empty<string>();
+        string[] modulePatchMissing = ReadModulePatchMissing();
+        object[] sharedBodyGuards = ReadSharedBodyGuards();
+        var nativeRvaCollisions = rvaToTargets
+            .Where(kv => kv.Value.Count >= 2)
+            .OrderByDescending(kv => kv.Value.Count)
+            .Select(kv => new
+            {
+                native_rva = $"0x{kv.Key:X}",
+                count = kv.Value.Count,
+                targets = kv.Value.Select(v => new { target = v.Target, owners = v.Owners }).ToArray()
+            })
+            .ToArray();
 
         if (collisionsOnly)
         {
@@ -325,11 +399,18 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             {
                 total_patched_methods = processedCount,
                 total_collisions = orderedCollisions.Length,
+                native_rva_collisions_count = nativeRvaCollisions.Length,
+                shared_body_patched_count = sharedBodyPatched.Count,
+                shared_body_guards_count = sharedBodyGuards.Length,
+                module_patch_missing_count = modulePatchMissing.Length,
                 gshared_hazards_count = gsharedHazards.Count,
                 async_transpiler_hazards_count = asyncTranspilerHazards.Count,
                 inline_suspects_count = orderedInline.Length,
                 per_owner_counts = orderedOwners,
                 chainloader_dependency_errors = depErrors,
+                module_patch_missing = modulePatchMissing,
+                shared_body_guards = sharedBodyGuards,
+                native_rva_collisions = nativeRvaCollisions,
                 collisions = orderedCollisions,
                 async_transpiler_hazards = asyncTranspilerHazards
             };
@@ -372,11 +453,19 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             {
                 total_patched_methods = processedCount,
                 total_collisions = orderedCollisions.Length,
+                native_rva_collisions_count = nativeRvaCollisions.Length,
+                shared_body_patched_count = sharedBodyPatched.Count,
+                shared_body_guards_count = sharedBodyGuards.Length,
+                module_patch_missing_count = modulePatchMissing.Length,
                 gshared_hazards_count = gsharedHazards.Count,
                 async_transpiler_hazards_count = asyncTranspilerHazards.Count,
                 inline_suspects_count = orderedInline.Length,
                 per_owner_counts = orderedOwners,
                 chainloader_dependency_errors = depErrors,
+                module_patch_missing = modulePatchMissing,
+                shared_body_guards = sharedBodyGuards,
+                shared_body_patched = sharedBodyPatched,
+                native_rva_collisions = nativeRvaCollisions,
                 collisions = orderedCollisions,
                 same_type_overlaps = sameTypeOverlaps,
                 subsystem_suspects = subsystemSuspects,
@@ -392,11 +481,19 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
         {
             total_patched_methods = processedCount,
             total_collisions = orderedCollisions.Length,
+            native_rva_collisions_count = nativeRvaCollisions.Length,
+            shared_body_patched_count = sharedBodyPatched.Count,
+            shared_body_guards_count = sharedBodyGuards.Length,
+            module_patch_missing_count = modulePatchMissing.Length,
             gshared_hazards_count = gsharedHazards.Count,
             async_transpiler_hazards_count = asyncTranspilerHazards.Count,
             inline_suspects_count = orderedInline.Length,
             per_owner_counts = orderedOwners,
             chainloader_dependency_errors = depErrors,
+            module_patch_missing = modulePatchMissing,
+            shared_body_guards = sharedBodyGuards,
+            shared_body_patched = sharedBodyPatched,
+            native_rva_collisions = nativeRvaCollisions,
             collisions = orderedCollisions,
             same_type_overlaps = sameTypeOverlaps,
             subsystem_suspects = subsystemSuspects,
@@ -405,6 +502,105 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
             async_transpiler_hazards = asyncTranspilerHazards,
             inline_suspects = orderedInline
         };
+    }
+
+    private static bool IsIl2CppWrapperMethod(MethodBase method)
+    {
+        try
+        {
+            return Il2CppInteropUtils.GetIl2CppMethodInfoPointerFieldForGeneratedMethod(method) != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static unsafe ulong TryReadNativeMethodRva(MethodBase method)
+    {
+        try
+        {
+            FieldInfo ptrField = Il2CppInteropUtils.GetIl2CppMethodInfoPointerFieldForGeneratedMethod(method);
+            if (ptrField == null) return 0;
+            object raw = ptrField.GetValue(null);
+            if (raw is not IntPtr methodInfoPtr || methodInfoPtr == IntPtr.Zero) return 0;
+            // First field of Il2CppMethodInfo is Il2CppMethodPointer methodPointer
+            IntPtr fnPtr = *(IntPtr*)methodInfoPtr;
+            if (fnPtr == IntPtr.Zero) return 0;
+            ulong va = unchecked((ulong)fnPtr.ToInt64());
+            ulong gaBase = Il2CppSymbolResolver.GameAssemblyBase;
+            ulong gaSize = Il2CppSymbolResolver.GameAssemblySize;
+            if (gaBase != 0 && va >= gaBase && va < gaBase + gaSize)
+            {
+                return va - gaBase;
+            }
+        }
+        catch { }
+        return 0;
+    }
+
+    private static string[] ReadModulePatchMissing()
+    {
+        try
+        {
+            FieldInfo fi = typeof(ModulePatch).GetField("Missing", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            if (fi?.GetValue(null) is IEnumerable<string> list)
+            {
+                return list.ToArray();
+            }
+        }
+        catch { }
+        return Array.Empty<string>();
+    }
+
+    private static object[] ReadSharedBodyGuards()
+    {
+        var results = new List<object>();
+        try
+        {
+            Type guardType = AccessTools.TypeByName("Il2CppInterop.HarmonySupport.SharedBodyGuard");
+            if (guardType == null) return Array.Empty<object>();
+            FieldInfo guardsField = guardType.GetField("_guards", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            if (guardsField?.GetValue(null) is not Array arr || arr.Length == 0) return Array.Empty<object>();
+
+            const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            FieldInfo methodField = guardType.GetField("_method", instFlags);
+            FieldInfo verdictsField = guardType.GetField("_verdicts", instFlags);
+            PropertyInfo patchesProp = guardType.GetProperty("Patches", instFlags);
+            PropertyInfo slotsProp = guardType.GetProperty("Slots", instFlags);
+
+            for (int i = 0; i < arr.Length; i++)
+            {
+                object g = arr.GetValue(i);
+                if (g == null) continue;
+                string methodName = methodField?.GetValue(g) as string ?? "(unknown)";
+                string patches = patchesProp?.GetValue(g) as string ?? string.Empty;
+                int slotsCount = (slotsProp?.GetValue(g) as Array)?.Length ?? 0;
+
+                int verdictsTotal = 0;
+                int skippedCount = 0;
+                if (verdictsField?.GetValue(g) is IEnumerable verdicts)
+                {
+                    foreach (object kv in verdicts)
+                    {
+                        verdictsTotal++;
+                        var valProp = kv?.GetType().GetProperty("Value");
+                        if (valProp?.GetValue(kv) is bool accepted && !accepted) skippedCount++;
+                    }
+                }
+
+                results.Add(new
+                {
+                    method = methodName,
+                    patches,
+                    slots_count = slotsCount,
+                    verdicts_total = verdictsTotal,
+                    skipped_foreign_calls = skippedCount
+                });
+            }
+        }
+        catch { }
+        return results.ToArray();
     }
 
     private static IEnumerable<string> ScanPatchesApiTouches(Patches info)

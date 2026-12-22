@@ -134,6 +134,8 @@ internal static class Program
         bool asJson = HasFlag(args, "--json");
         string spt = HostPaths.ResolveSptRoot();
         string caps = HostPaths.ResolveCapturesDir(spt);
+        string methodMap = HostPaths.FindMethodAddressToTokenDb(spt);
+        string methodsTsv = HostPaths.FindIl2CppMethodsTsv();
         string duck = HostPaths.FindDuckDbExe();
         string wpr = HostPaths.FindWprExe();
         string xperf = HostPaths.FindXperfExe();
@@ -150,6 +152,10 @@ internal static class Program
             sb.Append($"  \"spt_root\": {JsonStr(spt)},\n");
             sb.Append($"  \"captures_dir\": {JsonStr(caps)},\n");
             sb.Append($"  \"symbols_path\": {JsonStr(HostPaths.ResolveSymbolsPath())},\n");
+            sb.Append($"  \"il2cpp\": {{\n");
+            sb.Append($"    \"method_address_map\": {{ \"found\": {(methodMap != null ? "true" : "false")}, \"path\": {JsonStr(methodMap)} }},\n");
+            sb.Append($"    \"methods_tsv\": {{ \"found\": {(methodsTsv != null ? "true" : "false")}, \"path\": {JsonStr(methodsTsv)} }}\n");
+            sb.Append("  },\n");
             sb.Append($"  \"tools\": {{\n");
             sb.Append($"    \"duckdb\": {{ \"found\": {(duck != null ? "true" : "false")}, \"path\": {JsonStr(duck)} }},\n");
             sb.Append($"    \"wpr\": {{ \"found\": {(wpr != null ? "true" : "false")}, \"path\": {JsonStr(wpr)} }},\n");
@@ -162,11 +168,13 @@ internal static class Program
             return 0;
         }
 
-        Console.WriteLine("ODT-Telemetry Host Doctor (v2.0 Native)");
+        Console.WriteLine("ODT-Telemetry Host Doctor (v3.0 SPT 5.0 Native)");
         Console.WriteLine($"  Admin:         {admin}");
         Console.WriteLine($"  SPT Root:      {spt}");
         Console.WriteLine($"  Captures Dir:  {caps}");
         Console.WriteLine($"  Symbols:       {HostPaths.ResolveSymbolsPath()}");
+        Console.WriteLine($"  IL2CPP Map:    {methodMap ?? "(not found)"}");
+        Console.WriteLine($"  IL2CPP TSV:    {methodsTsv ?? "(not found)"}");
         Console.WriteLine($"  Control Plane: {(reachable ? $"reachable (v{ver}, remote_control={remoteCtrl})" : "not reachable")}");
         Console.WriteLine($"  DuckDB (opt):  {duck ?? "(not installed)"}");
         Console.WriteLine($"  WPR (opt):     {wpr ?? "(not installed)"}");

@@ -403,7 +403,7 @@ internal sealed class SessionRaidLedger
     private static MemSnap CaptureLightweightMemory()
     {
         var snap = new MemSnap();
-        try { snap.MonoHeapMb = Profiler.GetMonoUsedSizeLong() / BytesPerMb; } catch { }
+        snap.MonoHeapMb = Il2CppSymbolResolver.GetBoehmUsedMb();
         try { snap.NonStreamingMb = Texture.nonStreamingTextureMemory / BytesPerMb; } catch { }
         try { snap.MipUploadCount = Texture.streamingMipmapUploadCount; } catch { }
         try
@@ -460,7 +460,7 @@ internal sealed class SessionRaidLedger
         snap.RtMb = null;
         try
         {
-            var sharedRts = Domains.RenderShadowsDomain.SharedRenderTexturesForBundle;
+            var sharedRts = ReplaySnapshotBundler.SharedRenderTexturesForBundle;
             if (sharedRts != null)
             {
                 long rtBytes = 0;

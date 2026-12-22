@@ -14,13 +14,15 @@ namespace OdtTelemetry.Host.Forensics;
 
 /// <summary>
 /// Offline native crash forensic resolver (`telem crash <zip|crash_raw.json>`):
-/// 1) Symbolizes module+RVA stack frames against local PDBs (C:\symbols) via P/Invoke dbghelp.dll.
-/// 2) Disassembles the 64 code bytes around RIP in-process via Iced (NativeAOT-safe, works for JIT/code caves).
-/// 3) Queries Windows System Event Log for Display Event 4101 (nvlddmkm/amdkmdag TDR GPU resets).
-/// 4) Invokes gcdescr.exe (if present) when Mono GC frames (mono_add_process_object) appear with R14.
+/// 1) Symbolizes GameAssembly.dll+RVA IL2CPP frames offline via methods.tsv (zero PDB required).
+/// 2) Symbolizes native module+RVA stack frames against local PDBs (C:\symbols) via P/Invoke dbghelp.dll.
+/// 3) Disassembles the 64 code bytes around RIP in-process via Iced (NativeAOT-safe, works for IL2CPP/JIT/caves).
+/// 4) Queries Windows System Event Log for Display Event 4101 (nvlddmkm/amdkmdag TDR GPU resets).
+/// 5) Optionally invokes gcdescr.exe (if present) for legacy SPT 4.1 Mono GC crashes.
 /// </summary>
 internal static class CrashSymbolizer
 {
+    private const ulong MaxIl2CppBodyDeltaBytes = 0x100000UL;
     private const uint SYMOPT_UNDNAME = 0x00000002;
     private const uint SYMOPT_LOAD_LINES = 0x00000010;
     private const uint SYMOPT_FAVOR_COMPRESSED = 0x00800000;
@@ -114,14 +116,22 @@ internal static class CrashSymbolizer
         string symPath = string.IsNullOrWhiteSpace(symbolsPath) ? HostPaths.ResolveSymbolsPath() : symbolsPath;
         string root = string.IsNullOrWhiteSpace(sptRoot) ? HostPaths.ResolveSptRoot() : sptRoot;
 
-        // 1. In-process x86-64 disassembly around RIP using Iced (works on PE, MonoJIT, and NativeCaves!)
+        // 1. In-process x86-64 disassembly around RIP using Iced (works on IL2CPP, PE, MonoJIT, and NativeCaves!)
         if (!string.IsNullOrWhiteSpace(crash.RipCodeHex) && string.IsNullOrEmpty(crash.Disassembly))
         {
             ulong rip = ParseHex(crash.Registers.GetValueOrDefault("rip") ?? crash.Stack.FirstOrDefault()?.IpHex);
             crash.Disassembly = DisassembleAroundRip(crash.RipCodeHex, rip, crash.RipCodeOffset);
         }
 
-        // 2. Offline PDB symbolization via dbghelp.dll on Windows
+        // 2. Offline SPT 5.0 IL2CPP GameAssembly.dll+RVA symbolization via methods.tsv (zero PDB required)
+        if (crash.Stack.Count > 0)
+        {
+            string methodsTsv = HostPaths.FindIl2CppMethodsTsv();
+            if (!string.IsNullOrEmpty(methodsTsv))
+                SymbolizeGameAssemblyFramesFromTsv(crash.Stack, methodsTsv);
+        }
+
+        // 3. Offline PDB symbolization via dbghelp.dll on Windows (for UnityPlayer, OS, drivers, native plugins)
         if (OperatingSystem.IsWindows() && crash.Stack.Count > 0 && crash.Modules.Count > 0)
             SymbolizeStackWithDbgHelp(crash, symPath, root);
 
@@ -194,6 +204,27 @@ internal static class CrashSymbolizer
         if (!OperatingSystem.IsWindows()) return map;
         var unique = items.Where(x => !string.IsNullOrWhiteSpace(x.Module) && !string.IsNullOrWhiteSpace(x.RvaHex)).Distinct().ToList();
         if (unique.Count == 0) return map;
+
+        // First resolve any GameAssembly.dll+RVA entries offline from methods.tsv
+        string methodsTsv = HostPaths.FindIl2CppMethodsTsv();
+        if (!string.IsNullOrEmpty(methodsTsv))
+        {
+            var gaEntries = unique.Where(u => u.Module.Equals("GameAssembly.dll", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (gaEntries.Count > 0)
+            {
+                var table = LoadIl2CppTsvCached(methodsTsv);
+                if (table.Length > 0)
+                {
+                    foreach (var (mod, rvaHex) in gaEntries)
+                    {
+                        ulong rva = ParseHex(rvaHex);
+                        if (rva == 0) continue;
+                        if (TryResolveIl2CppRva(table, rva, out string sym))
+                            map[$"{mod}+{rvaHex}"] = sym;
+                    }
+                }
+            }
+        }
 
         EnsureWdkDbgHelpResolver();
         string root = string.IsNullOrWhiteSpace(sptRoot) ? HostPaths.ResolveSptRoot() : sptRoot;
@@ -284,6 +315,136 @@ internal static class CrashSymbolizer
             if (File.Exists(cand)) return cand;
         }
         return null;
+    }
+
+    internal readonly struct Il2CppMethodEntry
+    {
+        public readonly ulong Rva;
+        public readonly string Name;
+        public readonly int SharedCount;
+
+        public Il2CppMethodEntry(ulong rva, string name, int sharedCount)
+        {
+            Rva = rva;
+            Name = name;
+            SharedCount = sharedCount;
+        }
+    }
+
+    private static readonly object Il2CppTsvLock = new();
+    private static string _cachedTsvPath;
+    private static Il2CppMethodEntry[] _cachedTsvEntries = Array.Empty<Il2CppMethodEntry>();
+
+    internal static Il2CppMethodEntry[] LoadIl2CppTsvCached(string tsvPath)
+    {
+        if (string.IsNullOrWhiteSpace(tsvPath) || !File.Exists(tsvPath)) return Array.Empty<Il2CppMethodEntry>();
+        lock (Il2CppTsvLock)
+        {
+            if (string.Equals(_cachedTsvPath, tsvPath, StringComparison.OrdinalIgnoreCase))
+                return _cachedTsvEntries;
+
+            var entries = ParseIl2CppMethodsTsv(tsvPath);
+            _cachedTsvPath = tsvPath;
+            _cachedTsvEntries = entries;
+            return entries;
+        }
+    }
+
+    internal static Il2CppMethodEntry[] ParseIl2CppMethodsTsv(string tsvPath)
+    {
+        var raw = new List<(ulong Rva, string Name)>(16384);
+        try
+        {
+            foreach (string line in File.ReadLines(tsvPath, Encoding.UTF8))
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                int tab = line.IndexOf('\t');
+                if (tab <= 0 || tab >= line.Length - 1) continue;
+                ulong rva = ParseHex(line.Substring(0, tab));
+                if (rva == 0) continue;
+                string name = line.Substring(tab + 1).Trim();
+                if (name.Length == 0) continue;
+                raw.Add((rva, name));
+            }
+        }
+        catch
+        {
+            return Array.Empty<Il2CppMethodEntry>();
+        }
+
+        if (raw.Count == 0) return Array.Empty<Il2CppMethodEntry>();
+        raw.Sort((a, b) => a.Rva.CompareTo(b.Rva));
+
+        var collapsed = new List<Il2CppMethodEntry>(raw.Count);
+        int i = 0;
+        while (i < raw.Count)
+        {
+            ulong rva = raw[i].Rva;
+            string firstName = raw[i].Name;
+            int count = 1;
+            int j = i + 1;
+            while (j < raw.Count && raw[j].Rva == rva)
+            {
+                count++;
+                j++;
+            }
+            collapsed.Add(new Il2CppMethodEntry(rva, firstName, count));
+            i = j;
+        }
+        return collapsed.ToArray();
+    }
+
+    internal static bool TryResolveIl2CppRva(Il2CppMethodEntry[] sortedEntries, ulong targetRva, out string symbol)
+    {
+        symbol = null;
+        if (sortedEntries == null || sortedEntries.Length == 0 || targetRva == 0) return false;
+
+        int lo = 0;
+        int hi = sortedEntries.Length - 1;
+        int ans = -1;
+        while (lo <= hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if (sortedEntries[mid].Rva <= targetRva)
+            {
+                ans = mid;
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+        if (ans < 0) return false;
+
+        var entry = sortedEntries[ans];
+        ulong delta = targetRva - entry.Rva;
+        if (delta > MaxIl2CppBodyDeltaBytes) return false;
+
+        string sharedTag = entry.SharedCount > 1 ? $" (+{entry.SharedCount - 1} shared)" : string.Empty;
+        symbol = $"GameAssembly.dll!{entry.Name}{sharedTag}+0x{delta:X}";
+        return true;
+    }
+
+    internal static void SymbolizeGameAssemblyFramesFromTsv(List<CrashFrameDto> stack, string tsvPath)
+    {
+        if (stack == null || stack.Count == 0) return;
+        bool anyGa = stack.Any(f => string.IsNullOrEmpty(f.Symbol) &&
+            string.Equals(f.Module, "GameAssembly.dll", StringComparison.OrdinalIgnoreCase));
+        if (!anyGa) return;
+
+        var entries = LoadIl2CppTsvCached(tsvPath);
+        if (entries.Length == 0) return;
+
+        foreach (var frame in stack)
+        {
+            if (!string.IsNullOrEmpty(frame.Symbol)) continue;
+            if (!string.Equals(frame.Module, "GameAssembly.dll", StringComparison.OrdinalIgnoreCase)) continue;
+            ulong rva = ParseHex(frame.RvaHex);
+            if (rva == 0) continue;
+            if (TryResolveIl2CppRva(entries, rva, out string sym))
+                frame.Symbol = sym;
+        }
     }
 
     private static void TryLookupMonoGcDescriptor(CrashRawRecord crash, string r14Hex, string sptRoot)

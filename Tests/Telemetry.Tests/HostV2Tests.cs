@@ -29,6 +29,7 @@ internal static class HostV2Tests
         run("Host v2: v2.0.2 waits ReadyThread/wakers, PresentMon SUMMARY/diff/sql, ETW butterfly+JIT, app_version, watchdog fast-path, explain fallback", () => TestV202ForensicsAndClientFixes(modRoot, assert));
         run("Host v3 (SPT 5.0): Offline GameAssembly.dll IL2CPP crash symbolizer & SPT 5.0 Client/Preloader invariants", () => TestSpt5Il2CppPortInvariants(modRoot, assert));
         run("Host v3 (SPT 5.0 Phase 2): UnityExplorerXDX triple-gate, TelemetryBus, IL2CPP probe/gpuprobe guards, and CLI eval/ue help", () => TestSpt5Phase2Platform(modRoot, assert));
+        run("Host v3 (SPT 5.0 Phase 3): RenderStack, RaidControl/MenuAutomation, MipStreaming, Culling+HiZ, Bots, Error/Leak/UI domains", () => TestSpt5Phase3Domains(modRoot, assert));
     }
 
     private static void TestHtmlEscapeAndKnownIssues(Action<bool, string> assert)
@@ -491,10 +492,10 @@ internal static class HostV2Tests
         assert(ledgerCs.Contains("IsRaidLoadingScreen", StringComparison.Ordinal) && ledgerCs.Contains("IsIdleMenuOrHideoutScreen", StringComparison.Ordinal) && ledgerCs.Contains("_inRaidLoadPhase", StringComparison.Ordinal),
             "SessionRaidLedger must gate load_sec on raid loading screens rather than menu backdrop scenes");
 
-        // 4. LeakWatchdogDomain skips sealed pure-string/primitive graphs while preserving UnityEngine.Object / unsealed ref types
+        // 4. Slim SPT 5.0 LeakWatchdogDomain walks static fields of CoreCLR plugins for retained Il2CppObjectBase raid wrappers
         string leakCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
-        assert(leakCs.Contains("t.IsSealed", StringComparison.Ordinal) && leakCs.Contains("BindingFlags.DeclaredOnly", StringComparison.Ordinal),
-            "LeakWatchdogDomain.CanContainManagedRefCore must walk declared+inherited fields of sealed non-Unity classes");
+        assert(leakCs.Contains("Il2CppObjectBase", StringComparison.Ordinal) && leakCs.Contains("BindingFlags.DeclaredOnly", StringComparison.Ordinal),
+            "LeakWatchdogDomain must scan declared static fields of CoreCLR plugins for retained Il2CppObjectBase raid wrappers");
 
         // 5. CaptureStore reads process_private_bytes_mb from MemoryDiagDomain AND flat /status system + captured_at_utc
         string tmp = Path.Combine(Path.GetTempPath(), "odt_telem_capreg_" + Guid.NewGuid().ToString("N"));
@@ -733,15 +734,15 @@ internal static class HostV2Tests
         assert(bundlerCs.Contains("app_version = Plugin.GetAppVersion()", StringComparison.Ordinal) && !bundlerCs.Contains("app_version = Application.version", StringComparison.Ordinal),
             "ReplaySnapshotBundler.cs must use Plugin.GetAppVersion() for app_version");
 
-        string jitCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "JitResolver.cs"), Encoding.UTF8);
-        assert(!jitCs.Contains("[Newtonsoft.Json.JsonIgnore]", StringComparison.Ordinal),
-            "JitResolver.ResolveResult.Assemblies must be serialized over /jit/resolve");
+        string symCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "Il2CppSymbolResolver.cs"), Encoding.UTF8);
+        assert(symCs.Contains("public Dictionary<string, string> Assemblies", StringComparison.Ordinal) && !symCs.Contains("[Newtonsoft.Json.JsonIgnore]", StringComparison.Ordinal),
+            "Il2CppSymbolResolver.ResolveResult.Assemblies must be serialized over /jit/resolve");
 
-        string leakCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
-        assert(leakCs.Contains("LastMsgSigCache", StringComparison.Ordinal) && leakCs.Contains("GetOrComputeMessageSigs", StringComparison.Ordinal) && leakCs.Contains("_lastUnityMsgCache", StringComparison.Ordinal) && leakCs.Contains("_lastBepInExMsgCache", StringComparison.Ordinal),
-            "LeakWatchdogDomain must include thread-safe 1-slot fast path for OnUnityLogMessage and OnBepInExLogEvent");
+        string errCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "ErrorWatchdogDomain.cs"), Encoding.UTF8);
+        assert(errCs.Contains("OnUnityLogMessage", StringComparison.Ordinal) && errCs.Contains("OnBepInExLog", StringComparison.Ordinal),
+            "ErrorWatchdogDomain must handle Unity and BepInEx log errors");
 
-        // 7. Bench --validate --file fix, BattleUI guard, bracketed deltas + confounds, PauseAI SAIN/ORBIT hooks, compact /status probe summary
+        // 7. Bench --validate --file fix, BattleUI guard, bracketed deltas + confounds, ModulePatch PauseAI, compact /status probe summary
         string progCs = File.ReadAllText(Path.Combine(modRoot, "Host", "Program.cs"), Encoding.UTF8);
         assert(progCs.Contains("string fileArg = GetOpt(args, \"--file\");", StringComparison.Ordinal)
             && progCs.Contains("Spec file not found:", StringComparison.Ordinal)
@@ -749,11 +750,10 @@ internal static class HostV2Tests
             "Program.cs bench --validate must honor --file first and wire --allow-ui");
 
         string botsCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "BotsDomain.cs"), Encoding.UTF8);
-        assert(botsCs.Contains("SAIN.Components.GameWorldComponent", StringComparison.Ordinal)
-            && botsCs.Contains("SAIN.Components.CoverFinderComponent", StringComparison.Ordinal)
-            && botsCs.Contains("Orbit.Core.OrbitManager", StringComparison.Ordinal)
-            && botsCs.Contains("Orbit.Looting.OrbitLootHandler", StringComparison.Ordinal),
-            "BotsDomain.SetAiPaused must optionally pause SAIN and ORBIT AI loops");
+        assert(botsCs.Contains("BotOwnerUpdateManualPausePatch : ModulePatch", StringComparison.Ordinal)
+            && botsCs.Contains("BotOwnerFixedUpdatePausePatch : ModulePatch", StringComparison.Ordinal)
+            && botsCs.Contains("AiCoreControllerUpdatePausePatch : ModulePatch", StringComparison.Ordinal),
+            "BotsDomain.SetAiPaused must use SPT 5.0 ModulePatch subclasses for BotOwner and AICoreController");
 
         string probeCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
         assert(probeCs.Contains("GetStatusSummary()", StringComparison.Ordinal)
@@ -862,8 +862,8 @@ internal static class HostV2Tests
             "LiveInspector must guard against missing op and unfiltered GameObject scans");
         assert(sessionCs.Contains("DetectSptVersion", StringComparison.Ordinal) && !sessionCs.Contains("SptVersion = \"4.1.6\"", StringComparison.Ordinal),
             "SessionHistoryStore must detect SPT version dynamically instead of hardcoding 4.1.6");
-        assert(mipCs.Contains("_lastConfirmedExternalNonTexMb", StringComparison.Ordinal) && mipCs.Contains("last_confirmed_external_non_tex_mb", StringComparison.Ordinal),
-            "MipStreamingDomain must expose _lastConfirmedExternalNonTexMb");
+        assert(mipCs.Contains("dormant_nonstream_mb", StringComparison.Ordinal) && mipCs.Contains("upload_rate_10s_per_sec", StringComparison.Ordinal),
+            "MipStreamingDomain must expose dormant_nonstream_mb and rolling upload_rate_10s_per_sec");
     }
 
     private static void TestSpt5Il2CppPortInvariants(string modRoot, Action<bool, string> assert)
@@ -1189,5 +1189,60 @@ internal static class HostV2Tests
         {
             try { Directory.Delete(tmp25, recursive: true); } catch { }
         }
+    }
+
+    private static void TestSpt5Phase3Domains(string modRoot, Action<bool, string> assert)
+    {
+        // Obsolete 4.1 files must remain deleted
+        assert(!File.Exists(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs")), "Obsolete RenderShadowsDomain.cs must be deleted.");
+        assert(!File.Exists(Path.Combine(modRoot, "Client", "Core", "JitResolver.cs")), "Obsolete JitResolver.cs must be deleted.");
+        assert(!File.Exists(Path.Combine(modRoot, "Client", "Core", "ReflectionBridge.cs")), "Obsolete ReflectionBridge.cs must be deleted.");
+
+        // Plugin.cs must register all 14 SPT 5.0 domains and clear remote overrides
+        string pluginCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
+        foreach (string dom in new[]
+        {
+            "new CoreDomain()", "new MemoryDiagDomain()", "new HarmonyAuditDomain()", "new ErrorWatchdogDomain()",
+            "new Il2CppDiagDomain()", "new UnityExplorerBridgeDomain()", "new RaidControlDomain()", "new MenuAutomationDomain()",
+            "new RenderStackDomain()", "new MipStreamingDomain()", "new CullingDiagDomain()", "new BotsDomain()",
+            "new LeakWatchdogDomain()", "new UiDiagDomain()", "ClearFreezeCam()", "ClearRemoteOverrides()"
+        })
+            assert(pluginCs.Contains(dom, StringComparison.Ordinal), $"Plugin.cs missing Phase 3 wiring '{dom}'.");
+
+        // RenderStackDomain must inspect RenderStack (PbrSky, DistantShadows, RenderStackVolumeSystem) with zero PostProcessing/Smoothie
+        string rsCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderStackDomain.cs"), Encoding.UTF8);
+        foreach (string tok in new[] { "RenderStackStructure.Core", "PbrSky", "DistantShadows", "stack.VolumeSystem", "HiZGpuCulling", "EmptyWeatherDebugController", "UpdateDateTime" })
+            assert(rsCs.Contains(tok, StringComparison.Ordinal), $"RenderStackDomain.cs missing '{tok}'.");
+        assert(!rsCs.Contains("PostProcessLayer", StringComparison.Ordinal) && !rsCs.Contains("ReflectionBridge", StringComparison.Ordinal),
+            "RenderStackDomain.cs must not reference removed EFT 4.1 PostProcessLayer or ReflectionBridge.");
+
+        // RaidControlDomain & MenuAutomationDomain IL2CPP contracts
+        string raidCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RaidControlDomain.cs"), Encoding.UTF8);
+        assert(raidCs.Contains("InputManagerUpdateBlockPatch : ModulePatch", StringComparison.Ordinal)
+            && raidCs.Contains("TryCast<BaseLocalGame<EftGamePlayerOwner>>()", StringComparison.Ordinal)
+            && !raidCs.Contains("new Harmony(", StringComparison.Ordinal),
+            "RaidControlDomain.cs must use ModulePatch + TryCast and zero direct Harmony patching.");
+
+        string menuCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MenuAutomationDomain.cs"), Encoding.UTF8);
+        assert(menuCs.Contains("AsManaged()", StringComparison.Ordinal) && menuCs.Contains("HealthController", StringComparison.Ordinal),
+            "MenuAutomationDomain.cs must bridge IL2CPP Task via AsManaged() and use MainMenuShowOperation.HealthController.");
+
+        // CullingDiagDomain HiZGpuCulling + BotsDomain _internalStorage
+        string cullCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "CullingDiagDomain.cs"), Encoding.UTF8);
+        assert(cullCs.Contains("InspectHiZGpuCulling", StringComparison.Ordinal) && !cullCs.Contains("Chainloader.PluginInfos", StringComparison.Ordinal),
+            "CullingDiagDomain.cs must inspect HiZGpuCulling and have zero 4.1 Chainloader.PluginInfos coupling.");
+
+        string botsCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "BotsDomain.cs"), Encoding.UTF8);
+        assert(botsCs.Contains("_internalStorage", StringComparison.Ordinal)
+            && botsCs.Contains("_allPlayersEverExistedByProfileId", StringComparison.Ordinal)
+            && !botsCs.Contains("new Harmony(", StringComparison.Ordinal),
+            "BotsDomain.cs must use EFT 1.3.5.1 BotsList._internalStorage, _allPlayersEverExistedByProfileId, and ModulePatch.");
+
+        // UiDiagDomain must be passive with zero Harmony hooks or GetField on Unity types
+        string uiCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "UiDiagDomain.cs"), Encoding.UTF8);
+        assert(uiCs.Contains("passive_mode = true", StringComparison.Ordinal)
+            && !uiCs.Contains("HarmonyLib", StringComparison.Ordinal)
+            && !uiCs.Contains("GetField(", StringComparison.Ordinal),
+            "UiDiagDomain.cs must be passive with zero HarmonyLib hooks and zero GetField on IL2CPP Unity types.");
     }
 }

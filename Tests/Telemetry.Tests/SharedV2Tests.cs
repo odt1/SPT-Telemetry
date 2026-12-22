@@ -530,10 +530,13 @@ internal static class SharedV2Tests
         foreach (string tok in new[] { "ExecuteBatch", "include_non_public", "max_items", "<destroyed ", "SuggestMembers", "instance_id" })
             assert(insp.Contains(tok), $"LiveInspector.cs missing '{tok}'.");
 
-        // LeakWatchdog v2 fixes
+        // SPT 5.0 ErrorWatchdog + Slim LeakWatchdog invariants
+        string errWatch = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "ErrorWatchdogDomain.cs"), Encoding.UTF8);
+        foreach (string tok in new[] { "throwing_frame_patchers", "ancestor_dmd_patchers", "FirstChanceException", "UnobservedTaskException", "IsCoroutineKillStack" })
+            assert(errWatch.Contains(tok), $"ErrorWatchdogDomain.cs missing SPT 5.0 feature '{tok}'.");
         string leak = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
-        foreach (string tok in new[] { "RunTargetedHighRiskLeakPrePass", "UNION_CRASH_HAZARD_SERVER_AIRDROP", "LEAK_SCAN_TRUNCATED", "throwing_frame_patchers", "ancestor_dmd_patchers", "FirstChanceException", "UnobservedTaskException", "TruncateStackHeadTail" })
-            assert(leak.Contains(tok), $"LeakWatchdogDomain.cs missing v2 feature '{tok}'.");
+        foreach (string tok in new[] { "RETAINED_IL2CPP_RAID_WRAPPERS", "IL2CPP_OBJECT_POOL_GROWTH", "ClassifyRetainedIl2CppWrapper" })
+            assert(leak.Contains(tok), $"LeakWatchdogDomain.cs missing SPT 5.0 feature '{tok}'.");
 
         // BenchRunner shader A/B features
         string bench = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "BenchRunner.cs"), Encoding.UTF8);

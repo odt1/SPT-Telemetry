@@ -10,6 +10,7 @@ using EFT.UI.Screens;
 using JsonType;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
+using SPTushonka.Reflection.Il2Cpp;
 
 namespace OdtTelemetry.Domains;
 
@@ -59,7 +60,7 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             }
         }
 
-        if (Singleton<AbstractGame>.Instantiated && !(Singleton<AbstractGame>.Instance is HideoutGame))
+        if (Singleton<AbstractGame>.Instantiated && Singleton<AbstractGame>.Instance?.TryCast<HideoutGame>() == null)
         {
             throw new InvalidOperationException("Cannot start raid: an AbstractGame instance is already active.");
         }
@@ -101,17 +102,12 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             throw new InvalidOperationException($"MainMenuShowOperation is in failed state: {app._menuOperation.Error}");
         }
 
-        if (app._menuOperation.IsInSession)
+        if (app._menuOperation.HealthController == null)
         {
-            throw new InvalidOperationException("Cannot start raid: MainMenuShowOperation is already in session.");
+            throw new InvalidOperationException("Cannot start raid: MainMenuShowOperation.HealthController is null (StoreProfile would throw NullReferenceException).");
         }
 
-        if (app._menuOperation._healthController == null)
-        {
-            throw new InvalidOperationException("Cannot start raid: MainMenuShowOperation._healthController is null (StoreProfile would throw NullReferenceException).");
-        }
-
-        var matchmaker = app._menuOperation.MatchmakerPlayersController;
+        var matchmaker = app.Matchmaker;
         if (matchmaker != null && matchmaker.IsSearchingForGame)
         {
             throw new InvalidOperationException("Cannot start raid: matchmaker is already searching for a game.");
@@ -132,9 +128,14 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
                 throw new InvalidOperationException(
                     $"Location '{blockedMatch.Id}' is disabled or locked (enabled={blockedMatch.Enabled}, locked={blockedMatch.Locked}). Pass '\"allow_locked\": true' to override.");
             }
-            var available = session.LocationSettings.locations.Values
-                .Where(l => l != null && !l.IsHideout && l.Enabled && !l.Locked && !string.IsNullOrEmpty(l.Id))
-                .Select(l => l.Id)
+            var availList = new List<string>();
+            foreach (var kv in session.LocationSettings.locations)
+            {
+                var l = kv.Value;
+                if (l != null && !l.IsHideout && l.Enabled && !l.Locked && !string.IsNullOrEmpty(l.Id))
+                    availList.Add(l.Id);
+            }
+            var available = availList
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
                 .ToArray();
@@ -183,7 +184,7 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
         }, mirrorEtw: true);
 
         // Fire-and-forget matching/loading; caller polls GET /status until in_raid == true.
-        Task matchingTask = app.OnReadyToStartMatchingAsync();
+        Task matchingTask = app.OnReadyToStartMatchingAsync().AsManaged();
         matchingTask.ContinueWith(t =>
         {
             if (t.IsFaulted)
@@ -194,8 +195,8 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
 
         var notes = new List<string>
         {
-            "In SPT 4.1.x PVE_OFFLINE mode, post-spawn weather/set controls exact hour and weather (pre-raid TimeAndWeatherSettings may be overridden by LocalGame/server).",
-            "In SPT 4.1.x PVE_OFFLINE mode, non-NoBots bot_amount and bosses=false may be overridden by LocalGame/server settings."
+            "In SPT 5.0 PVE_OFFLINE mode, post-spawn weather/set controls exact hour and weather (pre-raid TimeAndWeatherSettings may be overridden by LocalGame/server).",
+            "In SPT 5.0 PVE_OFFLINE mode, non-NoBots bot_amount and bosses=false may be overridden by LocalGame/server settings."
         };
 
         return new
@@ -222,14 +223,15 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
         out LocationSettings.Location blockedMatch)
     {
         blockedMatch = null;
-        var values = settings.locations.Values;
+        var locs = settings.locations;
         string trimmed = query.Trim();
         string lookup = LocationAliases.TryGetValue(trimmed, out string canonical) ? canonical : trimmed;
 
         // 1. Exact Id match (case-insensitive; prefer enabled/unlocked if multiple match)
         LocationSettings.Location exactIdBlocked = null;
-        foreach (var loc in values)
+        foreach (var kv in locs)
         {
+            var loc = kv.Value;
             if (loc != null && !loc.IsHideout && string.Equals(loc.Id, lookup, StringComparison.OrdinalIgnoreCase))
             {
                 if (loc.Enabled && !loc.Locked) return loc;
@@ -245,8 +247,9 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
 
         // 2. Exact Name match (case-insensitive; reject disabled/locked unless allowLocked)
         LocationSettings.Location exactNameBlocked = null;
-        foreach (var loc in values)
+        foreach (var kv in locs)
         {
+            var loc = kv.Value;
             if (loc != null && !loc.IsHideout &&
                 string.Equals(loc.Name, trimmed, StringComparison.OrdinalIgnoreCase))
             {
@@ -262,8 +265,9 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
         }
 
         // 3. Fallback substring match on Id or Name (playable maps only: excludes develop, privatearea, suburbs, terminal, town)
-        foreach (var loc in values)
+        foreach (var kv in locs)
         {
+            var loc = kv.Value;
             if (loc != null && !loc.IsHideout && loc.Enabled && !loc.Locked &&
                 ((!string.IsNullOrEmpty(loc.Id) && loc.Id.IndexOf(lookup, StringComparison.OrdinalIgnoreCase) >= 0) ||
                  (!string.IsNullOrEmpty(loc.Name) && loc.Name.IndexOf(trimmed, StringComparison.OrdinalIgnoreCase) >= 0)))

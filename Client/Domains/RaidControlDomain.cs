@@ -7,12 +7,13 @@ using System.Text;
 using Comfort.Common;
 using EFT;
 using EFT.Animations;
+using EFT.InputSystem;
 using EFT.InventoryLogic;
 using EFT.UI.Screens;
-using HarmonyLib;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
@@ -21,10 +22,10 @@ namespace OdtTelemetry.Domains;
 
 internal sealed class RaidControlDomain : ITelemetryDomain
 {
-    private const string InputBlockHarmonyId = "com.odt.telemetry.inputblock";
-
     private static volatile bool _freezeInput;
-    private Harmony _inputHarmony;
+    private InputManagerUpdateBlockPatch _updateBlockPatch;
+    private InputManagerFixedUpdateBlockPatch _fixedUpdateBlockPatch;
+    private bool _inputBlockerInstalled;
     private bool _wasInRaid;
 
     public string Name => "raid";
@@ -52,7 +53,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
 
     internal static bool IsGameWorldInRaid(GameWorld gw)
     {
-        if (gw == null || gw is HideoutGameWorld) return false;
+        if (gw == null || gw.TryCast<HideoutGameWorld>() != null) return false;
         if (gw.MainPlayer != null) return true;
         if (IsHeadlessRuntime())
         {
@@ -65,7 +66,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
     public void OnTick2Hz(ref WorldScalars scalars)
     {
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
-        bool inHideout = gw is HideoutGameWorld;
+        bool inHideout = gw != null && gw.TryCast<HideoutGameWorld>() != null;
         Player player = gw != null ? gw.MainPlayer : null;
         bool inRaid = IsGameWorldInRaid(gw);
 
@@ -132,18 +133,19 @@ internal sealed class RaidControlDomain : ITelemetryDomain
     {
         _freezeInput = false;
         _wasInRaid = false;
-        if (_inputHarmony != null)
+        if (_updateBlockPatch != null)
         {
-            try
-            {
-                _inputHarmony.UnpatchSelf();
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed unpatching input blocker: {ex.Message}");
-            }
-            _inputHarmony = null;
+            try { _updateBlockPatch.Disable(); }
+            catch (Exception ex) { Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed disabling InputManager.Update freeze patch: {ex.Message}"); }
+            _updateBlockPatch = null;
         }
+        if (_fixedUpdateBlockPatch != null)
+        {
+            try { _fixedUpdateBlockPatch.Disable(); }
+            catch (Exception ex) { Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed disabling InputManager.FixedUpdate freeze patch: {ex.Message}"); }
+            _fixedUpdateBlockPatch = null;
+        }
+        _inputBlockerInstalled = false;
     }
 
     // -------------------------------------------------------------------------
@@ -189,8 +191,9 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             {
                 var other = scopeTransforms[i];
                 if (other != null &&
-                    !ReferenceEquals(other, scope) &&
-                    ReferenceEquals(other.ScopePrefabCache, cache) &&
+                    other.Pointer != scope.Pointer &&
+                    other.ScopePrefabCache != null &&
+                    other.ScopePrefabCache.Pointer == cache.Pointer &&
                     other.BoneRelatesToOptics)
                 {
                     hasSiblingOpticBone = true;
@@ -218,57 +221,64 @@ internal sealed class RaidControlDomain : ITelemetryDomain
     }
 
     // -------------------------------------------------------------------------
-    // Lazy Input Freeze Harmony Patch (verified ModProfiler GameInputBlocker pattern)
+    // Lazy Input Freeze ModulePatch (SPT 5.0 IL2CPP: Update + FixedUpdate)
     // -------------------------------------------------------------------------
+
+    private sealed class InputManagerUpdateBlockPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod()
+        {
+            return typeof(InputManager).GetMethod("Update", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        }
+
+        [PatchPrefix]
+        private static bool Prefix() => !_freezeInput;
+    }
+
+    private sealed class InputManagerFixedUpdateBlockPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod()
+        {
+            return typeof(InputManager).GetMethod("FixedUpdate", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        }
+
+        [PatchPrefix]
+        private static bool Prefix() => !_freezeInput;
+    }
 
     private Exception EnsureInputBlockerInstalled()
     {
-        if (_inputHarmony != null) return null;
+        if (_inputBlockerInstalled) return null;
 
         try
         {
-            Type type = AccessTools.TypeByName("EFT.InputSystem.InputManager")
-                ?? throw new TypeLoadException("EFT.InputSystem.InputManager not found.");
-            MethodInfo target = FindInputDeliverMethod(type);
-            var harmony = new Harmony(InputBlockHarmonyId);
-            harmony.Patch(
-                target,
-                prefix: new HarmonyMethod(AccessTools.Method(typeof(RaidControlDomain), nameof(InputDeliverPrefix))));
-            _inputHarmony = harmony;
-            Plugin.Log?.LogDebug($"[ODT-Telemetry] Input blocker installed on InputManager.{target.Name}");
+            _updateBlockPatch = new InputManagerUpdateBlockPatch();
+            _updateBlockPatch.Enable();
+            try
+            {
+                _fixedUpdateBlockPatch = new InputManagerFixedUpdateBlockPatch();
+                _fixedUpdateBlockPatch.Enable();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogDebug($"[ODT-Telemetry] Optional InputManager.FixedUpdate freeze patch skipped: {ex.Message}");
+                _fixedUpdateBlockPatch = null;
+            }
+            _inputBlockerInstalled = true;
+            Plugin.Log?.LogDebug("[ODT-Telemetry] Input blocker installed via ModulePatch on InputManager.Update" +
+                (_fixedUpdateBlockPatch != null ? " + FixedUpdate" : string.Empty));
             return null;
         }
         catch (Exception ex)
         {
             Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed installing InputManager freeze patch: {ex.Message}");
+            if (_updateBlockPatch != null)
+            {
+                try { _updateBlockPatch.Disable(); } catch { }
+                _updateBlockPatch = null;
+            }
             return ex;
         }
-    }
-
-    private static MethodInfo FindInputDeliverMethod(Type type)
-    {
-        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-        foreach (MethodInfo method in type.GetMethods(flags))
-        {
-            if (method.ReturnType != typeof(void)) continue;
-            ParameterInfo[] p = method.GetParameters();
-            if (p.Length == 2 &&
-                p[0].ParameterType.IsGenericType &&
-                p[0].ParameterType.GetGenericTypeDefinition() == typeof(List<>) &&
-                p[0].ParameterType.GetGenericArguments()[0].Name == "ECommand" &&
-                p[1].ParameterType == typeof(float[]))
-            {
-                return method;
-            }
-        }
-        throw new MissingMethodException("No delivery method with signature (List<ECommand>, float[]) found on EFT.InputSystem.InputManager.");
-    }
-
-    private static void InputDeliverPrefix(IList __0, float[] __1)
-    {
-        if (!_freezeInput) return;
-        __0?.Clear();
-        if (__1 != null) Array.Clear(__1, 0, __1.Length);
     }
 
     // -------------------------------------------------------------------------
@@ -324,7 +334,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         Player player = gw != null ? gw.MainPlayer : null;
         string currentMap = (gw != null && !string.IsNullOrEmpty(gw.LocationId))
             ? gw.LocationId
-            : (gw is HideoutGameWorld ? "hideout" : SceneManager.GetActiveScene().name);
+            : (gw != null && gw.TryCast<HideoutGameWorld>() != null ? "hideout" : SceneManager.GetActiveScene().name);
 
         string actionAlias = body?.Value<string>("action")?.Trim();
         string nameAlias = body?.Value<string>("name");
@@ -539,7 +549,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         if (enabled)
         {
             Exception patchError = EnsureInputBlockerInstalled();
-            if (_inputHarmony == null)
+            if (!_inputBlockerInstalled)
             {
                 _freezeInput = false;
                 throw new InvalidOperationException(
@@ -548,12 +558,12 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         }
         _freezeInput = enabled;
 
-        EventBus.Emit("freeze_cam", "raid", new { enabled = _freezeInput, was_enabled = wasEnabled, patched = _inputHarmony != null });
+        EventBus.Emit("freeze_cam", "raid", new { enabled = _freezeInput, was_enabled = wasEnabled, patched = _inputBlockerInstalled });
         return new
         {
             enabled = _freezeInput,
             was_enabled = wasEnabled,
-            patched = _inputHarmony != null
+            patched = _inputBlockerInstalled
         };
     }
 
@@ -573,7 +583,9 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         int? aimIndex = body?.Value<int?>("aim_index");
         var pwa = player.ProceduralWeaponAnimation;
 
-        if (player.HandsController is Player.FirearmController fc)
+        var fc = player.HandsController?.TryCast<Player.FirearmController>();
+        var ifc = fc == null ? player.HandsController?.TryCast<IFirearmHandsController>() : null;
+        if (fc != null)
         {
             if (aimIndex.HasValue)
             {
@@ -590,7 +602,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             }
             fc.SetAim(aiming);
         }
-        else if (player.HandsController is IFirearmHandsController ifc)
+        else if (ifc != null)
         {
             if (aimIndex.HasValue)
             {
@@ -621,7 +633,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         string screenController = screenCtrl?.GetType().Name;
 
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
-        bool inHideout = gw is HideoutGameWorld;
+        bool inHideout = gw != null && gw.TryCast<HideoutGameWorld>() != null;
         Player player = gw != null ? gw.MainPlayer : null;
         bool inRaid = IsGameWorldInRaid(gw);
 
@@ -719,16 +731,19 @@ internal sealed class RaidControlDomain : ITelemetryDomain
 
         float delay = Math.Max(0f, body?.Value<float?>("delay") ?? 0f);
 
-        if (game is BaseLocalGame<EftGamePlayerOwner> localGame)
+        var localGame = game.TryCast<BaseLocalGame<EftGamePlayerOwner>>();
+        if (localGame != null)
         {
             localGame.Stop(profileId, exitStatus, null, delay);
         }
         else
         {
-            MethodInfo stopMethod = AccessTools.Method(
-                game.GetType(),
+            MethodInfo stopMethod = game.GetType().GetMethod(
                 "Stop",
-                new[] { typeof(string), typeof(ExitStatus), typeof(string), typeof(float) });
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(string), typeof(ExitStatus), typeof(string), typeof(float) },
+                null);
             if (stopMethod == null)
             {
                 throw new InvalidOperationException($"Active game '{game.GetType().FullName}' does not expose Stop(string, ExitStatus, string, float).");

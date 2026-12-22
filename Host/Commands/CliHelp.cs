@@ -929,110 +929,101 @@ Combine multiple domains in one call: `telem snap mods,errors,memory,mipstreamin
    Captures: Live player posture, movement state, active weapon and optic/aim state, indoor flag,
              health/hydration/energy, and world coordinates (x, y, z, yaw, pitch).
 
-4. shadows  (RenderShadowsDomain)
+4. shadows  (RenderStackDomain)
    Params  : fast=true, include_inactive_lights=true
-   Captures: Active sun/moon Light properties, Unity QualitySettings shadows/cascades/distance,
-             TOD_Sky cloud density / overcast shadow cutoff (>= 0.4 disables sun shadows!),
+   Captures: Active sun/moon Light properties (RenderStack PbrSky preferred, TOD_Sky fallback),
+             Unity QualitySettings shadows/cascades/distance, RenderStack DistantShadows + legacy
              DistantShadow state, and 32-layer shadow caster census with distance buckets and top
              caster shaders (skipped when fast=true during quick F10 replays).
 
-5. scene  (RenderShadowsDomain)
+5. scene  (RenderStackDomain)
    Params  : fast=true
    Captures: Active Unity Camera inventory (name, enabled, depth, renderingPath, cullingMask,
-             farClipPlane, owner_mod_guid, temporal_state jitter/motion-vectors/SSAA/DLSS/FSR/TAA
-             flags), per-mod GPU footprint, lightweight O(1) culling summary, post-processing layers,
-             reflection probes, and RenderTexture census with duplicate-RT grouping.
-   Anomalies: DUPLICATE_RENDER_TEXTURES (leaked/duplicated full-res RenderTextures per raid).
+             farClipPlane, owner_mod_guid, temporal_state jitter), EFT 1.3.5.1 RenderStack snapshot
+             (features, CameraRenderers, IFeatureRenderers, IImageEffects, antialiasing, upscaler,
+             RenderStackVolumeSystem volumes/errors), per-mod GPU footprint, lightweight O(1) culling
+             summary (including HiZGpuCulling), reflection probes, and RenderTexture census with
+             duplicate-RT grouping.
+   Anomalies: DUPLICATE_RENDER_TEXTURES, RENDERSTACK_VOLUME_ERRORS.
 
 6. mipstreaming  (MipStreamingDomain)
    Params  : top=<N>, include_all_1p=true, fast=true
-   Captures: Unity QualitySettings streamingMipmaps budget/desired/current VRAM, DXGI VRAM,
-             120-slot 2 Hz rolling mip upload ring (true upload_rate_10s_per_sec and
-             upload_rate_60s_per_sec), dormant_nonstream_mb, budget_minus_desired_mb, EngineFixes
-             adaptive headroom state, 1P weapon mip sharpness audit, GPU-driven streaming census,
-             and TextureQuadTree bounds/worker health.
+   Captures: Unity 6 QualitySettings streamingMipmaps budget/desired/current VRAM, DXGI VRAM,
+             120-slot 2 Hz rolling mip upload ring (upload_rate_10s_per_sec / upload_rate_60s_per_sec),
+             dormant_nonstream_mb, budget_minus_desired_mb, 1P weapon mip sharpness audit, world
+             Texture2D census, and TextureQuadTree bounds/worker health.
    Anomalies: DESIRED_EXCEEDS_BUDGET, BUDGET_STARVED_BY_NON_STREAMING, HIGH_UPLOAD_CHURN,
               LOW_STREAMING_HEADROOM, DISCARD_UNUSED_MIPS_ON, FIRST_PERSON_WEAPON_BLURRED,
-              MAIN_CAMERA_UPSCALER_BIAS_MISSING, OPTIC_CAMERA_OVERBIASED, VRAM_OVERSUBSCRIBED,
-              SDMODE_GLOBAL_MIP_LIMIT_STUCK, UPLOAD_BUFFER_LEAKED, GPU_DRIVEN_STREAMING_BLIND,
-              QUADTREE_WORKER_DEAD, QUADTREE_INVALID_BOUNDS, NATIVE_DISTSQ_PATCH_INACTIVE.
+              OPTIC_CAMERA_OVERBIASED, VRAM_OVERSUBSCRIBED, SDMODE_GLOBAL_MIP_LIMIT_STUCK,
+              QUADTREE_WORKER_DEAD, QUADTREE_INVALID_BOUNDS.
 
 7. culling  (CullingDiagDomain)
    Params  : top=<N>, fast=true
-   Captures: PerfectCulling active cell/groups/snap rays (read via non-blocking locks so it never
-             stalls worker threads), ScreenDistanceSwitcher proxy audit, LODGroup and GPUInstancer
-             LOD bias parity, EngineFixes culling state, and DisablerCullingObject indoor/lock
-             parity vs camera position.
+   Captures: PerfectCulling active cell/groups/snap rays (via IL2CPP Monitor.TryEnter),
+             ScreenDistanceSwitcher proxy audit, LODGroup and GPUInstancer LOD bias parity,
+             DisablerCullingObject indoor/lock parity, and RenderStack HiZGpuCulling state.
    Anomalies: DISABLER_CULLING_LOCKED_MISMATCH, PERFECT_CULLING_ACTIVE_CELL_NULL,
               PERFECT_CULLING_ALL_SNAP_RAYS_BLOCKED, PERFECT_CULLING_LOD_BIAS_DESYNC,
               GPU_INSTANCER_LOD_BIAS_DESYNC, SCREEN_SWITCHER_MISSING_PROXY.
 
 8. memory  (MemoryDiagDomain)
    Params  : top=<N>
-   Captures: Win32 process private/working-set/commit RAM, Mono heap + GC mode + RaidGcController,
+   Captures: Win32 process private/working-set/commit RAM, Boehm & CoreCLR heaps + GC mode,
              DXGI local VRAM / budget / non-local system-RAM spillover, AssetBundle total & top
-             prefix census, EFT ObjectsFactory pools + DependencyGraph (stale cross-raid & zombie
-             pools), PhysicsExtensions live simulation + active Cloth census, EnvironmentManagerBase
-             trigger groups, optional mod_contributors, and EngineFixes health (version, active
-             caves, failed toggles, disabled_all flag).
+             prefix census, EFT ObjectsFactory pools + DependencyGraph, PhysicsExtensions live
+             simulation + active Cloth census, and EnvironmentManagerBase trigger groups.
    Anomalies: VRAM_SPILLOVER_HIGH, ASSET_BUNDLES_HIGH, OBJECTSFACTORY_STALE_CROSS_RAID_POOLS,
               OBJECTSFACTORY_ZOMBIE_POOLS, PLAYER_ZOMBIE_POOL_LEAKED, POOLED_PREFAB_LIVE_PHYSICS,
-              PHYSICS_SIMULATE_ACTIVE_NO_RAGDOLLS, ZOMBIE_ENVIRONMENT_TRIGGER_GROUP,
-              GC_MODE_ENABLED_WITH_PAUSE_RAID_GC, ENGINEFIXES_FAILED_TOGGLES.
+              PHYSICS_SIMULATE_ACTIVE_NO_RAGDOLLS, ZOMBIE_ENVIRONMENT_TRIGGER_GROUP.
 
 9. bots  (BotsDomain)
    Params  : (none)
-   Captures: Active bot count/spawner queue, per-bot brain/layer/animator state, ORBIT dormancy
-             count (via cached delegate), active ragdoll telemetry (velocity/angular-velocity
-             spinning ragdoll and floating weapon detection), recent deaths ring (OnPlayerDeadStatic),
-             SAIN LookSensor.HeadPoint staleness check, and FIKA ObservedPlayerView fallback.
-   Anomalies: ANOMALY_SPINNING_RAGDOLL_OR_FLOATING_WEAPON, SAIN_VISION_COROUTINE_DEAD.
+   Captures: Active bot count/spawner queue, per-bot brain/layer/animator state, active ragdoll
+             telemetry (spinning ragdoll / floating weapon detection), recent deaths ring
+             (OnPlayerDeadStatic), LookSensor.HeadPoint staleness check, and ObservedPlayerView fallback.
+   Anomalies: ANOMALY_SPINNING_RAGDOLL_OR_FLOATING_WEAPON, STALE_BOT_LOOK_SENSOR.
 
 10. harmony  (HarmonyAuditDomain)
     Params  : collisions_only=true, all=true, include_targets=true
     Captures: Every Harmony patch across the process: multi-mod same-method collisions (with prefix/
               postfix/transpiler/finalizer owners, resolved friendly mod names, and risk flags),
-              full all_targets map, same_type_overlaps, 18-subsystem Suspects matrix (plus Other)
-              with cached IL API-touch scanning, Mono gshared closed-generic hazards, async-method
-              transpilers, and BepInEx Chainloader dependency errors.
+              full all_targets map, same_type_overlaps, subsystem Suspects matrix, and IL2CPP
+              Chainloader plugin status.
 
 11. leaks  (LeakWatchdogDomain)
-    Params  : now=true, resources=true, include_uninitialized=true
-    Captures: Post-raid static-reference leak audit. Phase 0 runs an uncapped targeted pre-pass for
-              high-risk crash singletons (ServerAirDrop / union crash hazard); Phases 1-2 walk loaded
-              plugin static fields under per-assembly node budgets looking for retained Player,
-              BotOwner, GameWorld, or raid references. Optional resources=true adds Unity resource
-              count deltas. Off by default on raid exit for zero stutter; invoke on demand ~10s after
-              returning to MainMenu with `--param now=true --param resources=true`.
-    Anomalies: UNION_CRASH_HAZARD_SERVER_AIRDROP, LEAK_SCAN_TRUNCATED.
+    Params  : now=true, resources=true
+    Captures: Slim SPT 5.0 post-raid static leak scanner inspecting CoreCLR plugin static fields
+              for retained Il2CppObjectBase raid wrappers (Player, BotOwner, GameWorld, destroyed
+              UnityEngine.Object handles) plus Il2CppObjectPool, AssetBundle, RenderTexture, and
+              Unity resource deltas. Off by default on raid exit; invoke on demand with
+              `--param now=true --param resources=true`.
+    Anomalies: RETAINED_IL2CPP_RAID_WRAPPERS, IL2CPP_OBJECT_POOL_GROWTH.
 
-12. errors  (LeakWatchdogDomain)
+12. errors  (ErrorWatchdogDomain)
     Params  : (none)
-    Captures: Deduplicated Unity, BepInEx, and multiline-deduped EFT NLog errors. Separates
-              depth <= 1 throwing_frame_patchers from depth >= 2 ancestor_dmd_patchers, flags
-              COROUTINE_KILLED errors (with coroutine_method), classifies benign is_noise vs real
-              errors, tracks FirstChanceException total/rate/attributed samples, UnobservedTaskException,
-              GarbageCollector.GCMode flips, and PlayerLoop replacements.
+    Captures: Deduplicated Unity and BepInEx errors with real ModOwnership stack attribution.
+              Separates depth <= 1 throwing_frame_patchers from depth >= 2 ancestor_dmd_patchers,
+              flags COROUTINE_KILLED errors (with coroutine_method), classifies benign is_noise vs
+              real errors, tracks FirstChanceException total/rate/samples, UnobservedTaskException,
+              and passive GarbageCollector.GCMode flips.
 
 13. hangs  (Plugin / HangWatchdog)
     Params  : (none)
     Captures: Native OdtHangWatch.dll watchdog status, recovered hitches (>= 250 ms), gameplay
               freezes (>= 2,000 ms), loading stalls, sustained low-FPS bursts (>= 50 ms for >= 3 s)
-              with live-resolved Mono JIT + native stacks, per-mod CPU attribution (mod_cpu_summary),
+              with live-resolved IL2CPP + native stacks, per-mod CPU attribution (mod_cpu_summary),
               and 64 KB mmap blackbox.bin crash watchdog status.
 
 14. session_raids  (Plugin / SessionRaidLedger)
     Params  : (none)
     Captures: Cross-raid ledger tracking each raid's map, duration, load_sec, exfil_unload_sec,
-              end private RAM, end Mono heap, non-streaming textures, AssetBundle count,
-              ObjectsFactory pools, DontDestroyOnLoad pools, DXGI local/non-local VRAM, and mip
-              upload deltas across the entire play session.
+              end private RAM, Boehm & CoreCLR heaps, non-streaming textures, AssetBundle count,
+              ObjectsFactory pools, DXGI local/non-local VRAM, and mip upload deltas across the session.
 
 15. ui  (UiDiagDomain)
     Params  : (none)
-    Captures: Root Unity Canvas inventory (with owner_mod_guid attribution), Canvas.willRenderCanvases
-              subscribers, and results of the latest timed ui/capture rebuild audit (redundant
-              RectTransform setter percentage and top LayoutRebuilder.MarkLayoutForRebuild callers).
+    Captures: Passive root Unity Canvas census (with owner_mod_guid attribution and child graphic
+              counts) plus best-effort Canvas.willRenderCanvases subscriber count. Zero hooks.
 
 16. il2cpp  (Il2CppDiagDomain - SPT 5.0)
     Params  : (none)

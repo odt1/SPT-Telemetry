@@ -1,9 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
-using System.Threading;
-using BepInEx.Bootstrap;
 using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
@@ -12,14 +9,16 @@ using Koenigz.PerfectCulling;
 using Koenigz.PerfectCulling.EFT;
 using OdtTelemetry.Core;
 using OdtTelemetry.Shared.Analysis;
+using RenderStackStructure.HiZGpuCullingStructure;
 using UnityEngine;
 
 namespace OdtTelemetry.Domains;
 
 /// <summary>
 /// On-demand culling and LOD diagnostic snapshot ("culling") auditing PerfectCulling
-/// cross-scene sampler/groups, ScreenDistanceSwitcher baked proxies, active LODGroup/GPUI
-/// LOD bias parity, and EngineFixes culling subsystem state. Zero per-frame or 2 Hz cost.
+/// cross-scene sampler/groups, ScreenDistanceSwitcher baked proxies, DisablerCullingObject,
+/// active LODGroup/GPUI LOD bias parity, and EFT 1.3.5.1 RenderStack HiZGpuCulling.
+/// Zero per-frame or 2 Hz cost.
 /// </summary>
 internal sealed class CullingDiagDomain : ITelemetryDomain
 {
@@ -27,7 +26,7 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
 
     public void Register(TelemetryRegistry registry)
     {
-        registry.RegisterSnapshot("culling", SnapshotCulling);
+        registry.RegisterSnapshot("culling", SnapshotCulling, "top", "fast");
     }
 
     public void OnTick2Hz(ref WorldScalars scalars)
@@ -52,7 +51,6 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
             && (string.Equals(fastVal, "true", StringComparison.OrdinalIgnoreCase) || fastVal == "1");
 
         var anomalies = new List<string>();
-        var infoNotes = new List<string>();
 
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
@@ -62,19 +60,11 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         Vector3 refPos = Vector3.zero;
         try
         {
-            if (mainCam != null)
-            {
-                refPos = mainCam.transform.position;
-            }
+            if (mainCam != null) refPos = mainCam.transform.position;
             else if (gw != null && gw.MainPlayer != null && gw.MainPlayer.PlayerBones != null && gw.MainPlayer.Transform != null)
-            {
                 refPos = gw.MainPlayer.Position;
-            }
         }
-        catch
-        {
-            refPos = Vector3.zero;
-        }
+        catch { refPos = Vector3.zero; }
 
         float qualityLodBias = QualitySettings.lodBias;
 
@@ -82,7 +72,7 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         object screenSwitchers = InspectScreenDistanceSwitchers(inRaid, isHeadless, refPos, topN, anomalies);
         object lodGroups = InspectLodGroups(mainCam, qualityLodBias, fastMode, anomalies);
         object disablerCulling = InspectDisablerCullingObjects(inRaid, isHeadless, mainCam, gw?.MainPlayer, fastMode, topN, anomalies);
-        object engineFixes = InspectEngineFixesCulling(infoNotes);
+        object hizGpuCulling = InspectHiZGpuCulling(allowSceneScan: !fastMode);
 
         return new
         {
@@ -93,18 +83,60 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
             fast_mode = fastMode,
             anomaly_count = anomalies.Count,
             anomalies,
-            info_note_count = infoNotes.Count,
-            info_notes = infoNotes,
             perfect_culling = perfectCulling,
             screen_distance_switchers = screenSwitchers,
             lod_groups = lodGroups,
             disabler_culling_objects = disablerCulling,
-            enginefixes = engineFixes
+            hiz_gpu_culling = hizGpuCulling
         };
     }
 
-    private static FieldInfo _dcoComponentsField;
-    private static bool _dcoComponentsFieldResolved;
+    private static object InspectHiZGpuCulling(bool allowSceneScan)
+    {
+        try
+        {
+            var stack = RenderStackDomain.TryGetPrimaryRenderStack(allowSceneScan);
+            var hiz = RenderStackDomain.FindFeature<HiZGpuCulling>(stack);
+            if (hiz == null)
+            {
+                return new { present = false };
+            }
+
+            var rendererRows = new List<object>();
+            var dict = hiz._renderers;
+            if (dict != null)
+            {
+                foreach (var kv in dict)
+                {
+                    var r = kv.Value;
+                    if (r == null) continue;
+                    rendererRows.Add(new
+                    {
+                        camera_type = kv.Key.ToString(),
+                        is_alive = r.IsAlive,
+                        recorded = r._recorded,
+                        size_dirty = r._sizeDirty,
+                        disposed = r._disposed,
+                        requests_count = r._requests != null ? r._requests.Count : 0,
+                        custom_requests_count = r._customRequests != null ? r._customRequests.Count : 0
+                    });
+                }
+            }
+
+            return new
+            {
+                present = true,
+                has_pyramid_compute = hiz.PyramidCompute != null,
+                has_culling_compute = hiz.CullingCompute != null,
+                renderer_count = rendererRows.Count,
+                renderers = rendererRows
+            };
+        }
+        catch (Exception ex)
+        {
+            return new { present = false, error = ex.Message };
+        }
+    }
 
     private static object InspectDisablerCullingObjects(
         bool inRaid,
@@ -127,49 +159,31 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
 
         try
         {
-            IList<DisablerCullingObjectBase> list = null;
-            if (Singleton<IComponentSystem<DisablerCullingObjectBase>>.Instantiated)
+            if (!fastMode)
             {
-                var dcoSys = Singleton<IComponentSystem<DisablerCullingObjectBase>>.Instance;
-                if (dcoSys != null && !(dcoSys is UnityEngine.Object uo && uo == null))
+                var dcos = UnityEngine.Object.FindObjectsByType<DisablerCullingObject>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                for (int i = 0; i < dcos.Length; i++)
                 {
-                    if (!_dcoComponentsFieldResolved)
+                    var dco = dcos[i];
+                    if (dco == null) continue;
+                    total++;
+                    if (dco.enabled) enabledCount++;
+                    bool hasEntered = dco.HasEntered;
+                    bool locked = dco._lockState;
+                    if (hasEntered) hasEnteredCount++;
+                    if (locked) lockedCount++;
+                    if ((hasEntered || locked) && activeRows.Count < topN)
                     {
-                        _dcoComponentsFieldResolved = true;
-                        for (Type t = dcoSys.GetType(); t != null; t = t.BaseType)
+                        activeRows.Add(new
                         {
-                            var fi = t.GetField("Components", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
-                            if (fi != null) { _dcoComponentsField = fi; break; }
-                        }
+                            name = dco.name,
+                            enabled = dco.enabled,
+                            has_entered = hasEntered,
+                            locked,
+                            entered_colliders = dco._enteredColliders?.Count ?? 0,
+                            components_to_turn_off = dco._componentsToTurnOff?.Count ?? 0
+                        });
                     }
-                    list = _dcoComponentsField?.GetValue(dcoSys) as IList<DisablerCullingObjectBase>;
-                }
-            }
-
-            IEnumerable<DisablerCullingObject> seq = list != null
-                ? list.OfType<DisablerCullingObject>()
-                : (!fastMode ? UnityEngine.Object.FindObjectsByType<DisablerCullingObject>(FindObjectsInactive.Exclude, FindObjectsSortMode.None) : Array.Empty<DisablerCullingObject>());
-
-            foreach (var dco in seq)
-            {
-                if (dco == null) continue;
-                total++;
-                if (dco.enabled) enabledCount++;
-                bool hasEntered = dco.HasEntered;
-                bool locked = dco._lockState;
-                if (hasEntered) hasEnteredCount++;
-                if (locked) lockedCount++;
-                if ((hasEntered || locked) && activeRows.Count < topN)
-                {
-                    activeRows.Add(new
-                    {
-                        name = dco.name,
-                        enabled = dco.enabled,
-                        has_entered = hasEntered,
-                        locked,
-                        entered_colliders = dco._enteredColliders?.Count ?? 0,
-                        components_to_turn_off = dco._componentsToTurnOff?.Count ?? 0
-                    });
                 }
             }
         }
@@ -187,6 +201,7 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
             has_entered_count = hasEnteredCount,
             locked_count = lockedCount,
             cam_to_player_dist_m = camToPlayerDistM,
+            skipped_in_fast_mode = fastMode,
             active_or_locked = activeRows
         };
     }
@@ -214,8 +229,8 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         try
         {
             samplerExists = PerfectCullingCrossSceneSampler.Exists;
-            PerfectCullingCrossSceneSampler sampler = samplerExists ? PerfectCullingCrossSceneSampler.Instance : null;
-            PerfectCullingAdaptiveGrid adaptiveGrid = PerfectCullingAdaptiveGrid.Instance;
+            var sampler = samplerExists ? PerfectCullingCrossSceneSampler.Instance : null;
+            var adaptiveGrid = PerfectCullingAdaptiveGrid.Instance;
             adaptiveGridReady = adaptiveGrid != null && adaptiveGrid.RuntimeBVH != null;
             isUpdating = sampler != null && sampler.IsUpdatingVisibility;
             // Passive snapshot: check IsCompleted only, never call .Complete().
@@ -230,25 +245,19 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                 cullingCellId = PerfectCullingCrossSceneSampler._cullingCellId;
                 recomputeMs = PerfectCullingCrossSceneSampler._recomputeVisibilityJobTimeMs;
 
-                object cellLock = PerfectCullingCrossSceneSampler.kSetCullingCellLock;
+                var cellLock = PerfectCullingCrossSceneSampler.kSetCullingCellLock;
                 if (cellLock != null)
                 {
                     bool lockTaken = false;
                     try
                     {
-                        Monitor.TryEnter(cellLock, 0, ref lockTaken);
-                        if (lockTaken)
-                        {
-                            activeCellNull = PerfectCullingCrossSceneSampler._activeCell == null;
-                        }
-                        else
-                        {
-                            cellLockContended = true;
-                        }
+                        Il2CppSystem.Threading.Monitor.TryEnter(cellLock, 0, ref lockTaken);
+                        if (lockTaken) activeCellNull = PerfectCullingCrossSceneSampler._activeCell == null;
+                        else cellLockContended = true;
                     }
                     finally
                     {
-                        if (lockTaken) Monitor.Exit(cellLock);
+                        if (lockTaken) Il2CppSystem.Threading.Monitor.Exit(cellLock);
                     }
                 }
 
@@ -258,37 +267,33 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                     numOverlapCells = rawOverlap > 0 ? rawOverlap : 0;
 
                     int allowed = 0;
-                    bool[] snapAllowedArr = PerfectCullingCrossSceneSampler.kTempOverlapSnapAllowed;
+                    var snapAllowedArr = PerfectCullingCrossSceneSampler.kTempOverlapSnapAllowed;
                     if (snapAllowedArr != null && numOverlapCells > 0)
                     {
                         int n = Math.Min(numOverlapCells, snapAllowedArr.Length);
                         for (int i = 0; i < n; i++)
-                        {
                             if (snapAllowedArr[i]) allowed++;
-                        }
                     }
                     snapAllowedCount = allowed;
 
                     int inside = 0;
-                    bool[] snapInsideArr = PerfectCullingCrossSceneSampler._snapTestInsideFlag;
+                    var snapInsideArr = PerfectCullingCrossSceneSampler._snapTestInsideFlag;
                     if (snapInsideArr != null && numOverlapCells > 0)
                     {
                         int n = Math.Min(numOverlapCells, snapInsideArr.Length);
                         for (int i = 0; i < n; i++)
-                        {
                             if (snapInsideArr[i]) inside++;
-                        }
                     }
                     snapInsideCount = inside;
                 }
             }
 
-            List<PerfectCullingCrossSceneGroup> allCrossGroups = PerfectCullingCrossSceneGroup.AllCrossGroups;
+            var allCrossGroups = PerfectCullingCrossSceneGroup.AllCrossGroups;
             if (allCrossGroups != null)
             {
                 for (int i = 0; i < allCrossGroups.Count; i++)
                 {
-                    PerfectCullingCrossSceneGroup grp = allCrossGroups[i];
+                    var grp = allCrossGroups[i];
                     if (grp == null) continue;
 
                     bool grpContended = false;
@@ -298,20 +303,20 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                     int? switchStatsOff = null;
                     bool? isReady = null;
 
-                    object qLock = grp.lockUpdateVisibilityQueues;
+                    var qLock = grp.lockUpdateVisibilityQueues;
                     if (qLock != null)
                     {
                         bool lockTaken = false;
                         try
                         {
-                            Monitor.TryEnter(qLock, 0, ref lockTaken);
+                            Il2CppSystem.Threading.Monitor.TryEnter(qLock, 0, ref lockTaken);
                             if (lockTaken)
                             {
-                                (int onCount, int offCount) switchStats = grp.SwitchStats;
+                                var switchStats = grp.SwitchStats;
                                 queueActivate = grp._queueActivate != null ? grp._queueActivate.Count : 0;
                                 queueDeactivate = grp._queueDeactivate != null ? grp._queueDeactivate.Count : 0;
-                                switchStatsOn = switchStats.onCount;
-                                switchStatsOff = switchStats.offCount;
+                                switchStatsOn = switchStats.Item1;
+                                switchStatsOff = switchStats.Item2;
                                 isReady = grp.IsCullingReady;
                             }
                             else
@@ -322,7 +327,7 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                         }
                         finally
                         {
-                            if (lockTaken) Monitor.Exit(qLock);
+                            if (lockTaken) Il2CppSystem.Threading.Monitor.Exit(qLock);
                         }
                     }
 
@@ -342,42 +347,19 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                 }
             }
         }
-        catch
-        {
-        }
+        catch { }
 
         if (DiagHeuristics.ShouldFlagPerfectCullingActiveCellNull(
-            inRaid,
-            isHeadless,
-            samplerExists,
-            adaptiveGridReady,
-            isUpdating,
-            cellLockContended,
-            activeCellNull))
-        {
+            inRaid, isHeadless, samplerExists, adaptiveGridReady, isUpdating, cellLockContended, activeCellNull))
             anomalies.Add("PERFECT_CULLING_ACTIVE_CELL_NULL");
-        }
+
         if (DiagHeuristics.ShouldFlagPerfectCullingAllSnapRaysBlocked(
-            inRaid,
-            isHeadless,
-            samplerExists,
-            adaptiveGridReady,
-            jobInFlight,
-            numOverlapCells,
-            snapAllowedCount))
-        {
+            inRaid, isHeadless, samplerExists, adaptiveGridReady, jobInFlight, numOverlapCells, snapAllowedCount))
             anomalies.Add("PERFECT_CULLING_ALL_SNAP_RAYS_BLOCKED");
-        }
+
         if (samplerLodBias.HasValue && DiagHeuristics.ShouldFlagPerfectCullingLodBiasDesync(
-            inRaid,
-            isHeadless,
-            samplerExists,
-            adaptiveGridReady,
-            samplerLodBias.Value,
-            qualityLodBias))
-        {
+            inRaid, isHeadless, samplerExists, adaptiveGridReady, samplerLodBias.Value, qualityLodBias))
             anomalies.Add("PERFECT_CULLING_LOD_BIAS_DESYNC");
-        }
 
         return new
         {
@@ -406,36 +388,27 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
     private struct SwitcherProxyEntry
     {
         public string Name;
-        public float DistM;
-        public float RuntimeSize;
-        public float SwitchHeight;
-        public bool IsBakedVisible;
-        public bool IsAutocullVisible;
-        public int ActiveProxyRenderers;
-        public int TotalProxyRenderers;
-        public int HiddenBakeGroups;
+        public float DistM, RuntimeSize, SwitchHeight;
+        public bool IsBakedVisible, IsAutocullVisible;
+        public int ActiveProxyRenderers, TotalProxyRenderers, HiddenBakeGroups;
     }
 
     private static object InspectScreenDistanceSwitchers(bool inRaid, bool isHeadless, Vector3 refPos, int topN, List<string> anomalies)
     {
         bool allowRuntimeUpdate = false;
-        int total = 0;
-        int enabledCount = 0;
-        int bakedVisibleCount = 0;
-        int autocullVisibleCount = 0;
-        int showingProxyCount = 0;
-        int proxyMissingRenderersCount = 0;
+        int total = 0, enabledCount = 0, bakedVisibleCount = 0, autocullVisibleCount = 0;
+        int showingProxyCount = 0, proxyMissingRenderersCount = 0;
         var showingEntries = new List<SwitcherProxyEntry>(32);
 
         try
         {
             allowRuntimeUpdate = ScreenDistanceSwitcher.AllowRuntimeUpdate;
-            List<ScreenDistanceSwitcher> allSwitchers = ScreenDistanceSwitcher.AllSwitchers;
+            var allSwitchers = ScreenDistanceSwitcher.AllSwitchers;
             if (allSwitchers != null)
             {
                 for (int i = 0; i < allSwitchers.Count; i++)
                 {
-                    ScreenDistanceSwitcher sw = allSwitchers[i];
+                    var sw = allSwitchers[i];
                     if (sw == null) continue;
 
                     total++;
@@ -448,44 +421,36 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                     if (sw.IsVisible)
                     {
                         showingProxyCount++;
-
-                        int totalProxy = 0;
-                        int activeProxy = 0;
-                        Renderer[] rts = sw._runtimeRenderers;
+                        int totalProxy = 0, activeProxy = 0;
+                        var rts = sw._runtimeRenderers;
                         if (rts != null)
                         {
                             totalProxy = rts.Length;
                             for (int r = 0; r < rts.Length; r++)
                             {
-                                Renderer rend = rts[r];
+                                var rend = rts[r];
                                 if (rend != null && rend.enabled && rend.gameObject.activeInHierarchy)
-                                {
                                     activeProxy++;
-                                }
                             }
                         }
 
                         if (isComponentActive && isEnabled && activeProxy == 0)
-                        {
                             proxyMissingRenderersCount++;
-                        }
 
                         int hiddenBakeGroups = 0;
-                        IBakedLODDelegate[] delegates = sw._runtimeDelegates;
+                        var delegates = sw._runtimeDelegates;
                         if (delegates != null)
                         {
                             for (int d = 0; d < delegates.Length; d++)
                             {
-                                // Exclude no-op BakedLodContent subclasses so distant proxies are not double-counted.
-                                if (delegates[d] is BakedLodContent) continue;
-                                if (delegates[d] is PerfectCullingCrossSceneContent content
-                                    && content != null
-                                    && content.RuntimeCullingGroup != null
-                                    && content._bakeGroups != null)
+                                var del = delegates[d];
+                                if (del == null || del.TryCast<BakedLodContent>() != null) continue;
+                                var content = del.TryCast<PerfectCullingCrossSceneContent>();
+                                if (content != null && content.RuntimeCullingGroup != null && content._bakeGroups != null)
                                 {
                                     for (int b = 0; b < content._bakeGroups.Length; b++)
                                     {
-                                        PerfectCullingBakeGroup bg = content._bakeGroups[b];
+                                        var bg = content._bakeGroups[b];
                                         if (bg != null
                                             && bg.groupType != PerfectCullingBakeGroup.GroupType.BakedLod
                                             && bg.renderers != null
@@ -498,11 +463,10 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                             }
                         }
 
-                        float dist = Vector3.Distance(refPos, sw.RuntimeCenter);
                         showingEntries.Add(new SwitcherProxyEntry
                         {
                             Name = sw.name,
-                            DistM = dist,
+                            DistM = Vector3.Distance(refPos, sw.RuntimeCenter),
                             RuntimeSize = sw.RuntimeSize,
                             SwitchHeight = sw.RuntimeRelativeScreenSwitchHeight,
                             IsBakedVisible = sw.IsBakedAutocullVisible,
@@ -515,29 +479,12 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                 }
             }
         }
-        catch
-        {
-        }
+        catch { }
 
         if (inRaid && !isHeadless && proxyMissingRenderersCount > 0)
-        {
             anomalies.Add("SCREEN_SWITCHER_MISSING_PROXY");
-        }
 
         showingEntries.Sort((a, b) => a.DistM.CompareTo(b.DistM));
-        var nearestShowingProxy = showingEntries.Take(topN).Select(x => new
-        {
-            name = x.Name,
-            dist_m = Math.Round(x.DistM, 2),
-            runtime_size = Math.Round(x.RuntimeSize, 2),
-            switch_height = Math.Round(x.SwitchHeight, 5),
-            is_baked_visible = x.IsBakedVisible,
-            is_autocull_visible = x.IsAutocullVisible,
-            active_proxy_renderers = x.ActiveProxyRenderers,
-            total_proxy_renderers = x.TotalProxyRenderers,
-            hidden_bake_groups = x.HiddenBakeGroups
-        }).ToList();
-
         return new
         {
             allow_runtime_update = allowRuntimeUpdate,
@@ -547,7 +494,18 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
             autocull_visible_count = autocullVisibleCount,
             showing_proxy_count = showingProxyCount,
             proxy_missing_renderers_count = proxyMissingRenderersCount,
-            nearest_showing_proxy = nearestShowingProxy
+            nearest_showing_proxy = showingEntries.Take(topN).Select(x => new
+            {
+                name = x.Name,
+                dist_m = Math.Round(x.DistM, 2),
+                runtime_size = Math.Round(x.RuntimeSize, 2),
+                switch_height = Math.Round(x.SwitchHeight, 5),
+                is_baked_visible = x.IsBakedVisible,
+                is_autocull_visible = x.IsAutocullVisible,
+                active_proxy_renderers = x.ActiveProxyRenderers,
+                total_proxy_renderers = x.TotalProxyRenderers,
+                hidden_bake_groups = x.HiddenBakeGroups
+            }).ToList()
         };
     }
 
@@ -557,21 +515,16 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         double? camLodBiasFactor = null;
         try
         {
-            CameraLodBiasController ctrl = (CameraManager.Exist && CameraManager.Instance != null)
-                ? CameraManager.Instance._cameraLodBiasController
-                : null;
-            if (ctrl == null && mainCam != null)
+            CameraLodBiasController ctrl = null;
+            if (CameraManager.Exist && CameraManager.Instance != null)
             {
-                ctrl = mainCam.GetComponent<CameraLodBiasController>();
+                ctrl = CameraManager.Instance.TryCast<CameraManagerRs>()?._cameraLodBiasController
+                    ?? CameraManager.Instance.TryCast<CameraManagerMono>()?._cameraLodBiasController;
             }
-            if (ctrl != null)
-            {
-                camLodBiasFactor = Math.Round(ctrl.LodBiasFactor, 4);
-            }
+            if (ctrl == null && mainCam != null) ctrl = mainCam.GetComponent<CameraLodBiasController>();
+            if (ctrl != null) camLodBiasFactor = Math.Round(ctrl.LodBiasFactor, 4);
         }
-        catch
-        {
-        }
+        catch { }
 
         int? totalActive = null;
         int? lod7PlusCount = null;
@@ -579,14 +532,11 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
         {
             try
             {
-                LODGroup[] activeLods = UnityEngine.Object.FindObjectsByType<LODGroup>(
-                    FindObjectsInactive.Exclude,
-                    FindObjectsSortMode.None);
-                int count = 0;
-                int sevenPlus = 0;
+                var activeLods = UnityEngine.Object.FindObjectsByType<LODGroup>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                int count = 0, sevenPlus = 0;
                 for (int i = 0; i < activeLods.Length; i++)
                 {
-                    LODGroup lg = activeLods[i];
+                    var lg = activeLods[i];
                     if (lg == null) continue;
                     count++;
                     if (lg.lodCount >= 7) sevenPlus++;
@@ -594,46 +544,35 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
                 totalActive = count;
                 lod7PlusCount = sevenPlus;
             }
-            catch
-            {
-            }
+            catch { }
         }
 
-        int gpuiPrototypes = 0;
-        int gpuiLodBiasMismatchCount = 0;
+        int gpuiPrototypes = 0, gpuiLodBiasMismatchCount = 0;
         try
         {
-            List<GPUInstancerManager> managers = GPUInstancerManager.activeManagerList;
+            var managers = GPUInstancerManager.activeManagerList;
             if (managers != null)
             {
                 for (int i = 0; i < managers.Count; i++)
                 {
-                    GPUInstancerManager mgr = managers[i];
+                    var mgr = managers[i];
                     if (mgr == null || !mgr.isActiveAndEnabled) continue;
-
-                    List<GPUInstancerRuntimeData> rdList = mgr.runtimeDataList;
+                    var rdList = mgr.runtimeDataList;
                     if (rdList == null) continue;
                     for (int r = 0; r < rdList.Count; r++)
                     {
-                        GPUInstancerRuntimeData rd = rdList[r];
+                        var rd = rdList[r];
                         if (rd == null) continue;
                         gpuiPrototypes++;
                         if (rd.lodBiasApplied > 0f && Math.Abs(rd.lodBiasApplied - qualityLodBias) > 0.01f)
-                        {
                             gpuiLodBiasMismatchCount++;
-                        }
                     }
                 }
             }
         }
-        catch
-        {
-        }
+        catch { }
 
-        if (gpuiLodBiasMismatchCount > 0)
-        {
-            anomalies.Add("GPU_INSTANCER_LOD_BIAS_DESYNC");
-        }
+        if (gpuiLodBiasMismatchCount > 0) anomalies.Add("GPU_INSTANCER_LOD_BIAS_DESYNC");
 
         return new
         {
@@ -645,135 +584,5 @@ internal sealed class CullingDiagDomain : ITelemetryDomain
             gpu_instancer_prototypes = gpuiPrototypes,
             gpu_instancer_lod_bias_mismatch_count = gpuiLodBiasMismatchCount
         };
-    }
-
-    private static object InspectEngineFixesCulling(List<string> infoNotes)
-    {
-        if (!Chainloader.PluginInfos.TryGetValue("com.odt.enginefixes", out var info) || info?.Instance == null)
-        {
-            return new { loaded = false };
-        }
-
-        try
-        {
-            Assembly asm = info.Instance.GetType().Assembly;
-            Type lodNativeType = asm.GetType("EngineFixes.Core.LodGroupNative");
-            Type lodLoopV2Type = asm.GetType("EngineFixes.NativePatches.UnityLodLoopV2Patch");
-            Type staticLodType = asm.GetType("EngineFixes.Systems.StaticLodCuller");
-            Type shadowType = asm.GetType("EngineFixes.Systems.ShadowCasterCuller");
-            Type idleGateType = shadowType?.GetNestedType("DistantShadowIdleGate", BindingFlags.Public | BindingFlags.NonPublic);
-            Type camTrackerType = asm.GetType("EngineFixes.Systems.CameraCullTracker");
-
-            bool? lodNativeReady = ReadStatic<bool?>(lodNativeType, "IsReady");
-            int? lodBitsetCapacity = ReadStatic<int?>(lodNativeType, "_bitCapacity");
-            bool? lodBitsetControlNonNull = ReadStaticNonNullIntPtr(lodNativeType, "_bitsetControlPtr");
-            bool? lodBitsNonNull = ReadStaticNonNullIntPtr(lodNativeType, "_bitsPtr");
-            bool? lodLoopV2Applied = ReadStatic<bool?>(lodLoopV2Type, "Applied")
-                ?? ReadStatic<bool?>(lodLoopV2Type, "IsActive");
-
-            int? staticLodManaged = ReadStatic<int?>(staticLodType, "ManagedGroups");
-            int? staticLodCells = ReadStatic<int?>(staticLodType, "CellCount");
-            int? staticLodForced = ReadStatic<int?>(staticLodType, "ForcedGroups");
-            bool? staticLodBuilding = ReadStatic<bool?>(staticLodType, "IsBuilding");
-            bool? staticLodPendingBuild = ReadStatic<bool?>(staticLodType, "IsPendingBuild");
-
-            int? shadowManagedRenderers = ReadStatic<int?>(shadowType, "ManagedRenderers");
-            int? shadowDeadLayerRenderers = ReadStatic<int?>(shadowType, "DeadLayerRenderers");
-            int? shadowDisabledRenderers = ReadStatic<int?>(shadowType, "DisabledRenderers");
-            int? shadowLocalOnlyRenderers = ReadStatic<int?>(shadowType, "LocalOnlyRenderers");
-            int? shadowManagedLods = ReadStatic<int?>(shadowType, "ManagedLodGroups");
-            int? shadowDisabledLods = ReadStatic<int?>(shadowType, "DisabledLodGroups");
-            bool? distantShadowPaused = ReadStatic<bool?>(shadowType, "DistantShadowPaused");
-
-            bool? distantShadowTrackedNonNull = null;
-            bool? distantShadowTrackedAlive = null;
-            if (idleGateType != null)
-            {
-                FieldInfo trackedField = idleGateType.GetField("_tracked", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                if (trackedField != null)
-                {
-                    object rawTracked = trackedField.GetValue(null);
-                    distantShadowTrackedNonNull = !ReferenceEquals(rawTracked, null);
-                    distantShadowTrackedAlive = rawTracked is UnityEngine.Object uo && uo != null;
-                }
-            }
-
-            bool? multiCamSuspended = ReadStatic<bool?>(camTrackerType, "IsMultiCameraSuspended");
-            if (multiCamSuspended == true)
-            {
-                // Expected during PiP scope ADS or secondary cameras; record as informational note rather than anomaly.
-                infoNotes.Add("ENGINEFIXES_MULTI_CAM_SUSPENDED");
-            }
-
-            return new
-            {
-                loaded = true,
-                lod_native_ready = lodNativeReady,
-                lod_loop_v2_applied = lodLoopV2Applied,
-                lod_bitset_capacity = lodBitsetCapacity,
-                lod_bitset_control_nonnull = lodBitsetControlNonNull,
-                lod_bits_nonnull = lodBitsNonNull,
-                static_lod_managed = staticLodManaged,
-                static_lod_cells = staticLodCells,
-                static_lod_forced = staticLodForced,
-                static_lod_building = staticLodBuilding,
-                static_lod_pending_build = staticLodPendingBuild,
-                shadow_managed_renderers = shadowManagedRenderers,
-                shadow_dead_layer_renderers = shadowDeadLayerRenderers,
-                shadow_disabled_renderers = shadowDisabledRenderers,
-                shadow_local_only_renderers = shadowLocalOnlyRenderers,
-                shadow_managed_lods = shadowManagedLods,
-                shadow_disabled_lods = shadowDisabledLods,
-                distant_shadow_paused = distantShadowPaused,
-                distant_shadow_tracked_nonnull = distantShadowTrackedNonNull,
-                distant_shadow_tracked_alive = distantShadowTrackedAlive,
-                multi_cam_suspended = multiCamSuspended
-            };
-        }
-        catch (Exception ex)
-        {
-            return new { loaded = true, error = ex.Message };
-        }
-    }
-
-    private static T ReadStatic<T>(Type type, string memberName)
-    {
-        if (type == null) return default;
-        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
-        try
-        {
-            PropertyInfo pi = type.GetProperty(memberName, flags);
-            if (pi != null && pi.GetIndexParameters().Length == 0)
-            {
-                object v = pi.GetValue(null);
-                return v != null ? (T)v : default;
-            }
-            FieldInfo fi = type.GetField(memberName, flags);
-            if (fi != null)
-            {
-                object v = fi.GetValue(null);
-                return v != null ? (T)v : default;
-            }
-        }
-        catch
-        {
-        }
-        return default;
-    }
-
-    private static bool? ReadStaticNonNullIntPtr(Type type, string fieldName)
-    {
-        if (type == null) return null;
-        try
-        {
-            FieldInfo fi = type.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-            if (fi == null) return null;
-            object v = fi.GetValue(null);
-            if (v is IntPtr ptr) return ptr != IntPtr.Zero;
-        }
-        catch
-        {
-        }
-        return null;
     }
 }

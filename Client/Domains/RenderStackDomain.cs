@@ -3,42 +3,39 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
-using System.Threading;
+using System.Runtime.InteropServices;
 using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
 using EFT.EnvironmentEffect;
 using EFT.Weather;
-using Koenigz.PerfectCulling;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.InteropTypes;
 using Koenigz.PerfectCulling.EFT;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
+using RenderStackStructure.Core;
+using RenderStackStructure.DistantShadowsStructure;
+using RenderStackStructure.HiZGpuCullingStructure;
+using RenderStackStructure.PbrSkyStructure;
+using RenderStackStructure.Volumes;
 using UnityEngine;
-using UnityEngine.Rendering.PostProcessing;
+using UnityEngine.Rendering;
 
 namespace OdtTelemetry.Domains;
 
-internal sealed class RenderShadowsDomain : ITelemetryDomain
+internal sealed class RenderStackDomain : ITelemetryDomain
 {
     private const string SingleCascadeKeyword = "SHADOWS_SINGLE_CASCADE_EFT";
     private const string SplitSpheresDisabledKeyword = "SHADOWS_SPLIT_SPHERES_EFT_DISABLED";
     private const string UseGaussDistributionKeyword = "USE_GAUSS_DISTRIBUTION";
-    private const float TwoCascadeSplitValue = 0.33f;
-    private static readonly Vector3 DefaultFourCascadeSplit = new(0.05f, 0.14f, 0.33f);
 
-    private static readonly UnityEngine.Rendering.CameraEvent[] AllCameraEvents =
-        (UnityEngine.Rendering.CameraEvent[])Enum.GetValues(typeof(UnityEngine.Rendering.CameraEvent));
-    private static readonly UnityEngine.Rendering.LightEvent[] AllLightEvents =
-        (UnityEngine.Rendering.LightEvent[])Enum.GetValues(typeof(UnityEngine.Rendering.LightEvent));
+    private static readonly CameraEvent[] AllCameraEvents =
+        (CameraEvent[])Enum.GetValues(typeof(CameraEvent));
+    private static readonly LightEvent[] AllLightEvents =
+        (LightEvent[])Enum.GetValues(typeof(LightEvent));
 
     private static readonly Dictionary<Type, string[]> CameraScriptHookCache = new();
-    private static readonly FieldInfo PostProcessManagerInstanceField =
-        typeof(PostProcessManager).GetField("s_Instance", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
-    private static readonly FieldInfo PostProcessManagerVolumesField =
-        typeof(PostProcessManager).GetField("m_Volumes", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-    private static FieldInfo _dcoComponentsField;
-    private static bool _dcoComponentsFieldResolved;
-    internal static RenderTexture[] SharedRenderTexturesForBundle;
 
     private static readonly HashSet<string> SupportedEftRenderTargets = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -53,33 +50,22 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         "eft:Weather.Hour"
     };
 
-    private static readonly HashSet<string> SupportedUnityQualityProps = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "shadowCascades",
-        "shadowDistance",
-        "shadowResolution",
-        "shadows",
-        "lodBias",
-        "maximumLODLevel",
-        "pixelLightCount",
-        "vSyncCount"
-    };
-
     // Weather lock state (restored on unlock or shutdown)
     private bool _weatherLocked;
     private bool _hourModifiedWhileLocked;
     private SavedWeatherState _savedWeatherLock;
     private bool _wasInRaid;
 
-    // Optional SunLight.intensity override guard against TOD_Sky.LateUpdate per-frame overwrite
+    // Optional SunLight.intensity override guard against PbrSky/TOD_Sky LateUpdate overwrite
     private float? _sunIntensityOverride;
     private bool _preCullHooked;
+    private Camera.CameraCallback _preCullCallback;
 
-    public string Name => "render_shadows";
+    public string Name => "renderstack";
 
     public void Register(TelemetryRegistry registry)
     {
-        registry.RegisterMutator(new UnityQualityMutator());
+        // Note: UnityQualityMutator ("unity:QualitySettings.*") is registered in CoreDomain.
         registry.RegisterMutator(new EftRenderMutator(this));
 
         registry.RegisterSnapshot("shadows", SnapshotShadows);
@@ -93,8 +79,8 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
     public void OnTick2Hz(ref WorldScalars scalars)
     {
-        GameWorld gwForState = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
-        bool inRaid = RaidControlDomain.IsGameWorldInRaid(gwForState);
+        GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
         if (_wasInRaid && !inRaid)
         {
             _weatherLocked = false;
@@ -104,9 +90,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         }
         _wasInRaid = inRaid;
 
-        if (_weatherLocked && _savedWeatherLock != null &&
-            !ReferenceEquals(_savedWeatherLock.Controller, null) &&
-            _savedWeatherLock.Controller == null)
+        if (_weatherLocked && _savedWeatherLock != null && _savedWeatherLock.IsDestroyed())
         {
             _weatherLocked = false;
             _savedWeatherLock = null;
@@ -122,32 +106,49 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         scalars.SunIntensity = 0f;
         scalars.SunShadowsMode = -1;
 
-        ITODSky todSky = MonoBehaviourSingleton<TOD_Sky>.Instantiated
-            ? (ITODSky)MonoBehaviourSingleton<TOD_Sky>.Instance
-            : (TODSkyProvider.IsAvailable ? TODSkyProvider.Instance : null);
-        if (todSky != null)
+        var activeStack = TryGetPrimaryRenderStack(allowSceneScan: false);
+        var pbrSky = FindFeature<PbrSky>(activeStack);
+        if (pbrSky != null)
         {
-            float sinAlt = Mathf.Clamp(todSky.SunDirection.y, -1f, 1f);
+            float sinAlt = Mathf.Clamp(pbrSky.SunDirection.y, -1f, 1f);
             scalars.SunAltDeg = Mathf.Asin(sinAlt) * Mathf.Rad2Deg;
-            Light light = todSky is TOD_Sky fullSky
-                ? (fullSky.Components != null ? fullSky.Components.LightSource : null)
-                : todSky.LightObject;
-            if (light != null)
+            Light sun = pbrSky.Sun;
+            if (sun != null)
             {
-                scalars.SunIntensity = light.intensity;
-                scalars.SunShadowsMode = (int)light.shadows;
+                scalars.SunIntensity = sun.intensity;
+                scalars.SunShadowsMode = (int)sun.shadows;
+            }
+        }
+        else
+        {
+            ITODSky todSky = GetTodSky();
+            if (todSky != null)
+            {
+                float sinAlt = Mathf.Clamp(todSky.SunDirection.y, -1f, 1f);
+                scalars.SunAltDeg = Mathf.Asin(sinAlt) * Mathf.Rad2Deg;
+                Light light = GetTodSkyLight(todSky);
+                if (light != null)
+                {
+                    scalars.SunIntensity = light.intensity;
+                    scalars.SunShadowsMode = (int)light.shadows;
+                }
             }
         }
 
         scalars.Clouds = 0f;
         scalars.Fog = 0f;
         scalars.Rain = 0f;
-        var wc = WeatherController.Instance;
+        IWeatherController wc = WeatherController.Instance;
         if (wc != null && wc.WeatherCurve != null)
         {
             scalars.Clouds = wc.WeatherCurve.Cloudiness;
             scalars.Fog = wc.WeatherCurve.Fog;
             scalars.Rain = wc.WeatherCurve.Rain;
+        }
+        else if (pbrSky != null)
+        {
+            scalars.Clouds = pbrSky.Cloudiness;
+            scalars.Fog = pbrSky.Fogginess;
         }
 
         scalars.ShadowCascades = QualitySettings.shadowCascades;
@@ -156,18 +157,24 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
         scalars.Indoor = -1;
         var envMgr = EnvironmentManager.Instance;
-        if (envMgr != null && Singleton<GameWorld>.Instantiated)
+        if (envMgr != null)
         {
-            var gw = Singleton<GameWorld>.Instance;
             var player = gw != null ? gw.MainPlayer : null;
-            if (player != null && player.Profile != null && !string.IsNullOrEmpty(player.ProfileId))
+            if (player != null)
             {
-                EnvironmentType env = envMgr.GetPlayerCurrentEnvironmentType(player.ProfileId);
-                scalars.Indoor = env == EnvironmentType.Indoor ? 1 : 0;
+                try
+                {
+                    EnvironmentType env = envMgr.GetPlayerCurrentEnvironmentType(player.Id);
+                    scalars.Indoor = env == EnvironmentType.Indoor ? 1 : 0;
+                }
+                catch
+                {
+                    scalars.Indoor = envMgr.Environment == EnvironmentType.Indoor ? 1 : 0;
+                }
             }
         }
 
-        scalars.SmoothieLodSkipped = ReflectionBridge.GetSmoothieLodSkipped();
+        scalars.SmoothieLodSkipped = 0;
         scalars.DistantShadowRemaining = DistantShadow.ObjectsToRenderInfo;
     }
 
@@ -194,7 +201,152 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
     }
 
     // -------------------------------------------------------------------------
-    // Sun intensity pre-cull guard (TOD_Sky.LateUpdate overwrites LightSource.intensity)
+    // RenderStack discovery helpers (O(1) via CameraManagerRs, fallback to cameras)
+    // -------------------------------------------------------------------------
+
+    internal static RenderStack TryGetPrimaryRenderStack(bool allowSceneScan)
+    {
+        try
+        {
+            if (CameraManager.Exist && CameraManager.Instance != null)
+            {
+                var rsMgr = CameraManager.Instance.TryCast<CameraManagerRs>();
+                if (rsMgr != null && rsMgr._renderStack != null)
+                {
+                    return rsMgr._renderStack;
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            var cams = Camera.allCameras;
+            if (cams != null)
+            {
+                for (int i = 0; i < cams.Length; i++)
+                {
+                    var cam = cams[i];
+                    if (cam == null) continue;
+                    var beh = cam.GetComponent<RenderStackBehavior>();
+                    if (beh != null && beh._renderStack != null)
+                    {
+                        return beh._renderStack;
+                    }
+                }
+            }
+        }
+        catch { }
+
+        if (allowSceneScan)
+        {
+            try
+            {
+                var behs = UnityEngine.Object.FindObjectsByType<RenderStackBehavior>(
+                    FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                for (int i = 0; i < behs.Length; i++)
+                {
+                    var beh = behs[i];
+                    if (beh != null && beh._renderStack != null)
+                    {
+                        return beh._renderStack;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        return null;
+    }
+
+    internal static List<RenderStack> CollectActiveRenderStacks(bool allowSceneScan)
+    {
+        var result = new List<RenderStack>(2);
+        var seenPtrs = new HashSet<IntPtr>();
+
+        void AddStack(RenderStack s)
+        {
+            if (s == null || s.Pointer == IntPtr.Zero) return;
+            if (seenPtrs.Add(s.Pointer)) result.Add(s);
+        }
+
+        try
+        {
+            if (CameraManager.Exist && CameraManager.Instance != null)
+            {
+                var rsMgr = CameraManager.Instance.TryCast<CameraManagerRs>();
+                if (rsMgr != null) AddStack(rsMgr._renderStack);
+            }
+        }
+        catch { }
+
+        try
+        {
+            var cams = Camera.allCameras;
+            if (cams != null)
+            {
+                for (int i = 0; i < cams.Length; i++)
+                {
+                    var cam = cams[i];
+                    if (cam == null) continue;
+                    var beh = cam.GetComponent<RenderStackBehavior>();
+                    if (beh != null) AddStack(beh._renderStack);
+                }
+            }
+        }
+        catch { }
+
+        if (allowSceneScan)
+        {
+            try
+            {
+                var behs = UnityEngine.Object.FindObjectsByType<RenderStackBehavior>(
+                    FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                for (int i = 0; i < behs.Length; i++)
+                {
+                    if (behs[i] != null) AddStack(behs[i]._renderStack);
+                }
+            }
+            catch { }
+        }
+
+        return result;
+    }
+
+    internal static T FindFeature<T>(RenderStack stack) where T : Il2CppObjectBase
+    {
+        if (stack == null || stack._features == null) return null;
+        var list = stack._features._features;
+        if (list == null) return null;
+        for (int i = 0; i < list.Count; i++)
+        {
+            var f = list[i];
+            if (f == null) continue;
+            var cast = f.TryCast<T>();
+            if (cast != null) return cast;
+        }
+        return null;
+    }
+
+    internal static string GetIl2CppRuntimeClassName(Il2CppObjectBase obj)
+    {
+        if (obj == null || obj.Pointer == IntPtr.Zero) return null;
+        try
+        {
+            IntPtr klass = IL2CPP.il2cpp_object_get_class(obj.Pointer);
+            if (klass == IntPtr.Zero) return obj.GetType().Name;
+            IntPtr namePtr = IL2CPP.il2cpp_class_get_name(klass);
+            string name = namePtr != IntPtr.Zero ? Marshal.PtrToStringUTF8(namePtr) : null;
+            return string.IsNullOrEmpty(name) ? obj.GetType().Name : name;
+        }
+        catch
+        {
+            return obj.GetType().Name;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Sun intensity pre-cull guard
     // -------------------------------------------------------------------------
 
     private void SetSunIntensityOverride(float? value)
@@ -205,12 +357,14 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             if (sun == null)
             {
                 ClearSunIntensityOverride();
-                throw new InvalidOperationException("TOD_Sky / TODSkyProvider sun light is not available (not in raid/scene).");
+                throw new InvalidOperationException("Sun light is not available (neither RenderStack PbrSky nor TOD_Sky active).");
             }
             _sunIntensityOverride = value;
             if (!_preCullHooked)
             {
-                Camera.onPreCull += OnPreCullApplySunIntensity;
+                _preCullCallback ??= DelegateSupport.ConvertDelegate<Camera.CameraCallback>(
+                    new Action<Camera>(OnPreCullApplySunIntensity));
+                Camera.onPreCull += _preCullCallback;
                 _preCullHooked = true;
             }
             sun.intensity = value.Value;
@@ -224,9 +378,9 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
     private void ClearSunIntensityOverride()
     {
         _sunIntensityOverride = null;
-        if (_preCullHooked)
+        if (_preCullHooked && _preCullCallback != null)
         {
-            Camera.onPreCull -= OnPreCullApplySunIntensity;
+            try { Camera.onPreCull -= _preCullCallback; } catch { }
             _preCullHooked = false;
         }
     }
@@ -242,248 +396,51 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
     }
 
     // -------------------------------------------------------------------------
-    // Mutator 1: unity:QualitySettings.*
-    // -------------------------------------------------------------------------
-
-    private sealed class SavedShadowCascadesState
-    {
-        public int Cascades;
-        public float Cascade2Split;
-        public Vector3 Cascade4Split;
-        public bool SingleCascadeKw;
-        public bool SplitSpheresDisabledKw;
-    }
-
-    private sealed class SavedShadowDistanceState
-    {
-        public float Distance;
-        public EnvironmentManager EnvMgr;
-        public bool PrevLongShadowsCorrection;
-    }
-
-    private sealed class UnityQualityMutator : IMutatorHandler
-    {
-        public string Prefix => "unity:QualitySettings.";
-        public string Description => "Unity QualitySettings mutator (shadowCascades with EFT split/keyword safety, shadowDistance with EnvironmentManager guard, shadowResolution, shadows, lodBias, maximumLODLevel, pixelLightCount, vSyncCount).";
-
-        public bool CanHandle(string target)
-        {
-            if (string.IsNullOrEmpty(target) || !target.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-            string prop = target.Substring(Prefix.Length);
-            return SupportedUnityQualityProps.Contains(prop);
-        }
-
-        public object Get(string target)
-        {
-            string prop = target.Substring(Prefix.Length);
-            switch (prop.ToLowerInvariant())
-            {
-                case "shadowcascades":
-                    return new SavedShadowCascadesState
-                    {
-                        Cascades = QualitySettings.shadowCascades,
-                        Cascade2Split = QualitySettings.shadowCascade2Split,
-                        Cascade4Split = QualitySettings.shadowCascade4Split,
-                        SingleCascadeKw = Shader.IsKeywordEnabled(SingleCascadeKeyword),
-                        SplitSpheresDisabledKw = Shader.IsKeywordEnabled(SplitSpheresDisabledKeyword)
-                    };
-                case "shadowdistance":
-                    var envMgr = EnvironmentManager.Instance;
-                    return new SavedShadowDistanceState
-                    {
-                        Distance = QualitySettings.shadowDistance,
-                        EnvMgr = envMgr,
-                        PrevLongShadowsCorrection = envMgr != null && envMgr.EnableLongShadowsCorrection
-                    };
-                case "shadowresolution":
-                    return QualitySettings.shadowResolution;
-                case "shadows":
-                    return QualitySettings.shadows;
-                case "lodbias":
-                    return QualitySettings.lodBias;
-                case "maximumlodlevel":
-                    return QualitySettings.maximumLODLevel;
-                case "pixellightcount":
-                    return QualitySettings.pixelLightCount;
-                case "vsynccount":
-                    return QualitySettings.vSyncCount;
-                default:
-                    throw new ArgumentException($"Unsupported Unity QualitySettings property '{prop}'.");
-            }
-        }
-
-        public void Set(string target, JToken value)
-        {
-            string prop = target.Substring(Prefix.Length);
-            switch (prop.ToLowerInvariant())
-            {
-                case "shadowcascades":
-                {
-                    int cascades = Convert.ToInt32(CoreDomain.ConvertTokenToType(value, typeof(int)), CultureInfo.InvariantCulture);
-                    if (cascades is not (0 or 1 or 2 or 4))
-                    {
-                        throw new ArgumentException($"Invalid shadowCascades value '{cascades}'. Unity only supports 0, 1, 2, or 4.");
-                    }
-                    if (cascades == 2)
-                    {
-                        // EFT High/Ultra presets leave shadowCascade2Split == 0f; set Medium's 0.33f split.
-                        QualitySettings.shadowCascade2Split = TwoCascadeSplitValue;
-                        Shader.DisableKeyword(SingleCascadeKeyword);
-                        Shader.DisableKeyword(SplitSpheresDisabledKeyword);
-                    }
-                    else if (cascades <= 1)
-                    {
-                        // Match EFT QualityLevelPreset._low shader keywords for single-cascade (0 or 1) sampling.
-                        Shader.EnableKeyword(SplitSpheresDisabledKeyword);
-                        Shader.EnableKeyword(SingleCascadeKeyword);
-                    }
-                    else if (cascades == 4)
-                    {
-                        if (QualitySettings.shadowCascade4Split == Vector3.zero)
-                        {
-                            QualitySettings.shadowCascade4Split = DefaultFourCascadeSplit;
-                        }
-                        Shader.DisableKeyword(SingleCascadeKeyword);
-                        Shader.DisableKeyword(SplitSpheresDisabledKeyword);
-                    }
-                    QualitySettings.shadowCascades = cascades;
-                    break;
-                }
-                case "shadowdistance":
-                {
-                    float dist = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
-                    // Prevent EnvironmentManager.Update() from overwriting QualitySettings.shadowDistance every frame.
-                    var envMgr = EnvironmentManager.Instance;
-                    if (envMgr != null)
-                    {
-                        envMgr.EnableLongShadowsCorrection = false;
-                    }
-                    QualitySettings.shadowDistance = Math.Max(0f, dist);
-                    break;
-                }
-                case "shadowresolution":
-                    QualitySettings.shadowResolution = (ShadowResolution)CoreDomain.ConvertTokenToType(value, typeof(ShadowResolution));
-                    break;
-                case "shadows":
-                    QualitySettings.shadows = (ShadowQuality)CoreDomain.ConvertTokenToType(value, typeof(ShadowQuality));
-                    break;
-                case "lodbias":
-                    QualitySettings.lodBias = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
-                    break;
-                case "maximumlodlevel":
-                    QualitySettings.maximumLODLevel = Convert.ToInt32(CoreDomain.ConvertTokenToType(value, typeof(int)), CultureInfo.InvariantCulture);
-                    break;
-                case "pixellightcount":
-                    QualitySettings.pixelLightCount = Convert.ToInt32(CoreDomain.ConvertTokenToType(value, typeof(int)), CultureInfo.InvariantCulture);
-                    break;
-                case "vsynccount":
-                    QualitySettings.vSyncCount = Convert.ToInt32(CoreDomain.ConvertTokenToType(value, typeof(int)), CultureInfo.InvariantCulture);
-                    break;
-                default:
-                    throw new ArgumentException($"Unsupported Unity QualitySettings property '{prop}'.");
-            }
-        }
-
-        public void Restore(string target, object savedState)
-        {
-            string prop = target.Substring(Prefix.Length);
-            switch (prop.ToLowerInvariant())
-            {
-                case "shadowcascades":
-                    if (savedState is SavedShadowCascadesState sc)
-                    {
-                        QualitySettings.shadowCascades = sc.Cascades;
-                        QualitySettings.shadowCascade2Split = sc.Cascade2Split;
-                        QualitySettings.shadowCascade4Split = sc.Cascade4Split;
-                        SetKeyword(SingleCascadeKeyword, sc.SingleCascadeKw);
-                        SetKeyword(SplitSpheresDisabledKeyword, sc.SplitSpheresDisabledKw);
-                    }
-                    else if (savedState is int c)
-                    {
-                        QualitySettings.shadowCascades = c;
-                    }
-                    break;
-                case "shadowdistance":
-                    if (savedState is SavedShadowDistanceState sd)
-                    {
-                        QualitySettings.shadowDistance = sd.Distance;
-                        if (sd.EnvMgr != null)
-                        {
-                            sd.EnvMgr.EnableLongShadowsCorrection = sd.PrevLongShadowsCorrection;
-                        }
-                    }
-                    else if (savedState is float d)
-                    {
-                        QualitySettings.shadowDistance = d;
-                    }
-                    break;
-                case "shadowresolution":
-                    if (savedState is ShadowResolution sr) QualitySettings.shadowResolution = sr;
-                    break;
-                case "shadows":
-                    if (savedState is ShadowQuality sq) QualitySettings.shadows = sq;
-                    break;
-                case "lodbias":
-                    if (savedState is float lb) QualitySettings.lodBias = lb;
-                    break;
-                case "maximumlodlevel":
-                    if (savedState is int ml) QualitySettings.maximumLODLevel = ml;
-                    break;
-                case "pixellightcount":
-                    if (savedState is int plc) QualitySettings.pixelLightCount = plc;
-                    break;
-                case "vsynccount":
-                    if (savedState is int vs) QualitySettings.vSyncCount = vs;
-                    break;
-            }
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Mutator 2: eft:* (render/shadows/weather targets only)
+    // Mutator: eft:SunLight.*, eft:DistantShadow.enabled, eft:Weather.*
     // -------------------------------------------------------------------------
 
     private sealed class SavedDistantShadowState
     {
-        public DistantShadow Instance;
-        public bool WasEnabled;
-        public bool WasActiveAndEnabled;
+        public DistantShadows RsDistantShadows;
+        public bool RsWasEnabled;
+        public DistantShadow LegacyInstance;
+        public bool LegacyWasEnabled;
+        public bool LegacyWasActiveAndEnabled;
     }
 
     private sealed class SavedWeatherState
     {
-        public WeatherController Controller;
+        public IWeatherController Controller;
+        public UnityEngine.Object ControllerUnityObj;
         public bool WasDebugEnabled;
         public float CloudDensity;
         public float Fog;
         public float Rain;
         public float WindMagnitude;
-        public DateTime DebugDateTime;
+        public Il2CppSystem.DateTime DebugDateTime;
         public bool HasTodDateTime;
-        public DateTime PrevTodCycleDateTime;
-        public DateTime PrevTodGameDateTime;
+        public Il2CppSystem.DateTime PrevTodCycleDateTime;
+        public Il2CppSystem.DateTime PrevTodGameDateTime;
         public bool HasLockCurrentTime;
         public bool PrevLockCurrentTime;
+
+        public bool IsDestroyed()
+        {
+            return ControllerUnityObj != null && !ControllerUnityObj;
+        }
     }
 
     private sealed class EftRenderMutator : IMutatorHandler
     {
-        private readonly RenderShadowsDomain _owner;
+        private readonly RenderStackDomain _owner;
 
-        public EftRenderMutator(RenderShadowsDomain owner)
-        {
-            _owner = owner;
-        }
+        public EftRenderMutator(RenderStackDomain owner) => _owner = owner;
 
         public string Prefix => "eft:";
-        public string Description => "EFT SunLight, DistantShadow, and WeatherDebug mutators (eft:SunLight.*, eft:DistantShadow.enabled, eft:Weather.*).";
+        public string Description => "EFT 1.3.5.1 RenderStack & Weather mutator (eft:SunLight.shadows, shadowResolution, intensity; eft:DistantShadow.enabled; eft:Weather.CloudDensity, Fog, Rain, WindMagnitude, Hour).";
 
-        // Strictly match only our own EFT render/weather keys so sibling domains (e.g. eft:Bots.PauseAI) are never swallowed.
-        public bool CanHandle(string target)
-            => !string.IsNullOrEmpty(target) && SupportedEftRenderTargets.Contains(target);
+        public bool CanHandle(string target) =>
+            !string.IsNullOrEmpty(target) && SupportedEftRenderTargets.Contains(target);
 
         public object Get(string target)
         {
@@ -497,12 +454,19 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     return RequireSunLight().intensity;
                 case "eft:distantshadow.enabled":
                 {
-                    var ds = FindDistantShadow();
+                    var rsDs = FindFeature<DistantShadows>(TryGetPrimaryRenderStack(allowSceneScan: true));
+                    var legacyDs = FindLegacyDistantShadow(allowSceneFallback: true);
+                    if (rsDs == null && legacyDs == null)
+                    {
+                        throw new InvalidOperationException("Neither RenderStack DistantShadows nor legacy DistantShadow is active in the current scene.");
+                    }
                     return new SavedDistantShadowState
                     {
-                        Instance = ds,
-                        WasEnabled = ds != null && ds.enabled,
-                        WasActiveAndEnabled = ds != null && ds.isActiveAndEnabled
+                        RsDistantShadows = rsDs,
+                        RsWasEnabled = rsDs != null && rsDs.IsEnabled,
+                        LegacyInstance = legacyDs,
+                        LegacyWasEnabled = legacyDs != null && legacyDs.enabled,
+                        LegacyWasActiveAndEnabled = legacyDs != null && legacyDs.isActiveAndEnabled
                     };
                 }
                 case "eft:weather.clouddensity":
@@ -521,25 +485,11 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             switch (target.ToLowerInvariant())
             {
                 case "eft:sunlight.shadows":
-                {
-                    var sun = RequireSunLight();
-                    if (value != null && value.Type == JTokenType.Boolean)
-                    {
-                        sun.shadows = value.Value<bool>() ? LightShadows.Soft : LightShadows.None;
-                    }
-                    else
-                    {
-                        sun.shadows = (LightShadows)CoreDomain.ConvertTokenToType(value, typeof(LightShadows));
-                    }
+                    RequireSunLight().shadows = (LightShadows)CoreDomain.ConvertTokenToType(value, typeof(LightShadows));
                     break;
-                }
                 case "eft:sunlight.shadowresolution":
-                {
-                    var sun = RequireSunLight();
-                    sun.shadowResolution = (UnityEngine.Rendering.LightShadowResolution)
-                        CoreDomain.ConvertTokenToType(value, typeof(UnityEngine.Rendering.LightShadowResolution));
+                    RequireSunLight().shadowResolution = (LightShadowResolution)CoreDomain.ConvertTokenToType(value, typeof(LightShadowResolution));
                     break;
-                }
                 case "eft:sunlight.intensity":
                 {
                     float intensity = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
@@ -549,11 +499,14 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 case "eft:distantshadow.enabled":
                 {
                     bool enable = Convert.ToBoolean(CoreDomain.ConvertTokenToType(value, typeof(bool)), CultureInfo.InvariantCulture);
-                    var ds = FindDistantShadow();
-                    if (ds != null)
+                    var rsDs = FindFeature<DistantShadows>(TryGetPrimaryRenderStack(allowSceneScan: true));
+                    var legacyDs = FindLegacyDistantShadow(allowSceneFallback: true);
+                    if (rsDs == null && legacyDs == null)
                     {
-                        SetDistantShadowEnabledSafe(ds, enable);
+                        throw new InvalidOperationException("Neither RenderStack DistantShadows nor legacy DistantShadow is active in the current scene.");
                     }
+                    if (rsDs != null) rsDs.IsEnabled = enable;
+                    if (legacyDs != null) SetLegacyDistantShadowEnabledSafe(legacyDs, enable);
                     break;
                 }
                 case "eft:weather.clouddensity":
@@ -561,6 +514,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     var wc = RequireWeatherController();
                     EnsureWeatherDebugActive(wc);
                     wc.WeatherDebug.CloudDensity = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    wc.UpdateComponents();
                     ForceSunRecalculateNextFrame();
                     break;
                 }
@@ -569,6 +523,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     var wc = RequireWeatherController();
                     EnsureWeatherDebugActive(wc);
                     wc.WeatherDebug.Fog = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    wc.UpdateComponents();
                     break;
                 }
                 case "eft:weather.rain":
@@ -576,6 +531,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     var wc = RequireWeatherController();
                     EnsureWeatherDebugActive(wc);
                     wc.WeatherDebug.Rain = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    wc.UpdateComponents();
                     break;
                 }
                 case "eft:weather.windmagnitude":
@@ -583,6 +539,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     var wc = RequireWeatherController();
                     EnsureWeatherDebugActive(wc);
                     wc.WeatherDebug.WindMagnitude = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
+                    wc.UpdateComponents();
                     break;
                 }
                 case "eft:weather.hour":
@@ -590,8 +547,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     var wc = RequireWeatherController();
                     EnsureWeatherDebugActive(wc);
                     float hour = Convert.ToSingle(CoreDomain.ConvertTokenToType(value, typeof(float)), CultureInfo.InvariantCulture);
-                    wc.WeatherDebug.SetHour(hour);
-                    ApplyDebugDateAndForceSunUpdate(wc);
+                    ApplyHourChange(wc, hour);
                     if (_owner._weatherLocked)
                     {
                         _owner._hourModifiedWhileLocked = true;
@@ -616,7 +572,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 case "eft:sunlight.shadowresolution":
                 {
                     var sun = GetSunLight();
-                    if (sun != null && savedState is UnityEngine.Rendering.LightShadowResolution lsr) sun.shadowResolution = lsr;
+                    if (sun != null && savedState is LightShadowResolution lsr) sun.shadowResolution = lsr;
                     break;
                 }
                 case "eft:sunlight.intensity":
@@ -628,20 +584,20 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 }
                 case "eft:distantshadow.enabled":
                 {
-                    if (savedState is SavedDistantShadowState s && s.Instance != null)
+                    if (savedState is SavedDistantShadowState s)
                     {
-                        if (!s.WasEnabled)
+                        if (s.RsDistantShadows != null)
                         {
-                            SetDistantShadowEnabledSafe(s.Instance, false);
+                            try { s.RsDistantShadows.IsEnabled = s.RsWasEnabled; } catch { }
                         }
-                        else if (s.WasActiveAndEnabled && s.Instance.gameObject.activeInHierarchy)
+                        if (s.LegacyInstance != null)
                         {
-                            SetDistantShadowEnabledSafe(s.Instance, true);
-                        }
-                        else
-                        {
-                            // GameObject was inactive (e.g. BSG DisableFeature()); restore component flag without enabling keywords.
-                            s.Instance.enabled = s.WasEnabled;
+                            if (!s.LegacyWasEnabled)
+                                SetLegacyDistantShadowEnabledSafe(s.LegacyInstance, false);
+                            else if (s.LegacyWasActiveAndEnabled && s.LegacyInstance.gameObject.activeInHierarchy)
+                                SetLegacyDistantShadowEnabledSafe(s.LegacyInstance, true);
+                            else
+                                s.LegacyInstance.enabled = s.LegacyWasEnabled;
                         }
                     }
                     break;
@@ -699,94 +655,20 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
     private object SnapshotShadows(Dictionary<string, string> query)
     {
-        bool fastMode = query != null
-            && query.TryGetValue("fast", out string fastVal)
-            && (string.Equals(fastVal, "true", StringComparison.OrdinalIgnoreCase) || fastVal == "1");
-        bool includeInactiveLights = !fastMode
-            || (query != null && query.TryGetValue("include_inactive_lights", out string incVal)
-                && (string.Equals(incVal, "true", StringComparison.OrdinalIgnoreCase) || incVal == "1"));
+        bool fastMode = IsTruthy(query, "fast");
+        bool includeInactiveLights = !fastMode || IsTruthy(query, "include_inactive_lights");
 
         var refPos = GetReferencePosition();
-        var sky = MonoBehaviourSingleton<TOD_Sky>.Instantiated ? MonoBehaviourSingleton<TOD_Sky>.Instance : null;
-        ITODSky todFallback = sky == null && TODSkyProvider.IsAvailable ? TODSkyProvider.Instance : null;
-        var sunLight = sky != null && sky.Components != null
-            ? sky.Components.LightSource
-            : todFallback?.LightObject;
+        var activeStack = TryGetPrimaryRenderStack(allowSceneScan: !fastMode);
+        var pbrSky = FindFeature<PbrSky>(activeStack);
+        var todSky = GetTodSky();
+        var sunLight = pbrSky?.Sun ?? GetTodSkyLight(todSky);
         var envMgr = EnvironmentManager.Instance;
-        var ds = FindDistantShadow(allowSceneFallback: !fastMode);
+        var rsDs = FindFeature<DistantShadows>(activeStack);
+        var legacyDs = FindLegacyDistantShadow(allowSceneFallback: !fastMode);
 
-        // 1. Directional sun/moon light state
-        object sunState = null;
-        if (sky != null)
-        {
-            sunState = new
-            {
-                is_day = sky.IsDay,
-                is_night = sky.IsNight,
-                hour = sky.Cycle != null ? (float?)sky.Cycle.Hour : null,
-                sun_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(sky.SunDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
-                moon_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(sky.MoonDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
-                sun_direction = new { x = Math.Round(sky.SunDirection.x, 4), y = Math.Round(sky.SunDirection.y, 4), z = Math.Round(sky.SunDirection.z, 4) },
-                light_direction = new { x = Math.Round(sky.LightDirection.x, 4), y = Math.Round(sky.LightDirection.y, 4), z = Math.Round(sky.LightDirection.z, 4) },
-                lerp_value = Math.Round(sky.LerpValue, 4),
-                sun_visibility = Math.Round(sky.SunVisibility, 4),
-                clear_sky = Math.Round(sky.ClearSky, 4),
-                update_interval = sky.UpdateInterval,
-                light = sunLight != null ? new
-                {
-                    name = sunLight.name,
-                    enabled = sunLight.enabled,
-                    active = sunLight.gameObject.activeInHierarchy,
-                    type = sunLight.type.ToString(),
-                    shadows = sunLight.shadows.ToString(),
-                    shadow_resolution = sunLight.shadowResolution.ToString(),
-                    shadow_strength = Math.Round(sunLight.shadowStrength, 4),
-                    shadow_bias = sunLight.shadowBias,
-                    shadow_normal_bias = sunLight.shadowNormalBias,
-                    shadow_near_plane = sunLight.shadowNearPlane,
-                    intensity = Math.Round(sunLight.intensity, 4),
-                    culling_mask = sunLight.cullingMask,
-                    culling_mask_layers = DecodeLayerMask(sunLight.cullingMask),
-                    command_buffer_count = sunLight.commandBufferCount,
-                    command_buffers = InspectLightCommandBuffers(sunLight)
-                } : null
-            };
-        }
-        else if (todFallback != null)
-        {
-            sunState = new
-            {
-                is_day = todFallback.IsDay,
-                is_night = todFallback.IsNight,
-                hour = todFallback.Cycle != null ? (float?)todFallback.Cycle.Hour : null,
-                sun_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(todFallback.SunDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
-                moon_alt_deg = (double?)null,
-                sun_direction = new { x = Math.Round(todFallback.SunDirection.x, 4), y = Math.Round(todFallback.SunDirection.y, 4), z = Math.Round(todFallback.SunDirection.z, 4) },
-                light_direction = (object)null,
-                lerp_value = (double?)null,
-                sun_visibility = Math.Round(todFallback.SunVisibility, 4),
-                clear_sky = Math.Round(todFallback.ClearSky, 4),
-                update_interval = todFallback.UpdateInterval,
-                light = sunLight != null ? new
-                {
-                    name = sunLight.name,
-                    enabled = sunLight.enabled,
-                    active = sunLight.gameObject.activeInHierarchy,
-                    type = sunLight.type.ToString(),
-                    shadows = sunLight.shadows.ToString(),
-                    shadow_resolution = sunLight.shadowResolution.ToString(),
-                    shadow_strength = Math.Round(sunLight.shadowStrength, 4),
-                    shadow_bias = sunLight.shadowBias,
-                    shadow_normal_bias = sunLight.shadowNormalBias,
-                    shadow_near_plane = sunLight.shadowNearPlane,
-                    intensity = Math.Round(sunLight.intensity, 4),
-                    culling_mask = sunLight.cullingMask,
-                    culling_mask_layers = DecodeLayerMask(sunLight.cullingMask),
-                    command_buffer_count = sunLight.commandBufferCount,
-                    command_buffers = InspectLightCommandBuffers(sunLight)
-                } : null
-            };
-        }
+        // 1. Directional sun/moon light state (RenderStack PbrSky preferred, TOD_Sky fallback)
+        object sunState = BuildSunState(pbrSky, todSky, sunLight);
 
         // 2. QualitySettings shadow configuration
         var qualityState = new
@@ -816,29 +698,10 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             env_indoor = envMgr != null ? envMgr.Environment.ToString() : null
         };
 
-        // 3. DistantShadow state
-        object distantShadowState = ds != null ? (object)new
-        {
-            present = true,
-            enabled = ds.enabled,
-            active = ds.gameObject.activeInHierarchy,
-            game_object = ds.gameObject.name,
-            shadow_pixels_size = ds.ShadowPixelsSize,
-            global_shadow_half_size = ds.GlobalShadowHalfSize,
-            objects_per_frame = ds.ObjectsPerFrame,
-            objects_to_render_info = DistantShadow.ObjectsToRenderInfo,
-            objects_to_render_per_frame_info = DistantShadow.ObjectsToRenderPerFrameInfo,
-            last_time_to_update_s = Math.Round(DistantShadow.LastTimeToUpdateInfo, 3),
-            current_mask_resolution = ds.CurrentMaskResolution.ToString(),
-            pre_compute_mask = ds.PreComputeMask,
-            enable_shadows_blend = ds.EnableShadowsBlend,
-            enable_distant_shadow_keyword = ds.EnableDistantShadowKeyword,
-            enable_distant_shadow_pcf = ds.EnableDistantShadowPCF,
-            blend_time = ds.BlendTime,
-            render_list_count = ds._renderList != null ? ds._renderList.Count : 0
-        } : new { present = false };
+        // 3. DistantShadow state (RenderStack DistantShadows + legacy DistantShadow)
+        object distantShadowState = BuildDistantShadowState(rsDs, legacyDs);
 
-        // 4. All Lights (active-only in fast F10 replay mode; active + inactive on explicit /snapshot/shadows)
+        // 4. All Lights
         var allLights = UnityEngine.Object.FindObjectsByType<Light>(
             includeInactiveLights ? FindObjectsInactive.Include : FindObjectsInactive.Exclude,
             FindObjectsSortMode.None);
@@ -857,6 +720,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             combinedActiveShadowMask |= unchecked((uint)sunLight.cullingMask);
         }
 
+        IntPtr sunPtr = sunLight != null ? sunLight.Pointer : IntPtr.Zero;
         for (int i = 0; i < allLights.Length; i++)
         {
             var l = allLights[i];
@@ -865,10 +729,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             uint mask = unchecked((uint)l.cullingMask);
             combinedAllLightsMask |= mask;
             bool isShadowCaster = l.shadows != LightShadows.None || l.type == LightType.Directional;
-            if (isShadowCaster)
-            {
-                combinedAllShadowMask |= mask;
-            }
+            if (isShadowCaster) combinedAllShadowMask |= mask;
 
             bool isActive = l.enabled && l.gameObject.activeInHierarchy;
             if (!isActive)
@@ -895,11 +756,8 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             }
 
             totalActiveLights++;
-            if (isShadowCaster)
-            {
-                combinedActiveShadowMask |= mask;
-            }
-            if (ReferenceEquals(l, sunLight)) continue;
+            if (isShadowCaster) combinedActiveShadowMask |= mask;
+            if (sunPtr != IntPtr.Zero && l.Pointer == sunPtr) continue;
             if (l.shadows == LightShadows.None) continue;
 
             float dist = Vector3.Distance(refPos, l.transform.position);
@@ -945,31 +803,32 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 shadow_caster_census = new
                 {
                     skipped_in_fast_replay = true,
-                    note = "Full per-renderer shadow caster census is skipped during F10 replay to avoid main-thread stalls; query /snapshot/shadows for the complete census."
+                    note = "Full per-renderer shadow caster census is skipped during F10 replay; query /snapshot/shadows for the complete census."
                 }
             };
         }
 
-        // 5. Shadow Caster Census across all active Renderers
-        var lodRenderers = new HashSet<Renderer>();
+        // 5. Shadow Caster Census across active Renderers (using IntPtr sets for IL2CPP identity)
+        var lodRendererPtrs = new HashSet<IntPtr>();
         var lodGroups = UnityEngine.Object.FindObjectsByType<LODGroup>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
         for (int i = 0; i < lodGroups.Length; i++)
         {
             var lg = lodGroups[i];
             if (lg == null) continue;
             var lods = lg.GetLODs();
+            if (lods == null) continue;
             for (int j = 0; j < lods.Length; j++)
             {
                 var arr = lods[j].renderers;
                 if (arr == null) continue;
                 for (int k = 0; k < arr.Length; k++)
                 {
-                    if (arr[k] != null) lodRenderers.Add(arr[k]);
+                    if (arr[k] != null) lodRendererPtrs.Add(arr[k].Pointer);
                 }
             }
         }
 
-        var pcRenderers = new HashSet<Renderer>();
+        var pcRendererPtrs = new HashSet<IntPtr>();
         var crossGroups = PerfectCullingCrossSceneGroup.AllCrossGroups;
         if (crossGroups != null)
         {
@@ -983,7 +842,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     if (bg?.renderers == null) continue;
                     for (int k = 0; k < bg.renderers.Length; k++)
                     {
-                        if (bg.renderers[k] != null) pcRenderers.Add(bg.renderers[k]);
+                        if (bg.renderers[k] != null) pcRendererPtrs.Add(bg.renderers[k].Pointer);
                     }
                 }
             }
@@ -998,7 +857,6 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         int visibleShadowCasters = 0;
         int modeOn = 0, modeTwoSided = 0, modeShadowsOnly = 0;
         int inLodCount = 0, inPcCount = 0, inBothCount = 0;
-
         int distUnder15 = 0, dist15To30 = 0, dist30To60 = 0, dist60To120 = 0, distOver120 = 0;
         int sizeUnder02 = 0, size02To05 = 0, size05To2 = 0, size2To10 = 0, sizeOver10 = 0;
 
@@ -1013,7 +871,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             totalActiveRenderers++;
 
             var mode = r.shadowCastingMode;
-            if (mode == UnityEngine.Rendering.ShadowCastingMode.Off) continue;
+            if (mode == ShadowCastingMode.Off) continue;
 
             totalShadowCasters++;
             bool visible = r.isVisible;
@@ -1021,17 +879,17 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
             switch (mode)
             {
-                case UnityEngine.Rendering.ShadowCastingMode.On: modeOn++; break;
-                case UnityEngine.Rendering.ShadowCastingMode.TwoSided: modeTwoSided++; break;
-                case UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly: modeShadowsOnly++; break;
+                case ShadowCastingMode.On: modeOn++; break;
+                case ShadowCastingMode.TwoSided: modeTwoSided++; break;
+                case ShadowCastingMode.ShadowsOnly: modeShadowsOnly++; break;
             }
 
-            string rType = r.GetType().Name;
+            string rType = GetIl2CppRuntimeClassName(r) ?? r.GetType().Name;
             byRendererType.TryGetValue(rType, out int rTypeCount);
             byRendererType[rType] = rTypeCount + 1;
 
-            bool inLod = lodRenderers.Contains(r);
-            bool inPc = pcRenderers.Contains(r);
+            bool inLod = lodRendererPtrs.Contains(r.Pointer);
+            bool inPc = pcRendererPtrs.Contains(r.Pointer);
             if (inLod) inLodCount++;
             if (inPc) inPcCount++;
             if (inLod && inPc) inBothCount++;
@@ -1041,7 +899,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             {
                 var lb = layerBuckets[layer];
                 lb.Count++;
-                if (mode == UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly) lb.ShadowsOnly++;
+                if (mode == ShadowCastingMode.ShadowsOnly) lb.ShadowsOnly++;
                 if (inLod) lb.InLodGroup++;
                 if (inPc) lb.InPerfectCulling++;
                 if (visible) lb.VisibleNow++;
@@ -1065,7 +923,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
             Material sharedMat = r.sharedMaterial;
             string shaderName = (sharedMat != null && sharedMat.shader != null) ? sharedMat.shader.name : "(none)";
-            int rq = sharedMat != null ? sharedMat.renderQueue : (int)UnityEngine.Rendering.RenderQueue.Geometry;
+            int rq = sharedMat != null ? sharedMat.renderQueue : 2000;
 
             if (!byShader.TryGetValue(shaderName, out var sb))
             {
@@ -1073,7 +931,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 byShader[shaderName] = sb;
             }
             sb.Count++;
-            if (mode == UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly) sb.ShadowsOnly++;
+            if (mode == ShadowCastingMode.ShadowsOnly) sb.ShadowsOnly++;
             if (visible) sb.VisibleNow++;
             if (rq < sb.MinRenderQueue) sb.MinRenderQueue = rq;
             if (rq > sb.MaxRenderQueue) sb.MaxRenderQueue = rq;
@@ -1083,13 +941,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             string offenderKey = $"{layer}|{modeStr}|{objName}";
             if (!byOffender.TryGetValue(offenderKey, out var ob))
             {
-                ob = new OffenderBucket
-                {
-                    Name = objName,
-                    Layer = layer,
-                    Mode = modeStr,
-                    Shader = shaderName
-                };
+                ob = new OffenderBucket { Name = objName, Layer = layer, Mode = modeStr, Shader = shaderName };
                 byOffender[offenderKey] = ob;
             }
             ob.Count++;
@@ -1114,37 +966,6 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 visible_now = lb.VisibleNow
             });
         }
-
-        var topOffenders = byOffender.Values
-            .OrderByDescending(o => o.Count)
-            .Take(35)
-            .Select(o => new
-            {
-                name = o.Name,
-                count = o.Count,
-                layer = o.Layer,
-                layer_name = LayerMask.LayerToName(o.Layer),
-                mode = o.Mode,
-                shader = o.Shader,
-                avg_bounds_max_m = Math.Round(o.SumBoundsMax / Math.Max(1, o.Count), 3),
-                in_lod_group = o.InLodGroup,
-                in_perfect_culling = o.InPerfectCulling
-            })
-            .ToArray();
-
-        var topShaders = byShader.Values
-            .OrderByDescending(s => s.Count)
-            .Take(25)
-            .Select(s => new
-            {
-                shader = s.Shader,
-                count = s.Count,
-                shadows_only = s.ShadowsOnly,
-                visible_now = s.VisibleNow,
-                min_render_queue = s.MinRenderQueue == int.MaxValue ? (int?)null : s.MinRenderQueue,
-                max_render_queue = s.MaxRenderQueue == int.MinValue ? (int?)null : s.MaxRenderQueue
-            })
-            .ToArray();
 
         return new
         {
@@ -1198,25 +1019,51 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     gte_10m = sizeOver10
                 },
                 by_layer = layerSummary,
-                top_offenders = topOffenders,
-                top_shaders = topShaders
+                top_offenders = byOffender.Values
+                    .OrderByDescending(o => o.Count)
+                    .Take(35)
+                    .Select(o => new
+                    {
+                        name = o.Name,
+                        count = o.Count,
+                        layer = o.Layer,
+                        layer_name = LayerMask.LayerToName(o.Layer),
+                        mode = o.Mode,
+                        shader = o.Shader,
+                        avg_bounds_max_m = Math.Round(o.SumBoundsMax / Math.Max(1, o.Count), 3),
+                        in_lod_group = o.InLodGroup,
+                        in_perfect_culling = o.InPerfectCulling
+                    })
+                    .ToArray(),
+                top_shaders = byShader.Values
+                    .OrderByDescending(s => s.Count)
+                    .Take(25)
+                    .Select(s => new
+                    {
+                        shader = s.Shader,
+                        count = s.Count,
+                        shadows_only = s.ShadowsOnly,
+                        visible_now = s.VisibleNow,
+                        min_render_queue = s.MinRenderQueue == int.MaxValue ? (int?)null : s.MinRenderQueue,
+                        max_render_queue = s.MaxRenderQueue == int.MinValue ? (int?)null : s.MaxRenderQueue
+                    })
+                    .ToArray()
             }
         };
     }
 
     private object SnapshotScene(Dictionary<string, string> query)
     {
-        bool fastMode = query != null && query.TryGetValue("fast", out string fastVal) &&
-            (fastVal == "1" || string.Equals(fastVal, "true", StringComparison.OrdinalIgnoreCase));
+        bool fastMode = IsTruthy(query, "fast");
         var refPos = GetReferencePosition();
 
         // 1. Active cameras + per-mod GPU hook/resource footprint
         var cams = Camera.allCameras;
         Camera activeMainCam = Camera.main;
+        IntPtr activeMainCamPtr = activeMainCam != null ? activeMainCam.Pointer : IntPtr.Zero;
         var camList = new List<object>(cams.Length);
         var modGpuCams = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var modGpuHooks = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-        var modGpuEffects = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         var modGpuRtBytes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         var modGpuNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -1226,11 +1073,11 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 modGpuNames[o.ModGuid] = o.ModName ?? o.ModGuid;
         }
 
-        foreach (var cam in cams.OrderBy(c => c.depth))
+        foreach (var cam in cams.OrderBy(c => c != null ? c.depth : 0f))
         {
             if (cam == null) continue;
 
-            float[] cullDists = cam.layerCullDistances;
+            var cullDists = cam.layerCullDistances;
             var nonZeroCulls = new List<object>();
             if (cullDists != null)
             {
@@ -1250,10 +1097,12 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
             var scripts = new List<object>();
             var behaviours = cam.GetComponents<MonoBehaviour>();
-            bool isBaseGameCam = cam == activeMainCam ||
+            bool isBaseGameCam = (activeMainCamPtr != IntPtr.Zero && cam.Pointer == activeMainCamPtr) ||
                 string.Equals(cam.name, "FPS Camera", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(cam.name, "BaseOpticCamera", StringComparison.OrdinalIgnoreCase);
-            if (!isBaseGameCam)
+                string.Equals(cam.name, "BaseOpticCamera", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cam.name, "MainMenuCamera", StringComparison.OrdinalIgnoreCase);
+
+            if (!isBaseGameCam && behaviours != null)
             {
                 for (int i = 0; i < behaviours.Length; i++)
                 {
@@ -1270,46 +1119,49 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             string camOwnerGuid = null;
             string camOwnerAsm = null;
             ModOwnerInfo camOwnerInfo = default;
-            for (int i = 0; i < behaviours.Length; i++)
+            if (behaviours != null)
             {
-                var mb = behaviours[i];
-                if (mb == null) continue;
-                var mbType = mb.GetType();
-                var mbOwner = ModOwnership.ResolveType(mbType);
-                if (!isBaseGameCam && mbOwner.IsPlugin && camOwnerGuid == null)
+                for (int i = 0; i < behaviours.Length; i++)
                 {
-                    camOwnerGuid = mbOwner.ModGuid;
-                    camOwnerAsm = mbOwner.AssemblyName;
-                    camOwnerInfo = mbOwner;
-                }
-
-                string[] hooks = GetCameraScriptHooks(mbType);
-                if (hooks.Length == 0) continue;
-                if (mbOwner.IsPlugin && mb.enabled)
-                {
-                    NoteModGpuName(mbOwner);
-                    if (!modGpuHooks.TryGetValue(mbOwner.ModGuid, out var hlist))
+                    var mb = behaviours[i];
+                    if (mb == null) continue;
+                    var mbType = mb.GetType();
+                    var mbOwner = ModOwnership.ResolveType(mbType);
+                    if (!isBaseGameCam && mbOwner.IsPlugin && camOwnerGuid == null)
                     {
-                        hlist = new List<string>();
-                        modGpuHooks[mbOwner.ModGuid] = hlist;
+                        camOwnerGuid = mbOwner.ModGuid;
+                        camOwnerAsm = mbOwner.AssemblyName;
+                        camOwnerInfo = mbOwner;
                     }
-                    hlist.Add($"{cam.name}:{mbType.Name}({string.Join(",", hooks)})");
+
+                    string[] hooks = GetCameraScriptHooks(mbType);
+                    if (hooks.Length == 0) continue;
+                    if (mbOwner.IsPlugin && mb.enabled)
+                    {
+                        NoteModGpuName(mbOwner);
+                        if (!modGpuHooks.TryGetValue(mbOwner.ModGuid, out var hlist))
+                        {
+                            hlist = new List<string>();
+                            modGpuHooks[mbOwner.ModGuid] = hlist;
+                        }
+                        hlist.Add($"{cam.name}:{mbType.Name}({string.Join(",", hooks)})");
+                    }
+                    scripts.Add(new
+                    {
+                        type = mbType.FullName,
+                        assembly = mbOwner.AssemblyName,
+                        mod_guid = mbOwner.IsPlugin ? mbOwner.ModGuid : null,
+                        enabled = mb.enabled,
+                        hooks
+                    });
                 }
-                scripts.Add(new
-                {
-                    type = mbType.FullName,
-                    assembly = mbOwner.AssemblyName,
-                    mod_guid = mbOwner.IsPlugin ? mbOwner.ModGuid : null,
-                    enabled = mb.enabled,
-                    hooks
-                });
             }
 
             var cmdBuffers = new List<object>();
             for (int i = 0; i < AllCameraEvents.Length; i++)
             {
                 var evt = AllCameraEvents[i];
-                UnityEngine.Rendering.CommandBuffer[] cbs = cam.GetCommandBuffers(evt);
+                var cbs = cam.GetCommandBuffers(evt);
                 if (cbs == null || cbs.Length == 0) continue;
                 for (int j = 0; j < cbs.Length; j++)
                 {
@@ -1338,7 +1190,6 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 }
             }
 
-            // Temporal / upscaler metadata for shader & TAA/NRD/XeGTAO diagnostics
             double jitterX = 0.0, jitterY = 0.0;
             bool hasSubpixelJitter = false;
             try
@@ -1348,29 +1199,6 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 jitterX = Math.Round(proj.m02 - nonJit.m02, 6);
                 jitterY = Math.Round(proj.m12 - nonJit.m12, 6);
                 hasSubpixelJitter = Math.Abs(jitterX) > 1e-6 || Math.Abs(jitterY) > 1e-6;
-            }
-            catch { }
-
-            object ssaaInfo = null;
-            try
-            {
-                var ssaa = cam.GetComponent<SSAA>();
-                if (ssaa != null)
-                {
-                    ssaaInfo = new
-                    {
-                        enabled = ssaa.enabled,
-                        input_w = ssaa.GetInputWidth(),
-                        input_h = ssaa.GetInputHeight(),
-                        output_w = ssaa.GetOutputWidth(),
-                        output_h = ssaa.GetOutputHeight(),
-                        ss_ratio = Math.Round(ssaa.GetCurrentSSRatio(), 4),
-                        dlss_on = ssaa.UsesDLSSUpscaler(),
-                        fsr_on = ssaa.UsesFSRUpscaler(),
-                        fsr2_on = ssaa.UsesFSR2Upscaler(),
-                        fsr3_on = ssaa.UsesFSR3Upscaler()
-                    };
-                }
             }
             catch { }
 
@@ -1394,8 +1222,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     depth_texture_mode = cam.depthTextureMode.ToString(),
                     has_subpixel_jitter = hasSubpixelJitter,
                     jitter_x = jitterX,
-                    jitter_y = jitterY,
-                    ssaa = ssaaInfo
+                    jitter_y = jitterY
                 },
                 near_clip = cam.nearClipPlane,
                 far_clip = cam.farClipPlane,
@@ -1412,143 +1239,11 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             });
         }
 
-        // 2. Active PostProcessLayers & PostProcessVolumes (never call vol.profile unless already instantiated!)
-        // In fast mode (F10 replay), read directly from active cameras and PostProcessManager.m_Volumes
-        // instead of full-scene FindObjectsByType scans (saves ~150-220 ms on large maps like Shoreline/Streets).
-        IEnumerable<PostProcessLayer> rawPpLayers;
-        if (fastMode)
-        {
-            var camLayers = new List<PostProcessLayer>(cams.Length);
-            for (int i = 0; i < cams.Length; i++)
-            {
-                var c = cams[i];
-                if (c == null) continue;
-                var ppl = c.GetComponent<PostProcessLayer>();
-                if (ppl != null) camLayers.Add(ppl);
-            }
-            rawPpLayers = camLayers;
-        }
-        else
-        {
-            rawPpLayers = UnityEngine.Object.FindObjectsByType<PostProcessLayer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
-        }
+        // 2. EFT 1.3.5.1 RenderStack architecture snapshot (features, camera renderers, image effects, upscaler, AA, volumes)
+        var sceneAnomalies = new List<string>();
+        object renderStackSnapshot = BuildRenderStackSnapshot(allowSceneScan: !fastMode, sceneAnomalies);
 
-        var ppLayers = rawPpLayers
-            .Where(l => l != null)
-            .Select(l => new
-            {
-                game_object = l.gameObject.name,
-                enabled = l.enabled,
-                antialiasing_mode = l.antialiasingMode.ToString(),
-                volume_layer = l.volumeLayer.value,
-                stop_nan_propagation = l.stopNaNPropagation,
-                final_blit_to_camera_target = l.finalBlitToCameraTarget,
-                compute_auto_exposure = l.computeAutoExposure,
-                break_before_color_grading = l.breakBeforeColorGrading
-            })
-            .ToArray();
-
-        IEnumerable<PostProcessVolume> rawPpVolumes = null;
-        try
-        {
-            PostProcessManager mgr = PostProcessManagerInstanceField != null
-                ? PostProcessManagerInstanceField.GetValue(null) as PostProcessManager
-                : PostProcessManager.instance;
-            if (mgr != null && PostProcessManagerVolumesField?.GetValue(mgr) is IList<PostProcessVolume> registeredVols)
-            {
-                rawPpVolumes = registeredVols;
-            }
-            else if (mgr == null && fastMode)
-            {
-                rawPpVolumes = Array.Empty<PostProcessVolume>();
-            }
-        }
-        catch { }
-
-        if (rawPpVolumes == null)
-        {
-            rawPpVolumes = fastMode
-                ? Array.Empty<PostProcessVolume>()
-                : UnityEngine.Object.FindObjectsByType<PostProcessVolume>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
-        }
-
-        var ppVolumes = rawPpVolumes
-            .Where(v => v != null)
-            .Select(v =>
-            {
-                bool instantiated = v.HasInstantiatedProfile();
-                PostProcessProfile prof = instantiated ? v.profile : v.sharedProfile;
-                object[] effects = (prof != null && prof.settings != null)
-                    ? prof.settings
-                        .Where(s => s != null)
-                        .Select(s =>
-                        {
-                            var eo = ModOwnership.ResolveType(s.GetType());
-                            if (eo.IsPlugin && v.enabled && s.active && s.enabled != null && s.enabled.value)
-                            {
-                                NoteModGpuName(eo);
-                                if (!modGpuEffects.TryGetValue(eo.ModGuid, out var elist))
-                                {
-                                    elist = new List<string>();
-                                    modGpuEffects[eo.ModGuid] = elist;
-                                }
-                                elist.Add(s.GetType().Name);
-                            }
-                            return (object)new
-                            {
-                                type = s.GetType().Name,
-                                assembly = eo.AssemblyName,
-                                mod_guid = eo.IsPlugin ? eo.ModGuid : null,
-                                active = s.active,
-                                enabled = s.enabled != null && s.enabled.value,
-                                override_state = s.enabled != null && s.enabled.overrideState
-                            };
-                        })
-                        .ToArray()
-                    : Array.Empty<object>();
-
-                string volOwnerGuid = null;
-                try
-                {
-                    var vbs = v.GetComponents<MonoBehaviour>();
-                    bool hasGameOnVol = false;
-                    for (int vi = 0; vi < vbs.Length; vi++)
-                    {
-                        if (vbs[vi] == null) continue;
-                        var vo = ModOwnership.ResolveType(vbs[vi].GetType());
-                        if (string.Equals(vo.Category, "game", StringComparison.Ordinal))
-                        {
-                            hasGameOnVol = true;
-                            break;
-                        }
-                        if (volOwnerGuid == null && vo.IsPlugin)
-                        {
-                            volOwnerGuid = vo.ModGuid;
-                        }
-                    }
-                    if (hasGameOnVol) volOwnerGuid = null;
-                }
-                catch { }
-
-                return new
-                {
-                    game_object = v.gameObject.name,
-                    enabled = v.enabled,
-                    owner_mod_guid = volOwnerGuid,
-                    layer = v.gameObject.layer,
-                    layer_name = LayerMask.LayerToName(v.gameObject.layer),
-                    is_global = v.isGlobal,
-                    weight = Math.Round(v.weight, 3),
-                    priority = v.priority,
-                    blend_distance = v.blendDistance,
-                    profile_name = prof != null ? prof.name : null,
-                    has_instantiated_profile = instantiated,
-                    effects
-                };
-            })
-            .ToArray();
-
-        // 3. ReflectionProbes (skip full-scene scan in fast F10 replay mode; available on full /snapshot/scene)
+        // 3. ReflectionProbes (skip full-scene scan in fast F10 replay mode)
         object[] probes = fastMode
             ? Array.Empty<object>()
             : UnityEngine.Object.FindObjectsByType<ReflectionProbe>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
@@ -1572,12 +1267,11 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 .ToArray();
 
         // 4. RenderTextures (reuse shared bundle scan when running under F10)
-        var rts = SharedRenderTexturesForBundle ?? Resources.FindObjectsOfTypeAll<RenderTexture>();
+        var rts = ReplaySnapshotBundler.SharedRenderTexturesForBundle ?? Resources.FindObjectsOfTypeAll<RenderTexture>();
         long totalRtBytes = 0;
         int createdRtCount = 0;
         var rtRows = new List<(long Bytes, object Info)>(rts.Length);
         var rtTuples = new List<(string Name, int Width, int Height, bool Created, long Bytes)>(rts.Length);
-        var sceneAnomalies = new List<string>();
         for (int i = 0; i < rts.Length; i++)
         {
             var rt = rts[i];
@@ -1620,183 +1314,8 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             sceneAnomalies.Add($"DUPLICATE_RENDER_TEXTURES:{g.Name}x{g.Count}({g.TotalMb:F1}MB)");
         }
 
-        // 5. Culling & camera-anchor diagnostics (occlusion culling, active terrains, DisablerCullingObject, cam-to-player distance)
-        Camera mainCam = CameraManager.Exist && CameraManager.Instance != null ? CameraManager.Instance.Camera : Camera.main;
-        GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
-        bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
-        bool isHeadless = RaidControlDomain.IsHeadlessRuntime();
-        Player mainPlayer = gw != null ? gw.MainPlayer : null;
-        double? camToPlayerDistM = null;
-        try
-        {
-            if (mainCam != null && mainPlayer != null && mainPlayer.PlayerBones != null && mainPlayer.Transform != null)
-            {
-                camToPlayerDistM = Math.Round(Vector3.Distance(mainCam.transform.position, mainPlayer.Position), 2);
-            }
-        }
-        catch
-        {
-            camToPlayerDistM = null;
-        }
-
-        var activeTerrains = new List<object>();
-        try
-        {
-            Terrain[] terrains = Terrain.activeTerrains;
-            if (terrains != null)
-            {
-                for (int i = 0; i < terrains.Length; i++)
-                {
-                    Terrain t = terrains[i];
-                    if (t == null) continue;
-                    activeTerrains.Add(new
-                    {
-                        name = t.name,
-                        enabled = t.enabled,
-                        draw_heightmap = t.drawHeightmap,
-                        draw_trees_and_foliage = t.drawTreesAndFoliage
-                    });
-                }
-            }
-        }
-        catch { }
-
-        int dcoTotal = 0;
-        int dcoEnabled = 0;
-        int dcoHasEntered = 0;
-        int dcoLocked = 0;
-        try
-        {
-            bool readFromSystem = false;
-            if (Singleton<IComponentSystem<DisablerCullingObjectBase>>.Instantiated)
-            {
-                var dcoSys = Singleton<IComponentSystem<DisablerCullingObjectBase>>.Instance;
-                if (dcoSys != null && !(dcoSys is UnityEngine.Object dcoSysObj && dcoSysObj == null))
-                {
-                    if (!_dcoComponentsFieldResolved)
-                    {
-                        _dcoComponentsFieldResolved = true;
-                        for (Type t = dcoSys.GetType(); t != null; t = t.BaseType)
-                        {
-                            var fi = t.GetField("Components", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
-                            if (fi != null)
-                            {
-                                _dcoComponentsField = fi;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (_dcoComponentsField?.GetValue(dcoSys) is IList<DisablerCullingObjectBase> list)
-                    {
-                        readFromSystem = true;
-                        for (int i = 0; i < list.Count; i++)
-                        {
-                            if (list[i] is DisablerCullingObject dco && dco != null)
-                            {
-                                dcoTotal++;
-                                if (dco.enabled) dcoEnabled++;
-                                if (dco.HasEntered) dcoHasEntered++;
-                                if (dco._lockState) dcoLocked++;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (!readFromSystem && !fastMode)
-            {
-                var dcos = UnityEngine.Object.FindObjectsByType<DisablerCullingObject>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
-                dcoTotal = dcos.Length;
-                for (int i = 0; i < dcos.Length; i++)
-                {
-                    var dco = dcos[i];
-                    if (dco == null) continue;
-                    if (dco.enabled) dcoEnabled++;
-                    if (dco.HasEntered) dcoHasEntered++;
-                    if (dco._lockState) dcoLocked++;
-                }
-            }
-        }
-        catch { }
-
-        bool pcExists = false;
-        bool pcAdaptiveGridReady = false;
-        bool pcJobInFlight = false;
-        bool pcLockContended = false;
-        int? pcCellId = null;
-        bool? pcActiveCellNull = null;
-        int pcOverlapCells = 0;
-        int? pcSnapAllowed = null;
-        double? pcLodBias = null;
-        int screenSwitchersTotal = 0;
-        int screenSwitchersShowingProxy = 0;
-        try
-        {
-            pcExists = PerfectCullingCrossSceneSampler.Exists;
-            PerfectCullingCrossSceneSampler sampler = pcExists ? PerfectCullingCrossSceneSampler.Instance : null;
-            PerfectCullingAdaptiveGrid adaptiveGrid = PerfectCullingAdaptiveGrid.Instance;
-            pcAdaptiveGridReady = adaptiveGrid != null && adaptiveGrid.RuntimeBVH != null;
-            // Passive snapshot: check IsCompleted only, never call .Complete().
-            pcJobInFlight = sampler != null && !sampler._recomputeVisibilityJobHandle.IsCompleted;
-
-            if (inRaid && !isHeadless && pcExists && pcAdaptiveGridReady)
-            {
-                pcCellId = PerfectCullingCrossSceneSampler._cullingCellId;
-                object cellLock = PerfectCullingCrossSceneSampler.kSetCullingCellLock;
-                if (cellLock != null)
-                {
-                    bool lockTaken = false;
-                    try
-                    {
-                        System.Threading.Monitor.TryEnter(cellLock, 0, ref lockTaken);
-                        if (lockTaken)
-                        {
-                            pcActiveCellNull = PerfectCullingCrossSceneSampler._activeCell == null;
-                        }
-                        else
-                        {
-                            pcLockContended = true;
-                        }
-                    }
-                    finally
-                    {
-                        if (lockTaken) System.Threading.Monitor.Exit(cellLock);
-                    }
-                }
-
-                if (!pcJobInFlight)
-                {
-                    int rawOverlap = PerfectCullingCrossSceneSampler._numOverlapCells;
-                    pcOverlapCells = rawOverlap > 0 ? rawOverlap : 0;
-                    int allowed = 0;
-                    bool[] snapArr = PerfectCullingCrossSceneSampler.kTempOverlapSnapAllowed;
-                    if (snapArr != null && pcOverlapCells > 0)
-                    {
-                        int n = Math.Min(pcOverlapCells, snapArr.Length);
-                        for (int i = 0; i < n; i++)
-                        {
-                            if (snapArr[i]) allowed++;
-                        }
-                    }
-                    pcSnapAllowed = allowed;
-                }
-                pcLodBias = Math.Round(PerfectCullingCrossSceneSampler._lodBias, 4);
-            }
-
-            List<ScreenDistanceSwitcher> allSwitchers = ScreenDistanceSwitcher.AllSwitchers;
-            if (allSwitchers != null)
-            {
-                for (int i = 0; i < allSwitchers.Count; i++)
-                {
-                    ScreenDistanceSwitcher sw = allSwitchers[i];
-                    if (sw == null) continue;
-                    screenSwitchersTotal++;
-                    if (sw.IsVisible) screenSwitchersShowingProxy++;
-                }
-            }
-        }
-        catch { }
+        // 5. O(1) Culling & camera-anchor summary
+        object cullingSummary = BuildCullingSummaryO1(fastMode);
 
         return new
         {
@@ -1804,33 +1323,8 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             anomaly_count = sceneAnomalies.Count,
             anomalies = sceneAnomalies,
             cameras = camList,
-            culling = new
-            {
-                main_cam_name = mainCam != null ? mainCam.name : null,
-                main_cam_use_occlusion_culling = mainCam != null ? (bool?)mainCam.useOcclusionCulling : null,
-                cam_to_player_dist_m = camToPlayerDistM,
-                active_terrains = activeTerrains,
-                disabler_culling_objects = new
-                {
-                    total = dcoTotal,
-                    enabled_count = dcoEnabled,
-                    has_entered_count = dcoHasEntered,
-                    locked_count = dcoLocked
-                },
-                perfect_culling_exists = pcExists,
-                perfect_culling_adaptive_grid_ready = pcAdaptiveGridReady,
-                perfect_culling_job_in_flight = pcJobInFlight,
-                perfect_culling_lock_contended = pcLockContended,
-                perfect_culling_cell_id = pcCellId,
-                perfect_culling_active_cell_null = pcActiveCellNull,
-                perfect_culling_overlap_cells = pcOverlapCells,
-                perfect_culling_snap_allowed = pcSnapAllowed,
-                perfect_culling_lod_bias = pcLodBias,
-                screen_switchers_total = screenSwitchersTotal,
-                screen_switchers_showing_proxy = screenSwitchersShowingProxy
-            },
-            post_process_layers = ppLayers,
-            post_process_volumes = ppVolumes,
+            render_stack = renderStackSnapshot,
+            culling = cullingSummary,
             reflection_probes = probes,
             reflection_probes_skipped_in_fast_mode = fastMode,
             render_textures = new
@@ -1856,11 +1350,336 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     mod_name = modGpuNames[g],
                     active_cameras = modGpuCams.TryGetValue(g, out int cc) ? cc : 0,
                     target_rt_mb = modGpuRtBytes.TryGetValue(g, out long rb) ? Math.Round(rb / (1024.0 * 1024.0), 2) : 0.0,
-                    render_hooks = modGpuHooks.TryGetValue(g, out var hl) ? hl.Take(12).ToArray() : Array.Empty<string>(),
-                    post_process_effects = modGpuEffects.TryGetValue(g, out var el) ? el.Distinct().Take(12).ToArray() : Array.Empty<string>()
+                    render_hooks = modGpuHooks.TryGetValue(g, out var hl) ? hl.Take(12).ToArray() : Array.Empty<string>()
                 })
-                .ToArray(),
-            graphics_mods = ReflectionBridge.GetGraphicsModStates()
+                .ToArray()
+        };
+    }
+
+    private static object BuildRenderStackSnapshot(bool allowSceneScan, List<string> sceneAnomalies)
+    {
+        var stacks = CollectActiveRenderStacks(allowSceneScan);
+        string camMgrType = null;
+        bool? usesDlss = null;
+        bool? ssrEnabled = null;
+        try
+        {
+            if (CameraManager.Exist && CameraManager.Instance != null)
+            {
+                camMgrType = GetIl2CppRuntimeClassName(CameraManager.Instance as Il2CppObjectBase);
+                usesDlss = CameraManager.Instance.UsesDLSSUpscaler();
+                ssrEnabled = CameraManager.Instance.GetSSREnabled();
+            }
+        }
+        catch { }
+
+        var stackRows = new List<object>(stacks.Count);
+        for (int sIdx = 0; sIdx < stacks.Count; sIdx++)
+        {
+            var stack = stacks[sIdx];
+            string profileName = null;
+            try { profileName = stack.Profile != null ? stack.Profile.name : null; } catch { }
+
+            var features = new List<string>();
+            try
+            {
+                var featList = stack._features?._features;
+                if (featList != null)
+                {
+                    for (int i = 0; i < featList.Count; i++)
+                    {
+                        var f = featList[i];
+                        if (f != null) features.Add(GetIl2CppRuntimeClassName(f.TryCast<Il2CppObjectBase>()) ?? f.GetType().Name);
+                    }
+                }
+            }
+            catch { }
+
+            var rendererRows = new List<object>();
+            try
+            {
+                var crList = stack._renderers;
+                if (crList != null)
+                {
+                    for (int i = 0; i < crList.Count; i++)
+                    {
+                        var cr = crList[i];
+                        if (cr == null) continue;
+
+                        var featRenderers = new List<object>();
+                        var frList = cr._renderers;
+                        if (frList != null)
+                        {
+                            for (int j = 0; j < frList.Count; j++)
+                            {
+                                var fr = frList[j];
+                                if (fr == null) continue;
+                                featRenderers.Add(new
+                                {
+                                    type = GetIl2CppRuntimeClassName(fr.TryCast<Il2CppObjectBase>()) ?? fr.GetType().Name,
+                                    depth_texture_mode = fr.DepthTextureMode.ToString()
+                                });
+                            }
+                        }
+
+                        var imgEffects = new List<object>();
+                        var ieList = cr._imageEffects?._imageEffects;
+                        if (ieList != null)
+                        {
+                            for (int j = 0; j < ieList.Count; j++)
+                            {
+                                var ie = ieList[j];
+                                if (ie == null) continue;
+                                imgEffects.Add(new
+                                {
+                                    type = GetIl2CppRuntimeClassName(ie.TryCast<Il2CppObjectBase>()) ?? ie.GetType().Name,
+                                    enabled = ie.IsEnabled
+                                });
+                            }
+                        }
+
+                        var aaObj = cr._antialiasing;
+                        var upObj = cr._upscaler;
+                        bool? upEmpty = null;
+                        try { if (upObj != null) upEmpty = upObj.IsEmpty(); } catch { }
+
+                        rendererRows.Add(new
+                        {
+                            camera_name = cr.Camera != null ? cr.Camera.name : null,
+                            camera_type = cr.CameraType.ToString(),
+                            output_width = cr._outputSize.x,
+                            output_height = cr._outputSize.y,
+                            antialiasing = aaObj != null ? (GetIl2CppRuntimeClassName(aaObj.TryCast<Il2CppObjectBase>()) ?? aaObj.GetType().Name) : null,
+                            upscaler = upObj != null ? (GetIl2CppRuntimeClassName(upObj.TryCast<Il2CppObjectBase>()) ?? upObj.GetType().Name) : null,
+                            upscaler_empty = upEmpty,
+                            feature_renderer_count = featRenderers.Count,
+                            feature_renderers = featRenderers,
+                            image_effect_count = imgEffects.Count,
+                            image_effects = imgEffects
+                        });
+                    }
+                }
+            }
+            catch { }
+
+            object volumeSummary = null;
+            try
+            {
+                var vs = stack.VolumeSystem;
+                if (vs != null)
+                {
+                    int volCount = vs._volumes != null ? vs._volumes.Count : 0;
+                    int playerVolCount = vs._playerVolumes != null ? vs._playerVolumes.Count : 0;
+                    int errCount = vs._errors != null ? vs._errors.Count : 0;
+                    if (errCount > 0)
+                    {
+                        sceneAnomalies.Add($"RENDERSTACK_VOLUME_ERRORS:{errCount}");
+                    }
+                    var volRows = new List<object>();
+                    if (vs._volumes != null)
+                    {
+                        int cap = Math.Min(vs._volumes.Count, 30);
+                        for (int i = 0; i < cap; i++)
+                        {
+                            var v = vs._volumes[i];
+                            if (v == null) continue;
+                            volRows.Add(new
+                            {
+                                name = v.gameObject != null ? v.gameObject.name : v.name,
+                                enabled = v.enabled,
+                                is_global = v.IsGlobal,
+                                priority = v.Priority,
+                                properties_count = v._properties != null ? v._properties.Count : 0,
+                                zones_count = v._zones != null ? v._zones.Count : 0
+                            });
+                        }
+                    }
+                    volumeSummary = new
+                    {
+                        global_volume = vs.GlobalVolume != null ? vs.GlobalVolume.name : null,
+                        volumes_count = volCount,
+                        player_volumes_count = playerVolCount,
+                        errors_count = errCount,
+                        volumes = volRows
+                    };
+                }
+            }
+            catch { }
+
+            stackRows.Add(new
+            {
+                profile = profileName,
+                feature_count = features.Count,
+                features,
+                camera_renderers = rendererRows,
+                volume_system = volumeSummary
+            });
+        }
+
+        return new
+        {
+            active = stacks.Count > 0,
+            camera_manager_type = camMgrType,
+            uses_dlss_upscaler = usesDlss,
+            ssr_enabled = ssrEnabled,
+            stack_count = stacks.Count,
+            stacks = stackRows
+        };
+    }
+
+    private static object BuildCullingSummaryO1(bool fastMode)
+    {
+        Camera mainCam = CameraManager.Exist && CameraManager.Instance != null ? CameraManager.Instance.Camera : Camera.main;
+        GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
+        bool isHeadless = RaidControlDomain.IsHeadlessRuntime();
+        Player mainPlayer = gw != null ? gw.MainPlayer : null;
+
+        double? camToPlayerDistM = null;
+        try
+        {
+            if (mainCam != null && mainPlayer != null && mainPlayer.PlayerBones != null && mainPlayer.Transform != null)
+            {
+                camToPlayerDistM = Math.Round(Vector3.Distance(mainCam.transform.position, mainPlayer.Position), 2);
+            }
+        }
+        catch { }
+
+        var activeTerrains = new List<object>();
+        try
+        {
+            var terrains = Terrain.activeTerrains;
+            if (terrains != null)
+            {
+                for (int i = 0; i < terrains.Length; i++)
+                {
+                    Terrain t = terrains[i];
+                    if (t == null) continue;
+                    activeTerrains.Add(new
+                    {
+                        name = t.name,
+                        enabled = t.enabled,
+                        draw_heightmap = t.drawHeightmap,
+                        draw_trees_and_foliage = t.drawTreesAndFoliage
+                    });
+                }
+            }
+        }
+        catch { }
+
+        int dcoTotal = 0, dcoEnabled = 0, dcoHasEntered = 0, dcoLocked = 0;
+        try
+        {
+            if (!fastMode)
+            {
+                var dcos = UnityEngine.Object.FindObjectsByType<DisablerCullingObject>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                dcoTotal = dcos.Length;
+                for (int i = 0; i < dcos.Length; i++)
+                {
+                    var dco = dcos[i];
+                    if (dco == null) continue;
+                    if (dco.enabled) dcoEnabled++;
+                    if (dco.HasEntered) dcoHasEntered++;
+                    if (dco._lockState) dcoLocked++;
+                }
+            }
+        }
+        catch { }
+
+        bool pcExists = false;
+        bool pcAdaptiveGridReady = false;
+        bool pcJobInFlight = false;
+        int? pcCellId = null;
+        bool? pcActiveCellNull = null;
+        int pcOverlapCells = 0;
+        int? pcSnapAllowed = null;
+        double? pcLodBias = null;
+        int screenSwitchersTotal = 0;
+        int screenSwitchersShowingProxy = 0;
+        try
+        {
+            pcExists = PerfectCullingCrossSceneSampler.Exists;
+            var sampler = pcExists ? PerfectCullingCrossSceneSampler.Instance : null;
+            var adaptiveGrid = PerfectCullingAdaptiveGrid.Instance;
+            pcAdaptiveGridReady = adaptiveGrid != null && adaptiveGrid.RuntimeBVH != null;
+            // Passive snapshot: check IsCompleted only, never call .Complete().
+            pcJobInFlight = sampler != null && !sampler._recomputeVisibilityJobHandle.IsCompleted;
+
+            if (inRaid && !isHeadless && pcExists && pcAdaptiveGridReady)
+            {
+                pcCellId = PerfectCullingCrossSceneSampler._cullingCellId;
+                pcActiveCellNull = PerfectCullingCrossSceneSampler._activeCell == null;
+                if (!pcJobInFlight)
+                {
+                    int rawOverlap = PerfectCullingCrossSceneSampler._numOverlapCells;
+                    pcOverlapCells = rawOverlap > 0 ? rawOverlap : 0;
+                    int allowed = 0;
+                    var snapArr = PerfectCullingCrossSceneSampler.kTempOverlapSnapAllowed;
+                    if (snapArr != null && pcOverlapCells > 0)
+                    {
+                        int n = Math.Min(pcOverlapCells, snapArr.Length);
+                        for (int i = 0; i < n; i++)
+                        {
+                            if (snapArr[i]) allowed++;
+                        }
+                    }
+                    pcSnapAllowed = allowed;
+                }
+                pcLodBias = Math.Round(PerfectCullingCrossSceneSampler._lodBias, 4);
+            }
+
+            var allSwitchers = ScreenDistanceSwitcher.AllSwitchers;
+            if (allSwitchers != null)
+            {
+                for (int i = 0; i < allSwitchers.Count; i++)
+                {
+                    var sw = allSwitchers[i];
+                    if (sw == null) continue;
+                    screenSwitchersTotal++;
+                    if (sw.IsVisible) screenSwitchersShowingProxy++;
+                }
+            }
+        }
+        catch { }
+
+        bool hizPresent = false;
+        int hizRendererCount = 0;
+        try
+        {
+            var hiz = FindFeature<HiZGpuCulling>(TryGetPrimaryRenderStack(allowSceneScan: false));
+            if (hiz != null)
+            {
+                hizPresent = true;
+                hizRendererCount = hiz._renderers != null ? hiz._renderers.Count : 0;
+            }
+        }
+        catch { }
+
+        return new
+        {
+            main_cam_name = mainCam != null ? mainCam.name : null,
+            main_cam_use_occlusion_culling = mainCam != null ? (bool?)mainCam.useOcclusionCulling : null,
+            cam_to_player_dist_m = camToPlayerDistM,
+            active_terrains = activeTerrains,
+            disabler_culling_objects = new
+            {
+                total = dcoTotal,
+                enabled_count = dcoEnabled,
+                has_entered_count = dcoHasEntered,
+                locked_count = dcoLocked
+            },
+            perfect_culling_exists = pcExists,
+            perfect_culling_adaptive_grid_ready = pcAdaptiveGridReady,
+            perfect_culling_job_in_flight = pcJobInFlight,
+            perfect_culling_cell_id = pcCellId,
+            perfect_culling_active_cell_null = pcActiveCellNull,
+            perfect_culling_overlap_cells = pcOverlapCells,
+            perfect_culling_snap_allowed = pcSnapAllowed,
+            perfect_culling_lod_bias = pcLodBias,
+            screen_switchers_total = screenSwitchersTotal,
+            screen_switchers_showing_proxy = screenSwitchersShowingProxy,
+            hiz_gpu_culling_present = hizPresent,
+            hiz_gpu_culling_renderers = hizRendererCount
         };
     }
 
@@ -1873,6 +1692,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         var wc = RequireWeatherController();
         EnsureWeatherDebugActive(wc);
         var wd = wc.WeatherDebug;
+        bool isEmptyDebug = wd.TryCast<EmptyWeatherDebugController>() != null;
 
         float? cloudDensity = body?.Value<float?>("cloud_density");
         float? fog = body?.Value<float?>("fog");
@@ -1888,18 +1708,26 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         if (fog.HasValue) wd.Fog = fog.Value;
         if (rain.HasValue) wd.Rain = rain.Value;
         if (windMag.HasValue) wd.WindMagnitude = windMag.Value;
+
+        bool changedWeatherCurve = cloudDensity.HasValue || fog.HasValue || rain.HasValue || windMag.HasValue;
+        if (changedWeatherCurve)
+        {
+            try { wc.UpdateComponents(); } catch { }
+        }
+
         if (hour.HasValue)
         {
-            wd.SetHour(hour.Value);
-            ApplyDebugDateAndForceSunUpdate(wc);
+            ApplyHourChange(wc, hour.Value);
             if (_weatherLocked)
             {
                 _hourModifiedWhileLocked = true;
             }
         }
 
-        EventBus.Emit("weather_set", "render_shadows", new
+        string wcType = GetIl2CppRuntimeClassName(wc.TryCast<Il2CppObjectBase>()) ?? wc.GetType().Name;
+        EventBus.Emit("weather_set", "renderstack", new
         {
+            controller = wcType,
             cloud_density = wd.CloudDensity,
             fog = wd.Fog,
             rain = wd.Rain,
@@ -1909,12 +1737,15 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
         return new
         {
+            controller = wcType,
+            weather_debug_is_empty = isEmptyDebug,
             debug_enabled = wd.Enabled,
             cloud_density = wd.CloudDensity,
             fog = wd.Fog,
             rain = wd.Rain,
             wind_magnitude = wd.WindMagnitude,
-            hour = wd.GetHour()
+            hour = wd.GetHour(),
+            note = isEmptyDebug ? "WeatherControllerRs uses EmptyWeatherDebugController; hour changes also route through UpdateDateTime()." : null
         };
     }
 
@@ -1935,7 +1766,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                     TODSkyProvider.Instance.CurrentTime.LockCurrentTime = true;
                 }
                 _weatherLocked = true;
-                EventBus.Emit("weather_lock", "render_shadows", new
+                EventBus.Emit("weather_lock", "renderstack", new
                 {
                     locked = true,
                     cloud_density = wc.WeatherDebug.CloudDensity,
@@ -1965,7 +1796,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             if (_weatherLocked)
             {
                 UnlockWeatherInternal();
-                EventBus.Emit("weather_lock", "render_shadows", new { locked = false });
+                EventBus.Emit("weather_lock", "renderstack", new { locked = false });
             }
             return new
             {
@@ -1989,14 +1820,11 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
     }
 
     // -------------------------------------------------------------------------
-    // Probe Preset: shadow_hooks
+    // Probe Preset: shadow_hooks (EFT 1.3.5.1 RenderStack + legacy targets)
     // -------------------------------------------------------------------------
 
     private static ProbeSpec CreateShadowHooksProbe()
     {
-        // Verified against EFT 0.16.9.40743 Assembly-CSharp decomp:
-        // DistantShadow uses Update() + SetupComputeShadowMaskCommandBuffer(),
-        // TOD_Sky uses LateUpdate(), WeatherController uses LateUpdate(), ToDController uses Update().
         return new ProbeSpec
         {
             Name = "shadow_hooks",
@@ -2004,11 +1832,14 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             CaptureCallers = false,
             Targets = new List<ProbeTargetSpec>
             {
-                new() { Assembly = "Assembly-CSharp", Type = "DistantShadow", Method = "Update", Label = "DistantShadow.Update" },
-                new() { Assembly = "Assembly-CSharp", Type = "DistantShadow", Method = "SetupComputeShadowMaskCommandBuffer", Label = "DistantShadow.SetupComputeShadowMaskCommandBuffer" },
-                new() { Assembly = "Assembly-CSharp", Type = "TOD_Sky", Method = "LateUpdate", Label = "TOD_Sky.LateUpdate" },
-                new() { Assembly = "Assembly-CSharp", Type = "EFT.Weather.WeatherController", Method = "LateUpdate", Label = "WeatherController.LateUpdate" },
-                new() { Assembly = "Assembly-CSharp", Type = "EFT.Weather.ToDController", Method = "Update", Label = "ToDController.Update" }
+                new() { Assembly = "RenderStack", Type = "RenderStackStructure.Core.RenderStack", Method = "EarlyUpdate", Label = "RenderStack.EarlyUpdate" },
+                new() { Assembly = "RenderStack", Type = "RenderStackStructure.Core.RenderStack", Method = "LateUpdate", Label = "RenderStack.LateUpdate" },
+                new() { Assembly = "RenderStack", Type = "RenderStackStructure.Core.CameraRenderer", Method = "Render", Label = "CameraRenderer.Render" },
+                new() { Assembly = "RenderStack", Type = "RenderStackStructure.DistantShadowsStructure.DistantShadows", Method = "LateUpdate", Label = "DistantShadows.LateUpdate" },
+                new() { Assembly = "RenderStack", Type = "RenderStackStructure.PbrSkyStructure.PbrSky", Method = "LateUpdate", Label = "PbrSky.LateUpdate" },
+                new() { Assembly = "Assembly-CSharp", Type = "EFT.Weather.WeatherControllerRs", Method = "LateUpdate", Label = "WeatherControllerRs.LateUpdate" },
+                new() { Assembly = "Assembly-CSharp", Type = "DistantShadow", Method = "Update", Label = "LegacyDistantShadow.Update" },
+                new() { Assembly = "Assembly-CSharp", Type = "TOD_Sky", Method = "LateUpdate", Label = "TOD_Sky.LateUpdate" }
             }
         };
     }
@@ -2017,32 +1848,63 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
     // Helpers
     // -------------------------------------------------------------------------
 
-    private static void SetKeyword(string keyword, bool enabled)
+    private static bool IsTruthy(Dictionary<string, string> query, string key)
     {
-        if (enabled) Shader.EnableKeyword(keyword);
-        else Shader.DisableKeyword(keyword);
+        return query != null && query.TryGetValue(key, out string val) &&
+            (val == "1" || string.Equals(val, "true", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static ITODSky GetTodSky()
+    {
+        try
+        {
+            if (MonoBehaviourSingleton<TOD_Sky>.Instantiated && MonoBehaviourSingleton<TOD_Sky>.Instance != null)
+            {
+                return MonoBehaviourSingleton<TOD_Sky>.Instance.TryCast<ITODSky>();
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (TODSkyProvider.IsAvailable) return TODSkyProvider.Instance;
+        }
+        catch { }
+
+        return null;
+    }
+
+    private static Light GetTodSkyLight(ITODSky todSky)
+    {
+        if (todSky == null) return null;
+        try
+        {
+            var fullSky = todSky.TryCast<TOD_Sky>();
+            if (fullSky != null && fullSky.Components != null && fullSky.Components.LightSource != null)
+            {
+                return fullSky.Components.LightSource;
+            }
+            return todSky.LightObject;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static Light GetSunLight()
     {
-        if (MonoBehaviourSingleton<TOD_Sky>.Instantiated)
-        {
-            var sky = MonoBehaviourSingleton<TOD_Sky>.Instance;
-            if (sky != null && sky.Components != null) return sky.Components.LightSource;
-        }
-        if (TODSkyProvider.IsAvailable && TODSkyProvider.Instance != null)
-        {
-            return TODSkyProvider.Instance.LightObject;
-        }
-        return null;
+        var pbrSky = FindFeature<PbrSky>(TryGetPrimaryRenderStack(allowSceneScan: false));
+        if (pbrSky != null && pbrSky.Sun != null) return pbrSky.Sun;
+        return GetTodSkyLight(GetTodSky());
     }
 
     private static Light RequireSunLight()
     {
-        return GetSunLight() ?? throw new InvalidOperationException("TOD_Sky / TODSkyProvider sun light is not available (not in raid/scene).");
+        return GetSunLight() ?? throw new InvalidOperationException("Sun light is not available (neither RenderStack PbrSky nor TOD_Sky active).");
     }
 
-    private static WeatherController RequireWeatherController()
+    private static IWeatherController RequireWeatherController()
     {
         var wc = WeatherController.Instance;
         if (wc == null || wc.WeatherDebug == null)
@@ -2052,7 +1914,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         return wc;
     }
 
-    private static DistantShadow FindDistantShadow(bool allowSceneFallback = true)
+    private static DistantShadow FindLegacyDistantShadow(bool allowSceneFallback = true)
     {
         if (CameraManager.Exist && CameraManager.Instance != null && CameraManager.Instance.Camera != null)
         {
@@ -2064,7 +1926,119 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             : null;
     }
 
-    private static void SetDistantShadowEnabledSafe(DistantShadow ds, bool enable)
+    private static object BuildSunState(PbrSky pbrSky, ITODSky todSky, Light sunLight)
+    {
+        object lightObj = sunLight != null ? new
+        {
+            name = sunLight.name,
+            enabled = sunLight.enabled,
+            active = sunLight.gameObject.activeInHierarchy,
+            type = sunLight.type.ToString(),
+            shadows = sunLight.shadows.ToString(),
+            shadow_resolution = sunLight.shadowResolution.ToString(),
+            shadow_strength = Math.Round(sunLight.shadowStrength, 4),
+            shadow_bias = sunLight.shadowBias,
+            shadow_normal_bias = sunLight.shadowNormalBias,
+            shadow_near_plane = sunLight.shadowNearPlane,
+            intensity = Math.Round(sunLight.intensity, 4),
+            culling_mask = sunLight.cullingMask,
+            culling_mask_layers = DecodeLayerMask(sunLight.cullingMask),
+            command_buffer_count = sunLight.commandBufferCount,
+            command_buffers = InspectLightCommandBuffers(sunLight)
+        } : null;
+
+        if (pbrSky != null)
+        {
+            float? hour = null;
+            try
+            {
+                if (TODSkyProvider.IsAvailable) hour = TODSkyProvider.Hour;
+            }
+            catch { }
+
+            return new
+            {
+                backend = "RenderStack.PbrSky",
+                is_day = pbrSky.IsDay,
+                is_night = !pbrSky.IsDay,
+                hour,
+                sun_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(pbrSky.SunDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
+                moon_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(pbrSky.MoonDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
+                sun_direction = new { x = Math.Round(pbrSky.SunDirection.x, 4), y = Math.Round(pbrSky.SunDirection.y, 4), z = Math.Round(pbrSky.SunDirection.z, 4) },
+                sun_visibility = Math.Round(pbrSky.SunVisibility, 4),
+                clear_sky = Math.Round(pbrSky.ClearSky, 4),
+                cloudiness = Math.Round(pbrSky.Cloudiness, 4),
+                fogginess = Math.Round(pbrSky.Fogginess, 4),
+                light = lightObj
+            };
+        }
+
+        if (todSky != null)
+        {
+            var fullSky = todSky.TryCast<TOD_Sky>();
+            return new
+            {
+                backend = fullSky != null ? "TOD_Sky" : "ITODSky",
+                is_day = todSky.IsDay,
+                is_night = !todSky.IsDay,
+                hour = todSky.Cycle != null ? (float?)todSky.Cycle.Hour : null,
+                sun_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(todSky.SunDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
+                moon_alt_deg = fullSky != null ? (double?)Math.Round(Mathf.Asin(Mathf.Clamp(fullSky.MoonDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2) : null,
+                sun_direction = new { x = Math.Round(todSky.SunDirection.x, 4), y = Math.Round(todSky.SunDirection.y, 4), z = Math.Round(todSky.SunDirection.z, 4) },
+                sun_visibility = Math.Round(todSky.SunVisibility, 4),
+                clear_sky = Math.Round(todSky.ClearSky, 4),
+                update_interval = todSky.UpdateInterval,
+                light = lightObj
+            };
+        }
+
+        return lightObj != null ? new { backend = "LightOnly", light = lightObj } : null;
+    }
+
+    private static object BuildDistantShadowState(DistantShadows rsDs, DistantShadow legacyDs)
+    {
+        if (rsDs != null)
+        {
+            return new
+            {
+                present = true,
+                backend = "RenderStack.DistantShadows",
+                enabled = rsDs.IsEnabled,
+                active = rsDs.IsActive,
+                status = rsDs.Status.ToString(),
+                casters_count = rsDs._casters != null ? rsDs._casters.Length : 0,
+                renderers_count = rsDs._renderers != null ? rsDs._renderers.Count : 0,
+                sources_count = rsDs._sources != null ? rsDs._sources.Count : 0,
+                scanned = rsDs._scanned,
+                is_update_due = rsDs._isUpdateDue,
+                legacy_present = legacyDs != null
+            };
+        }
+
+        if (legacyDs != null)
+        {
+            return new
+            {
+                present = true,
+                backend = "Legacy.DistantShadow",
+                enabled = legacyDs.enabled,
+                active = legacyDs.gameObject.activeInHierarchy,
+                game_object = legacyDs.gameObject.name,
+                shadow_pixels_size = legacyDs.ShadowPixelsSize,
+                global_shadow_half_size = legacyDs.GlobalShadowHalfSize,
+                objects_per_frame = legacyDs.ObjectsPerFrame,
+                objects_to_render_info = DistantShadow.ObjectsToRenderInfo,
+                objects_to_render_per_frame_info = DistantShadow.ObjectsToRenderPerFrameInfo,
+                last_time_to_update_s = Math.Round(DistantShadow.LastTimeToUpdateInfo, 3),
+                current_mask_resolution = legacyDs.CurrentMaskResolution.ToString(),
+                render_list_count = legacyDs._renderList != null ? legacyDs._renderList.Count : 0
+            };
+        }
+
+        return new { present = false };
+    }
+
+    private static void SetLegacyDistantShadowEnabledSafe(DistantShadow ds, bool enable)
     {
         if (ds == null) return;
         if (!enable)
@@ -2106,39 +2080,66 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         }
     }
 
-    private static void ApplyDebugDateAndForceSunUpdate(WeatherController wc)
+    private static void ApplyHourChange(IWeatherController wc, float hour)
     {
-        wc.SetDebugDate();
-        if (TODSkyProvider.IsAvailable && TODSkyProvider.Instance != null)
+        float clamped = Mathf.Repeat(hour, 24f);
+        try { wc.WeatherDebug?.SetHour(clamped); } catch { }
+
+        DateTime baseDate = DateTime.Today;
+        try
         {
-            var curTime = TODSkyProvider.Instance.CurrentTime;
-            var gdt = curTime?.GameDateTime;
-            if (gdt != null && gdt.Locked && wc.WeatherDebug?.Date != null)
+            if (TODSkyProvider.IsAvailable && TODSkyProvider.Instance?.Cycle != null)
             {
-                gdt.ResetForce(wc.WeatherDebug.Date.DateTime);
+                baseDate = new DateTime(TODSkyProvider.Instance.Cycle.DateTime.Ticks).Date;
             }
         }
+        catch { }
+
+        DateTime managedTarget = baseDate.AddHours(clamped);
+        var targetDt = new Il2CppSystem.DateTime(managedTarget.Ticks);
+        try { wc.UpdateDateTime(targetDt); } catch { }
+
+        try
+        {
+            if (TODSkyProvider.IsAvailable && TODSkyProvider.Instance != null)
+            {
+                var curTime = TODSkyProvider.Instance.CurrentTime;
+                var gdt = curTime?.GameDateTime;
+                if (gdt != null && gdt.Locked)
+                {
+                    gdt.ResetForce(targetDt);
+                }
+                else if (TODSkyProvider.Instance.Cycle != null)
+                {
+                    TODSkyProvider.Instance.Cycle.Hour = clamped;
+                }
+            }
+        }
+        catch { }
+
         ForceSunRecalculateNextFrame();
     }
 
     private static void ForceSunRecalculateNextFrame()
     {
-        if (MonoBehaviourSingleton<TOD_Sky>.Instantiated)
+        try
         {
-            var sky = MonoBehaviourSingleton<TOD_Sky>.Instance;
-            if (sky != null)
+            if (MonoBehaviourSingleton<TOD_Sky>.Instantiated)
             {
-                sky.float_5 = float.MaxValue;
+                var sky = MonoBehaviourSingleton<TOD_Sky>.Instance;
+                if (sky != null) sky.timeSinceLightUpdate = float.MaxValue;
             }
         }
+        catch { }
     }
 
-    private static SavedWeatherState SnapshotWeatherState(WeatherController wc)
+    private static SavedWeatherState SnapshotWeatherState(IWeatherController wc)
     {
         var wd = wc.WeatherDebug;
         var s = new SavedWeatherState
         {
             Controller = wc,
+            ControllerUnityObj = wc.TryCast<UnityEngine.Object>(),
             WasDebugEnabled = wd.Enabled,
             CloudDensity = wd.CloudDensity,
             Fog = wd.Fog,
@@ -2158,14 +2159,9 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
                 {
                     s.HasLockCurrentTime = true;
                     s.PrevLockCurrentTime = curTime.LockCurrentTime;
-                    if (curTime.GameDateTime != null)
-                    {
-                        s.PrevTodGameDateTime = curTime.GameDateTime.Calculate();
-                    }
-                    else
-                    {
-                        s.PrevTodGameDateTime = s.PrevTodCycleDateTime;
-                    }
+                    s.PrevTodGameDateTime = curTime.GameDateTime != null
+                        ? curTime.GameDateTime.Calculate()
+                        : s.PrevTodCycleDateTime;
                 }
                 else
                 {
@@ -2180,13 +2176,15 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         return s;
     }
 
-    private static void EnsureWeatherDebugActive(WeatherController wc)
+    private static void EnsureWeatherDebugActive(IWeatherController wc)
     {
         var wd = wc.WeatherDebug;
         if (wd.Enabled) return;
 
         var curCurve = wc.WeatherCurve;
-        if (curCurve != null && !ReferenceEquals(curCurve, wd))
+        IntPtr wdPtr = wd.TryCast<Il2CppObjectBase>()?.Pointer ?? IntPtr.Zero;
+        IntPtr curvePtr = curCurve?.TryCast<Il2CppObjectBase>()?.Pointer ?? IntPtr.Zero;
+        if (curCurve != null && (wdPtr == IntPtr.Zero || wdPtr != curvePtr))
         {
             wd.CopyParams(curCurve);
         }
@@ -2196,7 +2194,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
             try
             {
                 var curTime = TODSkyProvider.Instance.CurrentTime;
-                DateTime nowDt = (curTime != null && curTime.GameDateTime != null)
+                Il2CppSystem.DateTime nowDt = (curTime != null && curTime.GameDateTime != null)
                     ? curTime.GameDateTime.Calculate()
                     : TODSkyProvider.Instance.Cycle.DateTime;
                 wd.Date.DateTime = nowDt;
@@ -2209,13 +2207,9 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
     private static void RestoreWeatherState(SavedWeatherState s, bool restoreHour, bool restoreLockCurrentTime = false)
     {
-        if (!ReferenceEquals(s.Controller, null) && s.Controller == null)
-        {
-            // Saved WeatherController was destroyed on raid exit; never apply stale Raid 1 state to Raid 2.
-            return;
-        }
+        if (s.IsDestroyed()) return;
 
-        var wc = s.Controller != null ? s.Controller : WeatherController.Instance;
+        var wc = s.Controller ?? WeatherController.Instance;
         if (wc == null || wc.WeatherDebug == null) return;
 
         var wd = wc.WeatherDebug;
@@ -2223,11 +2217,12 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         wd.Fog = s.Fog;
         wd.Rain = s.Rain;
         wd.WindMagnitude = s.WindMagnitude;
-        if (wd.Date != null && s.DebugDateTime != default)
+        if (wd.Date != null && s.DebugDateTime.Ticks != 0)
         {
             wd.Date.DateTime = s.DebugDateTime;
         }
         wd.Enabled = s.WasDebugEnabled;
+        try { wc.UpdateComponents(); } catch { }
 
         if (restoreLockCurrentTime && s.HasLockCurrentTime && TODSkyProvider.IsAvailable && TODSkyProvider.Instance?.CurrentTime != null)
         {
@@ -2236,26 +2231,23 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
 
         if (restoreHour)
         {
-            if (s.WasDebugEnabled)
+            if (s.WasDebugEnabled && s.DebugDateTime.Ticks != 0)
             {
-                ApplyDebugDateAndForceSunUpdate(wc);
+                try { wc.UpdateDateTime(s.DebugDateTime); } catch { }
             }
             else if (s.HasTodDateTime && TODSkyProvider.IsAvailable && TODSkyProvider.Instance != null)
             {
                 try
                 {
                     TODSkyProvider.Instance.Cycle.DateTime = s.PrevTodCycleDateTime;
+                    wc.UpdateDateTime(s.PrevTodGameDateTime);
                     var curTime = TODSkyProvider.Instance.CurrentTime;
                     if (curTime != null && curTime.GameDateTime != null)
                     {
                         if (curTime.GameDateTime.Locked)
-                        {
                             curTime.GameDateTime.ResetForce(s.PrevTodGameDateTime);
-                        }
                         else
-                        {
                             curTime.GameDateTime.Reset(s.PrevTodGameDateTime);
-                        }
                     }
                 }
                 catch { }
@@ -2268,17 +2260,12 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
     private static Vector3 GetReferencePosition()
     {
         if (CameraManager.Exist && CameraManager.Instance != null && CameraManager.Instance.Camera != null)
-        {
             return CameraManager.Instance.Camera.transform.position;
-        }
         if (Camera.main != null) return Camera.main.transform.position;
         if (Singleton<GameWorld>.Instantiated)
         {
             var gw = Singleton<GameWorld>.Instance;
-            if (gw != null && gw.MainPlayer != null)
-            {
-                return gw.MainPlayer.Position;
-            }
+            if (gw != null && gw.MainPlayer != null) return gw.MainPlayer.Position;
         }
         return Vector3.zero;
     }
@@ -2302,7 +2289,7 @@ internal sealed class RenderShadowsDomain : ITelemetryDomain
         for (int i = 0; i < AllLightEvents.Length; i++)
         {
             var evt = AllLightEvents[i];
-            UnityEngine.Rendering.CommandBuffer[] cbs = light.GetCommandBuffers(evt);
+            var cbs = light.GetCommandBuffers(evt);
             if (cbs == null || cbs.Length == 0) continue;
             for (int j = 0; j < cbs.Length; j++)
             {

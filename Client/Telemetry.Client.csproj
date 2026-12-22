@@ -18,20 +18,6 @@
     <None Include="$(PkgNewtonsoft_Json)\lib\net6.0\Newtonsoft.Json.dll" CopyToOutputDirectory="PreserveNewest" Link="Newtonsoft.Json.dll" />
   </ItemGroup>
 
-  <!-- Phase 3 EFT 1.3.5.1 / RenderStack domain files excluded until Phase 3 ports them cleanly. -->
-  <ItemGroup>
-    <Compile Remove="Core\JitResolver.cs" />
-    <Compile Remove="Core\ReflectionBridge.cs" />
-    <Compile Remove="Domains\BotsDomain.cs" />
-    <Compile Remove="Domains\CullingDiagDomain.cs" />
-    <Compile Remove="Domains\LeakWatchdogDomain.cs" />
-    <Compile Remove="Domains\MenuAutomationDomain.cs" />
-    <Compile Remove="Domains\MipStreamingDomain.cs" />
-    <Compile Remove="Domains\RaidControlDomain.cs" />
-    <Compile Remove="Domains\RenderShadowsDomain.cs" />
-    <Compile Remove="Domains\UiDiagDomain.cs" />
-  </ItemGroup>
-
   <ItemGroup>
     <None Include="presets\*.json" CopyToOutputDirectory="PreserveNewest" Link="presets\%(Filename)%(Extension)" Condition="Exists('presets')" />
     <None Include="..\Native\OdtHangWatch.dll" CopyToOutputDirectory="PreserveNewest" Link="OdtHangWatch.dll" Condition="Exists('..\Native\OdtHangWatch.dll')" />

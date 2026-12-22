@@ -91,6 +91,9 @@ public sealed class Plugin : BasePlugin
 
     private MainThreadQueue _mainThread;
     private TelemetryRegistry _registry;
+    private RaidControlDomain _raidDomain;
+    private RenderStackDomain _renderStackDomain;
+    private BotsDomain _botsDomain;
     private RingRecorder _recorder;
     private BenchRunner _bench;
     private SurgicalProbeRunner _probes;
@@ -161,6 +164,17 @@ public sealed class Plugin : BasePlugin
         _registry.RegisterDomain(new ErrorWatchdogDomain());
         _registry.RegisterDomain(new Il2CppDiagDomain());
         _registry.RegisterDomain(new UnityExplorerBridgeDomain());
+        _raidDomain = new RaidControlDomain();
+        _registry.RegisterDomain(_raidDomain);
+        _registry.RegisterDomain(new MenuAutomationDomain());
+        _renderStackDomain = new RenderStackDomain();
+        _registry.RegisterDomain(_renderStackDomain);
+        _registry.RegisterDomain(new MipStreamingDomain());
+        _registry.RegisterDomain(new CullingDiagDomain());
+        _botsDomain = new BotsDomain();
+        _registry.RegisterDomain(_botsDomain);
+        _registry.RegisterDomain(new LeakWatchdogDomain());
+        _registry.RegisterDomain(new UiDiagDomain());
         TelemetryBus.Attach(_registry);
 
         _probes = new SurgicalProbeRunner();
@@ -353,6 +367,9 @@ public sealed class Plugin : BasePlugin
                 {
                     try { _gpuProbe.StopEarly(); } catch { }
                 }
+                try { _raidDomain?.ClearFreezeCam(); } catch { }
+                try { _renderStackDomain?.ClearRemoteOverrides(); } catch { }
+                try { _botsDomain?.ClearRemoteOverrides(); } catch { }
                 Log?.LogInfo("[ODT-Telemetry] Remote control disabled; stopped active remote sessions.");
             }
         }

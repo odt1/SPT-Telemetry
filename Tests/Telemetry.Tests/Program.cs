@@ -358,10 +358,10 @@ internal static class Program
         Assert(serverSrc.IndexOf("\"archive_zip\"", StringComparison.Ordinal) >= 0,
             "LoopbackServer.cs /capture/flush must accept optional archive_zip override.");
 
-        string leakPath = Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs");
-        string leakSrc = File.ReadAllText(leakPath, Encoding.UTF8);
-        Assert(leakSrc.IndexOf("EventBus.Emit(\"error\"", StringComparison.Ordinal) >= 0,
-            "LeakWatchdogDomain.RecordError must emit rate-limited error events to EventBus.");
+        string errPath = Path.Combine(modRoot, "Client", "Domains", "ErrorWatchdogDomain.cs");
+        string errSrc = File.ReadAllText(errPath, Encoding.UTF8);
+        Assert(errSrc.IndexOf("EventBus.Emit(\"error\"", StringComparison.Ordinal) >= 0,
+            "ErrorWatchdogDomain.RecordError must emit rate-limited error events to EventBus.");
 
         string botsPath = Path.Combine(modRoot, "Client", "Domains", "BotsDomain.cs");
         string botsSrc = File.ReadAllText(botsPath, Encoding.UTF8);
@@ -524,16 +524,16 @@ internal static class Program
         Assert(bundler.Contains("BackgroundSnapshots"), "ReplaySnapshotBundler must run pure-CLR snapshots (mods, harmony) off the main thread.");
         Assert(bundler.Contains("[\"fast\"] = \"true\""), "ReplaySnapshotBundler must request fast shadows/scene snapshots on F10.");
 
-        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs"), Encoding.UTF8);
-        Assert(render.Contains("PostProcessManagerVolumesField") && render.Contains("reflection_probes_skipped_in_fast_mode"),
-            "RenderShadowsDomain.SnapshotScene must support fast mode without full-scene FindObjectsByType scans.");
+        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderStackDomain.cs"), Encoding.UTF8);
+        Assert(render.Contains("BuildRenderStackSnapshot") && render.Contains("reflection_probes_skipped_in_fast_mode"),
+            "RenderStackDomain.SnapshotScene must support fast mode without full-scene FindObjectsByType scans.");
 
         string ring = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "RingRecorder.cs"), Encoding.UTF8);
         Assert(ring.Contains("_suppressNextHitchFrame"), "RingRecorder must suppress self-induced AutoHitchDumpMs event on replay_flush frame.");
 
         string bots = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "BotsDomain.cs"), Encoding.UTF8);
-        Assert(bots.Contains("fika_observed") && bots.Contains("RegisteredPlayers"),
-            "BotsDomain must support FIKA peer-client RegisteredPlayers (ObservedPlayerView) fallback.");
+        Assert(bots.Contains("observed_players") && bots.Contains("RegisteredPlayers"),
+            "BotsDomain must support peer-client RegisteredPlayers (ObservedPlayerView) fallback.");
 
         string raid = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RaidControlDomain.cs"), Encoding.UTF8);
         Assert(raid.Contains("IsHeadlessRuntime") && raid.Contains("GraphicsDeviceType.Null") && raid.Contains("IsGameWorldInRaid"),
@@ -546,14 +546,14 @@ internal static class Program
 
     private static void TestGroup2BlindSpots(string modRoot)
     {
-        string leak = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
+        string errWatch = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "ErrorWatchdogDomain.cs"), Encoding.UTF8);
         foreach (string expected in new[]
         {
-            "TelemetryNLogTarget", "OnNLogEvent", "RecordUnityErrorAndRetractNlogEcho",
-            "TryParseDmdFrame", "harmony_patchers", "CompactGenericTypeName", "gc_flip_stacks", "truncated_fields"
+            "AnalyzeStackAttribution", "throwing_frame_patchers", "ancestor_dmd_patchers",
+            "IsCoroutineKillStack", "kills_coroutine", "first_chance_samples", "gc_mode_flips"
         })
         {
-            Assert(leak.Contains(expected), $"LeakWatchdogDomain.cs missing '{expected}'.");
+            Assert(errWatch.Contains(expected), $"ErrorWatchdogDomain.cs missing '{expected}'.");
         }
 
         string harmony = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "HarmonyAuditDomain.cs"), Encoding.UTF8);
@@ -564,21 +564,19 @@ internal static class Program
         foreach (string expected in new[]
         {
             "estimated_total_gpu_mb", "dxgi_vram", "VRAM_OVERSUBSCRIBED", "LOW_STREAMING_HEADROOM", "HIGH_UPLOAD_CHURN",
-            "gpu_driven_renderers", "GPU_DRIVEN_STREAMING_BLIND", "MAIN_CAMERA_UPSCALER_BIAS_MISSING",
-            "low_desired_512plus_count", "top_low_desired", "readable_non_streaming_2d_count",
-            "has_applied_camera_bias", "last_bias_upscaler_active", "skipped_in_fast_mode"
+            "low_desired_512plus_count", "readable_non_streaming_2d_count", "skipped_in_fast_mode"
         })
         {
             Assert(mip.Contains(expected), $"MipStreamingDomain.cs missing '{expected}'.");
         }
 
-        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs"), Encoding.UTF8);
+        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderStackDomain.cs"), Encoding.UTF8);
         foreach (string expected in new[]
         {
-            "use_occlusion_culling", "cam_to_player_dist_m", "active_terrains", "disabler_culling_objects", "DisablerCullingObject"
+            "use_occlusion_culling", "cam_to_player_dist_m", "active_terrains", "disabler_culling_objects", "DisablerCullingObject", "hiz_gpu_culling_present"
         })
         {
-            Assert(render.Contains(expected), $"RenderShadowsDomain.cs missing culling diagnostic '{expected}'.");
+            Assert(render.Contains(expected), $"RenderStackDomain.cs missing culling diagnostic '{expected}'.");
         }
 
         string bundler = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "ReplaySnapshotBundler.cs"), Encoding.UTF8);
@@ -656,9 +654,9 @@ internal static class Program
 
     private static void TestCodeReviewHardening(string modRoot)
     {
-        string leak = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
-        Assert(leak.Contains("LoggingRules.Insert(0,") && leak.Contains("NormalizeEchoSignature"),
-            "LeakWatchdogDomain must insert NLog rule at index 0 (before final='true' rules) and normalize echo signatures.");
+        string errWatch = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "ErrorWatchdogDomain.cs"), Encoding.UTF8);
+        Assert(errWatch.Contains("DiagHeuristics.IsBenignErrorNoise") && errWatch.Contains("AnalyzeStackAttribution"),
+            "ErrorWatchdogDomain must filter benign noise and attribute stacks via ModOwnership + Harmony.");
 
         string probe = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
         Assert(probe.Contains("IsGenericMethodDefinition") && probe.Contains("Detach();"),
@@ -690,26 +688,26 @@ internal static class Program
 
     private static void TestCullingAndMemorySnapshots(string modRoot)
     {
-        // 1. MipStreamingDomain LUT false-positive fix (desired >= 0 guard in both world & GPU-driven checks)
+        // 1. MipStreamingDomain LUT false-positive fix (desired >= 0 guard in world census)
         string mip = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"), Encoding.UTF8);
         Assert(!mip.Contains("if (loaded > desired)"),
             "MipStreamingDomain.cs must guard desired >= 0 so LUTs (desired_mip=-1) are not counted as degraded.");
-        Assert(Regex.Matches(mip, @"if\s*\(\s*desired\s*>=\s*0\s*&&\s*loaded\s*>\s*desired\s*\)").Count >= 2,
-            "MipStreamingDomain.cs must guard desired >= 0 && loaded > desired in both world census and GPU-driven accumulator.");
+        Assert(Regex.Matches(mip, @"if\s*\(\s*desired\s*>=\s*0\s*&&\s*loaded\s*>\s*desired\s*\)").Count >= 1,
+            "MipStreamingDomain.cs must guard desired >= 0 && loaded > desired in world census.");
 
-        // 2. RenderShadowsDomain O(1) PerfectCulling & ScreenDistanceSwitcher summary in scene.culling
-        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs"), Encoding.UTF8);
+        // 2. RenderStackDomain O(1) PerfectCulling & ScreenDistanceSwitcher & HiZ summary in scene.culling
+        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderStackDomain.cs"), Encoding.UTF8);
         foreach (string expected in new[]
         {
             "perfect_culling_exists", "perfect_culling_cell_id", "perfect_culling_active_cell_null",
             "perfect_culling_overlap_cells", "perfect_culling_snap_allowed", "perfect_culling_lod_bias",
-            "screen_switchers_total", "screen_switchers_showing_proxy"
+            "screen_switchers_total", "screen_switchers_showing_proxy", "hiz_gpu_culling_present"
         })
         {
-            Assert(render.Contains(expected), $"RenderShadowsDomain.cs scene.culling missing '{expected}'.");
+            Assert(render.Contains(expected), $"RenderStackDomain.cs scene.culling missing '{expected}'.");
         }
 
-        // 3. CullingDiagDomain on-demand snapshot ("culling")
+        // 3. CullingDiagDomain on-demand snapshot ("culling") with RenderStack HiZGpuCulling
         string cullingPath = Path.Combine(modRoot, "Client", "Domains", "CullingDiagDomain.cs");
         Assert(File.Exists(cullingPath), "Missing Client/Domains/CullingDiagDomain.cs");
         string culling = File.ReadAllText(cullingPath, Encoding.UTF8);
@@ -718,10 +716,10 @@ internal static class Program
             "RegisterSnapshot(\"culling\"",
             "PERFECT_CULLING_ACTIVE_CELL_NULL", "PERFECT_CULLING_ALL_SNAP_RAYS_BLOCKED",
             "PERFECT_CULLING_LOD_BIAS_DESYNC", "SCREEN_SWITCHER_MISSING_PROXY",
-            "GPU_INSTANCER_LOD_BIAS_DESYNC", "ENGINEFIXES_MULTI_CAM_SUSPENDED",
-            "perfect_culling", "screen_distance_switchers", "lod_groups", "enginefixes",
+            "GPU_INSTANCER_LOD_BIAS_DESYNC",
+            "perfect_culling", "screen_distance_switchers", "lod_groups", "hiz_gpu_culling",
             "nearest_showing_proxy", "lod_7plus_count", "gpu_instancer_lod_bias_mismatch_count",
-            "distant_shadow_tracked_nonnull", "multi_cam_suspended", "FindObjectsByType<LODGroup>"
+            "FindObjectsByType<LODGroup>"
         })
         {
             Assert(culling.Contains(expected), $"CullingDiagDomain.cs missing '{expected}'.");
@@ -1006,42 +1004,29 @@ internal static class Program
     {
         string mip = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"), Encoding.UTF8);
         Assert(!mip.Contains("lock (TextureQuadTree._treesLock)"),
-            "TEL-C1: MipStreamingDomain must use Monitor.TryEnter instead of unbounded lock (TextureQuadTree._treesLock).");
-        Assert(mip.Contains("Monitor.TryEnter(treesLock, fastMode ? 0 : 10") && mip.Contains("lock_contended = lockContended"),
-            "TEL-C1: MipStreamingDomain must use Monitor.TryEnter(treesLock, fastMode ? 0 : 10) and report lock_contended.");
-        Assert(mip.Contains("Thread workerThread = TextureQuadTree._workThreads;"),
+            "TEL-C1: MipStreamingDomain must use Il2CppSystem.Threading.Monitor.TryEnter instead of unbounded lock.");
+        Assert(mip.Contains("Il2CppSystem.Threading.Monitor.TryEnter(treesLock, 0") && mip.Contains("lock_contended = lockContended"),
+            "TEL-C1: MipStreamingDomain must use Il2CppSystem.Threading.Monitor.TryEnter(treesLock, 0) and report lock_contended.");
+        Assert(mip.Contains("var workerThread = TextureQuadTree._workThreads;"),
             "TEL-L2: MipStreamingDomain must snapshot TextureQuadTree._workThreads locally.");
-        Assert(mip.Contains("if (rd.instanceCount <= 0) continue;"),
-            "TEL-H3: MipStreamingDomain must skip 0-instance GPUInstancer prototypes.");
-        Assert(mip.Contains("wm._instancesGeometry != null && wm._instancesGeometry._allTransforms != null"),
-            "TEL-L1: MipStreamingDomain must use Unity null check on wm._instancesGeometry.");
-        Assert(mip.Contains("GetMethod(\"IsFailed\", gateMethodFlags, null, new[] { configEntryBaseType }, null)")
-            && mip.Contains("GetMethod(\"IsUnavailable\", gateMethodFlags, null, new[] { configEntryBaseType }, null)"),
-            "TEL-M7: MipStreamingDomain must pass exact parameter array new[] { configEntryBaseType } to IsFailed and IsUnavailable.");
-        foreach (string efField in new[] { "ManagedGpuDrivenCount", "_lastDxgiLocalBudgetMb", "_isLowHeadroom", "_lastBiasMainOffset", "_lastBiasOpticOffset", "world_textures_skipped_fast", "managed_by_min_mip", "managed_by_requested_mip" })
-        {
-            Assert(mip.Contains(efField), $"MipStreamingDomain.cs missing '{efField}'.");
-        }
+        Assert(mip.Contains("world_textures_skipped_fast"),
+            "MipStreamingDomain.cs must expose world_textures_skipped_fast.");
 
         string culling = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "CullingDiagDomain.cs"), Encoding.UTF8);
         Assert(culling.Contains("_recomputeVisibilityJobHandle.IsCompleted") && !culling.Contains("_recomputeVisibilityJobHandle.Complete("),
             "TEL-C2: CullingDiagDomain must check _recomputeVisibilityJobHandle.IsCompleted and never call .Complete().");
-        Assert(culling.Contains("Monitor.TryEnter(cellLock, 0") && culling.Contains("Monitor.TryEnter(qLock, 0"),
-            "TEL-C2: CullingDiagDomain must use Monitor.TryEnter(..., 0) on kSetCullingCellLock and lockUpdateVisibilityQueues.");
+        Assert(culling.Contains("Il2CppSystem.Threading.Monitor.TryEnter(cellLock, 0") && culling.Contains("Il2CppSystem.Threading.Monitor.TryEnter(qLock, 0"),
+            "TEL-C2: CullingDiagDomain must use Il2CppSystem.Threading.Monitor.TryEnter(..., 0) on kSetCullingCellLock and lockUpdateVisibilityQueues.");
         Assert(culling.Contains("adaptive_grid_ready = adaptiveGridReady") && culling.Contains("job_in_flight = jobInFlight"),
             "TEL-C2/TEL-H1: CullingDiagDomain must expose adaptive_grid_ready and job_in_flight.");
-        Assert(culling.Contains("if (delegates[d] is BakedLodContent) continue;"),
-            "TEL-M3: CullingDiagDomain must exclude no-op BakedLodContent subclasses from hidden_bake_groups.");
-        Assert(culling.Contains("UnityLodLoopV2Patch") && culling.Contains("lod_loop_v2_applied"),
-            "TEL-M5: CullingDiagDomain must reflect EngineFixes.NativePatches.UnityLodLoopV2Patch.Applied.");
-        Assert(culling.Contains("infoNotes.Add(\"ENGINEFIXES_MULTI_CAM_SUSPENDED\")") && !culling.Contains("anomalies.Add(\"ENGINEFIXES_MULTI_CAM_SUSPENDED\")"),
-            "TEL-L4: ENGINEFIXES_MULTI_CAM_SUSPENDED must be reported in info_notes, not anomalies.");
+        Assert(culling.Contains("del.TryCast<BakedLodContent>() != null"),
+            "TEL-M3: CullingDiagDomain must exclude no-op BakedLodContent subclasses via TryCast<BakedLodContent>().");
 
-        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs"), Encoding.UTF8);
+        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderStackDomain.cs"), Encoding.UTF8);
         Assert(render.Contains("_recomputeVisibilityJobHandle.IsCompleted") && !render.Contains("_recomputeVisibilityJobHandle.Complete("),
-            "TEL-C2: RenderShadowsDomain must check _recomputeVisibilityJobHandle.IsCompleted and never call .Complete().");
-        Assert(render.Contains("perfect_culling_adaptive_grid_ready") && render.Contains("perfect_culling_job_in_flight") && render.Contains("Monitor.TryEnter(cellLock, 0"),
-            "TEL-C2/TEL-H1: RenderShadowsDomain scene.culling must gate on adaptiveGridReady, expose job_in_flight, and TryEnter kSetCullingCellLock.");
+            "TEL-C2: RenderStackDomain must check _recomputeVisibilityJobHandle.IsCompleted and never call .Complete().");
+        Assert(render.Contains("perfect_culling_adaptive_grid_ready") && render.Contains("perfect_culling_job_in_flight"),
+            "TEL-C2/TEL-H1: RenderStackDomain scene.culling must gate on adaptiveGridReady and expose job_in_flight.");
 
         string mem = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MemoryDiagDomain.cs"), Encoding.UTF8);
         Assert(mem.Contains("GetMethod(\"IsFailed\", gateMethodFlags, null, new[] { configEntryBaseType }, null)")
@@ -1056,16 +1041,15 @@ internal static class Program
 
     private static void TestV0214CompatAndDropDiagnostics(string modRoot)
     {
-        // 1. EngineFixes v0.21.4 escape-hatch reflection in MipStreamingDomain
+        // 1. Slim SPT 5.0 MipStreamingDomain invariants (no 4.1 EngineFixes coupling)
         string mip = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"), Encoding.UTF8);
         foreach (string expected in new[]
         {
-            "FastUnityMipStreaming", "MipStreamingUseDxgiBudget", "MipStreamingRetainUnusedMips",
-            "IsCombineActive", "fast_unity_mip_streaming_setting", "native_combine_active",
-            "ShouldFlagDiscardUnusedMipsOn"
+            "ShouldFlagDiscardUnusedMipsOn", "GraphicsSettingsController.IsMipStreamingEnabled",
+            "upload_rate_10s_per_sec", "dormant_nonstream_mb"
         })
         {
-            Assert(mip.Contains(expected), $"MipStreamingDomain.cs missing v0.21.4 compat construct '{expected}'.");
+            Assert(mip.Contains(expected), $"MipStreamingDomain.cs missing SPT 5.0 construct '{expected}'.");
         }
 
         // 2. Opt-in freeze disk dumps & HUD toasts, plus PlayerLoop default ON and low-FPS burst defaults
@@ -1118,13 +1102,13 @@ internal static class Program
             Assert(core.Contains(expected), $"CoreDomain.cs missing '{expected}'.");
         }
 
-        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderShadowsDomain.cs"), Encoding.UTF8);
+        string render = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderStackDomain.cs"), Encoding.UTF8);
         Assert(render.Contains("mod_gpu_footprint") && render.Contains("owner_mod_guid") && render.Contains("isBaseGameCam"),
-            "RenderShadowsDomain.cs must attribute plugin cameras/hooks/post-process effects without misattributing base EFT cameras.");
+            "RenderStackDomain.cs must attribute plugin cameras/hooks without misattributing base EFT cameras.");
 
         string ui = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "UiDiagDomain.cs"), Encoding.UTF8);
-        Assert(ui.Contains("mod_ui_canvases") && ui.Contains("owner_mod_guid") && ui.Contains("hasGameBehaviour"),
-            "UiDiagDomain.cs must attribute plugin root canvases without blaming mods on EFT game canvases.");
+        Assert(ui.Contains("passive_mode = true") && ui.Contains("owner_mod_guid") && ui.Contains("hasGameScript"),
+            "UiDiagDomain.cs must passively attribute plugin root canvases without blaming mods on EFT game canvases.");
 
         string probe = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
         Assert(probe.Contains("by_mod = byMod") && probe.Contains("Type.EmptyTypes") && probe.Contains("max_method_inclusive_ms_per_frame"),

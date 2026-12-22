@@ -1,19 +1,24 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using BepInEx.Logging;
+using HarmonyLib;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Config;
 using OdtTelemetry.Core;
+using OdtTelemetry.Shared.Analysis;
 using UnityEngine;
 using UnityEngine.Scripting;
 
 namespace OdtTelemetry.Domains;
 
-// Lightweight passive error, exception, and GCMode watchdog for SPT 5.0 IL2CPP + CoreCLR .NET 10.
+// Passive error, exception, Harmony-blamed stack attribution, COROUTINE_KILLED, and GCMode watchdog
+// for SPT 5.0 IL2CPP + CoreCLR .NET 10.
 // Captures Unity log errors/exceptions, BepInEx Error/Fatal log lines, FirstChanceException rate + samples,
 // unobserved Task exceptions, and passive 2 Hz GarbageCollector.GCMode changes (never hooks stripped Unity events).
 internal sealed class ErrorWatchdogDomain : ITelemetryDomain
@@ -21,6 +26,10 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
     private const int MaxErrorKeys = 512;
     private const int MaxGcFlips = 100;
     private const int MaxFirstChanceSamples = 16;
+
+    private static readonly Regex StackFrameTypeRegex = new(
+        @"(?:at\s+|DMD<)?(?<type>[A-Za-z_][A-Za-z0-9_.+`]*)(?:\:\:|\.)(?<method>[A-Za-z_<>0-9|`$]+)\s*(?:\(|>|\[|$)",
+        RegexOptions.Compiled);
 
     private static ErrorWatchdogDomain _instance;
     private static volatile int _lastFrameCount;
@@ -44,6 +53,12 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
     private float _lastFirstChanceRate;
     private float _lastFirstChanceSampleAt = -10f;
     private int _firstChanceSampleArmed;
+
+    // Cached namespace/type -> ModOwnerInfo index built lazily from loaded CoreCLR plugin assemblies
+    private readonly object _typeMapLock = new();
+    private Dictionary<string, ModOwnerInfo> _pluginTypeOwners;
+    private Dictionary<string, string[]> _harmonyPatchedOwners;
+    private long _harmonyCacheBuiltTick;
 
     private bool _installed;
     private Action<string, string, LogType> _unityLogCallback;
@@ -152,12 +167,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
             Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed registering BepInEx ILogListener: {ex.Message}");
         }
 
-        try
-        {
-            _lastGcMode = GarbageCollector.GCMode;
-        }
-        catch { }
-
+        try { _lastGcMode = GarbageCollector.GCMode; } catch { }
         try { TaskScheduler.UnobservedTaskException += OnUnobservedTaskException; } catch { }
         try { AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException; } catch { }
         try { AppDomain.CurrentDomain.FirstChanceException += OnFirstChanceException; } catch { }
@@ -199,14 +209,8 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         if (type != LogType.Error && type != LogType.Exception && type != LogType.Assert) return;
         if (_inLogHook) return;
         _inLogHook = true;
-        try
-        {
-            RecordError("unity", type.ToString(), condition, stackTrace);
-        }
-        finally
-        {
-            _inLogHook = false;
-        }
+        try { RecordError("unity", type.ToString(), condition, stackTrace); }
+        finally { _inLogHook = false; }
     }
 
     private void OnBepInExLog(LogEventArgs args)
@@ -222,10 +226,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
             if (string.IsNullOrEmpty(msg)) return;
             RecordError($"bepinex:{src}", args.Level.ToString(), msg, null);
         }
-        finally
-        {
-            _inLogHook = false;
-        }
+        finally { _inLogHook = false; }
     }
 
     private void OnUnobservedTaskException(object sender, UnobservedTaskExceptionEventArgs e)
@@ -237,10 +238,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
             var inner = e.Exception.InnerException ?? e.Exception;
             RecordError("task_unobserved", inner.GetType().FullName, inner.Message, inner.StackTrace);
         }
-        finally
-        {
-            _inLogHook = false;
-        }
+        finally { _inLogHook = false; }
     }
 
     private void OnAppDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
@@ -254,10 +252,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
             else
                 RecordError("appdomain_unhandled", "NonException", e?.ExceptionObject?.ToString() ?? "unknown", null);
         }
-        finally
-        {
-            _inLogHook = false;
-        }
+        finally { _inLogHook = false; }
     }
 
     private void OnFirstChanceException(object sender, FirstChanceExceptionEventArgs e)
@@ -277,9 +272,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
             lock (_firstChanceLock)
             {
                 if (_firstChanceSamples.Count >= MaxFirstChanceSamples)
-                {
                     _firstChanceSamples.RemoveAt(0);
-                }
                 _firstChanceSamples.Add(new
                 {
                     utc = DateTime.UtcNow.ToString("O"),
@@ -291,10 +284,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
             }
         }
         catch { }
-        finally
-        {
-            _inFirstChance = false;
-        }
+        finally { _inFirstChance = false; }
     }
 
     private void RecordError(string source, string kind, string message, string stackTrace)
@@ -303,13 +293,15 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         string prefix = firstLine.Length > 120 ? firstLine.Substring(0, 120) : firstLine;
         string key = $"{source}|{kind}|{prefix}";
 
-        string topFrame = ExtractFirstStackLine(stackTrace);
-        string attributedAsm = GuessAttributedAssembly(source, stackTrace);
-        bool isNoise = IsLikelyNoise(firstLine);
+        bool isNoise = DiagHeuristics.IsBenignErrorNoise(source, firstLine);
         int frame = _lastFrameCount;
 
         Interlocked.Increment(ref _totalErrors);
         if (!isNoise) Interlocked.Increment(ref _realErrorsCount);
+
+        bool shouldEmitEvent = false;
+        long countAfter = 1;
+        ErrorBucket createdOrUpdated = null;
 
         lock (_errorLock)
         {
@@ -318,31 +310,70 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
                 bucket.Count++;
                 bucket.LastFrame = frame;
                 bucket.LastUtc = DateTime.UtcNow.ToString("O");
+                countAfter = bucket.Count;
+                createdOrUpdated = bucket;
+                if (!isNoise && (countAfter == 10 || countAfter == 100 || countAfter == 1000))
+                {
+                    shouldEmitEvent = true;
+                }
             }
             else if (_errors.Count < MaxErrorKeys)
             {
                 string sampleStack = stackTrace ?? string.Empty;
                 if (sampleStack.Length > 2048) sampleStack = sampleStack.Substring(0, 2048);
-                _errors[key] = new ErrorBucket
+
+                bool killsCoro = DiagHeuristics.IsCoroutineKillStack(sampleStack, out string coroMethod);
+                AnalyzeStackAttribution(
+                    source,
+                    sampleStack,
+                    out string attributedAsm,
+                    out string topModFrame,
+                    out string[] throwingPatchers,
+                    out AncestorPatcherInfo[] ancestorPatchers);
+
+                var nb = new ErrorBucket
                 {
                     Source = source,
                     TypeOrPrefix = string.IsNullOrEmpty(prefix) ? kind : prefix,
                     SampleMessage = firstLine.Length > 512 ? firstLine.Substring(0, 512) : firstLine,
                     SampleStack = sampleStack,
-                    TopModFrame = topFrame,
+                    TopModFrame = topModFrame,
                     AttributedAssembly = attributedAsm,
                     IsNoise = isNoise,
+                    KillsCoroutine = killsCoro,
+                    CoroutineMethod = killsCoro ? coroMethod : string.Empty,
+                    ThrowingFramePatchers = throwingPatchers,
+                    AncestorDmdPatchers = ancestorPatchers,
                     Count = 1,
                     FirstFrame = frame,
                     LastFrame = frame,
                     FirstUtc = DateTime.UtcNow.ToString("O"),
                     LastUtc = DateTime.UtcNow.ToString("O")
                 };
+                _errors[key] = nb;
+                createdOrUpdated = nb;
+                shouldEmitEvent = !isNoise;
             }
             else
             {
                 _droppedDistinctKeys++;
             }
+        }
+
+        if (shouldEmitEvent && createdOrUpdated != null)
+        {
+            try
+            {
+                EventBus.Emit("error", "watchdogs", new
+                {
+                    source = createdOrUpdated.Source,
+                    attributed_assembly = createdOrUpdated.AttributedAssembly,
+                    kills_coroutine = createdOrUpdated.KillsCoroutine,
+                    count = countAfter,
+                    message = createdOrUpdated.TypeOrPrefix
+                }, frame);
+            }
+            catch { }
         }
 
         try
@@ -355,31 +386,239 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         catch { }
     }
 
+    private void AnalyzeStackAttribution(
+        string source,
+        string stackTrace,
+        out string attributedAssembly,
+        out string topModFrame,
+        out string[] throwingFramePatchers,
+        out AncestorPatcherInfo[] ancestorDmdPatchers)
+    {
+        topModFrame = string.Empty;
+        attributedAssembly = null;
+        var throwingSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ancestorList = new List<AncestorPatcherInfo>();
+        var seenAncestors = new HashSet<string>(StringComparer.Ordinal);
+
+        if (!string.IsNullOrWhiteSpace(stackTrace))
+        {
+            EnsureAttributionCaches();
+            var pluginTypes = _pluginTypeOwners;
+            var harmonyOwners = _harmonyPatchedOwners;
+
+            string[] lines = stackTrace.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            int depth = 0;
+            string firstNonDebugFrame = string.Empty;
+
+            for (int i = 0; i < lines.Length && depth < 32; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length == 0) continue;
+                if (line.StartsWith("UnityEngine.Debug:", StringComparison.Ordinal) ||
+                    line.StartsWith("UnityEngine.Logger:", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (firstNonDebugFrame.Length == 0)
+                {
+                    firstNonDebugFrame = line.Length > 200 ? line.Substring(0, 200) : line;
+                }
+
+                Match m = StackFrameTypeRegex.Match(line);
+                if (m.Success)
+                {
+                    string typeName = m.Groups["type"].Value;
+                    string methodName = m.Groups["method"].Value;
+                    string fullMethod = $"{typeName}.{methodName}";
+
+                    if (pluginTypes != null && TryMatchPluginOwner(pluginTypes, typeName, out var owner))
+                    {
+                        if (string.IsNullOrEmpty(attributedAssembly))
+                        {
+                            attributedAssembly = owner.ModName ?? owner.AssemblyName ?? owner.ModGuid;
+                            topModFrame = line.Length > 200 ? line.Substring(0, 200) : line;
+                        }
+                    }
+
+                    if (harmonyOwners != null && harmonyOwners.TryGetValue(fullMethod, out string[] owners) && owners.Length > 0)
+                    {
+                        if (depth <= 1)
+                        {
+                            for (int o = 0; o < owners.Length; o++) throwingSet.Add(owners[o]);
+                        }
+                        else if (seenAncestors.Add(fullMethod))
+                        {
+                            ancestorList.Add(new AncestorPatcherInfo
+                            {
+                                Method = fullMethod,
+                                Depth = depth,
+                                Owners = owners
+                            });
+                        }
+                    }
+                }
+
+                depth++;
+            }
+
+            if (string.IsNullOrEmpty(topModFrame))
+            {
+                topModFrame = firstNonDebugFrame;
+            }
+        }
+
+        if (string.IsNullOrEmpty(attributedAssembly) && !string.IsNullOrEmpty(source) && source.StartsWith("bepinex:", StringComparison.Ordinal))
+        {
+            string plugSrc = source.Substring("bepinex:".Length).Trim();
+            if (!string.IsNullOrEmpty(plugSrc))
+            {
+                var owner = ModOwnership.ResolveAssemblyName(plugSrc);
+                attributedAssembly = owner.IsPlugin ? (owner.ModName ?? owner.ModGuid) : plugSrc;
+            }
+        }
+
+        if (string.IsNullOrEmpty(attributedAssembly))
+        {
+            attributedAssembly = string.IsNullOrWhiteSpace(stackTrace) ? "UnityEngine (native)" : "game";
+        }
+
+        throwingFramePatchers = throwingSet.Count > 0 ? throwingSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray() : Array.Empty<string>();
+        ancestorDmdPatchers = ancestorList.Count > 0 ? ancestorList.ToArray() : Array.Empty<AncestorPatcherInfo>();
+    }
+
+    private void EnsureAttributionCaches()
+    {
+        long nowTicks = Environment.TickCount64;
+        if (_pluginTypeOwners != null && _harmonyPatchedOwners != null && (nowTicks - _harmonyCacheBuiltTick) < 15000)
+        {
+            return;
+        }
+
+        lock (_typeMapLock)
+        {
+            if (_pluginTypeOwners != null && _harmonyPatchedOwners != null && (nowTicks - _harmonyCacheBuiltTick) < 15000)
+            {
+                return;
+            }
+
+            if (_pluginTypeOwners == null)
+            {
+                var map = new Dictionary<string, ModOwnerInfo>(StringComparer.Ordinal);
+                try
+                {
+                    foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        if (asm == null || asm.IsDynamic) continue;
+                        var owner = ModOwnership.ResolveAssembly(asm);
+                        if (!owner.IsPlugin) continue;
+                        Type[] types;
+                        try { types = asm.GetTypes(); }
+                        catch (ReflectionTypeLoadException rtle) { types = rtle.Types; }
+                        catch { continue; }
+                        if (types == null) continue;
+                        for (int i = 0; i < types.Length; i++)
+                        {
+                            var t = types[i];
+                            if (t == null || string.IsNullOrEmpty(t.FullName)) continue;
+                            if (!map.ContainsKey(t.FullName)) map[t.FullName] = owner;
+                            string dotName = t.FullName.Replace('+', '.');
+                            if (!map.ContainsKey(dotName)) map[dotName] = owner;
+                        }
+                    }
+                }
+                catch { }
+                _pluginTypeOwners = map;
+            }
+
+            var hMap = new Dictionary<string, string[]>(StringComparer.Ordinal);
+            try
+            {
+                foreach (MethodBase mb in Harmony.GetAllPatchedMethods())
+                {
+                    if (mb?.DeclaringType == null) continue;
+                    var info = Harmony.GetPatchInfo(mb);
+                    if (info == null) continue;
+                    var owners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    CollectPatchOwners(info.Prefixes, owners);
+                    CollectPatchOwners(info.Postfixes, owners);
+                    CollectPatchOwners(info.Finalizers, owners);
+                    CollectPatchOwners(info.Transpilers, owners);
+                    if (owners.Count == 0) continue;
+
+                    string full = $"{mb.DeclaringType.FullName}.{mb.Name}";
+                    string dotFull = full.Replace('+', '.');
+                    string[] arr = owners.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
+                    hMap[full] = arr;
+                    hMap[dotFull] = arr;
+                }
+            }
+            catch { }
+
+            _harmonyPatchedOwners = hMap;
+            _harmonyCacheBuiltTick = nowTicks;
+        }
+    }
+
+    private static void CollectPatchOwners(IEnumerable<Patch> patches, HashSet<string> owners)
+    {
+        if (patches == null) return;
+        foreach (var p in patches)
+        {
+            if (p == null) continue;
+            string ownerLabel = p.owner;
+            if (p.PatchMethod?.DeclaringType != null)
+            {
+                var info = ModOwnership.ResolveType(p.PatchMethod.DeclaringType);
+                if (info.IsPlugin) ownerLabel = info.ModName ?? info.ModGuid;
+            }
+            if (!string.IsNullOrWhiteSpace(ownerLabel)) owners.Add(ownerLabel);
+        }
+    }
+
+    private static bool TryMatchPluginOwner(Dictionary<string, ModOwnerInfo> map, string typeName, out ModOwnerInfo owner)
+    {
+        if (map.TryGetValue(typeName, out owner)) return true;
+        int tick = typeName.IndexOf('`');
+        if (tick > 0 && map.TryGetValue(typeName.Substring(0, tick), out owner)) return true;
+        return false;
+    }
+
     private object SnapshotErrors(Dictionary<string, string> query)
     {
         List<object> rows;
         List<object> gcFlipsCopy;
         int dropped;
+        int coroutineKilledTotal = 0;
         lock (_errorLock)
         {
             rows = _errors.Values
                 .OrderBy(b => b.IsNoise)
                 .ThenByDescending(b => b.Count)
-                .Select(b => (object)new
+                .Select(b =>
                 {
-                    source = b.Source,
-                    type_or_prefix = b.TypeOrPrefix,
-                    sample_message = b.SampleMessage,
-                    sample_stack = b.SampleStack,
-                    top_mod_frame = b.TopModFrame,
-                    attributed_assembly = b.AttributedAssembly,
-                    is_noise = b.IsNoise,
-                    kills_coroutine = false,
-                    count = b.Count,
-                    first_frame = b.FirstFrame,
-                    last_frame = b.LastFrame,
-                    first_utc = b.FirstUtc,
-                    last_utc = b.LastUtc
+                    if (!b.IsNoise && b.KillsCoroutine) coroutineKilledTotal++;
+                    return (object)new
+                    {
+                        source = b.Source,
+                        type_or_prefix = b.TypeOrPrefix,
+                        sample_message = b.SampleMessage,
+                        sample_stack = b.SampleStack,
+                        top_mod_frame = b.TopModFrame,
+                        attributed_assembly = b.AttributedAssembly,
+                        is_noise = b.IsNoise,
+                        kills_coroutine = b.KillsCoroutine,
+                        coroutine_method = b.CoroutineMethod,
+                        throwing_frame_patchers = b.ThrowingFramePatchers ?? Array.Empty<string>(),
+                        ancestor_dmd_patchers = (b.AncestorDmdPatchers ?? Array.Empty<AncestorPatcherInfo>())
+                            .Select(a => new { method = a.Method, depth = a.Depth, owners = a.Owners })
+                            .ToArray(),
+                        count = b.Count,
+                        first_frame = b.FirstFrame,
+                        last_frame = b.LastFrame,
+                        first_utc = b.FirstUtc,
+                        last_utc = b.LastUtc
+                    };
                 })
                 .ToList();
             gcFlipsCopy = new List<object>(_gcFlips);
@@ -396,6 +635,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         {
             total_errors = Interlocked.Read(ref _totalErrors),
             real_errors = Interlocked.Read(ref _realErrorsCount),
+            coroutine_killed_distinct = coroutineKilledTotal,
             distinct_error_keys = rows.Count,
             dropped_distinct_keys = dropped,
             gc_mode_flip_count = gcFlipsCopy.Count,
@@ -432,35 +672,11 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         return (nl >= 0 ? text.Substring(0, nl) : text).Trim();
     }
 
-    private static string ExtractFirstStackLine(string stack)
+    private sealed class AncestorPatcherInfo
     {
-        if (string.IsNullOrWhiteSpace(stack)) return string.Empty;
-        string[] lines = stack.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-        for (int i = 0; i < lines.Length; i++)
-        {
-            string l = lines[i].Trim();
-            if (l.Length == 0) continue;
-            if (l.StartsWith("UnityEngine.Debug:", StringComparison.Ordinal)) continue;
-            return l.Length > 200 ? l.Substring(0, 200) : l;
-        }
-        return string.Empty;
-    }
-
-    private static string GuessAttributedAssembly(string source, string stackTrace)
-    {
-        if (!string.IsNullOrEmpty(source) && source.StartsWith("bepinex:", StringComparison.Ordinal))
-        {
-            string plug = source.Substring("bepinex:".Length);
-            if (!string.IsNullOrEmpty(plug)) return plug;
-        }
-        return "game";
-    }
-
-    private static bool IsLikelyNoise(string firstLine)
-    {
-        if (string.IsNullOrEmpty(firstLine)) return false;
-        return firstLine.IndexOf("The referenced script on this Behaviour", StringComparison.OrdinalIgnoreCase) >= 0
-            || firstLine.IndexOf("Shader is not supported on this GPU", StringComparison.OrdinalIgnoreCase) >= 0;
+        public string Method;
+        public int Depth;
+        public string[] Owners;
     }
 
     private sealed class ErrorBucket
@@ -472,6 +688,10 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         public string TopModFrame;
         public string AttributedAssembly;
         public bool IsNoise;
+        public bool KillsCoroutine;
+        public string CoroutineMethod;
+        public string[] ThrowingFramePatchers;
+        public AncestorPatcherInfo[] AncestorDmdPatchers;
         public long Count;
         public int FirstFrame;
         public int LastFrame;
@@ -483,20 +703,12 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
     {
         private readonly ErrorWatchdogDomain _owner;
 
-        public TelemetryLogListener(ErrorWatchdogDomain owner)
-        {
-            _owner = owner;
-        }
+        public TelemetryLogListener(ErrorWatchdogDomain owner) => _owner = owner;
 
         public LogLevel LogLevelFilter => LogLevel.Error | LogLevel.Fatal;
 
-        public void LogEvent(object sender, LogEventArgs eventArgs)
-        {
-            _owner.OnBepInExLog(eventArgs);
-        }
+        public void LogEvent(object sender, LogEventArgs eventArgs) => _owner.OnBepInExLog(eventArgs);
 
-        public void Dispose()
-        {
-        }
+        public void Dispose() { }
     }
 }

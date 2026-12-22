@@ -28,6 +28,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
     private const double BytesPerMb = 1048576.0;
 
     private static readonly PropertyInfo LoadAllMipsProp = ResolveLoadAllMipsProperty();
+    private static volatile bool _minimumMipUnsupported;
     private static ulong _prevUploadCount;
     private static float _prevUploadSampleAt = -1f;
     private static string _prevUploadSceneKey;
@@ -94,6 +95,21 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         if (LoadAllMipsProp == null || tex == null) return false;
         try { return LoadAllMipsProp.GetValue(tex) is bool b && b; }
         catch { return false; }
+    }
+
+    private static int ReadMinimumMipmapLevel(Texture2D tex)
+    {
+        if (_minimumMipUnsupported || tex == null) return 0;
+        try
+        {
+            return tex.minimumMipmapLevel;
+        }
+        catch
+        {
+            // Unity 6000.5.7f1 / EFT 1.3.5.1 strips Texture2D::get_minimumMipmapLevel_Injected.
+            _minimumMipUnsupported = true;
+            return 0;
+        }
     }
 
     private static object SnapshotMipStreaming(Dictionary<string, string> query)
@@ -563,7 +579,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                         int loaded = isStream ? tex.loadedMipmapLevel : 0;
                         int desired = isStream ? tex.desiredMipmapLevel : 0;
                         int requested = isStream ? tex.requestedMipmapLevel : -1;
-                        int minMip = isStream ? tex.minimumMipmapLevel : 0;
+                        int minMip = isStream ? ReadMinimumMipmapLevel(tex) : 0;
                         bool loadAll = isStream && ReadLoadAllMips(tex);
 
                         bool blurred = DiagHeuristics.IsFirstPersonTextureBlurred(streamingActive, isStream, loaded, expectedMaxMip);
@@ -767,7 +783,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                         LoadedMip = loaded,
                         DesiredMip = desired,
                         RequestedMip = tex.requestedMipmapLevel,
-                        MinMip = tex.minimumMipmapLevel,
+                        MinMip = ReadMinimumMipmapLevel(tex),
                         LoadAllMips = loadAll,
                         Score = (long)w * h * (loaded - desired)
                     });

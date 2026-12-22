@@ -3,22 +3,22 @@
   <Profiles>
     <SystemCollector Id="SystemCollector_ODT_EFT" Name="NT Kernel Logger">
       <BufferSize Value="1024"/>
-      <Buffers Value="256"/>
+      <Buffers Value="512"/>
     </SystemCollector>
 
     <SystemCollector Id="SystemCollector_ODT_EFT_DEEP" Name="NT Kernel Logger">
       <BufferSize Value="1024"/>
-      <Buffers Value="512"/>
+      <Buffers Value="1024"/>
     </SystemCollector>
 
     <EventCollector Id="EventCollector_ODT_Telemetry" Name="ODT_Telemetry_EventCollector">
-      <BufferSize Value="256"/>
-      <Buffers Value="32"/>
+      <BufferSize Value="512"/>
+      <Buffers Value="64"/>
     </EventCollector>
 
     <EventCollector Id="EventCollector_ODT_Telemetry_DEEP" Name="ODT_Telemetry_Deep_EventCollector">
       <BufferSize Value="512"/>
-      <Buffers Value="64"/>
+      <Buffers Value="128"/>
     </EventCollector>
 
     <SystemProvider Id="SystemProvider_ODT_EFT_CPU">

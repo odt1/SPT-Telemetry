@@ -455,7 +455,7 @@ internal sealed class RenderStackDomain : ITelemetryDomain
                 case "eft:distantshadow.enabled":
                 {
                     var rsDs = FindFeature<DistantShadows>(TryGetPrimaryRenderStack(allowSceneScan: true));
-                    var legacyDs = FindLegacyDistantShadow(allowSceneFallback: true);
+                    var legacyDs = rsDs == null ? FindLegacyDistantShadow(allowSceneFallback: true) : null;
                     if (rsDs == null && legacyDs == null)
                     {
                         throw new InvalidOperationException("Neither RenderStack DistantShadows nor legacy DistantShadow is active in the current scene.");
@@ -500,7 +500,7 @@ internal sealed class RenderStackDomain : ITelemetryDomain
                 {
                     bool enable = Convert.ToBoolean(CoreDomain.ConvertTokenToType(value, typeof(bool)), CultureInfo.InvariantCulture);
                     var rsDs = FindFeature<DistantShadows>(TryGetPrimaryRenderStack(allowSceneScan: true));
-                    var legacyDs = FindLegacyDistantShadow(allowSceneFallback: true);
+                    var legacyDs = rsDs == null ? FindLegacyDistantShadow(allowSceneFallback: true) : null;
                     if (rsDs == null && legacyDs == null)
                     {
                         throw new InvalidOperationException("Neither RenderStack DistantShadows nor legacy DistantShadow is active in the current scene.");
@@ -665,7 +665,7 @@ internal sealed class RenderStackDomain : ITelemetryDomain
         var sunLight = pbrSky?.Sun ?? GetTodSkyLight(todSky);
         var envMgr = EnvironmentManager.Instance;
         var rsDs = FindFeature<DistantShadows>(activeStack);
-        var legacyDs = FindLegacyDistantShadow(allowSceneFallback: !fastMode);
+        var legacyDs = rsDs == null ? FindLegacyDistantShadow(allowSceneFallback: !fastMode) : null;
 
         // 1. Directional sun/moon light state (RenderStack PbrSky preferred, TOD_Sky fallback)
         object sunState = BuildSunState(pbrSky, todSky, sunLight);

@@ -596,6 +596,23 @@ internal static class HostV2Tests
         string waitsSrc = File.ReadAllText(Path.Combine(modRoot, "Host", "Forensics", "WaitsAndExplainEngine.cs"), Encoding.UTF8);
         assert(!waitsSrc.Contains("-symbols -a dumper", StringComparison.Ordinal),
             "xperf -a dumper must NOT pass -symbols (stalls >60s on large ETLs)");
+        assert(!waitsSrc.Contains("-quiet -i ", StringComparison.Ordinal) && waitsSrc.Contains("-quiet -tle -i ", StringComparison.Ordinal),
+            "All xperf invocations in WaitsAndExplainEngine must pass -quiet -tle so lost-event traces still parse");
+
+        string mipSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"), Encoding.UTF8);
+        assert(mipSrc.Contains("ReadMinimumMipmapLevel(tex)", StringComparison.Ordinal) &&
+               mipSrc.Contains("_minimumMipUnsupported", StringComparison.Ordinal),
+            "MipStreamingDomain must guard stripped Unity 6 Texture2D.minimumMipmapLevel icall via sticky helper");
+
+        string rsSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderStackDomain.cs"), Encoding.UTF8);
+        assert(!rsSrc.Contains("var legacyDs = FindLegacyDistantShadow(", StringComparison.Ordinal) &&
+               rsSrc.Contains("rsDs == null ? FindLegacyDistantShadow(", StringComparison.Ordinal),
+            "RenderStackDomain must skip FindLegacyDistantShadow scene scan when RenderStack.DistantShadows is present");
+
+        string wprpBuf = File.ReadAllText(Path.Combine(modRoot, "tools", "eft_cpu.wprp"), Encoding.UTF8);
+        assert(wprpBuf.Contains("SystemCollector_ODT_EFT\" Name=\"NT Kernel Logger\">\r\n      <BufferSize Value=\"1024\"/>\r\n      <Buffers Value=\"512\"/>", StringComparison.Ordinal) ||
+               wprpBuf.Contains("SystemCollector_ODT_EFT\" Name=\"NT Kernel Logger\">\n      <BufferSize Value=\"1024\"/>\n      <Buffers Value=\"512\"/>", StringComparison.Ordinal),
+            "SystemCollector_ODT_EFT must size Buffers >= 512 to avoid dropped events on 16-thread Streets traces");
 
         // 2 & 6. PresentMon CSV (with UTF-8 BOM + NA rows) in SUMMARY.md, diff, sql, and Explain empty-body fallback
         string tmp = Path.Combine(Path.GetTempPath(), "odt_telem_v202_" + Guid.NewGuid().ToString("N"));

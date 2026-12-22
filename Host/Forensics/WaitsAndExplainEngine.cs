@@ -242,7 +242,7 @@ internal static class WaitsAndExplainEngine
             return new List<EtwThreadCpuEntry>();
 
         var lines = new List<string>(256);
-        string args = $"-quiet -i \"{etlPath}\" -a cswitch -thread";
+        string args = $"-quiet -tle -i \"{etlPath}\" -a cswitch -thread";
         var (exitCode, stderr) = RunProcessStreamingUtf8Safe(xperf, args, line =>
         {
             if (line.IndexOf("EscapeFromTarkov", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -436,7 +436,7 @@ internal static class WaitsAndExplainEngine
             return empty;
 
         var args = new StringBuilder();
-        args.Append("-quiet -i \"").Append(etlPath).Append("\" -a dumper");
+        args.Append("-quiet -tle -i \"").Append(etlPath).Append("\" -a dumper");
         if (rangeStartUs.HasValue && rangeEndUs.HasValue && rangeEndUs.Value > rangeStartUs.Value)
             args.Append(" -range ").Append(rangeStartUs.Value).Append(' ').Append(rangeEndUs.Value);
         // Restrict dump to NT Kernel Thread provider (CSwitch + ReadyThread) so Stack events are never serialized.
@@ -815,7 +815,7 @@ internal static class WaitsAndExplainEngine
             return (0, 0, 0, unknownIps, gameAsmIps, knownMods);
 
         var args = new StringBuilder();
-        args.Append("-quiet -i \"").Append(etlPath).Append("\" -a dumper");
+        args.Append("-quiet -tle -i \"").Append(etlPath).Append("\" -a dumper");
         if (startUs.HasValue && endUs.HasValue && endUs.Value > startUs.Value)
             args.Append(" -range ").Append(startUs.Value).Append(' ').Append(endUs.Value);
         args.Append(" -provider ").Append(KernelPerfInfoProviderGuid);
@@ -999,7 +999,7 @@ internal static class WaitsAndExplainEngine
 
         // 3. Offline PDB-symbolized native stack butterfly on MainThread
         var bfArgs = new StringBuilder();
-        bfArgs.Append("-quiet -i \"").Append(etlPath).Append("\" -symbols -a stack -butterfly 5");
+        bfArgs.Append("-quiet -tle -i \"").Append(etlPath).Append("\" -symbols -a stack -butterfly 5");
         if (pid > 0) bfArgs.Append(" -pid ").Append(pid);
         bfArgs.Append(" -tid ").Append(mainTid).Append(" -event Profile");
 

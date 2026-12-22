@@ -9,7 +9,10 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using HarmonyLib;
+using Il2CppInterop.Common;
+using Il2CppInterop.Common.Attributes;
 using Newtonsoft.Json;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 
 namespace OdtTelemetry.Core;
@@ -87,10 +90,31 @@ internal sealed class SurgicalProbeRunner
     [ThreadStatic] private static int _tlsDepth;
     [ThreadStatic] private static bool _inProbe;
 
+    private sealed class DynamicProbePatch : ModulePatch
+    {
+        private readonly MethodBase _target;
+
+        public DynamicProbePatch(MethodBase target)
+            : base(ProbeHarmonyId)
+        {
+            _target = target;
+        }
+
+        protected override MethodBase GetTargetMethod() => _target;
+
+        [PatchPrefix]
+        private static void Prefix(MethodBase __originalMethod, out bool __state)
+            => ProbePrefix(__originalMethod, out __state);
+
+        [PatchFinalizer]
+        private static void Finalizer(MethodBase __originalMethod, bool __state)
+            => ProbeFinalizer(__originalMethod, __state);
+    }
+
     private static volatile ProbeSession _activeSession;
     private static int _generationCounter;
 
-    private Harmony _harmony;
+    private readonly List<DynamicProbePatch> _activePatches = new();
     private readonly List<MethodBase> _patchedMethods = new();
     private ProbeSession _session;
     private ProbeSpec _spec;
@@ -121,6 +145,7 @@ internal sealed class SurgicalProbeRunner
         _spec = spec;
         _saveDir = saveDir;
         _warnings.Clear();
+        _activePatches.Clear();
         _patchedMethods.Clear();
 
         var resolvedMethods = ResolveTargets(spec.Targets);
@@ -132,10 +157,6 @@ internal sealed class SurgicalProbeRunner
         int patchedCount = 0;
         try
         {
-            _harmony = new Harmony(ProbeHarmonyId);
-            var prefix = new HarmonyMethod(typeof(SurgicalProbeRunner), nameof(ProbePrefix));
-            var finalizer = new HarmonyMethod(typeof(SurgicalProbeRunner), nameof(ProbeFinalizer));
-
             // Seed generic-definition + parameter-signature map from ALL already-patched Harmony methods
             // to prevent Mono gshared closed-generic trampoline collisions with other mods or sibling targets.
             var seenGenericBodies = new Dictionary<string, MethodBase>(StringComparer.Ordinal);
@@ -158,6 +179,7 @@ internal sealed class SurgicalProbeRunner
 
             var buckets = new List<MethodBucket>(resolvedMethods.Count);
             var bucketByMethod = new Dictionary<MethodBase, MethodBucket>(resolvedMethods.Count);
+            var seenNativeRvas = new Dictionary<ulong, MethodBase>();
 
             foreach (var (method, label) in resolvedMethods)
             {
@@ -168,15 +190,55 @@ internal sealed class SurgicalProbeRunner
                     if (seenGenericBodies.TryGetValue(gKey, out var conflict) && !Equals(conflict, method))
                     {
                         _warnings.Add(
-                            $"Skipped gshared sibling '{decl?.FullName}.{method.Name}' (conflicts with '{conflict.DeclaringType?.FullName}.{conflict.Name}') to prevent Mono trampoline collision.");
+                            $"Skipped gshared sibling '{decl?.FullName}.{method.Name}' (conflicts with '{conflict.DeclaringType?.FullName}.{conflict.Name}') to prevent trampoline collision.");
                         continue;
                     }
                     seenGenericBodies[gKey] = method;
                 }
 
+                // SPT 5.0 IL2CPP safety: never detour COMDAT-folded shared-body methods or duplicate native RVAs.
+                try
+                {
+                    var sbAttr = method.GetCustomAttribute<SharedBodyAttribute>();
+                    if (sbAttr != null && sbAttr.Count > 1)
+                    {
+                        _warnings.Add(
+                            $"Skipped IL2CPP shared-body method '{decl?.FullName}.{method.Name}' (shared by {sbAttr.Count} methods).");
+                        continue;
+                    }
+                }
+                catch { }
+
+                ulong nativeRva = TryReadNativeRva(method);
+                if (nativeRva != 0)
+                {
+                    if (seenNativeRvas.TryGetValue(nativeRva, out var rvaConflict) && !Equals(rvaConflict, method))
+                    {
+                        _warnings.Add(
+                            $"Skipped duplicate native RVA 0x{nativeRva:X} on '{decl?.FullName}.{method.Name}' (already targeted via '{rvaConflict.DeclaringType?.FullName}.{rvaConflict.Name}').");
+                        continue;
+                    }
+                    seenNativeRvas[nativeRva] = method;
+                }
+
                 int ilSize = 0;
                 try { ilSize = method.GetMethodBody()?.GetILAsByteArray()?.Length ?? 0; } catch { }
-                bool maybeInlined = ilSize > 0 && ilSize <= 48 && !method.IsVirtual;
+                bool maybeInlined = ilSize > 0 && ilSize <= 48 && !method.IsVirtual && nativeRva == 0;
+                try
+                {
+                    var inlAttr = method.GetCustomAttribute<InlinedIntoAttribute>();
+                    var ccAttr = method.GetCustomAttribute<CallerCountAttribute>();
+                    if (inlAttr != null || (ccAttr != null && ccAttr.Count == 0))
+                    {
+                        maybeInlined = true;
+                        if (inlAttr != null && inlAttr.Callers != null && inlAttr.Callers.Length > 0)
+                        {
+                            _warnings.Add(
+                                $"Method '{decl?.FullName}.{method.Name}' is marked [InlinedInto({string.Join(", ", inlAttr.Callers.Take(3))})]; native callers may bypass detour.");
+                        }
+                    }
+                }
+                catch { }
 
                 var bucket = new MethodBucket
                 {
@@ -188,9 +250,12 @@ internal sealed class SurgicalProbeRunner
                     MaybeInlined = maybeInlined
                 };
 
+                DynamicProbePatch patch = null;
                 try
                 {
-                    _harmony.Patch(method, prefix: prefix, finalizer: finalizer);
+                    patch = new DynamicProbePatch(method);
+                    patch.Enable();
+                    _activePatches.Add(patch);
                     _patchedMethods.Add(method);
                     buckets.Add(bucket);
                     bucketByMethod[method] = bucket;
@@ -198,6 +263,7 @@ internal sealed class SurgicalProbeRunner
                 }
                 catch (Exception ex)
                 {
+                    try { patch?.Disable(); } catch { }
                     _warnings.Add($"Failed to patch {bucket.FullName}: {ex.Message}");
                 }
             }
@@ -457,15 +523,16 @@ internal sealed class SurgicalProbeRunner
 
     private void Detach()
     {
-        var h = _harmony;
-        _harmony = null;
-        if (h != null)
+        for (int i = _activePatches.Count - 1; i >= 0; i--)
         {
-            try { h.UnpatchSelf(); }
-            catch (Exception ex) { Plugin.Log?.LogWarning($"[ODT-Telemetry] Probe UnpatchSelf error: {ex.Message}"); }
+            var patch = _activePatches[i];
+            try { patch.Disable(); }
+            catch (Exception ex) { Plugin.Log?.LogWarning($"[ODT-Telemetry] Probe Disable error: {ex.Message}"); }
         }
+        _activePatches.Clear();
 
         // Verify every tracked method was cleanly unpatched; force explicit unpatch if any residue remains.
+        Harmony cleaner = null;
         for (int i = 0; i < _patchedMethods.Count; i++)
         {
             var m = _patchedMethods[i];
@@ -475,7 +542,7 @@ internal sealed class SurgicalProbeRunner
                 if (info != null && info.Owners != null && info.Owners.Contains(ProbeHarmonyId))
                 {
                     Plugin.Log?.LogWarning($"[ODT-Telemetry] Probe patch residue detected on {m.DeclaringType?.FullName}.{m.Name}; forcing explicit unpatch.");
-                    var cleaner = h ?? new Harmony(ProbeHarmonyId);
+                    cleaner ??= new Harmony(ProbeHarmonyId);
                     cleaner.Unpatch(m, HarmonyPatchType.All, ProbeHarmonyId);
                 }
             }
@@ -576,10 +643,14 @@ internal sealed class SurgicalProbeRunner
         string asmName = asm?.GetName()?.Name ?? string.Empty;
         string fullName = type.FullName ?? type.Name ?? string.Empty;
         if (asmName.StartsWith("MonoMod", StringComparison.OrdinalIgnoreCase) ||
+            asmName.StartsWith("Il2CppInterop", StringComparison.OrdinalIgnoreCase) ||
+            asmName.StartsWith("BepInEx", StringComparison.OrdinalIgnoreCase) ||
+            asmName.Equals("SPTushonka.Reflection", StringComparison.OrdinalIgnoreCase) ||
             fullName.StartsWith("MonoMod.", StringComparison.Ordinal) ||
-            fullName.StartsWith("HarmonyLib.", StringComparison.Ordinal))
+            fullName.StartsWith("HarmonyLib.", StringComparison.Ordinal) ||
+            fullName.StartsWith("Il2CppInterop.", StringComparison.Ordinal))
         {
-            reason = "belongs to MonoMod/HarmonyLib runtime";
+            reason = "belongs to MonoMod/HarmonyLib/Il2CppInterop/BepInEx runtime";
             return true;
         }
 
@@ -610,6 +681,24 @@ internal sealed class SurgicalProbeRunner
         }
 
         return false;
+    }
+
+    private static unsafe ulong TryReadNativeRva(MethodBase method)
+    {
+        try
+        {
+            var ptrField = Il2CppInteropUtils.GetIl2CppMethodInfoPointerFieldForGeneratedMethod(method);
+            if (ptrField == null) return 0;
+            if (ptrField.GetValue(null) is not IntPtr miPtr || miPtr == IntPtr.Zero) return 0;
+            IntPtr fnPtr = *(IntPtr*)miPtr;
+            if (fnPtr == IntPtr.Zero) return 0;
+            ulong va = unchecked((ulong)fnPtr.ToInt64());
+            ulong gaBase = Il2CppSymbolResolver.GameAssemblyBase;
+            ulong gaSize = Il2CppSymbolResolver.GameAssemblySize;
+            if (gaBase != 0 && va >= gaBase && va < gaBase + gaSize) return va - gaBase;
+        }
+        catch { }
+        return 0;
     }
 
     private static string GetGenericBodyKey(MethodBase method)

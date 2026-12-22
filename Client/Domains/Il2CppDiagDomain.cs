@@ -141,7 +141,7 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
                 detected = hasUe,
                 guid = ueGuid,
                 version = ueVersion,
-                bridge_phase = "Phase 2"
+                bridge_phase = "active (domain: ue)"
             },
             tushonka_logs = tushonkaLogs
         };

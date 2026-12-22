@@ -70,6 +70,7 @@ internal sealed class CoreDomain : ITelemetryDomain
     {
         _mainThreadId = Environment.CurrentManagedThreadId;
         registry.RegisterMutator(new BepInExConfigMutator());
+        registry.RegisterMutator(new UnityQualityMutator());
 
         registry.RegisterSnapshot("mods", SnapshotMods);
         registry.RegisterSnapshot("configs", SnapshotConfigs);
@@ -239,6 +240,65 @@ internal sealed class CoreDomain : ITelemetryDomain
         }
         _globalConfigHooks.Clear();
         _globalConfigHooksInstalled = false;
+    }
+
+    private sealed class UnityQualityMutator : IMutatorHandler
+    {
+        public string Prefix => "unity:QualitySettings.";
+        public string Description => "Live Unity QualitySettings mutator (shadowCascades, shadowDistance, shadowResolution, shadows, lodBias, maximumLODLevel, pixelLightCount, vSyncCount).";
+
+        public bool CanHandle(string target)
+            => !string.IsNullOrEmpty(target) && target.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase);
+
+        public object Get(string target)
+        {
+            string prop = target.Substring(Prefix.Length).Trim();
+            return prop.ToLowerInvariant() switch
+            {
+                "shadowcascades" => QualitySettings.shadowCascades,
+                "shadowdistance" => QualitySettings.shadowDistance,
+                "shadowresolution" => QualitySettings.shadowResolution,
+                "shadows" => QualitySettings.shadows,
+                "lodbias" => QualitySettings.lodBias,
+                "maximumlodlevel" => QualitySettings.maximumLODLevel,
+                "pixellightcount" => QualitySettings.pixelLightCount,
+                "vsynccount" => QualitySettings.vSyncCount,
+                _ => throw new ArgumentException($"Unsupported QualitySettings property '{prop}'.")
+            };
+        }
+
+        public void Set(string target, JToken value)
+        {
+            string prop = target.Substring(Prefix.Length).Trim();
+            switch (prop.ToLowerInvariant())
+            {
+                case "shadowcascades": QualitySettings.shadowCascades = (int)ConvertTokenToType(value, typeof(int)); break;
+                case "shadowdistance": QualitySettings.shadowDistance = (float)ConvertTokenToType(value, typeof(float)); break;
+                case "shadowresolution": QualitySettings.shadowResolution = (ShadowResolution)ConvertTokenToType(value, typeof(ShadowResolution)); break;
+                case "shadows": QualitySettings.shadows = (ShadowQuality)ConvertTokenToType(value, typeof(ShadowQuality)); break;
+                case "lodbias": QualitySettings.lodBias = (float)ConvertTokenToType(value, typeof(float)); break;
+                case "maximumlodlevel": QualitySettings.maximumLODLevel = (int)ConvertTokenToType(value, typeof(int)); break;
+                case "pixellightcount": QualitySettings.pixelLightCount = (int)ConvertTokenToType(value, typeof(int)); break;
+                case "vsynccount": QualitySettings.vSyncCount = (int)ConvertTokenToType(value, typeof(int)); break;
+                default: throw new ArgumentException($"Unsupported QualitySettings property '{prop}'.");
+            }
+        }
+
+        public void Restore(string target, object savedState)
+        {
+            string prop = target.Substring(Prefix.Length).Trim();
+            switch (prop.ToLowerInvariant())
+            {
+                case "shadowcascades": QualitySettings.shadowCascades = (int)savedState; break;
+                case "shadowdistance": QualitySettings.shadowDistance = (float)savedState; break;
+                case "shadowresolution": QualitySettings.shadowResolution = (ShadowResolution)savedState; break;
+                case "shadows": QualitySettings.shadows = (ShadowQuality)savedState; break;
+                case "lodbias": QualitySettings.lodBias = (float)savedState; break;
+                case "maximumlodlevel": QualitySettings.maximumLODLevel = (int)savedState; break;
+                case "pixellightcount": QualitySettings.pixelLightCount = (int)savedState; break;
+                case "vsynccount": QualitySettings.vSyncCount = (int)savedState; break;
+            }
+        }
     }
 
     // -------------------------------------------------------------------------

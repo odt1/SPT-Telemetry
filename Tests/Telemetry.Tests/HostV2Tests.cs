@@ -28,6 +28,7 @@ internal static class HostV2Tests
         run("Host v2: v2.0.1 live-capture regressions (WPR profile, gpuprobe 160/idempotency/callers, CaptureStore Private MB/status, ledger, leaks)", () => TestLiveCaptureRegressions(modRoot, assert));
         run("Host v2: v2.0.2 waits ReadyThread/wakers, PresentMon SUMMARY/diff/sql, ETW butterfly+JIT, app_version, watchdog fast-path, explain fallback", () => TestV202ForensicsAndClientFixes(modRoot, assert));
         run("Host v3 (SPT 5.0): Offline GameAssembly.dll IL2CPP crash symbolizer & SPT 5.0 Client/Preloader invariants", () => TestSpt5Il2CppPortInvariants(modRoot, assert));
+        run("Host v3 (SPT 5.0 Phase 2): UnityExplorerXDX triple-gate, TelemetryBus, IL2CPP probe/gpuprobe guards, and CLI eval/ue help", () => TestSpt5Phase2Platform(modRoot, assert));
     }
 
     private static void TestHtmlEscapeAndKnownIssues(Action<bool, string> assert)
@@ -438,6 +439,9 @@ internal static class HostV2Tests
         string srvCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "LoopbackServer.cs"), Encoding.UTF8);
         assert(srvCs.Contains("/il2cpp/resolve", StringComparison.Ordinal) && srvCs.Contains("Il2CppSymbolResolver.ResolveBatch", StringComparison.Ordinal),
             "LoopbackServer must wire /jit/resolve and /il2cpp/resolve to Il2CppSymbolResolver");
+        assert(srvCs.Contains("Benchmark is active; wait for it to finish or abort before starting a GPU probe.", StringComparison.Ordinal)
+            && srvCs.Contains("Surgical Harmony probe is active; wait for it to finish before starting a GPU probe.", StringComparison.Ordinal),
+            "LoopbackServer /gpuprobe/run must enforce mutual exclusion with BenchRunner and SurgicalProbeRunner");
 
         // SessionHeartbeat header matches 17 columns parsed by CaptureStore.ReadHeartbeat
         string hbCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SessionHeartbeat.cs"), Encoding.UTF8);
@@ -753,8 +757,9 @@ internal static class HostV2Tests
 
         string probeCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
         assert(probeCs.Contains("GetStatusSummary()", StringComparison.Ordinal)
-            && probeCs.Contains("full_endpoint = \"/probe/status\"", StringComparison.Ordinal),
-            "SurgicalProbeRunner must expose compact GetStatusSummary()");
+            && probeCs.Contains("full_endpoint = \"/probe/status\"", StringComparison.Ordinal)
+            && pluginCs.Contains("probe = _probes.GetStatusSummary()", StringComparison.Ordinal),
+            "Plugin.BuildStatus must use compact SurgicalProbeRunner.GetStatusSummary()");
 
         string benchTmp = Path.Combine(Path.GetTempPath(), "odt_telem_bench_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(benchTmp);
@@ -928,5 +933,50 @@ internal static class HostV2Tests
             && harmonyCs.Contains("ReadModulePatchMissing", StringComparison.Ordinal)
             && harmonyCs.Contains("InlinedIntoAttribute", StringComparison.Ordinal),
             "HarmonyAuditDomain must audit SharedBodyGuard, ModulePatch.Missing, and [InlinedInto]");
+    }
+
+    private static void TestSpt5Phase2Platform(string modRoot, Action<bool, string> assert)
+    {
+        // 1. UnityExplorerXDX bridge triple-gate security & actions
+        string ueCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "UnityExplorerBridgeDomain.cs"), Encoding.UTF8);
+        assert(ueCs.Contains("EnableHttpControlPlane", StringComparison.Ordinal)
+            && ueCs.Contains("EnableRemoteControl", StringComparison.Ordinal)
+            && ueCs.Contains("EnableLiveCSharpEval", StringComparison.Ordinal)
+            && ueCs.Contains("throw new UnauthorizedAccessException", StringComparison.Ordinal),
+            "UnityExplorerBridgeDomain ue/eval must enforce triple-gate (HTTP + Remote + LiveCSharpEval)");
+        foreach (string action in new[] { "\"eval\"", "\"inspect\"", "\"hooks\"", "\"ui\"" })
+            assert(ueCs.Contains(action, StringComparison.Ordinal), $"UnityExplorerBridgeDomain missing action {action}");
+
+        string srvCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "LoopbackServer.cs"), Encoding.UTF8);
+        assert(srvCs.Contains("catch (UnauthorizedAccessException", StringComparison.Ordinal),
+            "LoopbackServer must map UnauthorizedAccessException from triple-gated actions to HTTP 403");
+
+        // 2. Public TelemetryBus extensibility API
+        string busCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "TelemetryBus.cs"), Encoding.UTF8);
+        foreach (string api in new[] { "public static class TelemetryBus", "RegisterSnapshot", "RegisterAction", "RegisterMutator", "RegisterCaveRange", "EmitEvent", "EmitEtwMarker" })
+            assert(busCs.Contains(api, StringComparison.Ordinal), $"TelemetryBus missing public API '{api}'");
+
+        // 3. IL2CPP shared-body & native RVA guards in SurgicalProbeRunner and GpuProbeRunner
+        string probeCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
+        assert(probeCs.Contains("SharedBodyAttribute", StringComparison.Ordinal)
+            && probeCs.Contains("seenNativeRvas", StringComparison.Ordinal)
+            && probeCs.Contains("InlinedIntoAttribute", StringComparison.Ordinal),
+            "SurgicalProbeRunner must skip IL2CPP shared-body methods and deduplicate native RVAs");
+
+        string gpuCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "GpuProbeRunner.cs"), Encoding.UTF8);
+        assert(gpuCs.Contains("Il2CppSystem.Array", StringComparison.Ordinal)
+            && gpuCs.Contains("SharedBodyAttribute", StringComparison.Ordinal),
+            "GpuProbeRunner must handle Il2CppSystem.Array and guard against IL2CPP shared-body methods");
+
+        // 4. CliHelp coverage for eval and ue commands (zero em/en dashes)
+        foreach (string cmd in new[] { "eval", "ue" })
+        {
+            string h = CliHelp.GetHelpText(cmd);
+            assert(!string.IsNullOrWhiteSpace(h) && h.Contains("USAGE", StringComparison.Ordinal), $"CliHelp missing help for '{cmd}'");
+            assert(!h.Contains('\u2014') && !h.Contains('\u2013'), $"CliHelp for '{cmd}' contains em/en dash");
+        }
+        string actHelp = CliHelp.GetHelpText("actions");
+        foreach (string a in new[] { "il2cpp/resolve_rva", "ue/eval", "ue/inspect", "ue/hooks", "ue/ui" })
+            assert(actHelp.Contains(a, StringComparison.Ordinal), $"CliHelp actions missing '{a}'");
     }
 }

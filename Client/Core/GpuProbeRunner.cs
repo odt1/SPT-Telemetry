@@ -6,10 +6,13 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using HarmonyLib;
+using Il2CppInterop.Common.Attributes;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Newtonsoft.Json.Serialization;
 using OdtTelemetry.Shared.Contracts;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
@@ -106,7 +109,7 @@ internal sealed class GpuProbeRunner
     private int _startFrame;
     private int _passesClipped;
     private bool _sceneHooked;
-    private Harmony _harmony;
+    private readonly List<ModulePatch> _activeBufferPatches = new();
 
     private readonly List<PassMeta> _passes = new();
     private readonly List<ModifiedCamEvent> _modifiedEvents = new();
@@ -151,11 +154,22 @@ internal sealed class GpuProbeRunner
 
         try
         {
-            Camera[] cams = Camera.allCameras;
+            var cams = Camera.allCameras;
             var targetCams = new List<Camera>();
-            foreach (var c in cams.OrderBy(x => x != null ? x.depth : 999f))
+            var activeCams = new List<Camera>();
+            if (cams != null)
             {
-                if (c == null || !c.enabled || !c.gameObject.activeInHierarchy) continue;
+                for (int i = 0; i < cams.Length; i++)
+                {
+                    var c = cams[i];
+                    if (c == null || !c.enabled || !c.gameObject.activeInHierarchy) continue;
+                    activeCams.Add(c);
+                }
+            }
+            activeCams.Sort((a, b) => a.depth.CompareTo(b.depth));
+
+            foreach (var c in activeCams)
+            {
                 if (!string.IsNullOrWhiteSpace(cameraFilter))
                 {
                     if (c.name.IndexOf(cameraFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
@@ -171,11 +185,18 @@ internal sealed class GpuProbeRunner
                 targetCams.Add(c);
             }
 
+            // Fallback in Menu/Hideout when no gameplay camera has CommandBuffers attached yet
+            if (targetCams.Count == 0 && string.IsNullOrWhiteSpace(cameraFilter) && activeCams.Count > 0)
+            {
+                Camera mainCam = Camera.main;
+                targetCams.Add(mainCam != null && mainCam.enabled && mainCam.gameObject.activeInHierarchy ? mainCam : activeCams[0]);
+            }
+
             if (targetCams.Count == 0)
                 throw new InvalidOperationException("No active matching cameras found for GPU probe.");
 
             // Discover all existing CommandBuffers first so we know exact pass count before starting native probe.
-            var planned = new List<(Camera Cam, CameraEvent Evt, CommandBuffer[] Orig)>();
+            var planned = new List<(Camera Cam, CameraEvent Evt, Il2CppReferenceArray<CommandBuffer> Orig)>();
             int totalPasses = 0;
             int totalDiscoveredPasses = 0;
             for (int ci = 0; ci < targetCams.Count; ci++)
@@ -184,7 +205,7 @@ internal sealed class GpuProbeRunner
                 for (int ei = 0; ei < AllCameraEvents.Length; ei++)
                 {
                     CameraEvent evt = AllCameraEvents[ei];
-                    CommandBuffer[] orig = cam.GetCommandBuffers(evt);
+                    var orig = cam.GetCommandBuffers(evt);
                     if (orig == null || orig.Length == 0) continue;
                     int nonNull = 0;
                     for (int j = 0; j < orig.Length; j++)
@@ -379,15 +400,18 @@ internal sealed class GpuProbeRunner
 
     private void PrependFrameMarker(Camera cam, CameraEvent evt, IntPtr cbPtr, int eventId, string name)
     {
-        var orig = cam.GetCommandBuffers(evt) ?? Array.Empty<CommandBuffer>();
+        var orig = cam.GetCommandBuffers(evt);
         var marker = new CommandBuffer { name = name };
         marker.IssuePluginEvent(cbPtr, eventId);
 
         var mod = FindOrAddMod(cam, evt);
         cam.RemoveCommandBuffers(evt);
         cam.AddCommandBuffer(evt, marker);
-        for (int i = 0; i < orig.Length; i++)
-            if (orig[i] != null) cam.AddCommandBuffer(evt, orig[i]);
+        if (orig != null)
+        {
+            for (int i = 0; i < orig.Length; i++)
+                if (orig[i] != null) cam.AddCommandBuffer(evt, orig[i]);
+        }
         mod.Injected.Add(marker);
     }
 
@@ -629,9 +653,73 @@ internal sealed class GpuProbeRunner
         catch { return false; }
     }
 
-    private static bool TryPatchBufferMethod(Harmony h, MethodBase method, HarmonyMethod prefix, HarmonyMethod postfix)
+    private sealed class InternalSetDataPatch : ModulePatch
     {
-        if (h == null || method == null) return false;
+        private readonly MethodBase _target;
+        public InternalSetDataPatch(MethodBase target) : base(GpuProbeHarmonyId) => _target = target;
+        protected override MethodBase GetTargetMethod() => _target;
+        [PatchPrefix] private static void Prefix(out long __state) => BufferOpPrefix(out __state);
+        [PatchPostfix] private static void Postfix(ComputeBuffer __instance, int count, int elemSize, long __state) => ComputeBufferInternalSetDataPostfix(__instance, count, elemSize, __state);
+    }
+
+    private sealed class InternalGetDataPatch : ModulePatch
+    {
+        private readonly MethodBase _target;
+        public InternalGetDataPatch(MethodBase target) : base(GpuProbeHarmonyId) => _target = target;
+        protected override MethodBase GetTargetMethod() => _target;
+        [PatchPrefix] private static void Prefix(out long __state) => BufferOpPrefix(out __state);
+        [PatchPostfix] private static void Postfix(ComputeBuffer __instance, int count, int elemSize, long __state) => ComputeBufferInternalGetDataPostfix(__instance, count, elemSize, __state);
+    }
+
+    private sealed class SetDataPatch : ModulePatch
+    {
+        private readonly MethodBase _target;
+        public SetDataPatch(MethodBase target) : base(GpuProbeHarmonyId) => _target = target;
+        protected override MethodBase GetTargetMethod() => _target;
+        [PatchPrefix] private static void Prefix(out long __state) => BufferOpPrefix(out __state);
+        [PatchPostfix] private static void Postfix(ComputeBuffer __instance, object data, long __state) => ComputeBufferSetDataPostfix(__instance, data, __state);
+    }
+
+    private sealed class GetDataPatch : ModulePatch
+    {
+        private readonly MethodBase _target;
+        public GetDataPatch(MethodBase target) : base(GpuProbeHarmonyId) => _target = target;
+        protected override MethodBase GetTargetMethod() => _target;
+        [PatchPrefix] private static void Prefix(out long __state) => BufferOpPrefix(out __state);
+        [PatchPostfix] private static void Postfix(ComputeBuffer __instance, object data, long __state) => ComputeBufferGetDataPostfix(__instance, data, __state);
+    }
+
+    private sealed class CopyCountPatch : ModulePatch
+    {
+        private readonly MethodBase _target;
+        public CopyCountPatch(MethodBase target) : base(GpuProbeHarmonyId) => _target = target;
+        protected override MethodBase GetTargetMethod() => _target;
+        [PatchPrefix] private static void Prefix(out long __state) => BufferOpPrefix(out __state);
+        [PatchPostfix] private static void Postfix(ComputeBuffer src, long __state) => ComputeBufferCopyCountPostfix(src, __state);
+    }
+
+    private sealed class CmdDispatchPatch : ModulePatch
+    {
+        private readonly MethodBase _target;
+        public CmdDispatchPatch(MethodBase target) : base(GpuProbeHarmonyId) => _target = target;
+        protected override MethodBase GetTargetMethod() => _target;
+        [PatchPrefix] private static void Prefix(out long __state) => BufferOpPrefix(out __state);
+        [PatchPostfix] private static void Postfix(ComputeShader computeShader, long __state) => CmdDispatchComputePostfix(computeShader, __state);
+    }
+
+    private bool TryPatchBufferMethod(MethodBase method, Func<MethodBase, ModulePatch> patchFactory)
+    {
+        if (method == null || patchFactory == null) return false;
+        // Never patch IL2CPP shared-body or stripped methods (D3D11 vtable hooks still capture all native GPU ops).
+        try
+        {
+            var sbAttr = method.GetCustomAttribute<SharedBodyAttribute>();
+            if (sbAttr != null && sbAttr.Count > 1) return false;
+            var inlAttr = method.GetCustomAttribute<InlinedIntoAttribute>();
+            if (inlAttr != null && inlAttr.DirectCalls == 0) return false;
+        }
+        catch { }
+
         // Guard against stacking duplicate detours if HarmonyX/MonoMod failed to detach a prior
         // InternalCall NativeDetour on teardown (which would otherwise multiply counts 2x/3x/4x).
         if (PatchedBufferMethods.Contains(method) || HasOwnHarmonyPatch(method))
@@ -639,13 +727,20 @@ internal sealed class GpuProbeRunner
             PatchedBufferMethods.Add(method);
             return true;
         }
+        ModulePatch patch = null;
         try
         {
-            h.Patch(method, prefix: prefix, postfix: postfix);
+            patch = patchFactory(method);
+            patch.Enable();
+            _activeBufferPatches.Add(patch);
             PatchedBufferMethods.Add(method);
             return true;
         }
-        catch { return false; }
+        catch
+        {
+            try { patch?.Disable(); } catch { }
+            return false;
+        }
     }
 
     private void InstallComputeBufferPatches()
@@ -654,17 +749,6 @@ internal sealed class GpuProbeRunner
         {
             try
             {
-                var h = _harmony ?? new Harmony(GpuProbeHarmonyId);
-                _harmony = h;
-
-                var prefix = new HarmonyMethod(typeof(GpuProbeRunner), nameof(BufferOpPrefix));
-                var internalSetPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(ComputeBufferInternalSetDataPostfix));
-                var internalGetPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(ComputeBufferInternalGetDataPostfix));
-                var setDataPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(ComputeBufferSetDataPostfix));
-                var getDataPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(ComputeBufferGetDataPostfix));
-                var copyCountPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(ComputeBufferCopyCountPostfix));
-                var cmdDispatchPost = new HarmonyMethod(typeof(GpuProbeRunner), nameof(CmdDispatchComputePostfix));
-
                 // Prefer Unity's non-generic internal entrypoints (covers Array, List<T>, NativeArray<T>
                 // with exact count * elemSize bytes and zero Mono gshared hazard); fall back to public Array overloads.
                 bool patchedSet = false;
@@ -672,10 +756,10 @@ internal sealed class GpuProbeRunner
                 const BindingFlags anyInstance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
                 var internalSet = typeof(ComputeBuffer).GetMethod("InternalSetData", anyInstance);
                 if (internalSet != null && !internalSet.IsGenericMethod)
-                    patchedSet = TryPatchBufferMethod(h, internalSet, prefix, internalSetPost);
+                    patchedSet = TryPatchBufferMethod(internalSet, m => new InternalSetDataPatch(m));
                 var internalGet = typeof(ComputeBuffer).GetMethod("InternalGetData", anyInstance);
                 if (internalGet != null && !internalGet.IsGenericMethod)
-                    patchedGet = TryPatchBufferMethod(h, internalGet, prefix, internalGetPost);
+                    patchedGet = TryPatchBufferMethod(internalGet, m => new InternalGetDataPatch(m));
 
                 if (!patchedSet || !patchedGet)
                 {
@@ -683,16 +767,17 @@ internal sealed class GpuProbeRunner
                     {
                         if (m.IsGenericMethod) continue;
                         var ps = m.GetParameters();
-                        if (!patchedSet && m.Name == nameof(ComputeBuffer.SetData) && ps.Length == 1 && ps[0].ParameterType == typeof(Array))
-                            TryPatchBufferMethod(h, m, prefix, setDataPost);
-                        else if (!patchedGet && m.Name == nameof(ComputeBuffer.GetData) && ps.Length == 1 && ps[0].ParameterType == typeof(Array))
-                            TryPatchBufferMethod(h, m, prefix, getDataPost);
+                        bool isArrayParam = ps.Length == 1 && (ps[0].ParameterType == typeof(Il2CppSystem.Array) || ps[0].ParameterType == typeof(Array));
+                        if (!patchedSet && m.Name == nameof(ComputeBuffer.SetData) && isArrayParam)
+                            TryPatchBufferMethod(m, target => new SetDataPatch(target));
+                        else if (!patchedGet && m.Name == nameof(ComputeBuffer.GetData) && isArrayParam)
+                            TryPatchBufferMethod(m, target => new GetDataPatch(target));
                     }
                 }
 
                 var copyCount = typeof(ComputeBuffer).GetMethod(nameof(ComputeBuffer.CopyCount), BindingFlags.Public | BindingFlags.Static);
                 if (copyCount != null)
-                    TryPatchBufferMethod(h, copyCount, prefix, copyCountPost);
+                    TryPatchBufferMethod(copyCount, m => new CopyCountPatch(m));
 
                 bool patchedCmdDispatch = false;
                 foreach (var m in typeof(CommandBuffer).GetMethods(anyInstance))
@@ -700,7 +785,7 @@ internal sealed class GpuProbeRunner
                     if (m.IsGenericMethod) continue;
                     if (m.Name == "Internal_DispatchCompute" || m.Name == "Internal_DispatchComputeIndirect")
                     {
-                        if (TryPatchBufferMethod(h, m, prefix, cmdDispatchPost))
+                        if (TryPatchBufferMethod(m, target => new CmdDispatchPatch(target)))
                             patchedCmdDispatch = true;
                     }
                 }
@@ -713,7 +798,7 @@ internal sealed class GpuProbeRunner
                         {
                             var ps = m.GetParameters();
                             if (ps.Length >= 3 && ps[0].ParameterType == typeof(ComputeShader))
-                                TryPatchBufferMethod(h, m, prefix, cmdDispatchPost);
+                                TryPatchBufferMethod(m, target => new CmdDispatchPatch(target));
                         }
                     }
                 }
@@ -729,27 +814,35 @@ internal sealed class GpuProbeRunner
     {
         lock (BufferPatchSync)
         {
-            var h = _harmony;
-            _harmony = null;
-            if (h == null) return;
+            for (int i = _activeBufferPatches.Count - 1; i >= 0; i--)
+            {
+                try { _activeBufferPatches[i].Disable(); }
+                catch (Exception ex)
+                {
+                    Plugin.Log?.LogDebug($"[ODT-Telemetry] GpuProbe Disable note: {ex.Message}");
+                }
+            }
+            _activeBufferPatches.Clear();
 
             var snapshot = PatchedBufferMethods.ToArray();
+            Harmony cleaner = null;
             for (int i = 0; i < snapshot.Length; i++)
             {
                 var m = snapshot[i];
-                try { h.Unpatch(m, HarmonyPatchType.All, GpuProbeHarmonyId); }
-                catch (Exception ex)
+                if (HasOwnHarmonyPatch(m))
                 {
-                    Plugin.Log?.LogDebug($"[ODT-Telemetry] GpuProbe unpatch note ({m.DeclaringType?.Name}.{m.Name}): {ex.Message}");
+                    try
+                    {
+                        cleaner ??= new Harmony(GpuProbeHarmonyId);
+                        cleaner.Unpatch(m, HarmonyPatchType.All, GpuProbeHarmonyId);
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log?.LogDebug($"[ODT-Telemetry] GpuProbe unpatch note ({m.DeclaringType?.Name}.{m.Name}): {ex.Message}");
+                    }
                 }
                 if (!HasOwnHarmonyPatch(m))
                     PatchedBufferMethods.Remove(m);
-            }
-
-            try { h.UnpatchSelf(); }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogDebug($"[ODT-Telemetry] GpuProbe UnpatchSelf note: {ex.Message}");
             }
 
             // Re-verify: only keep methods that HarmonyX/MonoMod actually left attached so
@@ -785,21 +878,30 @@ internal sealed class GpuProbeRunner
         RecordManagedBufferOp("ComputeBuffer.GetData", dt, xfer, bufBytes, isSyncReadback: true);
     }
 
-    private static void ComputeBufferSetDataPostfix(ComputeBuffer __instance, Array data, long __state)
+    private static int GetAnyArrayLength(object data)
+    {
+        if (data is Array a) return a.Length;
+        if (data is Il2CppSystem.Array ia) return ia.Length;
+        return 0;
+    }
+
+    private static void ComputeBufferSetDataPostfix(ComputeBuffer __instance, object data, long __state)
     {
         if (_activeInstance == null || __state <= 0L) return;
         long dt = Math.Max(0L, QpcClock.Now() - __state);
         long bufBytes = __instance != null ? (long)__instance.count * __instance.stride : 0L;
-        long xfer = data != null ? (long)data.Length * (__instance?.stride ?? 4) : bufBytes;
+        int len = GetAnyArrayLength(data);
+        long xfer = len > 0 ? (long)len * (__instance?.stride ?? 4) : bufBytes;
         RecordManagedBufferOp("ComputeBuffer.SetData", dt, xfer, bufBytes, isSyncReadback: false);
     }
 
-    private static void ComputeBufferGetDataPostfix(ComputeBuffer __instance, Array data, long __state)
+    private static void ComputeBufferGetDataPostfix(ComputeBuffer __instance, object data, long __state)
     {
         if (_activeInstance == null || __state <= 0L) return;
         long dt = Math.Max(0L, QpcClock.Now() - __state);
         long bufBytes = __instance != null ? (long)__instance.count * __instance.stride : 0L;
-        long xfer = data != null ? (long)data.Length * (__instance?.stride ?? 4) : bufBytes;
+        int len = GetAnyArrayLength(data);
+        long xfer = len > 0 ? (long)len * (__instance?.stride ?? 4) : bufBytes;
         RecordManagedBufferOp("ComputeBuffer.GetData", dt, xfer, bufBytes, isSyncReadback: true);
     }
 

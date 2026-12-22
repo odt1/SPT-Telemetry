@@ -290,6 +290,8 @@ internal static class Program
             "Plugin.cs must wire live SettingChanged handlers for HTTP control plane and remote control.");
         Assert(pluginSrc.IndexOf("remote_control_enabled = _remoteControlEnabled", StringComparison.Ordinal) >= 0,
             "Plugin.BuildStatus must report control_plane.remote_control_enabled.");
+        Assert(pluginSrc.IndexOf("else if (_remoteControlEnabled)", StringComparison.Ordinal) >= 0,
+            "Plugin.PollHotkeys must gate Ctrl+F10 preset benchmark starts on _remoteControlEnabled.");
         Assert(pluginSrc.IndexOf("TelemetryConfig.EnableHttpControlPlane.Value && _server != null && _server.IsRunning", StringComparison.Ordinal) >= 0,
             "Plugin.PollHotkeys must gate Shift+F10 host watch trigger on EnableHttpControlPlane.");
 

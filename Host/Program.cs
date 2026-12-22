@@ -75,6 +75,8 @@ internal static class Program
                 case "caps": return CmdLiveGet("/capabilities", rest);
                 case "action": return CmdAction(rest);
                 case "inspect": return CmdInspect(rest);
+                case "eval": return CmdEval(rest);
+                case "ue": return CmdUe(rest);
                 case "flush": return CmdFlush(rest);
                 case "probe": return CmdProbe(rest);
                 case "gpuprobe": return CmdGpuProbe(rest);
@@ -706,6 +708,135 @@ internal static class Program
         using var client = new LiveHttpClient(timeoutSec: 30.0);
         WriteOutput(client.PostJsonRaw("/capture/flush", $"{{\"seconds\":{sec},\"tag\":{JsonStr(tag)}}}"), outPath);
         return 0;
+    }
+
+    private static int CmdEval(string[] args)
+    {
+        string fileArg = GetOpt(args, "--file");
+        bool reset = HasFlag(args, "--reset");
+        bool inspectRes = HasFlag(args, "--inspect");
+        int maxItems = GetIntOpt(args, "--max-items", 20);
+        string usingNs = GetOpt(args, "--using");
+        string outPath = GetOpt(args, "--out", "-o");
+
+        string code;
+        if (!string.IsNullOrEmpty(fileArg))
+        {
+            code = fileArg == "-" ? Console.In.ReadToEnd() : File.ReadAllText(fileArg, Encoding.UTF8);
+        }
+        else
+        {
+            var pos = GetAllPositionals(args);
+            code = pos.Count > 0 ? string.Join(" ", pos) : string.Empty;
+        }
+
+        if (string.IsNullOrWhiteSpace(code) && !reset)
+            throw new ArgumentException("Usage: telem eval \"<code>\" [--file <path|->] [--reset] [--inspect] [--using <ns>] [--max-items 20]");
+
+        var sb = new StringBuilder("{");
+        sb.Append($"\"code\":{JsonStr(code)}");
+        sb.Append($",\"reset\":{(reset ? "true" : "false")}");
+        sb.Append($",\"inspect\":{(inspectRes ? "true" : "false")}");
+        sb.Append($",\"max_items\":{maxItems}");
+        if (!string.IsNullOrWhiteSpace(usingNs))
+        {
+            var parts = usingNs.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            sb.Append(",\"add_usings\":[");
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(JsonStr(parts[i]));
+            }
+            sb.Append(']');
+        }
+        sb.Append('}');
+
+        using var client = new LiveHttpClient(timeoutSec: 30.0);
+        WriteOutput(client.PostJsonRaw("/action/ue/eval", sb.ToString()), outPath);
+        return 0;
+    }
+
+    private static int CmdUe(string[] args)
+    {
+        var pos = GetAllPositionals(args);
+        string sub = pos.Count > 0 ? pos[0].Trim().ToLowerInvariant() : "status";
+        string outPath = GetOpt(args, "--out", "-o");
+        using var client = new LiveHttpClient(timeoutSec: 20.0);
+
+        if (sub == "status" || sub == "snap")
+        {
+            WriteOutput(client.GetRaw("/snapshot/ue"), outPath);
+            return 0;
+        }
+
+        if (sub == "inspect")
+        {
+            if (HasFlag(args, "--close-all"))
+            {
+                WriteOutput(client.PostJsonRaw("/action/ue/inspect", "{\"close_all\":true}"), outPath);
+                return 0;
+            }
+            string spec = pos.Count > 1 ? pos[1] : null;
+            int? instId = GetOptIntNullable(args, "--instance-id");
+            string scene = GetOpt(args, "--scene");
+            bool showUi = !HasFlag(args, "--no-show");
+            if (string.IsNullOrWhiteSpace(spec) && !instId.HasValue)
+                throw new ArgumentException("Usage: telem ue inspect <@camera|@player|Type.Member> [--instance-id N] [--scene name] [--no-show] [--close-all]");
+
+            var sb = new StringBuilder("{");
+            sb.Append($"\"show_ui\":{(showUi ? "true" : "false")}");
+            if (!string.IsNullOrWhiteSpace(spec))
+            {
+                int dot = spec.LastIndexOf('.');
+                string typeName = dot > 0 ? spec.Substring(0, dot) : spec;
+                string member = dot > 0 ? spec.Substring(dot + 1) : string.Empty;
+                sb.Append($",\"type\":{JsonStr(typeName)}");
+                if (!string.IsNullOrEmpty(member)) sb.Append($",\"member\":{JsonStr(member)}");
+            }
+            if (instId.HasValue) sb.Append($",\"instance_id\":{instId.Value}");
+            if (!string.IsNullOrEmpty(scene)) sb.Append($",\"scene\":{JsonStr(scene)}");
+            sb.Append('}');
+            WriteOutput(client.PostJsonRaw("/action/ue/inspect", sb.ToString()), outPath);
+            return 0;
+        }
+
+        if (sub == "hooks")
+        {
+            string op = pos.Count > 1 ? pos[1].Trim().ToLowerInvariant() : "list";
+            if (op == "list")
+            {
+                WriteOutput(client.PostJsonRaw("/action/ue/hooks", "{\"op\":\"list\"}"), outPath);
+                return 0;
+            }
+            if (pos.Count < 3 || !int.TryParse(pos[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx))
+                throw new ArgumentException("Usage: telem ue hooks [list | toggle <index> | delete <index>]");
+            WriteOutput(client.PostJsonRaw("/action/ue/hooks", $"{{\"op\":{JsonStr(op)},\"index\":{idx}}}"), outPath);
+            return 0;
+        }
+
+        if (sub == "ui")
+        {
+            bool hasShow = HasFlag(args, "--show");
+            bool hasHide = HasFlag(args, "--hide");
+            string mouse = GetOpt(args, "--mouse");
+            var sb = new StringBuilder("{");
+            bool first = true;
+            if (hasShow || hasHide)
+            {
+                sb.Append($"\"show\":{(hasShow ? "true" : "false")}");
+                first = false;
+            }
+            if (!string.IsNullOrWhiteSpace(mouse))
+            {
+                if (!first) sb.Append(',');
+                sb.Append($"\"mouse_inspect\":{JsonStr(mouse)}");
+            }
+            sb.Append('}');
+            WriteOutput(client.PostJsonRaw("/action/ue/ui", sb.ToString()), outPath);
+            return 0;
+        }
+
+        throw new ArgumentException($"Unknown 'telem ue' subcommand '{sub}'. Expected: status, inspect, hooks, or ui.");
     }
 
     private static int CmdProbe(string[] args)

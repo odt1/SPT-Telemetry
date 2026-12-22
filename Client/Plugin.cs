@@ -92,7 +92,10 @@ public sealed class Plugin : BasePlugin
     private MainThreadQueue _mainThread;
     private TelemetryRegistry _registry;
     private RingRecorder _recorder;
+    private BenchRunner _bench;
+    private SurgicalProbeRunner _probes;
     private AllocProfilerRunner _alloc;
+    private GpuProbeRunner _gpuProbe;
     private SessionRaidLedger _raidLedger;
     private SessionHeartbeatRing _heartbeatRing;
     private SessionHistoryStore _sessionHistory;
@@ -157,8 +160,13 @@ public sealed class Plugin : BasePlugin
         _registry.RegisterDomain(new HarmonyAuditDomain());
         _registry.RegisterDomain(new ErrorWatchdogDomain());
         _registry.RegisterDomain(new Il2CppDiagDomain());
+        _registry.RegisterDomain(new UnityExplorerBridgeDomain());
+        TelemetryBus.Attach(_registry);
 
+        _probes = new SurgicalProbeRunner();
         _alloc = new AllocProfilerRunner();
+        _gpuProbe = new GpuProbeRunner();
+        _bench = new BenchRunner(_registry, _recorder, _probes, () => _alloc != null && _alloc.IsRunning);
 
         _raidLedger = new SessionRaidLedger();
         _raidLedger.Initialize();
@@ -181,11 +189,14 @@ public sealed class Plugin : BasePlugin
             _mainThread,
             _registry,
             _recorder,
+            _bench,
+            _probes,
             _alloc,
             CapturesDir,
             BuildStatus,
             () => _remoteControlEnabled,
             _hangWatchdog,
+            _gpuProbe,
             () => _heartbeatRing?.SnapshotChronological(),
             () => _sessionHistory?.DeltaSinceLastClean,
             () => _previousSessionNote);
@@ -326,9 +337,21 @@ public sealed class Plugin : BasePlugin
             _remoteControlDisabledPending = false;
             if (!_remoteControlEnabled)
             {
+                if (_bench != null && _bench.IsRunning)
+                {
+                    try { _bench.Abort("remote_control_disabled"); } catch { }
+                }
+                if (_probes != null && _probes.IsRunning)
+                {
+                    try { _probes.Shutdown(); } catch { }
+                }
                 if (_alloc != null && _alloc.IsRunning)
                 {
                     try { _alloc.StopEarly(); } catch { }
+                }
+                if (_gpuProbe != null && _gpuProbe.IsRunning)
+                {
+                    try { _gpuProbe.StopEarly(); } catch { }
                 }
                 Log?.LogInfo("[ODT-Telemetry] Remote control disabled; stopped active remote sessions.");
             }
@@ -351,8 +374,17 @@ public sealed class Plugin : BasePlugin
         try { _recorder.CommitPendingFrame(TelemetryConfig.AutoHitchDumpMs.Value); }
         catch (Exception ex) { LogUpdateError("CommitPendingFrame", ex); }
 
-        try { _alloc.Tick(); }
+        try { _bench?.Tick(); }
+        catch (Exception ex) { LogUpdateError("BenchTick", ex); }
+
+        try { _probes?.Tick(); }
+        catch (Exception ex) { LogUpdateError("ProbesTick", ex); }
+
+        try { _alloc?.Tick(); }
         catch (Exception ex) { LogUpdateError("AllocTick", ex); }
+
+        try { _gpuProbe?.Tick(); }
+        catch (Exception ex) { LogUpdateError("GpuProbeTick", ex); }
 
         try { PollHotkeys(); }
         catch (Exception ex) { LogUpdateError("PollHotkeys", ex); }
@@ -371,6 +403,7 @@ public sealed class Plugin : BasePlugin
             {
                 _sessionHistoryInitialized = true;
                 try { _sessionHistory?.InitializeOnStartup(GetAppVersion()); } catch { }
+                try { TelemetryBus.RunReflectionDiscoveryOnce(); } catch { }
             }
             try
             {
@@ -580,9 +613,13 @@ public sealed class Plugin : BasePlugin
         try { _mainThread?.Shutdown(); } catch { }
         try { _hangWatchdog?.Shutdown(); } catch { }
         try { _raidLedger?.Shutdown(); } catch { }
+        try { _bench?.Shutdown(); } catch { }
+        try { _probes?.Shutdown(); } catch { }
         try { _alloc?.Shutdown(); } catch { }
+        try { _gpuProbe?.Shutdown(); } catch { }
         try { _recorder?.Shutdown(); } catch { }
         try { ReplaySnapshotBundler.WaitForPendingWrites(3000); } catch { }
+        try { TelemetryBus.Detach(); } catch { }
         try { _registry?.ShutdownAll(); } catch { }
         try { EventBus.Shutdown(); } catch { }
         try { EtwEmitter.Shutdown(); } catch { }
@@ -635,6 +672,23 @@ public sealed class Plugin : BasePlugin
     {
         try
         {
+            if (IsShortcutTriggered(TelemetryConfig.HotkeyRunPresetBench.Value))
+            {
+                if (_bench != null && _bench.IsRunning)
+                {
+                    _bench.Abort("hotkey_toggle");
+                }
+                else if (_remoteControlEnabled)
+                {
+                    string presetFile = TelemetryConfig.DefaultBenchPreset.Value;
+                    string presetPath = Path.IsPathRooted(presetFile)
+                        ? presetFile
+                        : Path.Combine(PluginDir, "presets", presetFile);
+                    _bench.StartFromPresetFile(presetPath, CapturesDir);
+                }
+                return;
+            }
+
             if (IsShortcutTriggered(TelemetryConfig.HotkeyHostDeepCapture.Value))
             {
                 if (TelemetryConfig.EnableHttpControlPlane.Value && _server != null && _server.IsRunning)
@@ -843,10 +897,10 @@ public sealed class Plugin : BasePlugin
             },
             capturing = _recorder.IsCapturing,
             active_capture = _recorder.ActiveCapture,
-            bench = new { running = false, available = false },
-            probe = new { running = false, available = false },
+            bench = _bench.GetStatus(),
+            probe = _probes.GetStatusSummary(),
             alloc_running = _alloc?.IsRunning ?? false,
-            gpu_probe_running = false,
+            gpu_probe_running = _gpuProbe?.IsRunning ?? false,
             hang_watchdog = new
             {
                 running = _hangWatchdog?.IsRunning ?? false,
@@ -913,6 +967,16 @@ internal sealed class TelemetryConsoleCommands
             || mode == "1";
         TelemetryConfig.EnableRemoteControl.Value = enable;
         ConsoleScreen.Log($"ODT-Telemetry Remote Control -> {(enable ? "ON" : "OFF")}");
+    }
+
+    [ConsoleCommand("telem.eval", "Toggle Live C# Eval triple-gate (on/off)")]
+    public static void ToggleEval([ConsoleArgument("off", "on or off")] string mode)
+    {
+        bool enable = string.Equals(mode, "on", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(mode, "true", StringComparison.OrdinalIgnoreCase)
+            || mode == "1";
+        TelemetryConfig.EnableLiveCSharpEval.Value = enable;
+        ConsoleScreen.Log($"ODT-Telemetry Live C# Eval -> {(enable ? "ON" : "OFF")}");
     }
 
     [ConsoleCommand("telem.flush", "Flush instant replay bundle now")]

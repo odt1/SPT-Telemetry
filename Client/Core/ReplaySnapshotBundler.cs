@@ -147,6 +147,7 @@ internal static class ReplaySnapshotBundler
         ("errors", "errors.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("hangs", "hangs.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("il2cpp", "il2cpp.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
+        ("ue", "ue.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("session_raids", "session_raids.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("bots", "bots.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false),
         ("mods", "mods.json", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), true),

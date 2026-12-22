@@ -84,6 +84,8 @@ also require Enable Remote Control in F12; [ADMIN] = Administrator PowerShell ne
   caps          Fetch live /capabilities JSON (all registered domains, actions, mutators, presets)
   flush         Flush trailing flight-recorder ring + snapshots + logs + REPORT.html to a .zip
   inspect       Batched runtime Unity/C# type/object/member inspector (non-public, indexing, hints)
+  eval          [TRIPLE-GATED] Evaluate live C# snippet via UnityExplorerXDX REPL (ue/eval)
+  ue            Control UnityExplorerXDX bridge (status, inspect <target>, hooks, ui/mouse inspect)
   action        Execute any live domain/verb control action (pose, weather, bots, raid, menu, UI)
   gpuprobe      Time-boxed 4-frame D3D11 GPU timestamp + RT CPU + vtable + ComputeBuffer profiler
   probe         Time-boxed surgical Harmony C# method profiler (4 built-in presets or custom spec)
@@ -560,6 +562,59 @@ EXAMPLES
   telem inspect UnityEngine.QualitySettings.shadowDistance UnityEngine.QualitySettings.streamingMipmapsActive
 """,
 
+            "eval" => """
+USAGE
+  telem eval "<code>" [--reset] [--inspect] [--using <ns1,ns2>] [--max-items 20] [-o <file>]
+  telem eval --file <script.cs|-> [--reset] [--inspect] [--using <ns1,ns2>] [-o <file>]
+
+DESCRIPTION
+  Evaluates a live C# expression or statement on the Unity main thread through UnityExplorerXDX's
+  Mono.CSharp REPL (POST /action/ue/eval) and returns the structured JSON result, runtime type,
+  and compiler diagnostics.
+
+  TRIPLE-GATED SECURITY:
+    Requires ALL THREE toggles enabled in BepInEx F12 (all default to false):
+      1) Enable HTTP Control Plane
+      2) Enable Remote Control
+      3) Enable Live C# Eval
+
+OPTIONS
+  "<code>"           Inline C# expression/statement (avoid double quotes in Windows PS 5.1; use --file -)
+  --file <path|->    Read C# code from file path, or '-' to read UTF-8 stdin
+  --reset            Reset the UnityExplorer C# REPL session before evaluating
+  --inspect          Open the returned non-null object directly in UnityExplorer's Inspector tab
+  --using <ns,...>   Comma-separated namespaces to import into the REPL session before evaluating
+  --max-items N      Max collection items previewed in JSON result (default: 20)
+  -o, --out <file>   Write JSON response to a file
+
+EXAMPLES (PowerShell 5.1 safe)
+  telem eval "UnityEngine.Time.frameCount"
+  @'
+  EFT.CameraControl.CameraManager.Instance?.Camera?.name
+  '@ | telem eval --file - --inspect
+""",
+
+            "ue" => """
+USAGE
+  telem ue [status] [-o <file>]
+  telem ue inspect <@camera|@optic|@player|@gameworld|Type.Member> [--instance-id N] [--scene <name>] [--no-show] [--close-all]
+  telem ue hooks [list | toggle <index> | delete <index>]
+  telem ue ui [--show | --hide] [--mouse world|ui|stop]
+
+DESCRIPTION
+  Soft-coupled bridge to Sinai/XDX UnityExplorerXDX:
+    - status   : Inspect UE menu state, open Inspector tabs, MouseInspector, active hooks, and REPL readiness
+    - inspect  : Open any live object/shorthand directly in UnityExplorer's in-game Inspector window
+    - hooks    : List, toggle, or delete active UnityExplorer HookList entries
+    - ui       : Show/hide UnityExplorer's overlay or start/stop MouseInspector (world/ui/stop)
+
+EXAMPLES
+  telem ue status
+  telem ue inspect @camera
+  telem ue hooks list
+  telem ue ui --hide
+""",
+
             "action" => """
 USAGE
   telem action <domain>/<verb> [--json '<json>' | --file <path|->] [-o <file>]
@@ -937,6 +992,12 @@ Combine multiple domains in one call: `telem snap mods,errors,memory,mipstreamin
     Captures: IL2CPP Boehm GC vs CoreCLR .NET 10 GC heaps, Il2CppObjectPool live wrapper counts,
               MethodAddressToToken.db zero-PDB GameAssembly.dll symbolizer status, loaded interop
               assembly count, UnityExplorerXDX detection, and tushonka.log / tushonka.fault.*.log.
+
+17. ue  (UnityExplorerBridgeDomain - SPT 5.0)
+    Params  : (none)
+    Captures: Soft-coupled UnityExplorerXDX status: overlay visibility, open Inspector tabs, active
+              MouseInspector state, HookList entries, ConsoleController REPL readiness, and
+              triple-gate evaluation status (http + remote + live_eval).
 """;
 
     private static string GetActionsHelp() => """
@@ -1007,9 +1068,17 @@ WATCHDOGS, UI & DEBUG DOMAINS
   debug/burst           Trigger an on-demand OdtHangWatch stack-sampling burst.
                         Body: {"samples":20,"interval_ms":30}
 
-IL2CPP DOMAIN (SPT 5.0)
+IL2CPP & UNITYEXPLORER BRIDGE DOMAINS (SPT 5.0)
   il2cpp/resolve_rva    Resolve one or more hex GameAssembly.dll RVAs or VAs live via MethodAddressToToken.db.
                         Body: {"rva":"0x6C2000","signature":true} | {"addresses":["0x..."]}
+  ue/eval               [TRIPLE-GATED] Evaluate C# snippet via UnityExplorerXDX ConsoleScriptEvaluator.
+                        Body: {"code":"UnityEngine.Time.frameCount","reset":false,"inspect":false,"add_usings":["EFT"]}
+  ue/inspect            Open a live object or shorthand (@camera/@player/@gameworld) in UnityExplorer Inspector.
+                        Body: {"type":"@camera","show_ui":true} | {"close_all":true}
+  ue/hooks              List, toggle, or delete active UnityExplorer HookList entries.
+                        Body: {"op":"list"} | {"op":"toggle","index":0} | {"op":"delete","index":0}
+  ue/ui                 Toggle UnityExplorer overlay visibility or MouseInspector mode.
+                        Body: {"show":true,"mouse_inspect":"world"}
 """;
 
     private static string GetMutatorsHelp() => """
@@ -1109,6 +1178,7 @@ ODT-TELEMETRY v2.0 - ENVIRONMENT, SAFE DEFAULTS & OPERATIONAL RULES
 2. SAFE 24/7 CLIENT DEFAULTS (toggleable live in BepInEx F12 without restarting)
    Control Plane -> Enable HTTP Control Plane    : false  (no open loopback :7777 port by default)
    Control Plane -> Enable Remote Control        : false  (blocks action/inspect/bench/probe/gpuprobe/alloc/smoke)
+   Control Plane -> Enable Live C# Eval          : false  (triple-gated; blocks ue/eval unless all 3 toggles are true)
    Watchdogs     -> Enable Freeze/Hitch Watchdog : true   (OdtHangWatch.dll + 64 KB mmap blackbox.bin)
    Watchdogs     -> Auto Save Freeze Dumps       : false  (keeps recovered freezes in memory for F10; hard crashes always write)
    Watchdogs     -> Enable Post-Raid Leak Scan   : false  (zero post-raid stutter; use 'snap leaks --param now=true')

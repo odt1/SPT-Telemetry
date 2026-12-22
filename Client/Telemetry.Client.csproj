@@ -18,12 +18,9 @@
     <None Include="$(PkgNewtonsoft_Json)\lib\net6.0\Newtonsoft.Json.dll" CopyToOutputDirectory="PreserveNewest" Link="Newtonsoft.Json.dll" />
   </ItemGroup>
 
-  <!-- Phase 2 & Phase 3 files kept in git for reference and excluded until their phase ports them cleanly to EFT 1.3.5.1 / IL2CPP. -->
+  <!-- Phase 3 EFT 1.3.5.1 / RenderStack domain files excluded until Phase 3 ports them cleanly. -->
   <ItemGroup>
     <Compile Remove="Core\JitResolver.cs" />
-    <Compile Remove="Core\BenchRunner.cs" />
-    <Compile Remove="Core\GpuProbeRunner.cs" />
-    <Compile Remove="Core\SurgicalProbeRunner.cs" />
     <Compile Remove="Core\ReflectionBridge.cs" />
     <Compile Remove="Domains\BotsDomain.cs" />
     <Compile Remove="Domains\CullingDiagDomain.cs" />

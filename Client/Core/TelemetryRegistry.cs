@@ -237,7 +237,8 @@ internal sealed class TelemetryRegistry
             actions = _actions.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),
             action_params = _actionParams.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(kv => kv.Key, kv => kv.Value),
             mutators = _mutators.Select(m => new { prefix = m.Prefix, description = m.Description }).ToArray(),
-            probe_presets = _probePresets.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray()
+            probe_presets = _probePresets.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),
+            bus = TelemetryBus.GetSummary()
         };
     }
 }

@@ -962,7 +962,70 @@ internal static class LiveInspector
         return dict;
     }
 
-    private static object ToInspectValue(object val, Type declaredType, int maxItems, int depth)
+    internal static bool TryResolveTargetObject(JObject body, out object target, out Type targetType, out string label)
+    {
+        target = null;
+        targetType = null;
+        label = null;
+        if (body == null) return false;
+
+        string typeName = body.Value<string>("type");
+        string path = body.Value<string>("path");
+        string sceneFilter = body.Value<string>("scene");
+        int? instanceId = body.Value<int?>("instance_id");
+        bool scanAll = body.Value<bool?>("scan_all") ?? false;
+        string memberPath = body.Value<string>("member");
+
+        if (string.IsNullOrWhiteSpace(typeName) && string.IsNullOrWhiteSpace(path) && !instanceId.HasValue)
+            return false;
+
+        SplitImplicitMemberChain(ref typeName, ref memberPath);
+        ResolveInspectRoot(typeName, path, sceneFilter, instanceId, scanAll, out object current, out Type currentType, out string rootLabel);
+
+        if (string.IsNullOrWhiteSpace(memberPath))
+        {
+            target = current;
+            targetType = currentType;
+            label = rootLabel;
+            return true;
+        }
+
+        var tokens = ParseMemberPath(memberPath);
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            var tok = tokens[i];
+            object next;
+            Type nextType;
+            if (tok.IsIndex)
+            {
+                if (!TryReadIndex(current, tok.IndexText, out next, out nextType))
+                    throw new MissingMemberException($"Index '[{tok.IndexText}]' failed on '{currentType?.FullName ?? "null"}' (path '{memberPath}').");
+            }
+            else if (!TryReadMember(current, currentType, tok.Name, out next, out nextType, out _, out _))
+            {
+                throw new MemberNotFoundWithSuggestionsException(
+                    $"Member '{tok.Name}' not found on '{currentType.FullName}' (path '{memberPath}').",
+                    SuggestMembers(currentType, tok.Name, current == null));
+            }
+
+            current = next;
+            if (current == null || IsDestroyedUnityObject(current, out _))
+            {
+                target = null;
+                targetType = nextType;
+                label = $"{rootLabel}.{memberPath}";
+                return true;
+            }
+            currentType = current.GetType();
+        }
+
+        target = current;
+        targetType = currentType;
+        label = $"{rootLabel}.{memberPath}";
+        return true;
+    }
+
+    internal static object ToInspectValue(object val, Type declaredType, int maxItems, int depth)
     {
         if (val == null) return null;
         if (IsDestroyedUnityObject(val, out string destroyedLabel)) return destroyedLabel;

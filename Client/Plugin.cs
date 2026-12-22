@@ -405,7 +405,8 @@ public sealed class Plugin : BaseUnityPlugin
                 _raidLedger?.Tick2Hz(ref scalars, _lastScreenType);
                 _heartbeatRing?.Tick2Hz(ref scalars, _recorder, LeakWatchdogDomain.RealErrorsTotal);
 
-                bool isLoading = !scalars.InRaid && !scalars.InHideout && UnityEngine.SceneManagement.SceneManager.sceneCount > 1;
+                bool isLoading = OdtTelemetry.Shared.Analysis.DiagHeuristics.IsLoadingOrPreRaidScreen(_lastScreenType)
+                    || (!scalars.InRaid && !scalars.InHideout && UnityEngine.SceneManagement.SceneManager.sceneCount > 1);
                 HangWatchdog.SetGameplayContext(scalars.InRaid, isLoading, _lastScreenType ?? "Unknown");
                 ReplaySnapshotBundler.QueryProcessMemoryBytes(out _, out long privBytes);
                 float monoMb = (float)(UnityEngine.Profiling.Profiler.GetMonoUsedSizeLong() / (1024.0 * 1024.0));
@@ -521,12 +522,21 @@ public sealed class Plugin : BaseUnityPlugin
 
             System.Threading.Tasks.Task.Run(() =>
             {
+                bool hasCrashRaw = !string.IsNullOrEmpty(latestCrashRaw) && File.Exists(latestCrashRaw);
                 string zipPath = BundleSummaryBuilder.PackagePriorCrashReport(
                     PluginDir, CapturesDir, gameRoot, playerPrev, bepLog, priorBbJson, latestCrashRaw, scrubCtx, scrubZip);
                 if (!string.IsNullOrEmpty(zipPath))
                 {
-                    Log?.LogWarning($"[ODT-Telemetry] Auto-packaged prior crash report -> {zipPath}");
-                    HudBanner.Flash($"Prior crash detected! Saved {Path.GetFileName(zipPath)}", 6.0f);
+                    if (hasCrashRaw)
+                    {
+                        Log?.LogWarning($"[ODT-Telemetry] Auto-packaged prior crash report -> {zipPath}");
+                        HudBanner.Flash($"Prior crash detected! Saved {Path.GetFileName(zipPath)}", 6.0f);
+                    }
+                    else
+                    {
+                        Log?.LogInfo($"[ODT-Telemetry] Auto-packaged prior unclean exit report -> {zipPath}");
+                        HudBanner.Flash($"Prior unclean exit saved -> {Path.GetFileName(zipPath)}", 4.5f);
+                    }
                 }
             });
         }

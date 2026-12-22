@@ -83,7 +83,23 @@ internal static class LiveInspector
 
     private static object ExecuteSingle(JObject body)
     {
-        string op = (body?.Value<string>("op") ?? "find_objects").Trim().ToLowerInvariant();
+        string rawOp = body?.Value<string>("op");
+        string op;
+        if (string.IsNullOrWhiteSpace(rawOp))
+        {
+            if (!string.IsNullOrWhiteSpace(body?.Value<string>("member")) || !string.IsNullOrWhiteSpace(body?.Value<string>("path")))
+                op = "get_member";
+            else if (!string.IsNullOrWhiteSpace(body?.Value<string>("type"))
+                || !string.IsNullOrWhiteSpace(body?.Value<string>("name_contains"))
+                || !string.IsNullOrWhiteSpace(body?.Value<string>("scene")))
+                op = "find_objects";
+            else
+                throw new ArgumentException("Missing core/inspect 'op'. Expected 'find_objects', 'get_member', 'set_member', or a 'queries' batch array.");
+        }
+        else
+        {
+            op = rawOp.Trim().ToLowerInvariant();
+        }
         return op switch
         {
             "find_objects" => InspectFindObjects(body),
@@ -117,6 +133,15 @@ internal static class LiveInspector
         if (!typeof(UnityEngine.Object).IsAssignableFrom(targetType))
         {
             throw new ArgumentException($"Type '{targetType.FullName}' is not a UnityEngine.Object.");
+        }
+
+        bool allowUnfiltered = body?.Value<bool?>("allow_unfiltered") ?? false;
+        if (targetType == typeof(GameObject)
+            && string.IsNullOrWhiteSpace(nameContains)
+            && string.IsNullOrWhiteSpace(sceneFilter)
+            && !allowUnfiltered)
+        {
+            throw new ArgumentException("Unfiltered find_objects on UnityEngine.GameObject can scan >1,000,000 scene objects and stall the game. Specify a narrower 'type', 'name_contains', 'scene', or pass 'allow_unfiltered': true.");
         }
 
         UnityEngine.Object[] found = UnityEngine.Object.FindObjectsByType(

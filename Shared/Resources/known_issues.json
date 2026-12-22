@@ -100,6 +100,33 @@
       ]
     },
     {
+      "id": "CONFLICT_FTFX_LEGACY_ENGINEFIXES",
+      "severity": "HIGH",
+      "category": "conflict",
+      "title": "Legacy FuckTheseFX (< 2.0.0) alongside EngineFixes",
+      "detail": "FuckTheseFX below 2.0.0 runs duplicate Streets glass culling, distant shadow, neutral screen-effect, Prism exposure, and Ultimate Bloom hooks alongside EngineFixes.",
+      "recommendation": "Update FuckTheseFX to 2.0.0+ (which automatically yields those five vanilla optimizations to EngineFixes).",
+      "require_all_mods": [
+        { "tokens": ["com.odt.enginefixes", "enginefixes"], "min_version": "0.33.0" },
+        { "tokens": ["com.rootdarkarchon.fuckthesefx", "fuckthesefx", "fuck these fx"], "max_version": "1.9.99" }
+      ]
+    },
+    {
+      "id": "CONFLICT_FTHISCULLING_SHADOWPROXIES",
+      "severity": "MEDIUM",
+      "category": "conflict",
+      "title": "FuckThisCulling active with EngineFixes shadow proxy culling",
+      "detail": "FuckThisCulling is installed alongside EngineFixes while 'Skip out-of-range hidden shadow meshes' is enabled.",
+      "recommendation": "Turn OFF 'Skip out-of-range hidden shadow meshes' in EngineFixes Section 2 (F12 Advanced) when using FuckThisCulling.",
+      "require_all_mods": [
+        { "tokens": ["com.odt.enginefixes", "enginefixes"] },
+        { "tokens": ["com.rootdarkarchon.fuckthisculling", "fuckthisculling", "fuck this culling"] }
+      ],
+      "config_checks": [
+        { "guid_contains": "enginefixes", "key_contains": "Skip out-of-range hidden shadow meshes", "not_value": "false", "match_if_missing": true }
+      ]
+    },
+    {
       "id": "HAZARD_SVM_SERVER_MOD",
       "severity": "MEDIUM",
       "category": "conflict",

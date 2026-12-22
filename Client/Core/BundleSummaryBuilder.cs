@@ -203,8 +203,9 @@ internal static class BundleSummaryBuilder
     {
         try
         {
+            bool hasCrashRaw = !string.IsNullOrWhiteSpace(crashRawPath) && File.Exists(crashRawPath);
             string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss");
-            string reportName = $"CrashReport-{stamp}";
+            string reportName = hasCrashRaw ? $"CrashReport-{stamp}" : $"UncleanExit-{stamp}";
             string reportDir = Path.Combine(capturesDir, reportName);
             Directory.CreateDirectory(reportDir);
 
@@ -212,12 +213,18 @@ internal static class BundleSummaryBuilder
             {
                 SchemaVersion = TelemetrySchema.CurrentVersion,
                 SourceKind = "crash",
-                PreviousSessionNote = "Auto-packaged prior crash report from blackbox/crash handler."
+                PreviousSessionNote = hasCrashRaw
+                    ? "Auto-packaged prior crash report from native crash handler."
+                    : "Auto-packaged prior unclean exit report from blackbox (no native crash dump; e.g. Alt+F4 or process kill)."
             };
             summary.System.CaptureId = reportName;
             summary.System.CapturedUtc = DateTime.UtcNow.ToString("O");
             summary.System.TelemetryVersion = ModInfo.DisplayVersion;
 
+            string bbScreen = string.Empty;
+            bool bbInRaid = false;
+            bool bbIsLoading = false;
+            long bbLastFrame = 0;
             if (!string.IsNullOrWhiteSpace(priorBlackboxJson))
             {
                 File.WriteAllText(Path.Combine(reportDir, "blackbox.json"), priorBlackboxJson, Utf8NoBom);
@@ -225,6 +232,10 @@ internal static class BundleSummaryBuilder
                 {
                     var bb = JObject.Parse(priorBlackboxJson);
                     summary.System.WineProton = bb.Value<string>("wine_proton") ?? string.Empty;
+                    bbScreen = bb.Value<string>("screen_type") ?? string.Empty;
+                    bbInRaid = bb.Value<bool?>("in_raid") ?? false;
+                    bbIsLoading = bb.Value<bool?>("is_loading") ?? false;
+                    bbLastFrame = bb.Value<long?>("last_frame") ?? 0;
                     if (summary.Crash == null)
                         summary.Crash = new CrashRawRecord();
                     summary.Crash.Phase = bb.Value<string>("phase") ?? string.Empty;
@@ -239,7 +250,7 @@ internal static class BundleSummaryBuilder
                 catch { }
             }
 
-            if (!string.IsNullOrWhiteSpace(crashRawPath) && File.Exists(crashRawPath))
+            if (hasCrashRaw)
             {
                 string rawCrashText = File.ReadAllText(crashRawPath, Encoding.UTF8);
                 File.WriteAllText(Path.Combine(reportDir, "crash_raw.json"), rawCrashText, Utf8NoBom);
@@ -269,20 +280,36 @@ internal static class BundleSummaryBuilder
 
             if (summary.Crash != null)
             {
-                string excCode = string.IsNullOrEmpty(summary.Crash.ExceptionCodeHex) ? "UNCLEAN_EXIT" : summary.Crash.ExceptionCodeHex;
-                string topFrame = summary.Crash.Stack != null && summary.Crash.Stack.Count > 0
-                    ? $"{summary.Crash.Stack[0].Module}+{summary.Crash.Stack[0].RvaHex}"
-                    : summary.Crash.RipRegionKind;
-                summary.Findings.Add(new Finding
+                if (hasCrashRaw)
                 {
-                    Id = "PRIOR_SESSION_CRASH",
-                    Severity = FindingSeverity.Critical,
-                    Category = "crash",
-                    Domain = "crash",
-                    Title = $"Prior session terminated abnormally ({excCode})",
-                    Detail = $"Phase={summary.Crash.Phase}, ActivePlugin={summary.Crash.ActivePlugin}, Top={topFrame}, Fault={summary.Crash.FaultAddressHex} ({summary.Crash.AccessKind}).",
-                    Recommendation = "Run `telem crash` on this zip on a machine with PDB symbols (`C:\\symbols`) for full native symbolization and disassembly, or share the zip."
-                });
+                    string excCode = string.IsNullOrEmpty(summary.Crash.ExceptionCodeHex) ? "UNCLEAN_EXIT" : summary.Crash.ExceptionCodeHex;
+                    string topFrame = summary.Crash.Stack != null && summary.Crash.Stack.Count > 0
+                        ? $"{summary.Crash.Stack[0].Module}+{summary.Crash.Stack[0].RvaHex}"
+                        : summary.Crash.RipRegionKind;
+                    summary.Findings.Add(new Finding
+                    {
+                        Id = "PRIOR_SESSION_CRASH",
+                        Severity = FindingSeverity.Critical,
+                        Category = "crash",
+                        Domain = "crash",
+                        Title = $"Prior session terminated abnormally ({excCode})",
+                        Detail = $"Phase={summary.Crash.Phase}, ActivePlugin={summary.Crash.ActivePlugin}, Top={topFrame}, Fault={summary.Crash.FaultAddressHex} ({summary.Crash.AccessKind}).",
+                        Recommendation = "Run `telem crash` on this zip on a machine with PDB symbols (`C:\\symbols`) for full native symbolization and disassembly, or share the zip."
+                    });
+                }
+                else
+                {
+                    summary.Findings.Add(new Finding
+                    {
+                        Id = "PRIOR_SESSION_UNCLEAN_EXIT",
+                        Severity = FindingSeverity.Medium,
+                        Category = "crash",
+                        Domain = "crash",
+                        Title = "Prior session ended uncleanly (no native crash dump)",
+                        Detail = $"Phase={summary.Crash.Phase}, Screen={bbScreen}, InRaid={bbInRaid}, IsLoading={bbIsLoading}, LastFrame={bbLastFrame}, ActivePlugin={summary.Crash.ActivePlugin}.",
+                        Recommendation = "Normal if you closed the game with Alt+F4 or Task Manager; otherwise run `telem crash` on this zip or inspect `logs/Player-prev.log`."
+                    });
+                }
             }
 
             string logsDir = Path.Combine(reportDir, "logs");
@@ -666,6 +693,8 @@ internal static class BundleSummaryBuilder
             {
                 long freezes = hangsObj.Value<long?>("total_freezes") ?? 0;
                 long loadStalls = 0;
+                long gpHitches = 0;
+                long loadHitches = 0;
                 if (hangsObj["events"] is JArray evArr)
                 {
                     long gpFreezes = 0;
@@ -673,19 +702,26 @@ internal static class BundleSummaryBuilder
                     {
                         string kind = ev.Value<string>("kind") ?? string.Empty;
                         string ctx = ev.Value<string>("context") ?? string.Empty;
-                        if (string.Equals(kind, "freeze", StringComparison.OrdinalIgnoreCase))
+                        string screen = ev.Value<string>("screen_type") ?? string.Empty;
+                        bool nonGameplay = DiagHeuristics.IsNonGameplayHangContext(ctx, screen);
+                        if (string.Equals(kind, "freeze", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(kind, "hang", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (string.Equals(ctx, "raid_loading", StringComparison.OrdinalIgnoreCase) ||
-                                string.Equals(ctx, "menu_transition", StringComparison.OrdinalIgnoreCase))
-                                loadStalls++;
-                            else
-                                gpFreezes++;
+                            if (nonGameplay) loadStalls++;
+                            else gpFreezes++;
+                        }
+                        else if (string.Equals(kind, "hitch", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (nonGameplay) loadHitches++;
+                            else gpHitches++;
                         }
                     }
                     if (gpFreezes + loadStalls > 0) freezes = gpFreezes;
                 }
                 summary.GameplayFreezes = freezes;
                 summary.LoadingStalls = loadStalls;
+                summary.GameplayHitches = gpHitches;
+                summary.LoadingHitches = loadHitches;
                 summary.SampledHitches = hangsObj.Value<long?>("total_hitches") ?? 0;
                 summary.LowFpsBursts = hangsObj.Value<long?>("total_bursts") ?? 0;
                 if (hangsObj["mod_cpu_summary"] is JObject mcsObj && mcsObj["by_plugin"] is JArray byPlug)

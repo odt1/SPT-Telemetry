@@ -194,8 +194,8 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
 
         var notes = new List<string>
         {
-            "In SPT 4.1.6 PVE_OFFLINE mode, post-spawn weather/set controls exact hour and weather (pre-raid TimeAndWeatherSettings may be overridden by LocalGame/server).",
-            "In SPT 4.1.6 PVE_OFFLINE mode, non-NoBots bot_amount and bosses=false may be overridden by LocalGame/server settings."
+            "In SPT 4.1.x PVE_OFFLINE mode, post-spawn weather/set controls exact hour and weather (pre-raid TimeAndWeatherSettings may be overridden by LocalGame/server).",
+            "In SPT 4.1.x PVE_OFFLINE mode, non-NoBots bot_amount and bosses=false may be overridden by LocalGame/server settings."
         };
 
         return new

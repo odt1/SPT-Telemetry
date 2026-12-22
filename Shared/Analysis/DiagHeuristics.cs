@@ -718,4 +718,29 @@ public static class DiagHeuristics
         }
         return false;
     }
+
+    public static bool IsLoadingOrPreRaidScreen(string screenType)
+    {
+        if (string.IsNullOrWhiteSpace(screenType)) return false;
+        string s = screenType.Trim();
+        return s.Equals("TimeHasCome", StringComparison.OrdinalIgnoreCase)
+            || s.Equals("FinalCountdown", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith("MatchMaker", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith("Loading", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith("Connecting", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsNonGameplayHangContext(string context, string screenType)
+    {
+        if (IsLoadingOrPreRaidScreen(screenType))
+            return true;
+
+        if (string.IsNullOrWhiteSpace(context))
+            return false;
+
+        string ctx = context.Trim();
+        return ctx.Equals("raid_loading", StringComparison.OrdinalIgnoreCase)
+            || ctx.Equals("menu_transition", StringComparison.OrdinalIgnoreCase)
+            || ctx.Equals("menu", StringComparison.OrdinalIgnoreCase);
+    }
 }

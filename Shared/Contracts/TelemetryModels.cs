@@ -577,6 +577,8 @@ public sealed class BundleSummary
     public long NoiseErrors { get; set; }
     public long GameplayFreezes { get; set; }
     public long LoadingStalls { get; set; }
+    public long GameplayHitches { get; set; }
+    public long LoadingHitches { get; set; }
     public long SampledHitches { get; set; }
     public long LowFpsBursts { get; set; }
     public List<ModCpuAttributionDto> ModCpuSummary { get; set; } = new();

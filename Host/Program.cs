@@ -527,6 +527,7 @@ internal static class Program
 
         CrashRawRecord crash;
         string resolvedSourcePath;
+        string playerPrevTail = null;
         if (File.Exists(target) && target.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
         {
             resolvedSourcePath = Path.GetFullPath(target);
@@ -536,15 +537,32 @@ internal static class Program
         {
             using var cap = CaptureHandle.Open(target);
             resolvedSourcePath = cap.SourcePath;
-            string raw = cap.ReadText("crash_raw.json") ?? throw new FileNotFoundException($"No crash_raw.json found inside '{target}'.");
-            crash = JsonSerializer.Deserialize(raw, TelemetryJsonContext.Default.CrashRawRecord);
+            string raw = cap.ReadText("crash_raw.json");
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                crash = JsonSerializer.Deserialize(raw, TelemetryJsonContext.Default.CrashRawRecord);
+            }
+            else
+            {
+                string bbRaw = cap.ReadText("blackbox.json");
+                string prevLog = cap.ReadText("logs/Player-prev.log") ?? cap.ReadText("Player-prev.log");
+                if (string.IsNullOrWhiteSpace(bbRaw) && string.IsNullOrWhiteSpace(prevLog))
+                    throw new FileNotFoundException($"No crash_raw.json or blackbox.json found inside '{target}'.");
+
+                crash = BuildUncleanExitCrashRecord(bbRaw, out playerPrevTail, prevLog);
+            }
         }
 
         CrashSymbolizer.Enrich(crash, syms);
         if (asJson)
             WriteOutput(JsonSerializer.Serialize(crash, TelemetryJsonContext.Default.CrashRawRecord), outPath);
         else
-            WriteOutput(CrashSymbolizer.RenderMarkdown(crash), outPath);
+        {
+            string md = CrashSymbolizer.RenderMarkdown(crash);
+            if (!string.IsNullOrWhiteSpace(playerPrevTail))
+                md += "\n## Player-prev.log Tail\n```text\n" + playerPrevTail + "\n```\n";
+            WriteOutput(md, outPath);
+        }
 
         if (html)
         {
@@ -557,6 +575,58 @@ internal static class Program
             Console.Error.WriteLine($"Wrote {htmlPath}");
         }
         return 0;
+    }
+
+    internal static CrashRawRecord BuildUncleanExitCrashRecord(string blackboxJson, out string playerPrevTail, string playerPrevLog = null)
+    {
+        var rec = new CrashRawRecord
+        {
+            ExceptionCodeHex = "UNCLEAN_EXIT",
+            ExceptionName = "Unclean Exit (no native crash_raw.json; e.g. Alt+F4 or process kill)",
+            ThreadRole = "blackbox"
+        };
+
+        if (!string.IsNullOrWhiteSpace(blackboxJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(blackboxJson.TrimStart('\uFEFF'));
+                var root = doc.RootElement;
+                if (root.TryGetProperty("pid", out var pidEl) && pidEl.TryGetInt32(out int pid)) rec.Pid = pid;
+                if (root.TryGetProperty("start_utc", out var utcEl) && utcEl.ValueKind == JsonValueKind.String) rec.CapturedUtc = utcEl.GetString() ?? string.Empty;
+                if (root.TryGetProperty("wine_proton", out var wpEl) && wpEl.ValueKind == JsonValueKind.String) rec.WineProton = wpEl.GetString() ?? string.Empty;
+                if (root.TryGetProperty("phase", out var phEl) && phEl.ValueKind == JsonValueKind.String) rec.Phase = phEl.GetString() ?? string.Empty;
+                if (root.TryGetProperty("active_plugin", out var apEl) && apEl.ValueKind == JsonValueKind.String) rec.ActivePlugin = apEl.GetString() ?? string.Empty;
+
+                string screen = root.TryGetProperty("screen_type", out var scEl) && scEl.ValueKind == JsonValueKind.String ? (scEl.GetString() ?? string.Empty) : string.Empty;
+                bool inRaid = root.TryGetProperty("in_raid", out var irEl) && irEl.ValueKind == JsonValueKind.True;
+                bool isLoading = root.TryGetProperty("is_loading", out var ilEl) && ilEl.ValueKind == JsonValueKind.True;
+                long lastFrame = root.TryGetProperty("last_frame", out var lfEl) && lfEl.TryGetInt64(out long lf) ? lf : 0;
+                rec.RipRegionKind = $"unclean_exit (screen={screen}, in_raid={inRaid}, is_loading={isLoading}, frame={lastFrame})";
+
+                if (root.TryGetProperty("breadcrumbs", out var bcEl) && bcEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in bcEl.EnumerateArray())
+                        rec.BlackBoxBreadcrumbs.Add(item.ValueKind == JsonValueKind.String ? (item.GetString() ?? string.Empty) : item.GetRawText());
+                }
+            }
+            catch { }
+        }
+
+        if (!string.IsNullOrWhiteSpace(playerPrevLog))
+        {
+            var lines = playerPrevLog.Replace("\r\n", "\n").Split('\n')
+                .Where(l => !string.IsNullOrWhiteSpace(l))
+                .TakeLast(25)
+                .ToArray();
+            playerPrevTail = lines.Length > 0 ? string.Join("\n", lines) : null;
+        }
+        else
+        {
+            playerPrevTail = null;
+        }
+
+        return rec;
     }
 
     private static int CmdLiveGet(string endpoint, string[] args)

@@ -1,6 +1,6 @@
 # SPT-Telemetry
 
-> **Release (`2.0.2`)** - Built for **SPT 4.1.x** (`4.1.6` tested, Unity 2022.3.43f1, BepInEx 5).
+> **Release (`2.0.3`)** - Built for **SPT 4.1.x** (`4.1.7` tested, Unity 2022.3.43f1, BepInEx 5).
 
 One-button last-60-seconds Shadowplay-style bug reports, crash capture, and deep performance diagnostics for SPT modders - built to replace endless log-hunting and guesswork with 1μs answers.
 

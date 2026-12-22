@@ -364,6 +364,45 @@ internal static class SharedV2Tests
         assert(summary.Findings.Any(f => f.Id == "HAZARD_LOW_CORE_AFFINITY"), "Expected HAZARD_LOW_CORE_AFFINITY");
         assert(summary.Findings.Any(f => f.Id == "ADVISORY_AUTOMATIC_RAM_CLEANER"), "Expected ADVISORY_AUTOMATIC_RAM_CLEANER");
         assert(summary.Findings.Any(f => f.Id.StartsWith("COROUTINE_KILLED_")), "Expected COROUTINE_KILLED HIGH finding");
+
+        // FTFX < 2.0.0 vs 2.0.2 and FuckThisCulling + CullShadowProxies rules
+        var sFtfxOld = new BundleSummary
+        {
+            Mods = new List<ModEntryDto>
+            {
+                new() { Guid = "com.odt.enginefixes", Name = "EngineFixes", Version = "0.34.2" },
+                new() { Guid = "com.rootdarkarchon.fuckthesefx", Name = "Fuck These FX", Version = "1.9.4" },
+                new() { Guid = "com.rootdarkarchon.fuckthisculling", Name = "FuckThisCulling", Version = "1.0.0" }
+            }
+        };
+        KnownIssuesEngine.EvaluateInto(sFtfxOld, catalog);
+        assert(sFtfxOld.Findings.Any(f => f.Id == "CONFLICT_FTFX_LEGACY_ENGINEFIXES"), "Expected legacy FTFX < 2.0.0 conflict with EngineFixes >= 0.33");
+        assert(sFtfxOld.Findings.Any(f => f.Id == "CONFLICT_FTHISCULLING_SHADOWPROXIES"), "Expected FuckThisCulling conflict when shadow proxy culling is default/ON");
+
+        var sFtfxNew = new BundleSummary
+        {
+            Mods = new List<ModEntryDto>
+            {
+                new() { Guid = "com.odt.enginefixes", Name = "EngineFixes", Version = "0.34.2" },
+                new() { Guid = "com.rootdarkarchon.fuckthesefx", Name = "Fuck These FX", Version = "2.0.2" },
+                new() { Guid = "com.rootdarkarchon.fuckthisculling", Name = "FuckThisCulling", Version = "1.0.0" }
+            },
+            Configs = new List<ConfigEntryDto>
+            {
+                new() { Guid = "com.odt.enginefixes", Section = "2. Visibility, Lighting, and Shadows", Key = "Skip out-of-range hidden shadow meshes", Value = "False", DefaultValue = "True", IsDefault = false }
+            }
+        };
+        KnownIssuesEngine.EvaluateInto(sFtfxNew, catalog);
+        assert(!sFtfxNew.Findings.Any(f => f.Id == "CONFLICT_FTFX_LEGACY_ENGINEFIXES"), "FTFX 2.0.2 must NOT trigger legacy FTFX conflict");
+        assert(!sFtfxNew.Findings.Any(f => f.Id == "CONFLICT_FTHISCULLING_SHADOWPROXIES"), "Disabling Skip out-of-range hidden shadow meshes must suppress FuckThisCulling conflict");
+
+        // Hang context classification (TimeHasCome / FinalCountdown / menu vs BattleUI)
+        assert(DiagHeuristics.IsLoadingOrPreRaidScreen("TimeHasCome"), "TimeHasCome must be treated as loading screen");
+        assert(DiagHeuristics.IsLoadingOrPreRaidScreen("FinalCountdown"), "FinalCountdown must be treated as loading screen");
+        assert(!DiagHeuristics.IsLoadingOrPreRaidScreen("BattleUI"), "BattleUI is active gameplay, not loading");
+        assert(DiagHeuristics.IsNonGameplayHangContext("raid", "TimeHasCome"), "Legacy raid+TimeHasCome must classify as non-gameplay");
+        assert(DiagHeuristics.IsNonGameplayHangContext("menu", "MainMenu"), "menu context must classify as non-gameplay");
+        assert(!DiagHeuristics.IsNonGameplayHangContext("raid", "BattleUI"), "raid+BattleUI must classify as gameplay");
     }
 
     private static void TestRenderers(Action<bool, string> assert)
@@ -379,6 +418,11 @@ internal static class SharedV2Tests
                 Gpu = "RTX 4080 SUPER",
                 ClientModsCount = 171
             },
+            GameplayFreezes = 1,
+            LoadingStalls = 2,
+            GameplayHitches = 3,
+            LoadingHitches = 14,
+            SampledHitches = 17,
             TopErrors = new List<ErrorSummaryItemDto>
             {
                 new() { Count = 2, AttributedAssembly = "TestMod", Message = "Evil </script><script>alert(1)</script>" }
@@ -386,6 +430,7 @@ internal static class SharedV2Tests
         };
         string md = SummaryMarkdownRenderer.Render(s);
         assert(md.Contains("# ODT-Telemetry Summary: test_cap") && md.Contains("TestMod"), "SUMMARY.md render failed");
+        assert(md.Contains("1 gameplay freeze(s), 2 load/menu stall(s), 3 gameplay hitch(es) (14 load/menu)"), "SUMMARY.md must render split gameplay vs load/menu hitches");
 
         string html = ReportHtmlRenderer.Render(s);
         assert(html.Contains("<!DOCTYPE html>") && html.Contains("ODT-Telemetry"), "REPORT.html render failed");

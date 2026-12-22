@@ -807,5 +807,58 @@ internal static class HostV2Tests
         {
             try { Directory.Delete(benchTmp, recursive: true); } catch { }
         }
+
+        // 2.0.3 polish checks: unclean-exit crash fallback, BattleUI vs TimeHasCome/menu hang split, and Client source invariants
+        string sampleBb = "{\"pid\":4242,\"start_utc\":\"2026-12-21T11:15:00Z\",\"phase\":\"raid\",\"active_plugin\":\"ODT-EngineFixes\",\"screen_type\":\"BattleUI\",\"in_raid\":true,\"is_loading\":false,\"last_frame\":12345,\"breadcrumbs\":[\"init\",\"raid_start\"]}";
+        var unclean = OdtTelemetry.Host.Program.BuildUncleanExitCrashRecord(sampleBb, out string prevTail, "line1\n[Error] boom\nlast_line\n");
+        assert(unclean.ExceptionCodeHex == "UNCLEAN_EXIT" && unclean.Pid == 4242 && unclean.Phase == "raid" && unclean.ActivePlugin == "ODT-EngineFixes",
+            "BuildUncleanExitCrashRecord must parse blackbox fields cleanly");
+        assert(unclean.RipRegionKind.Contains("screen=BattleUI") && unclean.BlackBoxBreadcrumbs.Count == 2,
+            "BuildUncleanExitCrashRecord must capture screen metadata and breadcrumbs");
+        assert(prevTail != null && prevTail.Contains("[Error] boom") && prevTail.Contains("last_line"),
+            "BuildUncleanExitCrashRecord must extract Player-prev.log tail");
+
+        string hangTmp = Path.Combine(Path.GetTempPath(), "odt_telem_hangsplit_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(hangTmp, "snapshots"));
+        try
+        {
+            File.WriteAllText(Path.Combine(hangTmp, "snapshots", "hangs.json"), """
+            {
+              "total_freezes": 3,
+              "total_hitches": 5,
+              "total_bursts": 0,
+              "events": [
+                { "kind": "freeze", "context": "raid", "screen_type": "TimeHasCome", "duration_ms": 2500.0, "frame": 100 },
+                { "kind": "freeze", "context": "menu_transition", "screen_type": "MainMenu", "duration_ms": 2100.0, "frame": 50 },
+                { "kind": "freeze", "context": "raid", "screen_type": "BattleUI", "duration_ms": 3000.0, "frame": 200 },
+                { "kind": "hitch", "context": "menu", "screen_type": "MainMenu", "duration_ms": 400.0, "frame": 10 },
+                { "kind": "hitch", "context": "raid", "screen_type": "TimeHasCome", "duration_ms": 600.0, "frame": 101 },
+                { "kind": "hitch", "context": "raid", "screen_type": "FinalCountdown", "duration_ms": 350.0, "frame": 105 },
+                { "kind": "hitch", "context": "raid", "screen_type": "BattleUI", "duration_ms": 500.0, "frame": 210 },
+                { "kind": "hitch", "context": "raid", "screen_type": "BattleUI", "duration_ms": 700.0, "frame": 220 }
+              ]
+            }
+            """, Encoding.UTF8);
+            using var hCap = CaptureHandle.Open(hangTmp);
+            var hSum = hCap.BuildSummary();
+            assert(hSum.GameplayFreezes == 1 && hSum.LoadingStalls == 2,
+                $"Expected 1 gameplay freeze + 2 load/menu stalls, got {hSum.GameplayFreezes} / {hSum.LoadingStalls}");
+            assert(hSum.GameplayHitches == 2 && hSum.LoadingHitches == 3 && hSum.SampledHitches == 5,
+                $"Expected 2 gameplay hitches + 3 load/menu hitches (5 total), got {hSum.GameplayHitches} / {hSum.LoadingHitches} / {hSum.SampledHitches}");
+        }
+        finally
+        {
+            try { Directory.Delete(hangTmp, recursive: true); } catch { }
+        }
+
+        string inspectorCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LiveInspector.cs"));
+        string sessionCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SessionHistoryStore.cs"));
+        string mipCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"));
+        assert(inspectorCs.Contains("allow_unfiltered", StringComparison.Ordinal) && inspectorCs.Contains("Missing core/inspect 'op'", StringComparison.Ordinal),
+            "LiveInspector must guard against missing op and unfiltered GameObject scans");
+        assert(sessionCs.Contains("DetectSptVersion", StringComparison.Ordinal) && !sessionCs.Contains("SptVersion = \"4.1.6\"", StringComparison.Ordinal),
+            "SessionHistoryStore must detect SPT version dynamically instead of hardcoding 4.1.6");
+        assert(mipCs.Contains("_lastConfirmedExternalNonTexMb", StringComparison.Ordinal) && mipCs.Contains("last_confirmed_external_non_tex_mb", StringComparison.Ordinal),
+            "MipStreamingDomain must expose _lastConfirmedExternalNonTexMb");
     }
 }

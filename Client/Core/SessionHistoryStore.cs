@@ -43,6 +43,7 @@ internal sealed class SessionHistoryStore
     {
         // Snapshot Chainloader.PluginInfos on MainThread, then offload all disk I/O + SHA-256 hashing.
         Dictionary<string, string> modVersions = CollectLoadedModVersions();
+        string sptVer = DetectSptVersion(modVersions);
         string cfgDir = string.Empty;
         try { cfgDir = Path.Combine(BepInEx.Paths.BepInExRootPath, "config"); } catch { }
         string ver = eftVersion ?? string.Empty;
@@ -60,7 +61,7 @@ internal sealed class SessionHistoryStore
                     Utc = utc,
                     CleanExit = false,
                     EftVersion = ver,
-                    SptVersion = "4.1.6",
+                    SptVersion = sptVer,
                     ModVersions = modVersions,
                     ConfigHashes = configHashes
                 };
@@ -153,6 +154,20 @@ internal sealed class SessionHistoryStore
         }
         catch { }
         return map;
+    }
+
+    internal static string DetectSptVersion(Dictionary<string, string> modVersions)
+    {
+        if (modVersions != null)
+        {
+            string[] keys = { "com.SPT.core", "com.SPT.custom", "com.SPT.singleplayer", "com.SPT.common" };
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (modVersions.TryGetValue(keys[i], out string v) && !string.IsNullOrWhiteSpace(v) && v != "0.0.0")
+                    return v;
+            }
+        }
+        return "4.1.x";
     }
 
     private static Dictionary<string, string> CollectConfigHashes(string cfgDir)

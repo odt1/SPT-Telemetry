@@ -591,6 +591,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             float? lastDxgiLocalUsageMb = ReadStatic<float?>(fixType, "_lastDxgiLocalUsageMb");
             float? lastDxgiLocalBudgetMb = ReadStatic<float?>(fixType, "_lastDxgiLocalBudgetMb");
             float? lastDxgiNonLocalUsageMb = ReadStatic<float?>(fixType, "_lastDxgiNonLocalUsageMb");
+            float? lastConfirmedExternalNonTexMb = ReadStatic<float?>(fixType, "_lastConfirmedExternalNonTexMb");
             float? lastStreamingHeadroomMb = ReadStatic<float?>(fixType, "_lastStreamingHeadroomMb");
             float? lastAppliedBudgetMb = ReadStatic<float?>(fixType, "_lastAppliedBudgetMb");
             bool? hasAppliedBudget = ReadStatic<bool?>(fixType, "_hasAppliedBudget");
@@ -735,6 +736,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 last_dxgi_local_usage_mb = lastDxgiLocalUsageMb.HasValue ? Math.Round(lastDxgiLocalUsageMb.Value, 2) : (double?)null,
                 last_dxgi_local_budget_mb = lastDxgiLocalBudgetMb.HasValue ? Math.Round(lastDxgiLocalBudgetMb.Value, 2) : (double?)null,
                 last_dxgi_nonlocal_usage_mb = lastDxgiNonLocalUsageMb.HasValue ? Math.Round(lastDxgiNonLocalUsageMb.Value, 2) : (double?)null,
+                last_confirmed_external_non_tex_mb = lastConfirmedExternalNonTexMb.HasValue ? Math.Round(lastConfirmedExternalNonTexMb.Value, 2) : (double?)null,
                 last_streaming_headroom_mb = lastStreamingHeadroomMb.HasValue ? Math.Round(lastStreamingHeadroomMb.Value, 2) : (double?)null,
                 last_applied_budget_mb = lastAppliedBudgetMb.HasValue ? Math.Round(lastAppliedBudgetMb.Value, 2) : (double?)null,
                 has_applied_budget = hasAppliedBudget,

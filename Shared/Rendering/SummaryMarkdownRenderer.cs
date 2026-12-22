@@ -190,8 +190,18 @@ public static class SummaryMarkdownRenderer
         if (s.GameplayFreezes > 0 || s.LoadingStalls > 0 || s.SampledHitches > 0 || s.LowFpsBursts > 0)
         {
             sb.Append("- **Hang Watchdog**: ").Append(s.GameplayFreezes).Append(" gameplay freeze(s), ")
-                .Append(s.LoadingStalls).Append(" load/menu stall(s), ").Append(s.SampledHitches)
-                .Append(" hitch(es), ").Append(s.LowFpsBursts).Append(" low-FPS burst(s)\n");
+                .Append(s.LoadingStalls).Append(" load/menu stall(s), ");
+            if (s.GameplayHitches + s.LoadingHitches > 0)
+            {
+                sb.Append(s.GameplayHitches).Append(" gameplay hitch(es)");
+                if (s.LoadingHitches > 0)
+                    sb.Append(" (").Append(s.LoadingHitches).Append(" load/menu)");
+            }
+            else
+            {
+                sb.Append(s.SampledHitches).Append(" hitch(es)");
+            }
+            sb.Append(", ").Append(s.LowFpsBursts).Append(" low-FPS burst(s)\n");
         }
 
         // 6. Top Real Errors (noise excluded)

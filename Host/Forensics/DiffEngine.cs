@@ -146,11 +146,15 @@ internal static class DiffEngine
             DiffErrors(sb, sumA.TopErrors, sumB.TopErrors, topN);
 
         // 7. Hangs / Mod CPU Diff
-        if (Want("hangs") && (sumA.GameplayFreezes + sumA.SampledHitches + sumB.GameplayFreezes + sumB.SampledHitches > 0))
+        if (Want("hangs") && (sumA.GameplayFreezes + sumA.LoadingStalls + sumA.SampledHitches + sumB.GameplayFreezes + sumB.LoadingStalls + sumB.SampledHitches > 0))
         {
             sb.Append("## Freeze & Hitch Watchdog\n\n");
-            sb.Append($"- **A**: {sumA.GameplayFreezes} gameplay freeze(s), {sumA.LoadingStalls} load stall(s), {sumA.SampledHitches} hitch(es), {sumA.LowFpsBursts} burst(s)\n");
-            sb.Append($"- **B**: {sumB.GameplayFreezes} gameplay freeze(s), {sumB.LoadingStalls} load stall(s), {sumB.SampledHitches} hitch(es), {sumB.LowFpsBursts} burst(s)\n\n");
+            static string FmtHitches(BundleSummary x) =>
+                (x.GameplayHitches + x.LoadingHitches > 0)
+                    ? (x.LoadingHitches > 0 ? $"{x.GameplayHitches} gameplay hitch(es) ({x.LoadingHitches} load/menu)" : $"{x.GameplayHitches} gameplay hitch(es)")
+                    : $"{x.SampledHitches} hitch(es)";
+            sb.Append($"- **A**: {sumA.GameplayFreezes} gameplay freeze(s), {sumA.LoadingStalls} load/menu stall(s), {FmtHitches(sumA)}, {sumA.LowFpsBursts} burst(s)\n");
+            sb.Append($"- **B**: {sumB.GameplayFreezes} gameplay freeze(s), {sumB.LoadingStalls} load/menu stall(s), {FmtHitches(sumB)}, {sumB.LowFpsBursts} burst(s)\n\n");
         }
 
         // 8. Harmony Diff

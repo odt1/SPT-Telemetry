@@ -4,7 +4,7 @@ This document is designed for an AI coding agent arriving with **zero prior cont
 
 ## 1. What SPT-Telemetry v2.0 Is (Mental Model From Scratch)
 
-`SPT-Telemetry` v2.0 is a universal diagnostics, crash forensics, GPU/shader profiling, and A/B benchmarking toolkit for **Single Player Tarkov (SPT) 4.1.x** (`4.1.6` tested, EFT `0.16.9.40743`, Unity `2022.3.43f1`, Mono BDWGC, BepInEx `5.4.23.5`). It requires **zero third-party mod cooperation**: every signal comes directly from Unity, Mono, the base game, Harmony, BepInEx, D3D11, and OS ground truth.
+`SPT-Telemetry` v2.0 is a universal diagnostics, crash forensics, GPU/shader profiling, and A/B benchmarking toolkit for **Single Player Tarkov (SPT) 4.1.x** (`4.1.7` tested, EFT `0.16.9.40743`, Unity `2022.3.43f1`, Mono BDWGC, BepInEx `5.4.23.5`). It requires **zero third-party mod cooperation**: every signal comes directly from Unity, Mono, the base game, Harmony, BepInEx, D3D11, and OS ground truth.
 
 It consists of four binaries built around one shared C# analysis library (`Shared/Telemetry.Shared.csproj`, compiled to both `netstandard2.1` and `net10.0`):
 

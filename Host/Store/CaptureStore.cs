@@ -951,23 +951,34 @@ internal sealed class CaptureHandle : IDisposable
     {
         long freezes = Lng(root, "total_freezes") ?? Lng(root, "freezes_count") ?? Lng(root, "hangs_count") ?? 0;
         long loadStalls = 0;
+        long gpHitches = 0;
+        long loadHitches = 0;
         if (root.TryGetProperty("events", out var evArr) && evArr.ValueKind == JsonValueKind.Array)
         {
             long gpFreezes = 0;
             foreach (var ev in evArr.EnumerateArray())
             {
                 string kind = (Str(ev, "kind") ?? string.Empty).ToLowerInvariant();
-                string ctx = (Str(ev, "context") ?? string.Empty).ToLowerInvariant();
+                string ctx = Str(ev, "context") ?? string.Empty;
+                string screen = Str(ev, "screen_type") ?? string.Empty;
+                bool nonGameplay = DiagHeuristics.IsNonGameplayHangContext(ctx, screen);
                 if (kind == "freeze" || kind == "hang")
                 {
-                    if (ctx == "raid_loading" || ctx == "menu_transition") loadStalls++;
+                    if (nonGameplay) loadStalls++;
                     else gpFreezes++;
+                }
+                else if (kind == "hitch")
+                {
+                    if (nonGameplay) loadHitches++;
+                    else gpHitches++;
                 }
             }
             if (gpFreezes + loadStalls > 0) freezes = gpFreezes;
         }
         s.GameplayFreezes = freezes;
         s.LoadingStalls = loadStalls;
+        s.GameplayHitches = gpHitches;
+        s.LoadingHitches = loadHitches;
         s.SampledHitches = Lng(root, "total_hitches") ?? Lng(root, "hitches_sampled") ?? Lng(root, "hitches_count") ?? 0;
         s.LowFpsBursts = Lng(root, "total_bursts") ?? Lng(root, "low_fps_bursts") ?? 0;
 

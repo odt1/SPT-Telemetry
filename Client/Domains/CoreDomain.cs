@@ -14,6 +14,7 @@ using BepInEx.Unity.IL2CPP;
 using Comfort.Common;
 using EFT;
 using HarmonyLib;
+using Il2CppInterop.Runtime;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OdtTelemetry.Config;
@@ -50,6 +51,9 @@ internal sealed class CoreDomain : ITelemetryDomain
     private static string _cachedAssemblyCSharpHash;
     private readonly List<(ConfigFile Config, EventHandler<SettingChangedEventArgs> Handler)> _globalConfigHooks = new();
     private bool _globalConfigHooksInstalled;
+    private float? _shadowDistOverride;
+    private Camera.CameraCallback _shadowDistPreCullCallback;
+    private bool _shadowDistPreCullHooked;
 
     private static readonly (string Name, Type[] ParamTypes)[] ModProbeLifecycleMethods =
     {
@@ -70,7 +74,7 @@ internal sealed class CoreDomain : ITelemetryDomain
     {
         _mainThreadId = Environment.CurrentManagedThreadId;
         registry.RegisterMutator(new BepInExConfigMutator());
-        registry.RegisterMutator(new UnityQualityMutator());
+        registry.RegisterMutator(new UnityQualityMutator(this));
 
         registry.RegisterSnapshot("mods", SnapshotMods);
         registry.RegisterSnapshot("configs", SnapshotConfigs);
@@ -185,7 +189,46 @@ internal sealed class CoreDomain : ITelemetryDomain
 
     public void OnShutdown()
     {
+        ClearShadowDistanceOverride();
         UninstallGlobalConfigWatchers();
+    }
+
+    private void SetShadowDistanceOverride(float? value)
+    {
+        if (value.HasValue)
+        {
+            _shadowDistOverride = value;
+            if (!_shadowDistPreCullHooked)
+            {
+                _shadowDistPreCullCallback ??= DelegateSupport.ConvertDelegate<Camera.CameraCallback>(
+                    new Action<Camera>(OnPreCullApplyShadowDistance));
+                Camera.onPreCull += _shadowDistPreCullCallback;
+                _shadowDistPreCullHooked = true;
+            }
+            QualitySettings.shadowDistance = value.Value;
+        }
+        else
+        {
+            ClearShadowDistanceOverride();
+        }
+    }
+
+    private void ClearShadowDistanceOverride()
+    {
+        _shadowDistOverride = null;
+        if (_shadowDistPreCullHooked && _shadowDistPreCullCallback != null)
+        {
+            try { Camera.onPreCull -= _shadowDistPreCullCallback; } catch { }
+            _shadowDistPreCullHooked = false;
+        }
+    }
+
+    private void OnPreCullApplyShadowDistance(Camera cam)
+    {
+        if (_shadowDistOverride.HasValue)
+        {
+            QualitySettings.shadowDistance = _shadowDistOverride.Value;
+        }
     }
 
     private void InstallGlobalConfigWatchers()
@@ -244,6 +287,10 @@ internal sealed class CoreDomain : ITelemetryDomain
 
     private sealed class UnityQualityMutator : IMutatorHandler
     {
+        private readonly CoreDomain _owner;
+
+        public UnityQualityMutator(CoreDomain owner) => _owner = owner;
+
         public string Prefix => "unity:QualitySettings.";
         public string Description => "Live Unity QualitySettings mutator (shadowCascades, shadowDistance, shadowResolution, shadows, lodBias, maximumLODLevel, pixelLightCount, vSyncCount).";
 
@@ -273,7 +320,7 @@ internal sealed class CoreDomain : ITelemetryDomain
             switch (prop.ToLowerInvariant())
             {
                 case "shadowcascades": QualitySettings.shadowCascades = (int)ConvertTokenToType(value, typeof(int)); break;
-                case "shadowdistance": QualitySettings.shadowDistance = (float)ConvertTokenToType(value, typeof(float)); break;
+                case "shadowdistance": _owner.SetShadowDistanceOverride((float)ConvertTokenToType(value, typeof(float))); break;
                 case "shadowresolution": QualitySettings.shadowResolution = (ShadowResolution)ConvertTokenToType(value, typeof(ShadowResolution)); break;
                 case "shadows": QualitySettings.shadows = (ShadowQuality)ConvertTokenToType(value, typeof(ShadowQuality)); break;
                 case "lodbias": QualitySettings.lodBias = (float)ConvertTokenToType(value, typeof(float)); break;
@@ -290,7 +337,10 @@ internal sealed class CoreDomain : ITelemetryDomain
             switch (prop.ToLowerInvariant())
             {
                 case "shadowcascades": QualitySettings.shadowCascades = (int)savedState; break;
-                case "shadowdistance": QualitySettings.shadowDistance = (float)savedState; break;
+                case "shadowdistance":
+                    _owner.ClearShadowDistanceOverride();
+                    QualitySettings.shadowDistance = (float)savedState;
+                    break;
                 case "shadowresolution": QualitySettings.shadowResolution = (ShadowResolution)savedState; break;
                 case "shadows": QualitySettings.shadows = (ShadowQuality)savedState; break;
                 case "lodbias": QualitySettings.lodBias = (float)savedState; break;

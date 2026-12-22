@@ -614,6 +614,46 @@ internal static class CrashSymbolizer
         return true;
     }
 
+    internal static bool TryResolveGameAssemblyRvaOffline(
+        ulong targetRva,
+        out string cleanSymbol,
+        out string assemblyName,
+        string sptRoot = null)
+    {
+        cleanSymbol = null;
+        assemblyName = null;
+        if (targetRva == 0) return false;
+
+        string root = string.IsNullOrWhiteSpace(sptRoot) ? HostPaths.ResolveSptRoot() : sptRoot;
+        string methodDb = HostPaths.FindMethodAddressToTokenDb(root);
+        if (!string.IsNullOrEmpty(methodDb) && TryResolveFromMethodTokenDb(methodDb, targetRva, out string dbSym, out string dbAsm))
+        {
+            const string prefix = "GameAssembly.dll!";
+            cleanSymbol = dbSym.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                ? dbSym.Substring(prefix.Length)
+                : dbSym;
+            assemblyName = dbAsm;
+            return true;
+        }
+
+        string methodsTsv = HostPaths.FindIl2CppMethodsTsv();
+        if (!string.IsNullOrEmpty(methodsTsv))
+        {
+            var entries = LoadIl2CppTsvCached(methodsTsv);
+            if (TryResolveIl2CppRva(entries, targetRva, out string tsvSym))
+            {
+                const string prefix = "GameAssembly.dll!";
+                cleanSymbol = tsvSym.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                    ? tsvSym.Substring(prefix.Length)
+                    : tsvSym;
+                assemblyName = null;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     internal static void SymbolizeGameAssemblyFramesFromDb(List<CrashFrameDto> stack, string dbPath)
     {
         if (stack == null || stack.Count == 0 || string.IsNullOrWhiteSpace(dbPath)) return;

@@ -8,6 +8,8 @@ using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
 using EFT.EnvironmentEffect;
+using EFT.Settings;
+using EFT.Settings.Graphics;
 using EFT.Weather;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
@@ -18,6 +20,7 @@ using RenderStackStructure.Core;
 using RenderStackStructure.DistantShadowsStructure;
 using RenderStackStructure.HiZGpuCullingStructure;
 using RenderStackStructure.PbrSkyStructure;
+using RenderStackStructure.SsrStructure;
 using RenderStackStructure.Volumes;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -1361,17 +1364,45 @@ internal sealed class RenderStackDomain : ITelemetryDomain
         var stacks = CollectActiveRenderStacks(allowSceneScan);
         string camMgrType = null;
         bool? usesDlss = null;
-        bool? ssrEnabled = null;
+        bool? camMgrSsrEnabled = null;
+        bool? rsSsrEnabled = null;
+        string rsSsrQuality = null;
+        string settingsSsrMode = null;
+        bool? settingsSsrEnabled = null;
         try
         {
             if (CameraManager.Exist && CameraManager.Instance != null)
             {
                 camMgrType = GetIl2CppRuntimeClassName(CameraManager.Instance as Il2CppObjectBase);
                 usesDlss = CameraManager.Instance.UsesDLSSUpscaler();
-                ssrEnabled = CameraManager.Instance.GetSSREnabled();
+                camMgrSsrEnabled = CameraManager.Instance.GetSSREnabled();
             }
         }
         catch { }
+
+        try
+        {
+            var rsSsr = stacks.Count > 0 ? FindFeature<ScreenSpaceReflections>(stacks[0]) : null;
+            if (rsSsr != null)
+            {
+                rsSsrEnabled = rsSsr.IsEnabled;
+                rsSsrQuality = rsSsr.Quality.ToString();
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (Singleton<SettingsManager>.Instantiated && Singleton<SettingsManager>.Instance?.Graphics?.Settings?.SSR != null)
+            {
+                var ssrVal = Singleton<SettingsManager>.Instance.Graphics.Settings.SSR.Value;
+                settingsSsrMode = ssrVal.ToString();
+                settingsSsrEnabled = ssrVal != ESSRMode.Off;
+            }
+        }
+        catch { }
+
+        bool? ssrEnabled = rsSsrEnabled ?? settingsSsrEnabled ?? camMgrSsrEnabled;
 
         var stackRows = new List<object>(stacks.Count);
         for (int sIdx = 0; sIdx < stacks.Count; sIdx++)
@@ -1522,6 +1553,8 @@ internal sealed class RenderStackDomain : ITelemetryDomain
             camera_manager_type = camMgrType,
             uses_dlss_upscaler = usesDlss,
             ssr_enabled = ssrEnabled,
+            ssr_quality = rsSsrQuality ?? settingsSsrMode,
+            camera_manager_ssr_enabled = camMgrSsrEnabled,
             stack_count = stacks.Count,
             stacks = stackRows
         };

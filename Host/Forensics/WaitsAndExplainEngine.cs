@@ -90,6 +90,7 @@ internal sealed class ParsedXperfButterfly
     public List<ButterflyModuleEntry> ModulesExcl { get; set; } = new();
     public List<ButterflyModuleEntry> ModulesIncl { get; set; } = new();
     public List<ButterflyFunctionEntry> Functions { get; set; } = new();
+    public List<ButterflyFunctionEntry> FunctionsExcl { get; set; } = new();
 }
 
 /// <summary>
@@ -605,6 +606,28 @@ internal static class WaitsAndExplainEngine
         if (!string.IsNullOrEmpty(analysis.DiagnosticError))
             sb.Append("> **[WARN]** ").Append(analysis.DiagnosticError).Append("\n\n");
 
+        if (analysis.Wakers.Count > 0 && resolvedTid == mainTid)
+        {
+            var topWaker = analysis.Wakers[0];
+            bool isKnownRender = renderTid > 0 && topWaker.Tid == renderTid;
+            bool isDominantEftThread = topWaker.Tid > 0 && topWaker.Tid != resolvedTid
+                && topWaker.Process.IndexOf("EscapeFromTarkov", StringComparison.OrdinalIgnoreCase) >= 0
+                && topWaker.PctOfWindow >= 15.0;
+            if (isKnownRender || isDominantEftThread)
+            {
+                string roleNote = isKnownRender
+                    ? "Unity RenderThread"
+                    : "likely Unity RenderThread / GfxDeviceWorker driving PresentWait";
+                sb.Append("> **[BOTTLENECK]** MainThread spent **").Append(topWaker.PctOfWindow.ToString("F2"))
+                  .Append("%** of the window (").Append(topWaker.TotalOffCpuMs.ToString("F2"))
+                  .Append(" ms across ").Append(topWaker.WakeCount).Append(" wakes, avg ")
+                  .Append(topWaker.AvgWaitUs.ToString("F1")).Append(" us, max ")
+                  .Append(topWaker.MaxGapMs.ToString("F2")).Append(" ms) blocked on `")
+                  .Append(topWaker.Process).Append("` TID ").Append(topWaker.Tid)
+                  .Append(" (").Append(roleNote).Append(").\n\n");
+            }
+        }
+
         if (analysis.Wakers.Count > 0)
         {
             sb.Append("## Top Wakers by Total Off-CPU Time (All Intervals)\n\n");
@@ -704,7 +727,45 @@ internal static class WaitsAndExplainEngine
         ParseModuleTable(ExtractTable(html, "TblMI"), parsed.ModulesIncl);
         parsed.TotalSamples = parsed.ModulesExcl.Sum(m => m.Samples);
 
-        // Parse TblSI (uni-inclusive non-inflated function totals)
+        static ulong TryParseRvaCell(List<string> tds, int idx)
+        {
+            if (idx < 0 || idx >= tds.Count) return 0UL;
+            string s = tds[idx].Trim();
+            if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) s = s.Substring(2);
+            return ulong.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong v) ? v : 0UL;
+        }
+
+        static void NormalizeFunctionIdentity(string rawName, ulong rva, out string normName, out string mod, out string sym)
+        {
+            SplitModuleSymbol(rawName, out mod, out sym);
+            if (rva > 0 && (string.Equals(sym, "***unknown***", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(sym)))
+            {
+                if (string.Equals(mod, "GameAssembly.dll", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(mod, "GameAssembly", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (CrashSymbolizer.TryResolveGameAssemblyRvaOffline(rva, out string ilSym, out string ilAsm))
+                    {
+                        mod = !string.IsNullOrEmpty(ilAsm) ? $"IL2CPP:{ilAsm}" : "IL2CPP";
+                        sym = ilSym;
+                        normName = $"{mod}!{sym}";
+                        return;
+                    }
+                    mod = "GameAssembly.dll";
+                    sym = $"+0x{rva:X}";
+                    normName = $"{mod}!{sym}";
+                    return;
+                }
+                if (!string.IsNullOrEmpty(mod) && !string.Equals(mod, "***unknown***", StringComparison.OrdinalIgnoreCase))
+                {
+                    sym = $"+0x{rva:X}";
+                    normName = $"{mod}!{sym}";
+                    return;
+                }
+            }
+            normName = rawName;
+        }
+
+        // Parse TblSI (uni-inclusive non-inflated function totals; col 4 is base RVA hex)
         var byName = new Dictionary<string, ButterflyFunctionEntry>(StringComparer.OrdinalIgnoreCase);
         string siTable = ExtractTable(html, "TblSI");
         if (!string.IsNullOrEmpty(siTable))
@@ -715,20 +776,30 @@ internal static class WaitsAndExplainEngine
                 if (tds.Count < 4 || string.IsNullOrEmpty(tds[0])) continue;
                 double incl = ParseNum(tds[1]);
                 if (incl <= 0) continue;
-                SplitModuleSymbol(tds[0], out string mod, out string sym);
-                var fn = new ButterflyFunctionEntry
+                ulong rva = TryParseRvaCell(tds, 4);
+                NormalizeFunctionIdentity(tds[0], rva, out string normName, out string mod, out string sym);
+                if (!byName.TryGetValue(normName, out var existing))
                 {
-                    Name = tds[0],
-                    Module = mod,
-                    Symbol = sym,
-                    Inclusive = incl,
-                    Pct = ParsePct(tds[2]),
-                    Exclusive = ParseNum(tds[3])
-                };
-                if (!byName.ContainsKey(fn.Name))
-                {
-                    byName[fn.Name] = fn;
+                    var fn = new ButterflyFunctionEntry
+                    {
+                        Name = normName,
+                        Module = mod,
+                        Symbol = sym,
+                        Inclusive = incl,
+                        Pct = ParsePct(tds[2]),
+                        Exclusive = ParseNum(tds[3])
+                    };
+                    byName[normName] = fn;
                     parsed.Functions.Add(fn);
+                }
+                else
+                {
+                    if (incl > existing.Inclusive)
+                    {
+                        existing.Inclusive = incl;
+                        existing.Pct = ParsePct(tds[2]);
+                    }
+                    existing.Exclusive += ParseNum(tds[3]);
                 }
             }
         }
@@ -758,19 +829,20 @@ internal static class WaitsAndExplainEngine
                 {
                     double incl = ParseNum(tds[1]);
                     if (incl <= 0 || string.IsNullOrEmpty(tds[0])) { cur = null; continue; }
-                    if (!byName.TryGetValue(tds[0], out cur))
+                    ulong rva = TryParseRvaCell(tds, 5);
+                    NormalizeFunctionIdentity(tds[0], rva, out string normName, out string mod, out string sym);
+                    if (!byName.TryGetValue(normName, out cur))
                     {
-                        SplitModuleSymbol(tds[0], out string mod, out string sym);
                         cur = new ButterflyFunctionEntry
                         {
-                            Name = tds[0],
+                            Name = normName,
                             Module = mod,
                             Symbol = sym,
                             Inclusive = incl,
                             Pct = ParsePct(tds[2]),
                             Exclusive = ParseNum(tds[4])
                         };
-                        byName[cur.Name] = cur;
+                        byName[normName] = cur;
                         parsed.Functions.Add(cur);
                     }
                 }
@@ -787,6 +859,43 @@ internal static class WaitsAndExplainEngine
                     cur.Callees.Add(new ButterflyNeighborEntry { Name = nm, Hits = ParseNum(tds[1]), Pct = ParsePct(tds[2]) });
                 }
             }
+        }
+
+        // Parse TblSE (Functions by Exclusive Hits; cols: 0=name, 1=excl, 2=pct, 3=incl, 4=base RVA hex)
+        string seTable = ExtractTable(html, "TblSE");
+        if (!string.IsNullOrEmpty(seTable))
+        {
+            var exclByName = new Dictionary<string, ButterflyFunctionEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (Match m in TrRowRx.Matches(seTable))
+            {
+                var tds = ReadCells(m.Groups[2].Value);
+                if (tds.Count < 4 || string.IsNullOrEmpty(tds[0])) continue;
+                double excl = ParseNum(tds[1]);
+                if (excl <= 0) continue;
+                ulong rva = TryParseRvaCell(tds, 4);
+                NormalizeFunctionIdentity(tds[0], rva, out string normName, out string mod, out string sym);
+                if (!exclByName.TryGetValue(normName, out var exFn))
+                {
+                    exFn = new ButterflyFunctionEntry
+                    {
+                        Name = normName,
+                        Module = mod,
+                        Symbol = sym,
+                        Exclusive = excl,
+                        Pct = ParsePct(tds[2]),
+                        Inclusive = ParseNum(tds[3])
+                    };
+                    exclByName[normName] = exFn;
+                    parsed.FunctionsExcl.Add(exFn);
+                }
+                else
+                {
+                    exFn.Exclusive += excl;
+                    exFn.Pct = Math.Round(exFn.Pct + ParsePct(tds[2]), 2);
+                    if (ParseNum(tds[3]) > exFn.Inclusive) exFn.Inclusive = ParseNum(tds[3]);
+                }
+            }
+            parsed.FunctionsExcl.Sort((a, b) => b.Exclusive.CompareTo(a.Exclusive));
         }
 
         parsed.Functions.Sort((a, b) => b.Inclusive.CompareTo(a.Inclusive));
@@ -1033,6 +1142,27 @@ internal static class WaitsAndExplainEngine
             }
         }
 
+        // Offline GameAssembly.dll IL2CPP fallback from TblSE when live /jit/resolve was unavailable or skipped
+        bool usedOfflineGameAsmExcl = false;
+        if (gameAsmModCounts.Count == 0 && parsed.FunctionsExcl.Count > 0)
+        {
+            foreach (var ef in parsed.FunctionsExcl)
+            {
+                bool isIl2Cpp = ef.Module.StartsWith("IL2CPP", StringComparison.OrdinalIgnoreCase);
+                bool isRawGa = ef.Module.Equals("GameAssembly.dll", StringComparison.OrdinalIgnoreCase)
+                    || ef.Module.Equals("GameAssembly", StringComparison.OrdinalIgnoreCase);
+                if (!isIl2Cpp && !isRawGa) continue;
+
+                int hits = Math.Max(1, (int)Math.Round(ef.Exclusive));
+                string modBucket = isIl2Cpp ? ef.Module : "GameAssembly.dll (runtime/native)";
+                gameAsmModCounts[modBucket] = gameAsmModCounts.TryGetValue(modBucket, out int cm) ? cm + hits : hits;
+                var sk = (modBucket, ef.Symbol);
+                gameAsmSymCounts[sk] = gameAsmSymCounts.TryGetValue(sk, out int cs) ? cs + hits : hits;
+                if (isIl2Cpp) jitResolvedCount++;
+                usedOfflineGameAsmExcl = true;
+            }
+        }
+
         // 4. Split ***unknown*** and GameAssembly.dll exclusive buckets independently so neither double-counts or cross-scales
         double totalMainSamples = parsed.TotalSamples > 0 ? parsed.TotalSamples : winMainSamples;
         var mergedModExcl = new List<ButterflyModuleEntry>();
@@ -1053,9 +1183,11 @@ internal static class WaitsAndExplainEngine
         double unkScale = (unknownBucketSamples > 0.0 && winUnkSamples > 0)
             ? unknownBucketSamples / winUnkSamples
             : (winMainSamples > 0 && totalMainSamples > 0 ? totalMainSamples / winMainSamples : 1.0);
-        double gameAsmScale = (gameAsmBucketSamples > 0.0 && winGameAsmSamples > 0)
-            ? gameAsmBucketSamples / winGameAsmSamples
-            : (winMainSamples > 0 && totalMainSamples > 0 ? totalMainSamples / winMainSamples : 1.0);
+        double gameAsmScale = usedOfflineGameAsmExcl
+            ? 1.0
+            : ((gameAsmBucketSamples > 0.0 && winGameAsmSamples > 0)
+                ? gameAsmBucketSamples / winGameAsmSamples
+                : (winMainSamples > 0 && totalMainSamples > 0 ? totalMainSamples / winMainSamples : 1.0));
 
         void AppendScaledModules(Dictionary<string, int> modTotals, double scale, double fallbackBucket, string fallbackLabel)
         {
@@ -1129,9 +1261,10 @@ internal static class WaitsAndExplainEngine
             mergedModExcl.Take(30).ToList(),
             parsed.ModulesIncl.Take(30).ToList(),
             parsed.Functions.Take(150).ToList(),
-            topJitExcl);
+            topJitExcl,
+            parsed.FunctionsExcl.Take(80).ToList());
 
-        summaryNote = $"PID={pid}, MainTID={mainTid}, native={parsed.Functions.Count} funcs, jit={jitResolvedCount}/{jitRequested} IPs resolved, threads={threads.Count}";
+        summaryNote = $"PID={pid}, MainTID={mainTid}, native={parsed.Functions.Count} funcs, excl={parsed.FunctionsExcl.Count}, jit={jitResolvedCount}/{jitRequested} IPs resolved, threads={threads.Count}";
         return true;
     }
 
@@ -1146,7 +1279,8 @@ internal static class WaitsAndExplainEngine
         List<ButterflyModuleEntry> modulesExcl,
         List<ButterflyModuleEntry> modulesIncl,
         List<ButterflyFunctionEntry> topInclusive,
-        List<ButterflyFunctionEntry> topJitExclusive)
+        List<ButterflyFunctionEntry> topJitExclusive,
+        List<ButterflyFunctionEntry> topExclusive = null)
     {
         using var fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None);
         using var w = new Utf8JsonWriter(fs, new JsonWriterOptions { Indented = true });
@@ -1236,6 +1370,8 @@ internal static class WaitsAndExplainEngine
         WriteModules(w, "modules_excl", modulesExcl);
         WriteModules(w, "modules_incl", modulesIncl);
         WriteFunctions(w, "top_inclusive", topInclusive);
+        if (topExclusive != null && topExclusive.Count > 0)
+            WriteFunctions(w, "top_exclusive", topExclusive);
         WriteFunctions(w, "top_jit_exclusive", topJitExclusive);
 
         w.WriteEndObject();
@@ -1258,38 +1394,84 @@ internal static class WaitsAndExplainEngine
         }
     }
 
-    public static string QueryButterfly(CaptureHandle cap, string symbolRegex, string moduleFilter, bool callers, bool callees, int topN = 20)
+    public static string QueryButterfly(CaptureHandle cap, string symbolRegex, string moduleFilter, bool callers, bool callees, int topN = 20, bool regenerate = false)
     {
-        using var doc = cap.ReadJson("etw_butterfly.json");
-        if (doc == null) return $"No etw_butterfly.json found in '{cap.CaptureId}'.\n";
-
-        var sb = new StringBuilder(2048);
-        sb.Append("# ETW Butterfly: `").Append(cap.CaptureId).Append("`\n\n");
-        var r = doc.RootElement;
-        var symRx = !string.IsNullOrEmpty(symbolRegex) ? new Regex(symbolRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled, UserRegexTimeout) : null;
-
-        if (symRx == null && string.IsNullOrEmpty(moduleFilter)
-            && r.TryGetProperty("threads", out var thArr) && thArr.ValueKind == JsonValueKind.Array && thArr.GetArrayLength() > 0)
+        string tempRegenPath = null;
+        string regenNote = null;
+        JsonDocument doc = null;
+        try
         {
-            RenderThreadCpuTable(sb, thArr, Math.Min(topN, 12));
-        }
+            if (!regenerate)
+                doc = cap.ReadJson("etw_butterfly.json");
 
-        // Safely support BOTH list and dict schemas for modules_excl / modules_incl!
-        if (!string.IsNullOrEmpty(moduleFilter) || (symRx == null && !callers && !callees))
+            bool isEmpty = doc == null || (doc.RootElement.TryGetProperty("total_main_samples", out var tms) && tms.TryGetDouble(out double tv) && tv <= 0.0);
+            if ((regenerate || isEmpty) && cap.FileExists("trace.etl"))
+            {
+                doc?.Dispose();
+                doc = null;
+                string etlPath = cap.MaterializeFileToDisk("trace.etl");
+                if (!string.IsNullOrEmpty(etlPath) && File.Exists(etlPath))
+                {
+                    var (_, _, mainTid, _) = ReadEtwAlignment(cap);
+                    int pid = ReadCapturePid(cap);
+                    var frames = cap.ReadFrames();
+                    double durSec = frames.Count >= 2 ? Math.Max(0.0, frames[frames.Count - 1].TimeS - frames[0].TimeS) : 0.0;
+                    string outPath = !string.IsNullOrEmpty(cap.DirectoryPath)
+                        ? Path.Combine(cap.DirectoryPath, "etw_butterfly.json")
+                        : (tempRegenPath = Path.Combine(Path.GetTempPath(), $"odt_bf_{Guid.NewGuid():N}.json"));
+                    if (GenerateEtwButterflyJson(etlPath, outPath, pid, mainTid, durSec, liveJitResolver: null, out regenNote)
+                        && File.Exists(outPath))
+                    {
+                        doc = JsonDocument.Parse(File.ReadAllText(outPath, Encoding.UTF8));
+                    }
+                }
+            }
+
+            if (doc == null)
+                return $"No etw_butterfly.json found in '{cap.CaptureId}'{(regenNote != null ? $" ({regenNote})" : string.Empty)}.\n";
+
+            var sb = new StringBuilder(2048);
+            sb.Append("# ETW Butterfly: `").Append(cap.CaptureId).Append("`\n\n");
+            if (!string.IsNullOrEmpty(regenNote))
+                sb.Append("_Regenerated offline from `trace.etl`: ").Append(regenNote).Append("_\n\n");
+
+            var r = doc.RootElement;
+            var symRx = !string.IsNullOrEmpty(symbolRegex) ? new Regex(symbolRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled, UserRegexTimeout) : null;
+
+            if (symRx == null && string.IsNullOrEmpty(moduleFilter)
+                && r.TryGetProperty("threads", out var thArr) && thArr.ValueKind == JsonValueKind.Array && thArr.GetArrayLength() > 0)
+            {
+                RenderThreadCpuTable(sb, thArr, Math.Min(topN, 12));
+            }
+
+            // Safely support BOTH list and dict schemas for modules_excl / modules_incl!
+            if (!string.IsNullOrEmpty(moduleFilter) || (symRx == null && !callers && !callees))
+            {
+                RenderModuleTable(sb, r, "modules_excl", "Exclusive by Module", moduleFilter, topN);
+                RenderModuleTable(sb, r, "modules_incl", "Inclusive by Module", moduleFilter, topN);
+            }
+
+            if (r.TryGetProperty("top_exclusive", out var topExcl) && topExcl.ValueKind == JsonValueKind.Array && topExcl.GetArrayLength() > 0)
+                RenderSymbolList(sb, topExcl, "Top Exclusive Hotspots (All Modules)", symRx, moduleFilter, false, false, topN);
+
+            if (r.TryGetProperty("top_inclusive", out var topIncl) && topIncl.ValueKind == JsonValueKind.Array)
+                RenderSymbolList(sb, topIncl, "Top Inclusive Symbols", symRx, moduleFilter, callers, callees, topN);
+            else if (r.TryGetProperty("symbols", out var syms) && syms.ValueKind == JsonValueKind.Array)
+                RenderSymbolList(sb, syms, "Symbols", symRx, moduleFilter, callers, callees, topN);
+
+            if (r.TryGetProperty("top_jit_exclusive", out var topJit) && topJit.ValueKind == JsonValueKind.Array && topJit.GetArrayLength() > 0)
+                RenderSymbolList(sb, topJit, "Top IL2CPP / JIT & Native Cave Hotspots (Exclusive)", symRx, moduleFilter, false, false, topN);
+
+            return sb.ToString();
+        }
+        finally
         {
-            RenderModuleTable(sb, r, "modules_excl", "Exclusive by Module", moduleFilter, topN);
-            RenderModuleTable(sb, r, "modules_incl", "Inclusive by Module", moduleFilter, topN);
+            doc?.Dispose();
+            if (!string.IsNullOrEmpty(tempRegenPath))
+            {
+                try { File.Delete(tempRegenPath); } catch { }
+            }
         }
-
-        if (r.TryGetProperty("top_inclusive", out var topIncl) && topIncl.ValueKind == JsonValueKind.Array)
-            RenderSymbolList(sb, topIncl, "Top Inclusive Symbols", symRx, moduleFilter, callers, callees, topN);
-        else if (r.TryGetProperty("symbols", out var syms) && syms.ValueKind == JsonValueKind.Array)
-            RenderSymbolList(sb, syms, "Symbols", symRx, moduleFilter, callers, callees, topN);
-
-        if (r.TryGetProperty("top_jit_exclusive", out var topJit) && topJit.ValueKind == JsonValueKind.Array && topJit.GetArrayLength() > 0)
-            RenderSymbolList(sb, topJit, "Top IL2CPP / JIT & Native Cave Hotspots (Exclusive)", symRx, moduleFilter, false, false, topN);
-
-        return sb.ToString();
     }
 
     private static void RenderThreadCpuTable(StringBuilder sb, JsonElement arr, int topN)

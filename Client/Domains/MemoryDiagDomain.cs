@@ -347,10 +347,10 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         double coreClrFragmentedMb = Math.Round(gcInfo.FragmentedBytes / BytesPerMb, 2);
         double coreClrPausePct = Math.Round(gcInfo.PauseTimePercentage, 2);
 
-        // Layer 3: Il2CppObjectPool wrapper pressure
+        // Layer 3: Il2CppObjectPool wrapper pressure (threshold >250k avoids false alarms right after full-scene 100k+ renderer/LOD scans)
         bool hasPool = Il2CppSymbolResolver.TryReadObjectPoolStats(
             out int poolCached, out int poolLiveCached, out int poolDisplaced, out int poolLiveDisplaced);
-        if (hasPool && poolLiveCached > 50000)
+        if (hasPool && poolLiveCached > 250000)
         {
             anomalies.Add($"IL2CPP_OBJECT_POOL_HIGH:{poolLiveCached}");
         }

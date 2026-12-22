@@ -1007,10 +1007,18 @@ internal sealed class GpuProbeRunner
         }
         catch { }
 
-        if (caller == "(unknown)" && Il2CppSymbolResolver.TryCaptureNativeCaller(out string nativeSym, out string nativeAsm))
+        if (caller == "(unknown)")
         {
-            ownerAsm = !string.IsNullOrEmpty(nativeAsm) ? $"IL2CPP:{nativeAsm}" : "GameAssembly.dll";
-            caller = nativeSym;
+            if (Il2CppSymbolResolver.TryCaptureNativeCaller(out string nativeSym, out string nativeAsm))
+            {
+                ownerAsm = !string.IsNullOrEmpty(nativeAsm) ? $"IL2CPP:{nativeAsm}" : "GameAssembly.dll";
+                caller = nativeSym;
+            }
+            else
+            {
+                ownerAsm = "EFT/IL2CPP";
+                caller = "(EFT/IL2CPP native)";
+            }
         }
 
         string key = $"{ownerAsm}|{caller}|{op}";

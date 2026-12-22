@@ -293,6 +293,8 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         }
 
         double budgetMinusDesiredMb = Math.Round(budgetMb - desiredTexMb, 2);
+        double dlssParamsMipBias = 0.0;
+        try { dlssParamsMipBias = Math.Round(Shader.GetGlobalVector("_DLSSParams").x, 3); } catch { }
 
         return new
         {
@@ -316,6 +318,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 max_file_io_requests = maxIo,
                 add_all_cameras = addAllCameras,
                 global_mip_limit = globalMipLimit,
+                dlss_params_mip_bias = dlssParamsMipBias,
                 async_upload_time_slice_ms = uploadSliceMs,
                 async_upload_buffer_size_mb = uploadBufMb,
                 discard_unused_mips = discardUnused,
@@ -744,6 +747,8 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         var allTex = Resources.FindObjectsOfTypeAll<Texture2D>();
         int total2d = 0, streaming2d = 0, nonStreaming2d = 0, readableNonStreaming2d = 0;
         int degradedCount = 0, lowDesired512PlusCount = 0, pinnedLoadAllCount = 0;
+        int biased2dCount = 0;
+        float minMipBias = float.PositiveInfinity, maxMipBias = float.NegativeInfinity;
         long streamingLoadedEstBytes = 0, streamingFullEstBytes = 0, nonStreamingEstBytes = 0, readableNonStreamingEstBytes = 0;
 
         var degraded = new List<DegradedTexInfo>(64);
@@ -755,6 +760,13 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             if (tex == null) continue;
 
             total2d++;
+            float texMipBias = tex.mipMapBias;
+            if (texMipBias != 0f)
+            {
+                biased2dCount++;
+                if (texMipBias < minMipBias) minMipBias = texMipBias;
+                if (texMipBias > maxMipBias) maxMipBias = texMipBias;
+            }
             int w = tex.width;
             int h = tex.height;
             int mips = tex.mipmapCount;
@@ -873,6 +885,12 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
             cubemap_est_mb = Math.Round(cubeEstBytes / BytesPerMb, 2),
             render_texture_created_count = createdRtCount,
             render_texture_est_mb = Math.Round(rtEstBytes / BytesPerMb, 2),
+            mip_map_bias = new
+            {
+                biased_count = biased2dCount,
+                min = biased2dCount > 0 ? Math.Round(minMipBias, 3) : 0.0,
+                max = biased2dCount > 0 ? Math.Round(maxMipBias, 3) : 0.0
+            },
             degraded_streaming_count = degradedCount,
             low_desired_512plus_count = lowDesired512PlusCount,
             pinned_load_all_mips_count = pinnedLoadAllCount,

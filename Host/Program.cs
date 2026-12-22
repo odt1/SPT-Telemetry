@@ -367,11 +367,12 @@ internal static class Program
         string mod = GetOpt(args, "--module");
         bool callers = HasFlag(args, "--callers");
         bool callees = HasFlag(args, "--callees");
+        bool regenerate = HasFlag(args, "--regenerate");
         int topN = GetIntOpt(args, "--top", 20);
         string outPath = GetOpt(args, "--out", "-o");
 
         using var cap = CaptureHandle.Open(target);
-        WriteOutput(WaitsAndExplainEngine.QueryButterfly(cap, sym, mod, callers, callees, topN), outPath);
+        WriteOutput(WaitsAndExplainEngine.QueryButterfly(cap, sym, mod, callers, callees, topN, regenerate), outPath);
         return 0;
     }
 

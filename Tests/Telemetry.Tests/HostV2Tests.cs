@@ -601,13 +601,30 @@ internal static class HostV2Tests
 
         string mipSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"), Encoding.UTF8);
         assert(mipSrc.Contains("ReadMinimumMipmapLevel(tex)", StringComparison.Ordinal) &&
-               mipSrc.Contains("_minimumMipUnsupported", StringComparison.Ordinal),
-            "MipStreamingDomain must guard stripped Unity 6 Texture2D.minimumMipmapLevel icall via sticky helper");
+               mipSrc.Contains("_minimumMipUnsupported", StringComparison.Ordinal) &&
+               mipSrc.Contains("dlss_params_mip_bias", StringComparison.Ordinal) &&
+               mipSrc.Contains("mip_map_bias", StringComparison.Ordinal),
+            "MipStreamingDomain must guard stripped Unity 6 Texture2D.minimumMipmapLevel icall and expose DLSS/Texture mipMapBias stats");
 
         string rsSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderStackDomain.cs"), Encoding.UTF8);
         assert(!rsSrc.Contains("var legacyDs = FindLegacyDistantShadow(", StringComparison.Ordinal) &&
-               rsSrc.Contains("rsDs == null ? FindLegacyDistantShadow(", StringComparison.Ordinal),
-            "RenderStackDomain must skip FindLegacyDistantShadow scene scan when RenderStack.DistantShadows is present");
+               rsSrc.Contains("rsDs == null ? FindLegacyDistantShadow(", StringComparison.Ordinal) &&
+               rsSrc.Contains("FindFeature<ScreenSpaceReflections>", StringComparison.Ordinal) &&
+               rsSrc.Contains("ssr_quality", StringComparison.Ordinal),
+            "RenderStackDomain must skip FindLegacyDistantShadow when RenderStack.DistantShadows exists and read RenderStack SSR/SettingsManager");
+
+        string coreSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "CoreDomain.cs"), Encoding.UTF8);
+        assert(coreSrc.Contains("SetShadowDistanceOverride", StringComparison.Ordinal) &&
+               coreSrc.Contains("OnPreCullApplyShadowDistance", StringComparison.Ordinal),
+            "CoreDomain must guard QualitySettings.shadowDistance mutations on Camera.onPreCull against EnvironmentManager.Update()");
+
+        string gpuSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "GpuProbeRunner.cs"), Encoding.UTF8);
+        assert(gpuSrc.Contains("(EFT/IL2CPP native)", StringComparison.Ordinal),
+            "GpuProbeRunner must label unresolved IL2CPP native callers cleanly");
+
+        string memSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MemoryDiagDomain.cs"), Encoding.UTF8);
+        assert(memSrc.Contains("poolLiveCached > 250000", StringComparison.Ordinal),
+            "MemoryDiagDomain IL2CPP_OBJECT_POOL_HIGH threshold must be > 250000 to avoid transient post-scan false positives on Streets");
 
         string wprpBuf = File.ReadAllText(Path.Combine(modRoot, "tools", "eft_cpu.wprp"), Encoding.UTF8);
         assert(wprpBuf.Contains("SystemCollector_ODT_EFT\" Name=\"NT Kernel Logger\">\r\n      <BufferSize Value=\"1024\"/>\r\n      <Buffers Value=\"512\"/>", StringComparison.Ordinal) ||
@@ -690,10 +707,16 @@ internal static class HostV2Tests
             <tr><td><p>UnityPlayer.dll</p></td><td>900</td><td>90.00%</td></tr>
             </tbody></table>
             <a id='TblSI'><h2>Functions by UniInclusive Hits</h2></a><table><tbody>
-            <tr><td><a>UnityPlayer.dll</a>!<a>PlayerLoop</a></td><td>900</td><td>90.00%</td><td>5</td></tr>
+            <tr><td><a>UnityPlayer.dll</a>!<a>PlayerLoop</a></td><td>900</td><td>90.00%</td><td>5</td><td>0x01000000</td></tr>
+            <tr><td><a>UnityPlayer.dll</a>!***unknown***</td><td>200</td><td>20.00%</td><td>200</td><td>0x014dc906</td></tr>
+            <tr><td><a>UnityPlayer.dll</a>!***unknown***</td><td>100</td><td>10.00%</td><td>100</td><td>0x0143aeb4</td></tr>
+            </tbody></table>
+            <a id='TblSE'><h2>Functions by Exclusive Hits</h2></a><table><tbody>
+            <tr><td><a>UnityPlayer.dll</a>!***unknown***</td><td>200</td><td>20.00%</td><td>200</td><td>0x014dc906</td></tr>
+            <tr><td><a>UnityPlayer.dll</a>!***unknown***</td><td>100</td><td>10.00%</td><td>100</td><td>0x0143aeb4</td></tr>
             </tbody></table>
             <a id='TblSN'><h2>Functions by Multi-Inclusive Hits with Callers and Callees</h2></a><table><tbody>
-            <tr><td><a>UnityPlayer.dll</a>!PlayerLoop</td><td>900</td><td>90.00%</td><td></td><td>5</td></tr>
+            <tr><td><a>UnityPlayer.dll</a>!PlayerLoop</td><td>900</td><td>90.00%</td><td></td><td>5</td><td>0x01000000</td></tr>
             <tr class='fi'><td>&nbsp;***itself***</td><td>5</td><td>0.50%</td><td>0.55%</td><td></td></tr>
             <tr class='fd'><td>&nbsp;--&gt; <a>UnityPlayer.dll</a>!<a>ExecutePlayerLoop</a></td><td>895</td><td>89.50%</td><td>99.44%</td><td></td></tr>
             <tr class='fu'><td>&nbsp;&lt;-- <a>UnityPlayer.dll</a>!<a>PerformMainLoop</a></td><td>900</td><td>90.00%</td><td>100.00%</td><td></td></tr>
@@ -702,8 +725,10 @@ internal static class HostV2Tests
             """;
             var parsedBf = WaitsAndExplainEngine.ParseXperfButterflyHtml(sampleHtml);
             assert(parsedBf.ModulesExcl.Count == 2 && Math.Abs(parsedBf.TotalSamples - 1000) < 0.1, "ParseXperfButterflyHtml failed TblME");
-            assert(parsedBf.Functions.Count == 1 && parsedBf.Functions[0].Callers.Count == 1 && parsedBf.Functions[0].Callees.Count == 1,
-                "ParseXperfButterflyHtml failed TblSI/TblSN callers+callees merge");
+            assert(parsedBf.Functions.Count == 3 && parsedBf.Functions[0].Callers.Count == 1 && parsedBf.Functions[0].Callees.Count == 1,
+                $"ParseXperfButterflyHtml must preserve distinct stripped UnityPlayer RVAs (expected 3 funcs, got {parsedBf.Functions.Count})");
+            assert(parsedBf.FunctionsExcl.Count == 2 && parsedBf.FunctionsExcl[0].Name == "UnityPlayer.dll!+0x14DC906" && parsedBf.FunctionsExcl[1].Name == "UnityPlayer.dll!+0x143AEB4",
+                "ParseXperfButterflyHtml must parse TblSE with per-RVA disambiguation");
             assert(parsedBf.Functions[0].Callers[0].Name == "UnityPlayer.dll!PerformMainLoop" && parsedBf.Functions[0].Callees[0].Name == "UnityPlayer.dll!ExecutePlayerLoop",
                 "ParseXperfButterflyHtml stripped <-- / --> incorrectly");
 

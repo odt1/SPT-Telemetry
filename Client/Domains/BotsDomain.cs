@@ -213,7 +213,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 if (ip == null) continue;
                 var uo = ip.TryCast<UnityEngine.Object>();
                 if (uo != null && !uo) continue;
-                var ipBase = ip.TryCast<Il2CppObjectBase>();
+                var ipBase = ip as Il2CppObjectBase;
                 if (mainPlayerPtr != IntPtr.Zero && ipBase != null && ipBase.Pointer == mainPlayerPtr) continue;
 
                 bool isYourPlayer;
@@ -549,7 +549,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                     if (ip == null) continue;
                     var uo = ip.TryCast<UnityEngine.Object>();
                     if (uo != null && !uo) continue;
-                    var ipBase = ip.TryCast<Il2CppObjectBase>();
+                    var ipBase = ip as Il2CppObjectBase;
                     if (localPtr != IntPtr.Zero && ipBase != null && ipBase.Pointer == localPtr) continue;
                     try { if (!ip.IsYourPlayer) { hasRemotePlayer = true; break; } } catch { }
                 }
@@ -840,7 +840,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             if (ip == null) continue;
             var uo = ip.TryCast<UnityEngine.Object>();
             if (uo != null && !uo) continue;
-            var ipBase = ip.TryCast<Il2CppObjectBase>();
+            var ipBase = ip as Il2CppObjectBase;
             if (mainPlayerPtr != IntPtr.Zero && ipBase != null && ipBase.Pointer == mainPlayerPtr) continue;
 
             bool isYourPlayer;

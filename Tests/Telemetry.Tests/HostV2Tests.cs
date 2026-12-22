@@ -392,24 +392,27 @@ internal static class HostV2Tests
         }
 
         string domHelp = CliHelp.GetHelpText("domains");
-        string[] all15Domains =
+        string[] all17Domains =
         {
             "mods", "configs", "player_state", "shadows", "scene", "mipstreaming", "culling",
-            "memory", "bots", "harmony", "leaks", "errors", "hangs", "session_raids", "ui"
+            "memory", "bots", "harmony", "leaks", "errors", "hangs", "session_raids", "ui",
+            "il2cpp", "ue"
         };
-        foreach (string d in all15Domains)
+        foreach (string d in all17Domains)
             assert(domHelp.Contains(d, StringComparison.Ordinal), $"CliHelp 'domains' missing domain '{d}'");
 
         string actHelp = CliHelp.GetHelpText("actions");
-        string[] all19Actions =
+        string[] all25Actions =
         {
             "core/set_config", "core/inspect", "core/screenshot", "core/modprofiler",
             "weather/set", "weather/lock", "raid/pose", "raid/freeze_cam", "raid/ads",
-            "menu/state", "menu/start_raid", "menu/leave_raid",
+            "menu/state", "menu/select_character", "menu/start_raid", "menu/leave_raid",
             "bots/pause_ai", "bots/clear", "bots/spawn",
-            "watchdogs/clear_errors", "ui/capture", "debug/hang", "debug/burst"
+            "watchdogs/clear_errors", "debug/hang", "debug/burst",
+            "il2cpp/resolve_rva", "il2cpp/dump_type",
+            "ue/eval", "ue/inspect", "ue/hooks", "ue/ui"
         };
-        foreach (string a in all19Actions)
+        foreach (string a in all25Actions)
             assert(actHelp.Contains(a, StringComparison.Ordinal), $"CliHelp 'actions' missing action '{a}'");
 
         string mutHelp = CliHelp.GetHelpText("mutators");
@@ -1244,5 +1247,40 @@ internal static class HostV2Tests
             && !uiCs.Contains("HarmonyLib", StringComparison.Ordinal)
             && !uiCs.Contains("GetField(", StringComparison.Ordinal),
             "UiDiagDomain.cs must be passive with zero HarmonyLib hooks and zero GetField on IL2CPP Unity types.");
+
+        // Live-discovered Phase 3 hardening invariants:
+        // 1) Host/Program.cs non-blocking PeekNamedPipe stdin check so open idle harness pipes never hang CLI commands
+        string progCs = File.ReadAllText(Path.Combine(modRoot, "Host", "Program.cs"), Encoding.UTF8);
+        assert(progCs.Contains("HasReadyRedirectedStdin", StringComparison.Ordinal)
+            && progCs.Contains("PeekNamedPipe", StringComparison.Ordinal),
+            "Host/Program.cs must check PeekNamedPipe before reading redirected stdin.");
+
+        // 2) Zero TryCast<Il2CppObjectBase>() anywhere under Client/ (Il2CppObjectBase has no native Il2CppClassPtr)
+        foreach (string csFile in Directory.EnumerateFiles(Path.Combine(modRoot, "Client"), "*.cs", SearchOption.AllDirectories))
+        {
+            string src = File.ReadAllText(csFile, Encoding.UTF8);
+            assert(!src.Contains("TryCast<Il2CppObjectBase>()", StringComparison.Ordinal),
+                $"Client file {Path.GetFileName(csFile)} must not call TryCast<Il2CppObjectBase>() (use 'as Il2CppObjectBase').");
+        }
+
+        // 3) MenuAutomationDomain registers menu/select_character for EFT 1.3.5.1 CharacterSelection screen
+        assert(menuCs.Contains("\"select_character\"", StringComparison.Ordinal)
+            && CliHelp.GetHelpText("actions").Contains("menu/select_character", StringComparison.Ordinal),
+            "MenuAutomationDomain and CliHelp must expose menu/select_character.");
+
+        // 4) MipStreamingDomain uses Material.GetTexturePropertyNameIDs(Il2CppSystem.Collections.Generic.List<int>)
+        //    (avoids parameterless BlittableArrayWrapper.Unmarshal<int>() MemberAccessException and stripped Shader.GetPropertyType)
+        string mipCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"), Encoding.UTF8);
+        assert(!mipCs.Contains("mat.GetTexturePropertyNameIDs()", StringComparison.Ordinal)
+            && mipCs.Contains("new Il2CppSystem.Collections.Generic.List<int>()", StringComparison.Ordinal)
+            && mipCs.Contains("mat.GetTexturePropertyNameIDs(propIds)", StringComparison.Ordinal),
+            "MipStreamingDomain must use mat.GetTexturePropertyNameIDs(Il2CppSystem.Collections.Generic.List<int>) instead of parameterless BlittableArrayWrapper overload.");
+
+        // 5) LeakWatchdogDomain checks live Il2CppObjectPool delta after Gen2 GC before flagging growth
+        string leakCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"), Encoding.UTF8);
+        assert(leakCs.Contains("PoolLiveCachedCount", StringComparison.Ordinal)
+            && leakCs.Contains("il2cpp_pool_live_delta_from_baseline", StringComparison.Ordinal)
+            && leakCs.Contains("GC.Collect(2, GCCollectionMode.Forced", StringComparison.Ordinal),
+            "LeakWatchdogDomain must measure PoolLiveCachedCount delta post-GC before flagging IL2CPP_OBJECT_POOL_GROWTH.");
     }
 }

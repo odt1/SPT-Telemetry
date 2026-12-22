@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using OdtTelemetry.Host.Commands;
@@ -1015,7 +1016,7 @@ internal static class Program
         {
             var pos = GetAllPositionals(args);
             if (pos.Count > 0) code = string.Join(" ", pos);
-            else if (Console.IsInputRedirected) code = Console.In.ReadToEnd();
+            else if (HasReadyRedirectedStdin()) code = Console.In.ReadToEnd();
             else code = string.Empty;
         }
 
@@ -1155,7 +1156,7 @@ internal static class Program
         }
 
         string posPreset = GetPositional(args, 0, jsonTakesValue: true);
-        bool hasCustomSpec = GetOpt(args, "--file") != null || GetOpt(args, "--json") != null || (posPreset == null && Console.IsInputRedirected);
+        bool hasCustomSpec = GetOpt(args, "--file") != null || GetOpt(args, "--json") != null || (posPreset == null && HasReadyRedirectedStdin());
         string preset = posPreset ?? "mods";
         double dur = Math.Clamp(GetDoubleOpt(args, "--duration", 5.0), 0.5, 60.0);
         bool callers = !HasFlag(args, "--no-callers");
@@ -1412,6 +1413,56 @@ internal static class Program
         return LiveOrchestrator.RunBenchAndAnalyze(specBody, wait, asJson, GetOpt(args, "--out", "-o"), allowUi);
     }
 
+    private const int StdInputHandle = -10;
+    private const uint FileTypeDisk = 1;
+    private const uint FileTypePipe = 3;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetFileType(IntPtr hFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PeekNamedPipe(
+        IntPtr hNamedPipe,
+        IntPtr lpBuffer,
+        uint nBufferSize,
+        IntPtr lpBytesRead,
+        out uint lpTotalBytesAvail,
+        IntPtr lpBytesLeftThisMessage);
+
+    private static bool HasReadyRedirectedStdin()
+    {
+        if (!Console.IsInputRedirected) return false;
+        try
+        {
+            IntPtr h = GetStdHandle(StdInputHandle);
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) return false;
+            uint ft = GetFileType(h);
+            if (ft == FileTypeDisk) return true;
+            if (ft == FileTypePipe)
+            {
+                // Poll briefly (<= 15 ms) so fast pipe producers (echo '...' | telem) are caught,
+                // while idle open stdin pipes from non-interactive harnesses never hang.
+                for (int i = 0; i < 4; i++)
+                {
+                    if (!PeekNamedPipe(h, IntPtr.Zero, 0, IntPtr.Zero, out uint avail, IntPtr.Zero))
+                        return false;
+                    if (avail > 0) return true;
+                    if (i < 3) System.Threading.Thread.Sleep(5);
+                }
+                return false;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static string ReadBodyArg(string[] args)
     {
         string file = GetOpt(args, "--file");
@@ -1419,7 +1470,7 @@ internal static class Program
         if (!string.IsNullOrEmpty(file)) return File.ReadAllText(file, Encoding.UTF8);
         string inline = GetOpt(args, "--json");
         if (inline != null) return inline;
-        if (Console.IsInputRedirected)
+        if (HasReadyRedirectedStdin())
         {
             string piped = Console.In.ReadToEnd();
             if (!string.IsNullOrWhiteSpace(piped)) return piped;

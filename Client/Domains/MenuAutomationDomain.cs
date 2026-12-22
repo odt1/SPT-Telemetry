@@ -38,6 +38,92 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
     public void Register(TelemetryRegistry registry)
     {
         registry.RegisterAction("menu", "start_raid", ActionStartRaid, "location", "bot_amount", "difficulty", "side", "time", "bosses", "allow_locked");
+        registry.RegisterAction("menu", "select_character", ActionSelectCharacter, "mode");
+    }
+
+    private object ActionSelectCharacter(JObject body)
+    {
+        var screenCtrl = EftScreenManager.Instance?.CurrentScreenController;
+        var charCtrl = screenCtrl?.TryCast<CharacterSelectionScreen.CharacterSelectionScreenController>();
+        if (charCtrl == null)
+        {
+            string cur = screenCtrl != null ? screenCtrl.ScreenType.ToString() : "None";
+            throw new InvalidOperationException($"Not on CharacterSelection screen (current screen: {cur}).");
+        }
+        if (charCtrl.Data == null || charCtrl.Data.Count == 0)
+        {
+            throw new InvalidOperationException("CharacterSelectionScreenController.Data has no slots.");
+        }
+
+        string modeArg = body?.Value<string>("mode")?.Trim();
+        EGameMode? requestedMode = null;
+        if (!string.IsNullOrWhiteSpace(modeArg))
+        {
+            if (!Enum.TryParse<EGameMode>(modeArg, ignoreCase: true, out var parsed))
+            {
+                throw new ArgumentException($"Unknown EGameMode '{modeArg}'.");
+            }
+            requestedMode = parsed;
+        }
+
+        bool found = false;
+        EGameMode chosenMode = default;
+        CharacterSelectionProfileData chosenProfile = null;
+        var slots = new List<object>();
+
+        foreach (var kv in charCtrl.Data)
+        {
+            var p = kv.Value;
+            bool selectable = p != null && p.HasProfile && p.IsSelectable;
+            slots.Add(new
+            {
+                mode = kv.Key.ToString(),
+                has_profile = p != null && p.HasProfile,
+                is_selectable = p != null && p.IsSelectable,
+                nickname = p?.Nickname,
+                profile_id = p?.ProfileId,
+                level = p?.Level
+            });
+
+            if (requestedMode.HasValue)
+            {
+                if (kv.Key == requestedMode.Value && selectable)
+                {
+                    chosenMode = kv.Key;
+                    chosenProfile = p;
+                    found = true;
+                }
+            }
+            else if (!found && selectable)
+            {
+                chosenMode = kv.Key;
+                chosenProfile = p;
+                found = true;
+            }
+        }
+
+        if (!found || chosenProfile == null)
+        {
+            throw new InvalidOperationException($"No selectable character profile slot found (requested mode={modeArg ?? "auto"}).");
+        }
+
+        charCtrl.Submit(chosenMode, chosenProfile);
+        EventBus.Emit("select_character", "menu", new
+        {
+            mode = chosenMode.ToString(),
+            nickname = chosenProfile.Nickname,
+            profile_id = chosenProfile.ProfileId
+        }, mirrorEtw: true);
+
+        return new
+        {
+            submitted = true,
+            mode = chosenMode.ToString(),
+            nickname = chosenProfile.Nickname,
+            profile_id = chosenProfile.ProfileId,
+            level = chosenProfile.Level,
+            slots
+        };
     }
 
     public void OnTick2Hz(ref WorldScalars scalars)

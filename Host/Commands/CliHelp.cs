@@ -429,8 +429,8 @@ USAGE
 
 DESCRIPTION
   Reads one or more diagnostic domain snapshots either LIVE from http://127.0.0.1:7777 or OFFLINE
-  from a capture/zip (--from <cap>). Run 'telem help domains' for an in-depth guide to all 16 domains:
-    mods, configs, player_state, il2cpp, shadows, scene, mipstreaming, culling, memory, bots,
+  from a capture/zip (--from <cap>). Run 'telem help domains' for an in-depth guide to all 17 domains:
+    mods, configs, player_state, il2cpp, ue, shadows, scene, mipstreaming, culling, memory, bots,
     harmony, leaks, errors, hangs, session_raids, ui
 
 OPTIONS
@@ -904,7 +904,7 @@ EXAMPLES
     }
 
     private static string GetDomainsHelp() => """
-ODT-TELEMETRY v2.0 - ALL 15 SNAPSHOT DOMAINS (IN-DEPTH REFERENCE)
+ODT-TELEMETRY v3.0 - ALL 17 SNAPSHOT DOMAINS (IN-DEPTH REFERENCE)
 
 Inspect any domain live (`telem snap <domain> [--param k=v]`) or offline (`telem snap <domain> --from <cap>`).
 Combine multiple domains in one call: `telem snap mods,errors,memory,mipstreaming --summary`.
@@ -1039,7 +1039,7 @@ Combine multiple domains in one call: `telem snap mods,errors,memory,mipstreamin
 """;
 
     private static string GetActionsHelp() => """
-ODT-TELEMETRY v2.0 - ALL 19 LIVE ACTIONS (`telem action <domain>/<verb> --file -`)
+ODT-TELEMETRY v3.0 - ALL 25 LIVE ACTIONS (`telem action <domain>/<verb> [key=value | --file -]`)
 
 All live actions require 'Enable HTTP Control Plane' AND 'Enable Remote Control' in BepInEx F12.
 In Windows PowerShell 5.1, always pipe JSON via stdin ('--file -') so quotes are never stripped:
@@ -1081,6 +1081,9 @@ RAID CONTROL DOMAIN
 MENU AUTOMATION DOMAIN
   menu/state            Query current screen, raid state, Hideout state, and menu readiness.
                         Body: {}
+  menu/select_character Select a character/game-mode slot on EFT 1.3.5.1's CharacterSelection screen
+                        and enter MainMenu (mode: "Pve" default, or "Regular").
+                        Body: {"mode":"Pve"}
   menu/start_raid       Start an offline SPT raid from MainMenu OR HideoutGame (unloads Hideout safely).
                         Body: {"location":"factory4_day","bot_amount":"AsOnline","difficulty":"AsOnline",
                                "side":"Pmc","time":"CURR","bosses":true,"allow_locked":false}
@@ -1095,12 +1098,9 @@ BOTS DOMAIN
   bots/spawn            Request additional bot spawns in raid.
                         Body: {"count":5,"role":"assault","difficulty":"normal"}
 
-WATCHDOGS, UI & DEBUG DOMAINS
-  watchdogs/clear_errors Clear accumulated error buckets in LeakWatchdogDomain.
+WATCHDOGS & DEBUG DOMAINS
+  watchdogs/clear_errors Clear accumulated error buckets in ErrorWatchdogDomain.
                          Body: {}
-  ui/capture            Start a time-boxed UI layout rebuild + RectTransform redundant-setter capture
-                        (then read results via 'telem snap ui').
-                        Body: {"duration_sec":2.0}
   debug/hang            Inject a synthetic main-thread stall to test OdtHangWatch freeze capture.
                         Body: {"ms":2500,"mode":"managed"}
   debug/burst           Trigger an on-demand OdtHangWatch stack-sampling burst.
@@ -1123,7 +1123,7 @@ IL2CPP & UNITYEXPLORER BRIDGE DOMAINS (SPT 5.0)
 """;
 
     private static string GetMutatorsHelp() => """
-ODT-TELEMETRY v2.0 - MUTATORS, EXPERIMENT SPEC & PROBE SPEC
+ODT-TELEMETRY v3.0 - MUTATORS, EXPERIMENT SPEC & PROBE SPEC
 
 1. MUTATOR KEYS (used inside BenchRunner phase mutations[])
    All mutations are recorded before execution and automatically restored on finish or abort.
@@ -1204,7 +1204,7 @@ ODT-TELEMETRY v2.0 - MUTATORS, EXPERIMENT SPEC & PROBE SPEC
 """;
 
     private static string GetEnvHelp() => """
-ODT-TELEMETRY v2.0 - ENVIRONMENT, SAFE DEFAULTS & OPERATIONAL RULES
+ODT-TELEMETRY v3.0 - ENVIRONMENT, SAFE DEFAULTS & OPERATIONAL RULES
 
 1. ENVIRONMENT VARIABLES (all optional)
    TELEM_SPT_PATH / SPT_PATH   SPT install root (auto-detected from parent dir, else C:\Games\SPT5)

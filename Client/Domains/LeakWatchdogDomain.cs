@@ -143,12 +143,25 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
         ResourceSnapshot current = CaptureResourceSnapshot(includeHeavyUnityScan: includeResources);
         _baselineResources ??= current;
 
-        if (current.PoolCachedCount > 0 && _baselineResources.PoolCachedCount > 0)
+        if (!inRaid && current.PoolLiveCachedCount > 0 && _baselineResources.PoolLiveCachedCount > 0)
         {
-            int poolDelta = current.PoolCachedCount - _baselineResources.PoolCachedCount;
-            if (!inRaid && poolDelta > 25000)
+            int liveDelta = current.PoolLiveCachedCount - _baselineResources.PoolLiveCachedCount;
+            if (liveDelta > 25000)
             {
-                anomalies.Add($"IL2CPP_OBJECT_POOL_GROWTH:+{poolDelta}");
+                // Reclaim short-lived wrappers from in-raid diagnostic walks (FindObjectsByType/FindObjectsOfTypeAll)
+                // before flagging a genuine strongly-rooted Il2CppObjectPool leak.
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+                current.CoreClrMb = Math.Round(GC.GetTotalMemory(false) / BytesPerMb, 2);
+                if (Il2CppSymbolResolver.TryReadObjectPoolStats(out int postCached, out int postLive, out _, out _))
+                {
+                    current.PoolCachedCount = postCached;
+                    current.PoolLiveCachedCount = postLive;
+                    liveDelta = current.PoolLiveCachedCount - _baselineResources.PoolLiveCachedCount;
+                }
+                if (liveDelta > 25000)
+                {
+                    anomalies.Add($"IL2CPP_OBJECT_POOL_GROWTH:+{liveDelta}");
+                }
             }
         }
 
@@ -383,6 +396,7 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             il2cpp_pool_cached = cur.PoolCachedCount,
             il2cpp_pool_live_cached = cur.PoolLiveCachedCount,
             il2cpp_pool_delta_from_baseline = baseline != null ? cur.PoolCachedCount - baseline.PoolCachedCount : 0,
+            il2cpp_pool_live_delta_from_baseline = baseline != null ? cur.PoolLiveCachedCount - baseline.PoolLiveCachedCount : 0,
             asset_bundles_loaded = cur.AssetBundleCount,
             asset_bundles_delta = baseline != null ? cur.AssetBundleCount - baseline.AssetBundleCount : 0,
             render_textures_created = cur.RenderTextureCount,

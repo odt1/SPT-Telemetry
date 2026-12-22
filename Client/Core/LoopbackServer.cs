@@ -731,6 +731,7 @@ internal sealed class LoopbackServer
             catch (Exception ex)
             {
                 statusCode = 500;
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] HTTP 500 on {ctx?.Request?.HttpMethod} {ctx?.Request?.Url?.AbsolutePath}: {ex}");
                 payload = new { error = ex.Message, exception = ex.GetType().FullName };
             }
 

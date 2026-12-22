@@ -1389,7 +1389,7 @@ internal sealed class RenderStackDomain : ITelemetryDomain
                     for (int i = 0; i < featList.Count; i++)
                     {
                         var f = featList[i];
-                        if (f != null) features.Add(GetIl2CppRuntimeClassName(f.TryCast<Il2CppObjectBase>()) ?? f.GetType().Name);
+                        if (f != null) features.Add(GetIl2CppRuntimeClassName(f as Il2CppObjectBase) ?? f.GetType().Name);
                     }
                 }
             }
@@ -1416,7 +1416,7 @@ internal sealed class RenderStackDomain : ITelemetryDomain
                                 if (fr == null) continue;
                                 featRenderers.Add(new
                                 {
-                                    type = GetIl2CppRuntimeClassName(fr.TryCast<Il2CppObjectBase>()) ?? fr.GetType().Name,
+                                    type = GetIl2CppRuntimeClassName(fr as Il2CppObjectBase) ?? fr.GetType().Name,
                                     depth_texture_mode = fr.DepthTextureMode.ToString()
                                 });
                             }
@@ -1432,7 +1432,7 @@ internal sealed class RenderStackDomain : ITelemetryDomain
                                 if (ie == null) continue;
                                 imgEffects.Add(new
                                 {
-                                    type = GetIl2CppRuntimeClassName(ie.TryCast<Il2CppObjectBase>()) ?? ie.GetType().Name,
+                                    type = GetIl2CppRuntimeClassName(ie as Il2CppObjectBase) ?? ie.GetType().Name,
                                     enabled = ie.IsEnabled
                                 });
                             }
@@ -1449,8 +1449,8 @@ internal sealed class RenderStackDomain : ITelemetryDomain
                             camera_type = cr.CameraType.ToString(),
                             output_width = cr._outputSize.x,
                             output_height = cr._outputSize.y,
-                            antialiasing = aaObj != null ? (GetIl2CppRuntimeClassName(aaObj.TryCast<Il2CppObjectBase>()) ?? aaObj.GetType().Name) : null,
-                            upscaler = upObj != null ? (GetIl2CppRuntimeClassName(upObj.TryCast<Il2CppObjectBase>()) ?? upObj.GetType().Name) : null,
+                            antialiasing = aaObj != null ? (GetIl2CppRuntimeClassName(aaObj as Il2CppObjectBase) ?? aaObj.GetType().Name) : null,
+                            upscaler = upObj != null ? (GetIl2CppRuntimeClassName(upObj as Il2CppObjectBase) ?? upObj.GetType().Name) : null,
                             upscaler_empty = upEmpty,
                             feature_renderer_count = featRenderers.Count,
                             feature_renderers = featRenderers,
@@ -1724,7 +1724,7 @@ internal sealed class RenderStackDomain : ITelemetryDomain
             }
         }
 
-        string wcType = GetIl2CppRuntimeClassName(wc.TryCast<Il2CppObjectBase>()) ?? wc.GetType().Name;
+        string wcType = GetIl2CppRuntimeClassName(wc as Il2CppObjectBase) ?? wc.GetType().Name;
         EventBus.Emit("weather_set", "renderstack", new
         {
             controller = wcType,
@@ -2182,8 +2182,8 @@ internal sealed class RenderStackDomain : ITelemetryDomain
         if (wd.Enabled) return;
 
         var curCurve = wc.WeatherCurve;
-        IntPtr wdPtr = wd.TryCast<Il2CppObjectBase>()?.Pointer ?? IntPtr.Zero;
-        IntPtr curvePtr = curCurve?.TryCast<Il2CppObjectBase>()?.Pointer ?? IntPtr.Zero;
+        IntPtr wdPtr = (wd as Il2CppObjectBase)?.Pointer ?? IntPtr.Zero;
+        IntPtr curvePtr = (curCurve as Il2CppObjectBase)?.Pointer ?? IntPtr.Zero;
         if (curCurve != null && (wdPtr == IntPtr.Zero || wdPtr != curvePtr))
         {
             wd.CopyParams(curCurve);

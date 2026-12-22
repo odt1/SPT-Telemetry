@@ -512,6 +512,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         PlayerBody body = player.PlayerBody;
 
         var seenIds = new HashSet<int>();
+        var propIds = new Il2CppSystem.Collections.Generic.List<int>();
         var allEntries = new List<object>();
         var blurredEntries = new List<object>();
         int totalCount = 0, streamingCount = 0, nonStreamingCount = 0, atMip0Count = 0, blurredCount = 0;
@@ -531,12 +532,22 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 {
                     Material mat = mats[m];
                     if (mat == null) continue;
-                    var propIds = mat.GetTexturePropertyNameIDs();
-                    if (propIds == null) continue;
 
-                    for (int p = 0; p < propIds.Length; p++)
+                    // Use the List<int> overload in Unity 6 / Il2CppInterop: parameterless
+                    // Material.GetTexturePropertyNameIDs() throws MemberAccessException inside
+                    // BlittableArrayWrapper.Unmarshal<int>() (abstract Il2CppArrayBase<int>), and
+                    // Shader.GetPropertyType / Material.GetTexturePropertyNames icalls are stripped.
+                    propIds.Clear();
+                    try { mat.GetTexturePropertyNameIDs(propIds); }
+                    catch { continue; }
+                    int propCount = propIds.Count;
+                    if (propCount == 0) continue;
+
+                    for (int p = 0; p < propCount; p++)
                     {
-                        Texture raw = mat.GetTexture(propIds[p]);
+                        Texture raw;
+                        try { raw = mat.GetTexture(propIds[p]); }
+                        catch { continue; }
                         if (raw == null || raw.dimension != TextureDimension.Tex2D) continue;
                         Texture2D tex = raw.TryCast<Texture2D>();
                         if (tex == null) continue;

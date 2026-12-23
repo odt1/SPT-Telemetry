@@ -1,6 +1,6 @@
 # Examples (SPT-Telemetry v3.0 / SPT 5.0)
 
-Copy-ready templates, drop-in integration code, and runnable scripts for SPT 5.0 mod developers:
+Copy-ready templates, drop-in integration code, and runnable scripts for SPT 5.0 mod developers (see [docs/EXAMPLES.md](../docs/EXAMPLES.md) for 12 full end-to-end showcase walkthroughs):
 
 - [`TelemetryBusBridge.cs`](TelemetryBusBridge.cs) - Drop-in zero-dependency soft bridge to `OdtTelemetry.TelemetryBus` (register custom snapshots, actions, benchmark mutators, native code caves, and timeline/ETW events without adding a DLL reference or `[BepInDependency]`; see [`docs/MOD_INTEGRATION.md`](../docs/MOD_INTEGRATION.md)).
 - [`presets/ab_config_toggle.json`](presets/ab_config_toggle.json) - Bracketed interleaved A/B benchmark template toggling any BepInEx 6 plugin's `ConfigEntry` keys with locked clear weather and per-phase settle overrides.

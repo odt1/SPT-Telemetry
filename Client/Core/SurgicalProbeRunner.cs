@@ -1128,6 +1128,7 @@ internal sealed class SurgicalProbeRunner
             string fn = t.FullName ?? t.Name;
             if (fn.StartsWith("HarmonyLib.", StringComparison.Ordinal) ||
                 fn.StartsWith("MonoMod.", StringComparison.Ordinal) ||
+                fn.StartsWith("Il2CppInterop.", StringComparison.Ordinal) ||
                 fn.StartsWith("UnityEngine.Physics", StringComparison.Ordinal))
             {
                 continue;

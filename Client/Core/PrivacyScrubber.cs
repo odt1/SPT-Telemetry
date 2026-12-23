@@ -54,6 +54,11 @@ internal static class PrivacyScrubber
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
+    private static readonly Regex KeyValueTokenRegex = new(
+        @"(?<prefix>\bkey\s*:\s*(?:token|session|password|passwd|secret|apikey|api_key|auth)\s+value\s*:\s*""?)(?<val>[^""\s,}]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
     private static readonly Regex JsonBackendUrlRegex = new(
         @"(?<prefix>""?(?:BackendUrl|ServerUrl|HostUrl|RemoteUrl|MatchmakerUrl|WebhookUrl)""?\s*[:=]\s*""?)(?<url>https?://[^""'\s,}]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
@@ -290,6 +295,7 @@ internal static class PrivacyScrubber
         s = SafeReplace(s, JsonCookieHeaderRegex, "${prefix}<REDACTED>\"");
         s = SafeReplace(s, PlainCookieHeaderRegex, "${prefix}<REDACTED>");
         s = SafeReplace(s, CliTokenRegex, "${prefix}<REDACTED>");
+        s = SafeReplace(s, KeyValueTokenRegex, "${prefix}<REDACTED>");
 
         // 4. Backend/server URLs in config or EFT launch args
         s = SafeReplace(s, JsonBackendUrlRegex, m =>

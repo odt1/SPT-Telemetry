@@ -1528,14 +1528,18 @@ internal static class ReplaySnapshotBundler
             }
         }
 
-        // Also harvest the most recent native fault report (tushonka.fault.*.log) if present
+        // Also harvest the most recent prior native fault report (tushonka.fault.*.log) if present.
+        // Skip the running process's own tushonka.fault.<pid>.log, which the native loader keeps exclusively locked.
         try
         {
+            string currentPidFault = $"tushonka.fault.{Environment.ProcessId}.log";
             FileInfo latestFault = null;
             for (int i = 0; i < searchDirs.Count; i++)
             {
                 foreach (var f in new DirectoryInfo(searchDirs[i]).GetFiles("tushonka.fault.*.log"))
                 {
+                    if (string.Equals(f.Name, currentPidFault, StringComparison.OrdinalIgnoreCase))
+                        continue;
                     if (latestFault == null || f.LastWriteTimeUtc > latestFault.LastWriteTimeUtc)
                         latestFault = f;
                 }

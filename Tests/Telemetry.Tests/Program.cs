@@ -472,6 +472,11 @@ internal static class Program
         string[] sessArgs = { "EscapeFromTarkov.exe", "-session=my_secret_session_id" };
         string joinedSess = string.Join(" ", PrivacyScrubber.ScrubCommandLineArgs(sessArgs, ctx));
         Assert(!joinedSess.Contains("my_secret_session_id"), "CLI -session= value leaked");
+        string earlyBootPrev = PrivacyScrubber.ScrubText("key:token value:6b2aad57d2767585fc94978b\nkey:session value:abc123def", null);
+        Assert(!earlyBootPrev.Contains("6b2aad57d2767585fc94978b") && earlyBootPrev.Contains("key:token value:<REDACTED>"),
+            $"Early-boot Player-prev key:token value: line leaked: {earlyBootPrev}");
+        Assert(!earlyBootPrev.Contains("abc123def") && earlyBootPrev.Contains("key:session value:<REDACTED>"),
+            $"Early-boot Player-prev key:session value: line leaked: {earlyBootPrev}");
         Assert(PrivacyScrubber.ScrubConfigValue("Discord Webhook", "Url", "https://discord.com/api/webhooks/1/secret") == "<REDACTED>",
             "Section-sensitive webhook config value must be redacted");
         Assert(!PrivacyScrubber.ScrubConfigValue("Network", "Endpoint", "http://user:pass@127.0.0.1:6969?token=xyz").Contains("pass"),

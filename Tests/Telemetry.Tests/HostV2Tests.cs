@@ -1476,8 +1476,13 @@ internal static class HostV2Tests
             "Spt.Common.targets SptValidateMod must guard SptDeploy check with Configuration == Debug");
 
         string probeCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
-        assert(probeCs.Contains("inlAttr.DirectCalls == 0", StringComparison.Ordinal),
-            "SurgicalProbeRunner must skip fully inlined methods (DirectCalls == 0)");
+        assert(probeCs.Contains("inlAttr.DirectCalls == 0", StringComparison.Ordinal)
+            && probeCs.Contains("\"Il2CppInterop.\"", StringComparison.Ordinal),
+            "SurgicalProbeRunner must skip fully inlined methods (DirectCalls == 0) and Il2CppInterop. frames in FindCaller");
+
+        string bundlerSrc = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "ReplaySnapshotBundler.cs"), Encoding.UTF8);
+        assert(bundlerSrc.Contains("tushonka.fault.{Environment.ProcessId}.log", StringComparison.Ordinal),
+            "ReplaySnapshotBundler.HarvestTushonkaLogs must skip the running process's exclusively locked fault log");
 
         string memCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MemoryDiagDomain.cs"), Encoding.UTF8);
         assert(memCs.Contains("_gfxDriverMemUnsupported", StringComparison.Ordinal),

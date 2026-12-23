@@ -53,6 +53,7 @@ internal sealed class LoopbackServer
     private readonly SurgicalProbeRunner _probes;
     private readonly AllocProfilerRunner _alloc;
     private readonly GpuProbeRunner _gpuProbe;
+    private readonly NativeProbeRunner _nativeProbe;
     private readonly string _capturesRoot;
     private readonly Func<object> _statusProvider;
     private readonly Func<bool> _isRemoteControlEnabled;
@@ -97,6 +98,7 @@ internal sealed class LoopbackServer
         Func<bool> isRemoteControlEnabled = null,
         HangWatchdog hangWatchdog = null,
         GpuProbeRunner gpuProbe = null,
+        NativeProbeRunner nativeProbe = null,
         Func<List<OdtTelemetry.Shared.Contracts.SessionHeartbeatRow>> heartbeatProvider = null,
         Func<OdtTelemetry.Shared.Contracts.SessionDeltaSummary> sessionDeltaProvider = null,
         Func<string> previousSessionNoteProvider = null)
@@ -109,6 +111,7 @@ internal sealed class LoopbackServer
         _probes = probes;
         _alloc = alloc;
         _gpuProbe = gpuProbe;
+        _nativeProbe = nativeProbe;
         _capturesRoot = capturesRoot;
         _statusProvider = statusProvider;
         _isRemoteControlEnabled = isRemoteControlEnabled;
@@ -436,7 +439,8 @@ internal sealed class LoopbackServer
                                     EnsureRemoteControlEnabled(method, path);
                                     if ((_gpuProbe != null && _gpuProbe.IsRunning)
                                         || (_probes != null && _probes.IsRunning)
-                                        || (_alloc != null && _alloc.IsRunning))
+                                        || (_alloc != null && _alloc.IsRunning)
+                                        || (_nativeProbe != null && _nativeProbe.IsRunning))
                                         return (Conflict: true, Data: (object)null);
                                     return (Conflict: false, Data: _bench.StartFromPresetFile(presetPath, _capturesRoot, tagOverride));
                                 }).ConfigureAwait(false);
@@ -458,7 +462,8 @@ internal sealed class LoopbackServer
                                     EnsureRemoteControlEnabled(method, path);
                                     if ((_gpuProbe != null && _gpuProbe.IsRunning)
                                         || (_probes != null && _probes.IsRunning)
-                                        || (_alloc != null && _alloc.IsRunning))
+                                        || (_alloc != null && _alloc.IsRunning)
+                                        || (_nativeProbe != null && _nativeProbe.IsRunning))
                                         return (Conflict: true, Data: (object)null);
                                     return (Conflict: false, Data: _bench.Start(spec, _capturesRoot, tagOverride));
                                 }).ConfigureAwait(false);
@@ -617,6 +622,120 @@ internal sealed class LoopbackServer
                         payload = _gpuProbe != null
                             ? await _mainThread.RunAsync(() => _gpuProbe.GetStatus()).ConfigureAwait(false)
                             : new { running = false, native_ready = false };
+                    }
+                    else if (method == "POST" && path == "/nprobe/peek")
+                    {
+                        if (!remoteEnabled)
+                        {
+                            statusCode = 403;
+                            payload = BuildRemoteControlDisabledPayload(method, path);
+                        }
+                        else if (_nativeProbe == null)
+                        {
+                            statusCode = 503;
+                            payload = new { error = "Native probe runner not initialized." };
+                        }
+                        else
+                        {
+                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            string target = body?.Value<string>("target");
+                            string mod = body?.Value<string>("module");
+                            string rva = body?.Value<string>("rva");
+                            uint readBytes = body?.Value<uint?>("bytes") ?? 64u;
+                            long[] chain = null;
+                            if (body?["chain"] is JArray chArr && chArr.Count > 0)
+                            {
+                                chain = new long[chArr.Count];
+                                for (int ci = 0; ci < chArr.Count; ci++)
+                                {
+                                    JToken ct = chArr[ci];
+                                    chain[ci] = ct.Type == JTokenType.Integer
+                                        ? ct.Value<long>()
+                                        : OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseInt64HexOrDec(ct.ToString(), $"chain[{ci}]");
+                                }
+                            }
+                            else if (!string.IsNullOrWhiteSpace(body?.Value<string>("chain")))
+                            {
+                                chain = OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseChainOffsets(body.Value<string>("chain"));
+                            }
+
+                            payload = await _mainThread.RunAsync(() =>
+                            {
+                                EnsureRemoteControlEnabled(method, path);
+                                return _nativeProbe.PeekMemory(target, mod, rva, chain, readBytes);
+                            }).ConfigureAwait(false);
+                        }
+                    }
+                    else if (method == "POST" && path == "/nprobe/run")
+                    {
+                        if (!remoteEnabled)
+                        {
+                            statusCode = 403;
+                            payload = BuildRemoteControlDisabledPayload(method, path);
+                        }
+                        else if (!Plugin.EffectiveLiveCSharpEvalEnabled)
+                        {
+                            statusCode = 403;
+                            payload = new
+                            {
+                                error = "Native probe hooking is disabled (triple-gated for safety). Run 'telem.dev on' in the ~ console or enable 'Enable Live C# Eval' in F12 -> Control Plane.",
+                                code = "live_eval_disabled"
+                            };
+                        }
+                        else if (_nativeProbe == null)
+                        {
+                            statusCode = 503;
+                            payload = new { error = "Native probe runner not initialized." };
+                        }
+                        else
+                        {
+                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            var npRes = await _mainThread.RunAsync(() =>
+                            {
+                                EnsureRemoteControlEnabled(method, path);
+                                if (!Plugin.EffectiveLiveCSharpEvalEnabled)
+                                    throw new UnauthorizedAccessException("Native probe hooking requires 'telem.dev on' or 'Enable Live C# Eval'.");
+                                if (_bench != null && _bench.IsRunning)
+                                    return (Conflict: true, Msg: "Benchmark is active; wait for it to finish or abort first.", Data: (object)null);
+                                if (_probes != null && _probes.IsRunning)
+                                    return (Conflict: true, Msg: "Surgical Harmony probe is active; wait for it to finish first.", Data: (object)null);
+                                if (_gpuProbe != null && _gpuProbe.IsRunning)
+                                    return (Conflict: true, Msg: "GPU probe is active; wait for it to finish first.", Data: (object)null);
+                                if (_alloc != null && _alloc.IsRunning)
+                                    return (Conflict: true, Msg: "Allocation profiler is active; wait for it to finish first.", Data: (object)null);
+                                if (_nativeProbe.IsRunning)
+                                    return (Conflict: true, Msg: "A native probe is already running; call POST /nprobe/stop first.", Data: (object)null);
+                                return (Conflict: false, Msg: (string)null, Data: _nativeProbe.Start(body));
+                            }).ConfigureAwait(false);
+
+                            if (npRes.Conflict)
+                            {
+                                statusCode = 409;
+                                payload = new { error = npRes.Msg };
+                            }
+                            else
+                            {
+                                payload = npRes.Data;
+                            }
+                        }
+                    }
+                    else if (method == "POST" && path == "/nprobe/stop")
+                    {
+                        if (_nativeProbe == null)
+                        {
+                            statusCode = 503;
+                            payload = new { error = "Native probe runner not initialized." };
+                        }
+                        else
+                        {
+                            payload = await _mainThread.RunAsync(() => _nativeProbe.StopEarly()).ConfigureAwait(false);
+                        }
+                    }
+                    else if (method == "GET" && path == "/nprobe/status")
+                    {
+                        payload = _nativeProbe != null
+                            ? await _mainThread.RunAsync(() => _nativeProbe.GetStatus()).ConfigureAwait(false)
+                            : new { running = false, active = false, native_ready = false };
                     }
                     else if (method == "POST" && path == "/alloc/run")
                     {

@@ -90,6 +90,7 @@ internal static class Program
                 case "ue": return CmdUe(rest);
                 case "flush": return CmdFlush(rest);
                 case "probe": return CmdProbe(rest);
+                case "nprobe": return CmdNProbe(rest);
                 case "gpuprobe": return CmdGpuProbe(rest);
                 case "alloc": return CmdAlloc(rest);
                 case "bench": return CmdBench(rest);
@@ -365,6 +366,7 @@ internal static class Program
         string target = GetPositional(args, 0) ?? "latest";
         string sym = GetOpt(args, "--symbol");
         string mod = GetOpt(args, "--module");
+        string tidOpt = GetOpt(args, "--tid");
         bool callers = HasFlag(args, "--callers");
         bool callees = HasFlag(args, "--callees");
         bool regenerate = HasFlag(args, "--regenerate");
@@ -372,7 +374,7 @@ internal static class Program
         string outPath = GetOpt(args, "--out", "-o");
 
         using var cap = CaptureHandle.Open(target);
-        WriteOutput(WaitsAndExplainEngine.QueryButterfly(cap, sym, mod, callers, callees, topN, regenerate), outPath);
+        WriteOutput(WaitsAndExplainEngine.QueryButterfly(cap, sym, mod, callers, callees, topN, regenerate, tidOpt), outPath);
         return 0;
     }
 
@@ -1309,6 +1311,270 @@ internal static class Program
         return LiveOrchestrator.RunGpuProbeFormatted(dur, trackBuffers, hookD3d, cam, asJson, outPath);
     }
 
+    private static int CmdNProbe(string[] args)
+    {
+        string outPath = GetOpt(args, "--out", "-o");
+        bool asJson = HasFlag(args, "--json");
+        string first = GetPositional(args, 0);
+
+        if (string.Equals(first, "stop", StringComparison.OrdinalIgnoreCase))
+        {
+            using var c = new LiveHttpClient(timeoutSec: 15.0);
+            string raw = c.PostJsonRaw("/nprobe/stop", "{}");
+            WriteOutput(asJson ? raw : FormatNativeProbeMarkdown(raw), outPath);
+            return 0;
+        }
+
+        if (HasFlag(args, "--last") || string.Equals(first, "status", StringComparison.OrdinalIgnoreCase))
+        {
+            using var c = new LiveHttpClient(timeoutSec: 10.0);
+            string raw = c.GetRaw("/nprobe/status");
+            WriteOutput(asJson ? raw : FormatNativeProbeMarkdown(raw), outPath);
+            return 0;
+        }
+
+        if (string.Equals(first, "peek", StringComparison.OrdinalIgnoreCase))
+        {
+            string target = GetPositional(args, 1)
+                ?? throw new ArgumentException("Usage: telem nprobe peek <Module!0xRVA|0xAddr> [--chain 0x8,0x10] [--bytes 64] [--json]");
+            // Validate locally for crisp error messages
+            NativeProbeSpecParser.ParseTarget(target);
+            string chainStr = GetOpt(args, "--chain");
+            if (!string.IsNullOrWhiteSpace(chainStr))
+                NativeProbeSpecParser.ParseChainOffsets(chainStr);
+            int bytes = Math.Clamp(GetIntOpt(args, "--bytes", 64), 1, 256);
+
+            var sb = new StringBuilder("{");
+            sb.Append($"\"target\":{JsonStr(target)},\"bytes\":{bytes}");
+            if (!string.IsNullOrWhiteSpace(chainStr))
+                sb.Append($",\"chain\":{JsonStr(chainStr)}");
+            sb.Append('}');
+
+            using var c = new LiveHttpClient(timeoutSec: 15.0);
+            string raw = c.PostJsonRaw("/nprobe/peek", sb.ToString());
+            WriteOutput(asJson ? raw : FormatNativePeekMarkdown(raw), outPath);
+            return 0;
+        }
+
+        // Run mode: either --file <spec.json|-> / stdin JSON, or single-site positional target
+        string fileOpt = GetOpt(args, "--file");
+        bool hasMultiSpec = !string.IsNullOrWhiteSpace(fileOpt) || (string.IsNullOrWhiteSpace(first) && HasReadyRedirectedStdin());
+        double dur = Math.Clamp(GetDoubleOpt(args, "--duration", 3.0), 0.25, 15.0);
+        string body;
+        if (hasMultiSpec)
+        {
+            body = !string.IsNullOrWhiteSpace(fileOpt)
+                ? (fileOpt == "-" ? Console.In.ReadToEnd() : File.ReadAllText(fileOpt, Encoding.UTF8))
+                : Console.In.ReadToEnd();
+            if (string.IsNullOrWhiteSpace(body))
+                throw new ArgumentException("Empty native probe spec JSON.");
+            try
+            {
+                using var specDoc = JsonDocument.Parse(body);
+                if (specDoc.RootElement.TryGetProperty("duration_sec", out var durProp) && durProp.ValueKind == JsonValueKind.Number)
+                    dur = Math.Clamp(durProp.GetDouble(), 0.25, 15.0);
+            }
+            catch (JsonException jex)
+            {
+                throw new ArgumentException($"Invalid native probe spec JSON: {jex.Message}");
+            }
+        }
+        else
+        {
+            string target = first;
+            if (string.Equals(target, "run", StringComparison.OrdinalIgnoreCase))
+                target = GetPositional(args, 1);
+            if (string.IsNullOrWhiteSpace(target))
+                throw new ArgumentException("Usage: telem nprobe <Module!0xRVA> [--sample <expr>] [--duration 3] [--expected <hex>] [--patch-len N] [--allow-jmp] [--json] | telem nprobe peek <target> | telem nprobe --file <spec.json|->");
+
+            // Validate locally before making the HTTP round-trip
+            NativeProbeSpecParser.ParseTarget(target);
+            string sample = GetOpt(args, "--sample") ?? "none";
+            NativeProbeSpecParser.ParseSampleExpr(sample);
+            string expectedHex = GetOpt(args, "--expected");
+            if (!string.IsNullOrWhiteSpace(expectedHex))
+                NativeProbeSpecParser.ParseHexBytes(expectedHex);
+            string label = GetOpt(args, "--label");
+            int? patchLen = GetOptIntNullable(args, "--patch-len");
+            bool allowJmp = HasFlag(args, "--allow-jmp");
+
+            var sb = new StringBuilder("{");
+            sb.Append($"\"duration_sec\":{dur.ToString("F2", CultureInfo.InvariantCulture)},\"sites\":[{{");
+            sb.Append($"\"target\":{JsonStr(target)},\"sample\":{JsonStr(sample)}");
+            if (!string.IsNullOrWhiteSpace(label)) sb.Append($",\"label\":{JsonStr(label)}");
+            if (!string.IsNullOrWhiteSpace(expectedHex)) sb.Append($",\"expected_hex\":{JsonStr(expectedHex)}");
+            if (patchLen.HasValue && patchLen.Value > 0) sb.Append($",\"patch_len\":{patchLen.Value}");
+            if (allowJmp) sb.Append(",\"allow_jmp_entry\":true");
+            sb.Append("}]}");
+            body = sb.ToString();
+        }
+
+        using var client = new LiveHttpClient(timeoutSec: 30.0);
+        client.PostJsonRaw("/nprobe/run", body);
+        string result = PollUntilNotRunning(client, "/nprobe/status", dur + 15.0);
+        WriteOutput(asJson ? result : FormatNativeProbeMarkdown(result), outPath);
+        return 0;
+    }
+
+    private static string FormatNativePeekMarkdown(string raw)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var d = LiveHttpClient.UnwrapData(doc.RootElement);
+            var sb = new StringBuilder(512);
+            bool ok = d.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True;
+            if (!ok)
+            {
+                string err = d.TryGetProperty("error", out var eEl) ? eEl.GetString() : "Peek failed";
+                return $"# Native Peek Failed\n\n- **Error**: {err}\n";
+            }
+
+            string addr = d.TryGetProperty("address", out var aEl) ? aEl.GetString() : "?";
+            string mod = d.TryGetProperty("module", out var mEl) ? mEl.GetString() : null;
+            string rva = d.TryGetProperty("rva", out var rEl) ? rEl.GetString() : null;
+            string sym = d.TryGetProperty("symbol", out var sEl) ? sEl.GetString() : null;
+            int readLen = d.TryGetProperty("bytes_read", out var bEl) && bEl.TryGetInt32(out int bl) ? bl : 0;
+
+            sb.AppendLine($"# Native Peek: `{(!string.IsNullOrEmpty(mod) ? $"{mod}!{rva}" : addr)}`");
+            sb.AppendLine();
+            sb.AppendLine($"- **Address**: `{addr}`{(string.IsNullOrEmpty(sym) ? "" : $" (`{sym}`)")} | **Read**: {readLen} bytes");
+            if (d.TryGetProperty("chain", out var ch) && ch.ValueKind == JsonValueKind.Array && ch.GetArrayLength() > 1)
+            {
+                var steps = new List<string>();
+                foreach (var st in ch.EnumerateArray()) steps.Add(st.GetString() ?? "?");
+                sb.AppendLine($"- **Chain**: `{string.Join(" -> ", steps)}`");
+            }
+            if (d.TryGetProperty("decoded", out var dec) && dec.ValueKind == JsonValueKind.Object)
+            {
+                string g(string k) => dec.TryGetProperty(k, out var v) ? v.ToString() : "-";
+                sb.AppendLine($"- **Decoded @+0**: `u8={g("u8")}` | `i32={g("i32")}` | `u32={g("u32")}` | `i64={g("i64")}` | `u64={g("u64")}` | `f32={g("f32")}` | `ptr={g("ptr")}`");
+            }
+            if (d.TryGetProperty("code_preview", out var cp) && cp.ValueKind == JsonValueKind.Object)
+            {
+                bool probeable = cp.TryGetProperty("probeable", out var pEl) && pEl.ValueKind == JsonValueKind.True;
+                int autoLen = cp.TryGetProperty("auto_patch_len", out var alEl) && alEl.TryGetInt32(out int al) ? al : 0;
+                bool startsJmp = cp.TryGetProperty("starts_with_jmp", out var jEl) && jEl.ValueKind == JsonValueKind.True;
+                sb.AppendLine($"- **Code Preview**: `probeable={probeable}` | `auto_patch_len={autoLen}` | `starts_with_jmp={startsJmp}`");
+            }
+            if (d.TryGetProperty("hex", out var hx))
+            {
+                sb.AppendLine();
+                sb.AppendLine("```");
+                sb.AppendLine(hx.GetString());
+                sb.AppendLine("```");
+            }
+            return sb.ToString();
+        }
+        catch
+        {
+            return raw;
+        }
+    }
+
+    private static string FormatNativeProbeMarkdown(string raw)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var d = LiveHttpClient.UnwrapData(doc.RootElement);
+            var sb = new StringBuilder(1024);
+            double durMs = d.TryGetProperty("duration_ms", out var durEl) && durEl.TryGetDouble(out double dm) ? dm : 0.0;
+            int frames = d.TryGetProperty("frames_elapsed", out var frEl) && frEl.TryGetInt32(out int fr) ? fr : 0;
+            string reason = d.TryGetProperty("stop_reason", out var srEl) ? srEl.GetString() : null;
+            string err = d.TryGetProperty("error", out var erEl) && erEl.ValueKind == JsonValueKind.String ? erEl.GetString() : null;
+
+            sb.AppendLine($"# Native Counter / Histogram Probe ({durMs:F1} ms{(frames > 0 ? $", {frames} frames" : "")}{(string.IsNullOrEmpty(reason) ? "" : $", {reason}")})");
+            if (!string.IsNullOrEmpty(err))
+                sb.AppendLine($"\n> **Error**: {err}");
+            sb.AppendLine();
+
+            if (!d.TryGetProperty("sites", out var sites) || sites.ValueKind != JsonValueKind.Array || sites.GetArrayLength() == 0)
+            {
+                sb.AppendLine("_No probe sites recorded._");
+                return sb.ToString();
+            }
+
+            sb.AppendLine("| Site | Target | Calls | Calls/fr | Calls/s | Sampled | Min | Mean | Max | Stolen |");
+            sb.AppendLine("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+            foreach (var s in sites.EnumerateArray())
+            {
+                string lbl = s.TryGetProperty("label", out var l) ? l.GetString() : "?";
+                string mod = s.TryGetProperty("module", out var m) ? m.GetString() : "";
+                string rva = s.TryGetProperty("rva", out var rv) ? rv.GetString() : "";
+                string tgt = string.IsNullOrEmpty(mod) ? rva : $"{mod}!{rva}";
+                long calls = s.TryGetProperty("calls", out var c) && c.TryGetInt64(out long cv) ? cv : 0;
+                double cpf = s.TryGetProperty("calls_per_frame", out var cf) && cf.TryGetDouble(out double cfv) ? cfv : 0;
+                double cps = s.TryGetProperty("calls_per_sec", out var cs) && cs.TryGetDouble(out double csv) ? csv : 0;
+                long samp = s.TryGetProperty("sampled", out var sm) && sm.TryGetInt64(out long smv) ? smv : 0;
+                string minS = s.TryGetProperty("min", out var mn) && mn.ValueKind == JsonValueKind.Number ? mn.ToString() : "-";
+                string meanS = s.TryGetProperty("mean", out var me) && me.ValueKind == JsonValueKind.Number ? me.GetDouble().ToString("F2", CultureInfo.InvariantCulture) : "-";
+                string maxS = s.TryGetProperty("max", out var mx) && mx.ValueKind == JsonValueKind.Number ? mx.ToString() : "-";
+                int slen = s.TryGetProperty("stolen_len", out var sl) && sl.TryGetInt32(out int slv) ? slv : 0;
+                sb.AppendLine($"| `{lbl}` | `{tgt}` | {calls:N0} | {cpf:F1} | {cps:N0} | {samp:N0} | {minS} | {meanS} | {maxS} | {slen}B |");
+            }
+
+            foreach (var s in sites.EnumerateArray())
+            {
+                string lbl = s.TryGetProperty("label", out var l) ? l.GetString() : "?";
+                bool isRet = s.TryGetProperty("is_retaddr", out var ir) && ir.ValueKind == JsonValueKind.True;
+                sb.AppendLine();
+                sb.AppendLine($"## `{lbl}`");
+                if (s.TryGetProperty("orig_bytes", out var ob))
+                    sb.AppendLine($"- **Bytes**: `{ob.GetString()}` (cave `{s.GetProperty("cave").GetString()}`)");
+
+                if (s.TryGetProperty("threads", out var ths) && ths.ValueKind == JsonValueKind.Array && ths.GetArrayLength() > 0)
+                {
+                    var tp = new List<string>();
+                    foreach (var th in ths.EnumerateArray())
+                        tp.Add($"TID {th.GetProperty("tid").GetInt32()}: {th.GetProperty("calls").GetInt64():N0}");
+                    sb.AppendLine($"- **Threads**: {string.Join(", ", tp)}");
+                }
+
+                if (s.TryGetProperty("histogram", out var hist) && hist.ValueKind == JsonValueKind.Object)
+                {
+                    var hp = new List<string>();
+                    foreach (var prop in hist.EnumerateObject())
+                        hp.Add($"`{prop.Name}`={prop.Value.GetInt64():N0}");
+                    if (hp.Count > 0)
+                        sb.AppendLine($"- **Histogram**: {string.Join(" | ", hp)}");
+                }
+
+                if (s.TryGetProperty("top_values", out var tvs) && tvs.ValueKind == JsonValueKind.Array && tvs.GetArrayLength() > 0)
+                {
+                    long ovf = s.TryGetProperty("top_overflow", out var ov) && ov.TryGetInt64(out long ovv) ? ovv : 0;
+                    sb.AppendLine($"- **Top {(isRet ? "Callers" : "Values")}**{(ovf > 0 ? $" (+{ovf:N0} overflow hits)" : "")}:");
+                    foreach (var tv in tvs.EnumerateArray())
+                    {
+                        long cnt = tv.TryGetProperty("count", out var cv) && cv.TryGetInt64(out long c) ? c : 0;
+                        if (isRet)
+                        {
+                            string hex = tv.TryGetProperty("hex", out var hx) ? hx.GetString() : "?";
+                            string sym = tv.TryGetProperty("symbol", out var sy) ? sy.GetString() : null;
+                            sb.AppendLine($"  - `{sym ?? hex}` (`{hex}`): **{cnt:N0}**");
+                        }
+                        else if (tv.TryGetProperty("float", out var fl))
+                        {
+                            string rh = tv.TryGetProperty("raw_hex", out var hx) ? hx.GetString() : "?";
+                            sb.AppendLine($"  - `{fl}` (`{rh}`): **{cnt:N0}**");
+                        }
+                        else
+                        {
+                            string val = tv.TryGetProperty("value", out var vl) ? vl.ToString() : "?";
+                            string hex = tv.TryGetProperty("hex", out var hx) ? hx.GetString() : "?";
+                            sb.AppendLine($"  - `{val}` (`{hex}`): **{cnt:N0}**");
+                        }
+                    }
+                }
+            }
+            return sb.ToString();
+        }
+        catch
+        {
+            return raw;
+        }
+    }
+
     private static int CmdCapture(string[] args)
     {
         double dur = Math.Clamp(GetDoubleOpt(args, "--duration", 10.0), 0.5, 3600.0);
@@ -1640,7 +1906,8 @@ internal static class Program
             "--around-frame", "--around-time", "--last-sec", "--since-frame", "--target", "--owner",
             "--from", "--section", "--param", "--symbols", "--seconds", "--tag", "--duration",
             "--max-items", "--instance-id", "--scene", "--camera", "--probe", "--map", "--raids", "--raid-sec",
-            "--port", "--preset", "--using", "--mouse", "--wpr-profile", "--method-filter", "--max-methods"
+            "--port", "--preset", "--using", "--mouse", "--wpr-profile", "--method-filter", "--max-methods",
+            "--sample", "--expected", "--patch-len", "--label", "--chain", "--bytes"
         };
         if (jsonTakesValue) optsWithVal.Add("--json");
         for (int i = 0; i < args.Length; i++)

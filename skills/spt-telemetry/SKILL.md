@@ -51,7 +51,7 @@ Always run `doctor --json` and `caps --summary` first:
 | `diff` (`compare`) | `[<A>] [<B>] [--only perf,memory,mipstreaming,scene,configs,errors,hangs,harmony] [--guid g]` | Covariate-matched perf diff, Boehm/CoreCLR/pool/VRAM/config/error/Harmony diff |
 | `explain` (`spikes`) | `[<cap>] [--top 5] [--min-ms 30] [--frame N]` | Cross-references worst spikes across `frames.csv`, `events.jsonl`, `errors.json`, `hangs.json`, ETW, and CSwitch waits |
 | `waits` | `[<cap>] [--tid main\|render\|<id>] [--min-gap-ms 5] [--window-sec 5] [--frame N]` | Off-CPU ETW `CSwitch` + `ReadyThread` waker analysis from `trace.etl` (optional `xperf`) |
-| `butterfly` | `[<cap>] [--symbol re] [--module sub] [--callers] [--callees]` | ETW CPU hotspot rollup from `etw_butterfly.json` (IL2CPP + NativeCave + native PDB) |
+| `butterfly` | `[<cap>] [--tid main\|render\|<TID>] [--symbol re] [--module sub] [--callers] [--callees]` | ETW CPU hotspot rollup from `etw_butterfly.json`, or `--tid render` / `<TID>` fast per-frame RenderThread breakdown directly from `trace.etl` |
 | `logs` | `[<cap>] [--file all\|LogOutput\|Player\|Player-prev\|tushonka\|eft:*\|spt] [--grep re] [--around-frame N]` | Search logs inside `.zip`/dir without extraction |
 | `timeline` | `[<cap>] [--window f1:f2] [--last-sec N] [--limit 120]` | Merged event + bot/ragdoll/physics/GC/spike timeline |
 | `errors` | `[<cap>] [--filter re] [--exclude-noise] [--dedupe] [--since-frame F]` | Deduplicated errors prioritizing `COROUTINE_KILLED` and splitting throwing vs ancestor `DMD` patchers |
@@ -72,9 +72,10 @@ Always run `doctor --json` and `caps --summary` first:
   - `ue [status | inspect <target> | hooks [list|toggle <N>|delete <N>] | ui [--show|--hide] [--mouse world|ui|stop]]`
   - `eval "<code>"` or `@' ... '@ | telem eval [--reset] [--inspect] [--using ns1,ns2]`
   - `action <domain>/<verb> [key=value ... | --file path|-]`
-- **Four Time-Boxed Profilers & Benchmarks** (`Enable Remote Control` or `telem.dev on`):
+- **Five Time-Boxed Profilers & Benchmarks** (`Enable Remote Control` or `telem.dev on`; `nprobe` hooks require triple-gate `telem.dev on` / `Enable Live C# Eval`):
   - `gpuprobe [--duration 3] [--camera <name>] [--no-buffers] [--no-d3d-hook] [--json]`
   - `probe [<preset>] [--duration 5] [--no-callers] [--file spec.json|-] [--last]` (presets: `mods`, `bot_update`, `physics_casts`, `shadow_hooks`)
+  - `nprobe peek <Module!0xRVA|0xAddr> [--chain 0x8,0x10] [--bytes 64]` and `nprobe <Module!0xRVA> [--sample <expr>] [--duration 3] [--expected <hex>] [--patch-len N] [--allow-jmp] [--file spec.json|-]` (native x64 call counts/frame, per-TID splits, 24-bucket signed/exact/log2 histograms, top-16 exact values or auto-symbolized `retaddr` callers; auto-reverts cleanly)
   - `alloc [--duration 5]` (CoreCLR `.NET 10` `EventListener` + Boehm GC + `Il2CppObjectPool` deltas)
   - `bench [--list | --validate [preset] | --preset <name> | --file spec.json|-] [--allow-ui] [--no-wait] [--json-out]` (built-in: `unity_shadows_ab.json`, `sun_shadows.json`, `bots_pause_ab.json`)
   - `capture [--duration 10] [--tag name] [--wpr] [--wpr-profile cpu|deep] [--presentmon] [--probe <preset>] [--gpuprobe]` (Admin PowerShell only for `--wpr`/`--presentmon`)
@@ -114,9 +115,10 @@ Always run `doctor --json` and `caps --summary` first:
 
 ### A. Live IL2CPP Inspection & Prototyping (Zero-Rebuild Feedback Loop)
 1. In-game press `~` -> `telem.dev on`.
-2. Inspect exact live field offsets and native RVAs: `.\telem.exe type EFT.Player --filter Health`.
+2. Discover and inspect exact live field offsets and native RVAs: `.\telem.exe type --list --filter Player` -> `.\telem.exe type EFT.Player --filter Health`.
 3. Click any object or UI panel in `F7 UnityExplorer` Mouse Inspector, then dump it from terminal: `.\telem.exe inspect '@ue' --summary` or `.\telem.exe type '@ue' --no-methods`.
-4. Test a C# snippet or method call live without rebuilding: `@' EFT.CameraControl.CameraManager.Instance?.Camera?.name '@ | .\telem.exe eval`.
+4. Prototype managed/Unity-API changes live without rebuilding: `@' EFT.CameraControl.CameraManager.Instance?.Camera?.name '@ | .\telem.exe eval`.
+5. For native `UnityPlayer.dll` / `GameAssembly.dll` hotspots found via `telem butterfly latest --tid render`, pair static Binary Ninja analysis with live `telem nprobe peek` and `telem nprobe <Module!0xRVA> --sample '[rcx+0x18]:u32'` (or `--sample retaddr`) to confirm exact runtime distributions before designing a native code cave.
 
 ### B. `RenderStack` & Shader / `ComputeBuffer` Optimization
 1. Run `.\telem.exe gpuprobe --duration 4 --camera "FPS Camera"` to break down every `[rs]` `RenderStack` pass (RT CPU ms, GPU p50/p95 ms, `Dispatch`/`Draw`, upload KB, UAV read-after-write hazards, managed `ComputeBuffer`/`CommandBuffer.DispatchCompute` callers).

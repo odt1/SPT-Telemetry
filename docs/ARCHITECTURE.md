@@ -12,7 +12,7 @@ flowchart LR
 
     subgraph Game["EscapeFromTarkov.exe (Unity 6000.5.7f1 IL2CPP + CoreCLR .NET 10)"]
         PRE["ODT-Telemetry.Preloader.dll (BepInEx 6 BasePatcher, early boot)"]
-        HW["OdtHangWatch.dll (Hang + Crash blackbox.bin + Backtrace + D3D11 GPU Probe)"]
+        HW["OdtHangWatch.dll (Hang + Crash blackbox.bin + Backtrace + D3D11 GPU Probe + Native Probe)"]
         SYM["Il2CppSymbolResolver (MethodAddressToToken.db + NativeCaves)"]
         RR["RingRecorder (70-col 36k ring) + SessionHeartbeatRing (19-col, 1 hr)"]
         DOM["14x ITelemetryDomain (17 snapshots, 25 actions) + TelemetryBus"]
@@ -20,21 +20,25 @@ flowchart LR
         BR["BenchRunner (A/B + camera_pan + screenshots)"]
         GP["GpuProbeRunner (4-frame D3D11 TS + ComputeBuffer callers)"]
         SP["SurgicalProbeRunner (time-boxed ModulePatch + SharedBody guard)"]
+        NP["NativeProbeRunner (triple-gated x64 counter/histogram probe + safe peek)"]
         AP["AllocProfilerRunner (CoreCLR .NET 10 EventListener + Boehm/Pool deltas)"]
         RSB["ReplaySnapshotBundler + PrivacyScrubber (F10 + Auto CrashReport zip)"]
         HTTP["LoopbackServer (opt-in 127.0.0.1:7777 + DevSessionOverride)"]
         PRE --> HW
         SYM --> HW
         SYM --> SP
+        SYM --> NP
         RR --> RSB
         DOM --> RR
         DOM --> RSB
         UE --> DOM
         GP --> HW
+        NP --> HW
         HTTP --> DOM
         HTTP --> BR
         HTTP --> GP
         HTTP --> SP
+        HTTP --> NP
         HTTP --> AP
         Shared --> RSB
     end
@@ -67,7 +71,7 @@ Compiles once to `net10.0` (deployed as `ODT-Telemetry.Shared.dll` with the plug
 ## 3. 3-Layer Crash, Freeze & Hitch Watchdog
 
 1. **Early-Boot Preloader (`Preloader/CrashPreloader.cs` -> `BepInEx/patchers/ODT-Telemetry.Preloader.dll`)**: BepInEx 6 `BasePatcher` that loads `OdtHangWatch.dll` via `LoadLibraryW` before any plugin initializes, opens the 64 KB file-backed memory-mapped `blackbox.bin`, and listens to BepInEx logs (`ILogListener.LogLevelFilter`) to record plugin startup breadcrumbs.
-2. **Native Win32 Helper (`Native/OdtHangWatch.c`, `hangwatch_crash.c`, `hangwatch_gpu.c` -> `OdtHangWatch.dll`)**: Compiled via MSYS2 UCRT64 `gcc` (`-O2 -Wall -Wextra -Werror`, verified zero `msvcrt.dll` imports). Chains ONLY `SetUnhandledExceptionFilter` (strictly never VEH or VCH, mandatory for both IL2CPP and CoreCLR exception handling), writes `crash_raw_<ts>.json` directly via Win32 file APIs on fatal crashes, exports `OdtHang_CaptureBacktrace` (`RtlCaptureStackBackTrace`), samples main-thread hitches/freezes/bursts off-thread, queries DXGI 1.4 VRAM & NVML GPU counters, and runs the 4-frame non-stalling D3D11 GPU timestamp + `ID3D11DeviceContext` vtable profiler.
+2. **Native Win32 Helper (`Native/OdtHangWatch.c`, `hangwatch_crash.c`, `hangwatch_gpu.c`, `hangwatch_nprobe.c` -> `OdtHangWatch.dll`)**: Compiled via MSYS2 UCRT64 `gcc` (`-O2 -Wall -Wextra -Werror`, verified zero `msvcrt.dll` imports). Chains ONLY `SetUnhandledExceptionFilter` (strictly never VEH or VCH, mandatory for both IL2CPP and CoreCLR exception handling), writes `crash_raw_<ts>.json` directly via Win32 file APIs on fatal crashes, exports `OdtHang_CaptureBacktrace` (`RtlCaptureStackBackTrace`), samples main-thread hitches/freezes/bursts off-thread, queries DXGI 1.4 VRAM & NVML GPU counters, runs the 4-frame non-stalling D3D11 GPU timestamp + `ID3D11DeviceContext` vtable profiler, and provides the triple-gated time-boxed native x64 counter/histogram probe + `ReadProcessMemory` live memory peek (`OdtNProbe_*`).
 3. **Next-Launch Auto-Bundling & Offline Symbolization**: Clean shutdown marks `clean_exit = 1`. Unclean exits or `crash_raw*.json` files auto-package into `CrashReport-<ts>.zip` on next launch. Offline `telem crash` resolves `GameAssembly.dll` via `MethodAddressToToken.db` + `System.Reflection.Metadata` (or `methods.tsv`), native DLLs (`dotnet\`, `EscapeFromTarkov_Data\Plugins\x86_64\`, System32) via WDK `dbghelp.dll`, disassembles faulting `RIP` bytes via `Iced`, and queries Windows Event Log Display Event `4101` for GPU TDRs.
 
 ## 4. Fourteen Pluggable Domains (`ITelemetryDomain`)

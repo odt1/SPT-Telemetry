@@ -1394,8 +1394,11 @@ internal static class WaitsAndExplainEngine
         }
     }
 
-    public static string QueryButterfly(CaptureHandle cap, string symbolRegex, string moduleFilter, bool callers, bool callees, int topN = 20, bool regenerate = false)
+    public static string QueryButterfly(CaptureHandle cap, string symbolRegex, string moduleFilter, bool callers, bool callees, int topN = 20, bool regenerate = false, string tidSelector = null)
     {
+        if (!string.IsNullOrWhiteSpace(tidSelector) && !tidSelector.Equals("main", StringComparison.OrdinalIgnoreCase))
+            return QueryButterflyForTid(cap, tidSelector, symbolRegex, moduleFilter, topN);
+
         string tempRegenPath = null;
         string regenNote = null;
         JsonDocument doc = null;
@@ -1472,6 +1475,235 @@ internal static class WaitsAndExplainEngine
                 try { File.Delete(tempRegenPath); } catch { }
             }
         }
+    }
+
+    private static string QueryButterflyForTid(CaptureHandle cap, string tidSelector, string symbolRegex, string moduleFilter, int topN)
+    {
+        string xperf = HostPaths.FindXperfExe();
+        if (string.IsNullOrEmpty(xperf))
+            return $"Cannot query --tid '{tidSelector}' for '{cap.CaptureId}': xperf.exe not found.\n";
+        if (!cap.FileExists("trace.etl"))
+            return $"Cannot query --tid '{tidSelector}' for '{cap.CaptureId}': capture has no trace.etl.\n";
+
+        string etlPath = cap.MaterializeFileToDisk("trace.etl");
+        if (string.IsNullOrEmpty(etlPath) || !File.Exists(etlPath))
+            return $"Cannot query --tid '{tidSelector}' for '{cap.CaptureId}': failed to materialize trace.etl.\n";
+
+        var (_, _, mainTid, renderTid) = ReadEtwAlignment(cap);
+        int targetTid = 0;
+        string tidLabel = tidSelector;
+
+        if (tidSelector.Equals("render", StringComparison.OrdinalIgnoreCase))
+        {
+            if (renderTid > 0)
+            {
+                targetTid = renderTid;
+            }
+            else
+            {
+                // Fall back to hottest non-MainThread worker from etw_butterfly.json or CSwitch rollup
+                using var bfDoc = cap.ReadJson("etw_butterfly.json");
+                if (bfDoc != null && bfDoc.RootElement.TryGetProperty("threads", out var thArr) && thArr.ValueKind == JsonValueKind.Array)
+                {
+                    double bestCpu = -1;
+                    foreach (var item in thArr.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        int tid = item.TryGetProperty("tid", out var tp) && tp.TryGetInt32(out int tv) ? tv : 0;
+                        string role = item.TryGetProperty("role", out var rp) ? (rp.GetString() ?? "") : "";
+                        double cpu = TryReadNum(item, "cpu_ms", "total_ms");
+                        if (tid <= 0 || tid == mainTid || role.Equals("MainThread", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (role.Contains("Render", StringComparison.OrdinalIgnoreCase)) { targetTid = tid; break; }
+                        if (cpu > bestCpu) { bestCpu = cpu; targetTid = tid; }
+                    }
+                }
+                if (targetTid <= 0)
+                {
+                    int pid = ReadCapturePid(cap);
+                    var threads = QueryEtwThreadCpu(etlPath, pid > 0 ? pid : null, out _);
+                    var cand = threads.FirstOrDefault(t => t.Tid != mainTid);
+                    if (cand != null) targetTid = cand.Tid;
+                }
+            }
+            tidLabel = $"RenderThread (TID {targetTid})";
+        }
+        else if (int.TryParse(tidSelector, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedTid) && parsedTid > 0)
+        {
+            targetTid = parsedTid;
+            tidLabel = $"TID {targetTid}";
+        }
+        else
+        {
+            return $"Invalid --tid '{tidSelector}'. Expected 'main', 'render', or a positive numeric TID.\n";
+        }
+
+        if (targetTid <= 0)
+            return $"Could not resolve thread '{tidSelector}' in '{cap.CaptureId}'.\n";
+
+        // Load registered NativeCaves + UnityPlayer/GameAssembly module bases from capture snapshots (if present)
+        ulong upBase = 0, upEnd = 0, gaBase = 0, gaEnd = 0;
+        var caves = new List<(ulong Start, ulong End, string Name)>();
+        try
+        {
+            using var efDoc = cap.ReadJson("snapshots/enginefixes.json");
+            if (efDoc != null && efDoc.RootElement.TryGetProperty("native", out var nat) && nat.ValueKind == JsonValueKind.Object)
+            {
+                if (nat.TryGetProperty("modules", out var mods) && mods.ValueKind == JsonValueKind.Object)
+                {
+                    if (mods.TryGetProperty("UnityPlayer.dll", out var up) && up.TryGetProperty("base", out var ub) &&
+                        TryParseHexU64(ub.GetString(), out ulong b))
+                    {
+                        upBase = b;
+                        ulong sz = up.TryGetProperty("size_of_image", out var us) && us.TryGetUInt64(out ulong sv) ? sv : 0x2400000UL;
+                        upEnd = b + sz;
+                    }
+                    if (mods.TryGetProperty("GameAssembly.dll", out var ga) && ga.TryGetProperty("base", out var gb) &&
+                        TryParseHexU64(gb.GetString(), out ulong b2))
+                    {
+                        gaBase = b2;
+                        ulong sz2 = ga.TryGetProperty("size_of_image", out var gs) && gs.TryGetUInt64(out ulong sv2) ? sv2 : 0x8000000UL;
+                        gaEnd = b2 + sz2;
+                    }
+                }
+                if (nat.TryGetProperty("patches", out var patches) && patches.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var p in patches.EnumerateArray())
+                    {
+                        if (p.TryGetProperty("cave", out var cp) && cp.ValueKind == JsonValueKind.String &&
+                            TryParseHexU64(cp.GetString(), out ulong cAddr) && cAddr != 0)
+                        {
+                            string cn = (p.TryGetProperty("cave_name", out var cnp) && cnp.ValueKind == JsonValueKind.String ? cnp.GetString() : null)
+                                ?? (p.TryGetProperty("id", out var idp) ? idp.GetString() : "cave");
+                            caves.Add((cAddr, cAddr + 0x10000UL, cn));
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            using var ilDoc = cap.ReadJson("snapshots/il2cpp.json");
+            if (ilDoc != null && ilDoc.RootElement.TryGetProperty("registered_caves", out var rc) && rc.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var c in rc.EnumerateArray())
+                {
+                    if (c.TryGetProperty("start_hex", out var sh) && c.TryGetProperty("end_hex", out var eh) &&
+                        TryParseHexU64(sh.GetString(), out ulong s) && TryParseHexU64(eh.GetString(), out ulong e) && e > s)
+                    {
+                        string cn = c.TryGetProperty("name", out var np) ? (np.GetString() ?? "cave") : "cave";
+                        if (!caves.Any(x => x.Start == s)) caves.Add((s, e, cn));
+                    }
+                }
+            }
+        }
+        catch { }
+
+        var frames = cap.ReadFrames();
+        int frameCount = Math.Max(1, frames.Count);
+
+        var modCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var symCounts = new Dictionary<(string Mod, string Sym), int>();
+        int totalSamples = 0;
+        string tidStr = targetTid.ToString(CultureInfo.InvariantCulture);
+
+        string args = $"-quiet -tle -i \"{etlPath}\" -a dumper -provider {KernelPerfInfoProviderGuid}";
+        RunProcessStreamingUtf8Safe(xperf, args, line =>
+        {
+            ReadOnlySpan<char> trimmed = line.AsSpan().TrimStart();
+            if (!trimmed.StartsWith("SampledProfile,", StringComparison.Ordinal)) return;
+            string[] cols = trimmed.ToString().Split(',');
+            if (cols.Length < 8) return;
+            if (!cols[3].Trim().Equals(tidStr, StringComparison.Ordinal)) return;
+            if (!TryParseHexU64(cols[4].Trim(), out ulong ip)) return;
+
+            totalSamples++;
+            string imgFunc = cols[7].Trim();
+            string mod;
+            string sym;
+
+            bool matchedCave = false;
+            for (int i = 0; i < caves.Count; i++)
+            {
+                if (ip >= caves[i].Start && ip < caves[i].End)
+                {
+                    mod = "NativeCaves";
+                    sym = caves[i].Name;
+                    matchedCave = true;
+                    modCounts[mod] = modCounts.TryGetValue(mod, out int mc) ? mc + 1 : 1;
+                    symCounts[(mod, sym)] = symCounts.TryGetValue((mod, sym), out int sc) ? sc + 1 : 1;
+                    break;
+                }
+            }
+            if (matchedCave) return;
+
+            if (upBase != 0 && ip >= upBase && ip < upEnd)
+            {
+                ulong rvaBucket = (ip - upBase) & ~0xFFUL;
+                mod = "UnityPlayer.dll";
+                sym = $"0x{rvaBucket:X7}";
+            }
+            else if (gaBase != 0 && ip >= gaBase && ip < gaEnd)
+            {
+                ulong rva = ip - gaBase;
+                mod = "GameAssembly.dll";
+                sym = CrashSymbolizer.TryResolveOfflineIl2CppRva(rva, null, out string resolved, out _) && !string.IsNullOrEmpty(resolved)
+                    ? resolved
+                    : $"0x{rva & ~0xFFUL:X7}";
+            }
+            else
+            {
+                int bang = imgFunc.IndexOf('!');
+                mod = bang > 0 ? imgFunc.Substring(0, bang).Trim() : imgFunc;
+                if (string.IsNullOrEmpty(mod) || mod == "***unknown***")
+                    mod = ip >= 0xFFFF000000000000UL ? "Kernel" : "***unknown***";
+                string fn = bang > 0 && bang + 1 < imgFunc.Length ? imgFunc.Substring(bang + 1).Trim() : "";
+                sym = (!string.IsNullOrEmpty(fn) && fn != "***unknown***") ? fn : $"0x{ip & ~0xFFFUL:X}";
+            }
+
+            modCounts[mod] = modCounts.TryGetValue(mod, out int m2) ? m2 + 1 : 1;
+            symCounts[(mod, sym)] = symCounts.TryGetValue((mod, sym), out int s2) ? s2 + 1 : 1;
+        });
+
+        var sb = new StringBuilder(2048);
+        sb.Append($"# ETW Thread Profile: `{cap.CaptureId}` - {tidLabel}\n\n");
+        sb.Append($"- **Total Samples**: `{totalSamples:N0}` | **Frames**: `{frames.Count:N0}` | **Samples/frame**: `{(double)totalSamples / frameCount:F3}`\n\n");
+        if (totalSamples == 0)
+        {
+            sb.Append("_No SampledProfile events found for this TID in trace.etl._\n");
+            return sb.ToString();
+        }
+
+        var symRx = !string.IsNullOrEmpty(symbolRegex) ? new Regex(symbolRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled, UserRegexTimeout) : null;
+
+        sb.Append("## Exclusive by Module\n\n| Module | Samples | Samples/fr | % Thread |\n|---|---:|---:|---:|\n");
+        foreach (var kv in modCounts.OrderByDescending(x => x.Value))
+        {
+            if (!string.IsNullOrEmpty(moduleFilter) && kv.Key.IndexOf(moduleFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+            sb.Append($"| `{kv.Key}` | {kv.Value:N0} | {(double)kv.Value / frameCount:F3} | {kv.Value * 100.0 / totalSamples:F2}% |\n");
+        }
+
+        sb.Append("\n## Top Exclusive Hotspots (256B RVA Buckets / Caves / IL2CPP)\n\n| Module!Symbol | Samples | Samples/fr | % Thread |\n|---|---:|---:|---:|\n");
+        int shown = 0;
+        foreach (var kv in symCounts.OrderByDescending(x => x.Value))
+        {
+            if (!string.IsNullOrEmpty(moduleFilter) && kv.Key.Mod.IndexOf(moduleFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+            string full = $"{kv.Key.Mod}!{kv.Key.Sym}";
+            if (symRx != null && !symRx.IsMatch(full)) continue;
+            sb.Append($"| `{full}` | {kv.Value:N0} | {(double)kv.Value / frameCount:F3} | {kv.Value * 100.0 / totalSamples:F2}% |\n");
+            if (++shown >= topN) break;
+        }
+        return sb.ToString();
+    }
+
+    private static bool TryParseHexU64(string raw, out ulong val)
+    {
+        val = 0;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string s = raw.Trim();
+        if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) s = s.Substring(2);
+        return ulong.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out val);
     }
 
     private static void RenderThreadCpuTable(StringBuilder sb, JsonElement arr, int topN)

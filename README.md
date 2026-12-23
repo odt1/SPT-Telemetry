@@ -80,6 +80,10 @@ UnityEngine.QualitySettings.shadowDistance
 .\telem.exe probe bot_update --duration 5
 .\telem.exe probe --file examples\presets\probe_custom_mod.json
 
+# Time-boxed native x64 counter/histogram probe & crash-proof memory peek (pairs with Binary Ninja / Ghidra)
+.\telem.exe nprobe peek UnityPlayer.dll!0x0F94950 --bytes 24
+.\telem.exe nprobe UnityPlayer.dll!0x0F94950 --sample '[rcx+0x18]:u32' --duration 3 --allow-jmp
+
 # Time-boxed CoreCLR .NET 10 EventListener + Boehm GC + Il2CppObjectPool allocation profiler
 .\telem.exe alloc --duration 8
 

@@ -36,6 +36,7 @@ internal static class SharedV2Tests
         run("Shared v2: SummaryMarkdownRenderer and ReportHtmlRenderer self-contained XSS-safe rendering", () => TestRenderers(assert));
         run("Shared v2: PrivacyScrubber canary test across ALL artifact types (Windows + Linux/Wine + REPORT.html + crash_raw.json)", () => TestPrivacyCanaryAllArtifacts(assert));
         run("Shared v2: Client/Preloader/Native/GpuProbe/LiveInspector v2 invariants", () => TestV2ArchitectureInvariants(modRoot, assert));
+        run("Shared v3: NativeProbeSpecParser targets, reg/deref1/deref2/retaddr, hex bytes, and pointer chains", () => TestNativeProbeSpecParser(assert));
         run("Shared v2: NativeAOT telem.exe end-to-end golden-zip CLI verification", () => TestNativeAotGoldenZip(modRoot, assert));
     }
 
@@ -548,6 +549,46 @@ internal static class SharedV2Tests
         string gpr = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "GpuProbeRunner.cs"), Encoding.UTF8);
         assert(gpr.Contains("BeforeGBuffer") && gpr.Contains("BeforeForwardOpaque"),
             "GpuProbeRunner.cs must select BeforeGBuffer for DeferredShading and BeforeForwardOpaque for Forward.");
+    }
+
+    private static void TestNativeProbeSpecParser(Action<bool, string> assert)
+    {
+        var t1 = NativeProbeSpecParser.ParseTarget("UnityPlayer.dll!0x0F94950");
+        assert(t1.Module == "UnityPlayer.dll" && t1.RvaOrAddr == 0x0F94950UL, "Bang target parse failed");
+
+        var t2 = NativeProbeSpecParser.ParseTarget("GameAssembly.dll+0x66AFE0");
+        assert(t2.Module == "GameAssembly.dll" && t2.RvaOrAddr == 0x66AFE0UL, "Plus target parse failed");
+
+        var t3 = NativeProbeSpecParser.ParseTarget("0x7FFF5A820000");
+        assert(t3.Module == "" && t3.RvaOrAddr == 0x7FFF5A820000UL, "Raw address target parse failed");
+
+        var eNone = NativeProbeSpecParser.ParseSampleExpr("none");
+        assert(eNone.SampleKind == ParsedNativeSampleExpr.SampleNone, "none expr");
+
+        var eReg = NativeProbeSpecParser.ParseSampleExpr("edx");
+        assert(eReg.SampleKind == ParsedNativeSampleExpr.SampleReg && eReg.RegIndex == 2 && eReg.ValueType == ParsedNativeSampleExpr.ValI32, "edx expr");
+
+        var eRegOv = NativeProbeSpecParser.ParseSampleExpr("r8d:u32");
+        assert(eRegOv.SampleKind == ParsedNativeSampleExpr.SampleReg && eRegOv.RegIndex == 8 && eRegOv.ValueType == ParsedNativeSampleExpr.ValU32, "r8d:u32 expr");
+
+        var eD1 = NativeProbeSpecParser.ParseSampleExpr("[rcx+0x18]:u32");
+        assert(eD1.SampleKind == ParsedNativeSampleExpr.SampleDeref1 && eD1.RegIndex == 1 && eD1.Offset1 == 0x18 && eD1.ValueType == ParsedNativeSampleExpr.ValU32, "[rcx+0x18]:u32 expr");
+
+        var eD2 = NativeProbeSpecParser.ParseSampleExpr("[[rcx+0x8]-0x10]:i32");
+        assert(eD2.SampleKind == ParsedNativeSampleExpr.SampleDeref2 && eD2.RegIndex == 1 && eD2.Offset1 == 0x8 && eD2.Offset2 == -0x10 && eD2.ValueType == ParsedNativeSampleExpr.ValI32, "deref2 expr");
+
+        var eRet = NativeProbeSpecParser.ParseSampleExpr("retaddr");
+        assert(eRet.SampleKind == ParsedNativeSampleExpr.SampleDeref1 && eRet.RegIndex == 4 && (eRet.Flags & ParsedNativeSampleExpr.FlagRetAddr) != 0, "retaddr expr");
+
+        var hex = NativeProbeSpecParser.ParseHexBytes("48 89 5C 24 08");
+        assert(hex.Length == 5 && hex[0] == 0x48 && hex[4] == 0x08, "ParseHexBytes");
+
+        var ch = NativeProbeSpecParser.ParseChainOffsets("0x8,-0x10,24");
+        assert(ch.Length == 3 && ch[0] == 8 && ch[1] == -16 && ch[2] == 24, "ParseChainOffsets");
+
+        bool threw = false;
+        try { NativeProbeSpecParser.ParseSampleExpr("[badreg+0x8]"); } catch (ArgumentException) { threw = true; }
+        assert(threw, "Invalid register must throw ArgumentException");
     }
 
     private static void TestNativeAotGoldenZip(string modRoot, Action<bool, string> assert)

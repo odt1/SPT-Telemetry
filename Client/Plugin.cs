@@ -99,6 +99,7 @@ public sealed class Plugin : BasePlugin
     private SurgicalProbeRunner _probes;
     private AllocProfilerRunner _alloc;
     private GpuProbeRunner _gpuProbe;
+    private NativeProbeRunner _nativeProbe;
     private SessionRaidLedger _raidLedger;
     private SessionHeartbeatRing _heartbeatRing;
     private SessionHistoryStore _sessionHistory;
@@ -180,7 +181,8 @@ public sealed class Plugin : BasePlugin
         _probes = new SurgicalProbeRunner();
         _alloc = new AllocProfilerRunner();
         _gpuProbe = new GpuProbeRunner();
-        _bench = new BenchRunner(_registry, _recorder, _probes, () => _alloc != null && _alloc.IsRunning);
+        _nativeProbe = new NativeProbeRunner();
+        _bench = new BenchRunner(_registry, _recorder, _probes, () => (_alloc != null && _alloc.IsRunning) || (_nativeProbe != null && _nativeProbe.IsRunning));
 
         _raidLedger = new SessionRaidLedger();
         _raidLedger.Initialize();
@@ -211,6 +213,7 @@ public sealed class Plugin : BasePlugin
             () => _remoteControlEnabled,
             _hangWatchdog,
             _gpuProbe,
+            _nativeProbe,
             () => _heartbeatRing?.SnapshotChronological(),
             () => _sessionHistory?.DeltaSinceLastClean,
             () => _previousSessionNote);
@@ -375,6 +378,10 @@ public sealed class Plugin : BasePlugin
                 {
                     try { _gpuProbe.StopEarly(); } catch { }
                 }
+                if (_nativeProbe != null && _nativeProbe.IsRunning)
+                {
+                    try { _nativeProbe.StopEarly(); } catch { }
+                }
                 try { _raidDomain?.ClearFreezeCam(); } catch { }
                 try { _renderStackDomain?.ClearRemoteOverrides(); } catch { }
                 try { _botsDomain?.ClearRemoteOverrides(); } catch { }
@@ -410,6 +417,9 @@ public sealed class Plugin : BasePlugin
 
         try { _gpuProbe?.Tick(); }
         catch (Exception ex) { LogUpdateError("GpuProbeTick", ex); }
+
+        try { _nativeProbe?.Tick(); }
+        catch (Exception ex) { LogUpdateError("NativeProbeTick", ex); }
 
         try { PollHotkeys(); }
         catch (Exception ex) { LogUpdateError("PollHotkeys", ex); }
@@ -642,6 +652,7 @@ public sealed class Plugin : BasePlugin
         try { _probes?.Shutdown(); } catch { }
         try { _alloc?.Shutdown(); } catch { }
         try { _gpuProbe?.Shutdown(); } catch { }
+        try { _nativeProbe?.Shutdown(); } catch { }
         try { _recorder?.Shutdown(); } catch { }
         try { ReplaySnapshotBundler.WaitForPendingWrites(3000); } catch { }
         try { TelemetryBus.Detach(); } catch { }
@@ -812,9 +823,10 @@ public sealed class Plugin : BasePlugin
         }
         if ((_gpuProbe != null && _gpuProbe.IsRunning)
             || (_probes != null && _probes.IsRunning)
-            || (_alloc != null && _alloc.IsRunning))
+            || (_alloc != null && _alloc.IsRunning)
+            || (_nativeProbe != null && _nativeProbe.IsRunning))
         {
-            return "Another profiler (gpuprobe, surgical probe, or alloc profiler) is active; wait for it to finish before starting a benchmark.";
+            return "Another profiler (gpuprobe, surgical probe, native probe, or alloc profiler) is active; wait for it to finish before starting a benchmark.";
         }
 
         string presetName = string.IsNullOrEmpty(token) ? TelemetryConfig.DefaultBenchPreset.Value : token;
@@ -985,6 +997,7 @@ public sealed class Plugin : BasePlugin
             probe = _probes.GetStatusSummary(),
             alloc_running = _alloc?.IsRunning ?? false,
             gpu_probe_running = _gpuProbe?.IsRunning ?? false,
+            native_probe_running = _nativeProbe?.IsRunning ?? false,
             hang_watchdog = new
             {
                 running = _hangWatchdog?.IsRunning ?? false,

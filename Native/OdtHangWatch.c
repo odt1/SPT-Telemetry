@@ -2934,3 +2934,4 @@ ODT_EXPORT uint32_t OdtHang_CaptureBacktrace(uint32_t skip_frames, uint64_t *out
 
 #include "hangwatch_crash.c"
 #include "hangwatch_gpu.c"
+#include "hangwatch_nprobe.c"

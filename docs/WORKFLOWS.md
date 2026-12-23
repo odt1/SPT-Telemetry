@@ -180,7 +180,29 @@ Never trust "feels smoother" numbers. Always compare before/after builds or conf
    ```
    Collects `LogOutput.log`, `Player.log`, `Player-prev.log`, `tushonka.log`, `tushonka.fault.*.log`, newest EFT `Logs/log_*/*`, sibling server `spt*.log`, and any pending `crash_raw*.json` with EFT closed.
 
-### E. Deep Windows ETW CPU Traces (`--wpr`, Optional Admin PowerShell)
+### E. Native Binary Analysis Loop: Binary Ninja + Live `telem nprobe`
+
+When analyzing native hotspots in `UnityPlayer.dll` or `GameAssembly.dll`, pair static whole-binary proof in Binary Ninja / Ghidra with live runtime distributions via `telem nprobe`:
+
+1. **Discover and inspect live bytes safely (`nprobe peek`)**: Read globals, struct fields via pointer chains, or function prologues (`auto_patch_len` and `probeable` check) without touching executable code:
+   ```powershell
+   .\telem.exe nprobe peek UnityPlayer.dll!0x0F94950 --bytes 24
+   .\telem.exe nprobe peek UnityPlayer.dll!0x14DF88C --chain 0x8,0x10 --bytes 32
+   ```
+2. **Measure live call rates, thread splits, and argument/field histograms (`nprobe`)**: Requires `telem.dev on` (triple-gated). Attaches a stop-the-world RX trampoline for 0.25-15 s, preserves all 15 GPRs + RSP + RFLAGS + XMM0..5, and auto-reverts cleanly:
+   ```powershell
+   # Measure live CBManager.m_Buffers.size ([rcx+0x18]:u32) distribution at SetCB entry
+   .\telem.exe nprobe UnityPlayer.dll!0x0F94950 --sample '[rcx+0x18]:u32' --duration 3 --allow-jmp
+
+   # Measure signed samplerSlot (<0 ratio) or FindPropertyIndex count distribution
+   .\telem.exe nprobe UnityPlayer.dll!0x00881D0 --sample 'edx:i32' --duration 3 --allow-jmp
+
+   # Capture top 16 caller sites (auto-resolved to Module+0xRVA, IL2CPP, or NativeCave)
+   .\telem.exe nprobe UnityPlayer.dll!0x112D1B0 --sample retaddr --duration 3
+   ```
+   Pass `--file spec.json` (or pipe JSON via stdin) to probe up to 8 native sites simultaneously in one run. Always keep Binary Ninja as the authority for proving all writers and invalidation paths before shipping a permanent native patch.
+
+### F. Deep Windows ETW CPU Traces (`--wpr`, Optional Admin PowerShell)
 
 1. **Offline PDB cache setup (optional, one-time)**:
    - On SPT 5.0 IL2CPP, `GameAssembly.dll` symbols resolve automatically with **zero PDBs** via `BepInEx\interop\MethodAddressToToken.db`, and CoreCLR `.NET 10` plugin symbols are captured automatically inside `trace.etl` via `tools/eft_cpu.wprp` (`Microsoft-Windows-DotNETRuntime` `0x19` + `DotNETRuntimeRundown` `0x58`/`0x98`).
@@ -200,8 +222,9 @@ Never trust "feels smoother" numbers. Always compare before/after builds or conf
 3. **Analyze ETW results**:
    ```powershell
    .\telem.exe butterfly latest --module IL2CPP --top 20
+   .\telem.exe butterfly latest --tid render --top 25
    .\telem.exe butterfly latest --module UnityPlayer --callers --callees
    .\telem.exe waits latest --tid main
    .\telem.exe explain latest --top 5
    ```
-   `telem.exe` splits `GameAssembly.dll` into `IL2CPP:<Assembly>` buckets and `***unknown***` into CoreCLR/NativeCave buckets independently with zero double-counting, and always passes `-quiet` and strictly offline `_NT_SYMBOL_PATH` (`srv*C:\symbols`) to `xperf`.
+   `telem.exe` splits `GameAssembly.dll` into `IL2CPP:<Assembly>` buckets and `***unknown***` into CoreCLR/NativeCave buckets independently with zero double-counting, supports `--tid render` (or any numeric TID) for fast ~2 s per-frame-normalized RenderThread / worker breakdowns (resolving registered `NativeCaves`, `UnityPlayer.dll` 256B RVA buckets, and offline `GameAssembly.dll` IL2CPP RVAs), and always passes `-quiet` and strictly offline `_NT_SYMBOL_PATH` (`srv*C:\symbols`) to `xperf`.

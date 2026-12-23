@@ -171,6 +171,55 @@ static int verify_unique_stacks_sorted_desc(const char *json) {
     return (seen >= 1) ? 1 : 0;
 }
 
+// --- Native Probe test helpers (Tests 13..16) ---
+typedef struct NProbeTestInner {
+    uint64_t pad0;
+    uint64_t pad1;
+    uint32_t magic;
+    int32_t  signed_val;
+} NProbeTestInner;
+
+typedef struct NProbeTestOuter {
+    uint64_t pad0;
+    NProbeTestInner *inner;
+    uint64_t pad2;
+    uint32_t count_field;
+} NProbeTestOuter;
+
+static volatile uint64_t g_nprobe_rip_global = 0x1122334455667788ULL;
+
+__attribute__((noinline)) static double nprobe_target_fn1(const NProbeTestOuter *obj, int32_t slot, double x0, double x1) {
+    // Uses rcx (obj), edx (slot), xmm2 (x0), xmm3 (x1), and RIP-relative global access!
+    uint64_t g = g_nprobe_rip_global;
+    g_nprobe_rip_global = g + 1ULL;
+    double acc = x0 * 2.0 + x1 * 3.0 + (double)slot;
+    if (obj) acc += (double)obj->count_field;
+    return acc;
+}
+
+__attribute__((noinline)) static uint64_t nprobe_target_fn2(const NProbeTestOuter *obj, uint64_t extra) {
+    uint64_t sum = extra + g_nprobe_rip_global;
+    if (obj && obj->inner) sum += obj->inner->magic;
+    return sum;
+}
+
+static volatile LONG g_nprobe_worker_go = 0;
+static NProbeTestInner g_nprobe_inner = { 0, 0, 0x1337C0DEu, -42 };
+static NProbeTestOuter g_nprobe_outer = { 0, &g_nprobe_inner, 0, 7u };
+
+static DWORD WINAPI nprobe_worker_thread(LPVOID arg) {
+    (void)arg;
+    while (InterlockedCompareExchange(&g_nprobe_worker_go, 0, 0) == 0) Sleep(1);
+    double acc = 0.0;
+    for (int i = 0; i < 200; ++i) {
+        int32_t slot = (i % 4 == 0) ? -1 : (i % 4);
+        acc += nprobe_target_fn1(&g_nprobe_outer, slot, 1.5, 2.25);
+        g_test_sink += nprobe_target_fn2(&g_nprobe_outer, (uint64_t)i);
+    }
+    g_test_sink += (uint64_t)acc;
+    return 0;
+}
+
 int main(void) {
     uint32_t main_tid = (uint32_t)GetCurrentThreadId();
     char *json = NULL;
@@ -832,6 +881,229 @@ int main(void) {
             fprintf(stderr, "FAIL[12]: unexpected OdtHang_QueryGpuInfo rc=%d\n", grc);
             return 1;
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 13: OdtNProbe_PeekMemory (pointer chain + safe invalid address rejection)
+    // -------------------------------------------------------------------------
+    printf("[Test 13] OdtNProbe_PeekMemory (chain + unmapped safety)...\n");
+    {
+        NProbeTestOuter *root_ptr = &g_nprobe_outer;
+        // Chain: &root_ptr -> +0x8 (outer->inner) -> +0x10 (inner->magic = 0x1337C0DE)
+        int64_t chain[2] = { 0x8, 0x10 };
+        int32_t prc = OdtNProbe_PeekMemory(NULL, (uint64_t)(uintptr_t)&root_ptr, chain, 2u, 16u, &json);
+        if (prc != 0 || !json || !json_validate_structure(json)) {
+            fprintf(stderr, "FAIL[13a]: PeekMemory chain failed rc=%d json=%s\n", prc, json ? json : "(null)");
+            return 1;
+        }
+        uint64_t u32v = 0;
+        if (!json_find_u64(json, "u32", &u32v) || u32v != 0x1337C0DEu) {
+            fprintf(stderr, "FAIL[13a]: expected u32=0x1337C0DE, got %llu | JSON: %s\n", (unsigned long long)u32v, json);
+            OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+
+        // Unmapped address must fail cleanly without crashing
+        prc = OdtNProbe_PeekMemory(NULL, 0x0000000012340000ULL, NULL, 0u, 16u, &json);
+        if (prc == 0 || !json || !json_validate_structure(json) || strstr(json, "\"ok\":false") == NULL) {
+            fprintf(stderr, "FAIL[13b]: expected safe failure on unmapped addr, rc=%d json=%s\n", prc, json ? json : "(null)");
+            if (json) OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+        printf("  PASS[13]: PeekMemory chain resolved 0x1337C0DE & rejected unmapped address safely\n");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 14: x86-64 instruction decoder & safety classification
+    // -------------------------------------------------------------------------
+    printf("[Test 14] x86-64 instruction decoder...\n");
+    {
+        const uint8_t insn_push_rbx[] = { 0x40, 0x53 };
+        const uint8_t insn_mov_rsp8[] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };
+        const uint8_t insn_sub_rsp[]  = { 0x48, 0x83, 0xEC, 0x28 };
+        const uint8_t insn_rip_mov[]  = { 0x48, 0x8B, 0x05, 0x11, 0x22, 0x33, 0x44 };
+        const uint8_t insn_rip_ss[]   = { 0xF3, 0x0F, 0x10, 0x05, 0x10, 0x00, 0x00, 0x00 };
+        const uint8_t insn_call[]     = { 0xE8, 0x00, 0x00, 0x00, 0x00 };
+        const uint8_t insn_ret[]      = { 0xC3 };
+        const uint8_t insn_jz[]       = { 0x74, 0x05 };
+
+        NProbeInsnInfo a = nprobe_decode_insn(insn_push_rbx, sizeof(insn_push_rbx));
+        NProbeInsnInfo b = nprobe_decode_insn(insn_mov_rsp8, sizeof(insn_mov_rsp8));
+        NProbeInsnInfo c = nprobe_decode_insn(insn_sub_rsp, sizeof(insn_sub_rsp));
+        NProbeInsnInfo d = nprobe_decode_insn(insn_rip_mov, sizeof(insn_rip_mov));
+        NProbeInsnInfo e = nprobe_decode_insn(insn_rip_ss, sizeof(insn_rip_ss));
+        NProbeInsnInfo f = nprobe_decode_insn(insn_call, sizeof(insn_call));
+        NProbeInsnInfo g = nprobe_decode_insn(insn_ret, sizeof(insn_ret));
+        NProbeInsnInfo h = nprobe_decode_insn(insn_jz, sizeof(insn_jz));
+
+        if (!a.valid || a.len != 2u || !b.valid || b.len != 5u || !c.valid || c.len != 4u ||
+            !d.valid || d.len != 7u || !d.has_rip_rel || d.rip_disp_off != 3u ||
+            !e.valid || e.len != 8u || !e.has_rip_rel || e.rip_disp_off != 4u ||
+            !f.valid || !f.is_unsafe_ctrl || !g.valid || !g.is_unsafe_ctrl || !h.valid || !h.is_unsafe_ctrl)
+        {
+            fprintf(stderr, "FAIL[14]: decoder mismatch (a=%u/%u b=%u/%u c=%u/%u d=%u/%u/%u e=%u/%u/%u f=%u g=%u h=%u)\n",
+                a.valid, a.len, b.valid, b.len, c.valid, c.len,
+                d.valid, d.len, d.rip_disp_off, e.valid, e.len, e.rip_disp_off,
+                f.is_unsafe_ctrl, g.is_unsafe_ctrl, h.is_unsafe_ctrl);
+            return 1;
+        }
+        printf("  PASS[14]: x86-64 decoder + RIP-rel + unsafe-ctrl checks ok\n");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 15: Live multi-threaded OdtNProbe_Start / Stop (reg, deref1, deref2, retaddr, XMM & revert)
+    // -------------------------------------------------------------------------
+    printf("[Test 15] Live multi-threaded OdtNProbe_Start/Stop + XMM preservation + revert...\n");
+    {
+        uint8_t saved_fn1[16], saved_fn2[16];
+        memcpy(saved_fn1, (const void *)(uintptr_t)&nprobe_target_fn1, 16u);
+        memcpy(saved_fn2, (const void *)(uintptr_t)&nprobe_target_fn2, 16u);
+
+        OdtNProbeSiteConfig cfgs[2];
+        memset(cfgs, 0, sizeof(cfgs));
+        // Site 0: nprobe_target_fn1, sample edx (i32 slot: -1, 1, 2, 3)
+        snprintf(cfgs[0].label, sizeof(cfgs[0].label), "fn1_slot");
+        cfgs[0].rva = (uint64_t)(uintptr_t)&nprobe_target_fn1;
+        cfgs[0].sample_kind = NPROBE_SAMPLE_REG;
+        cfgs[0].reg_index = 2u; // RDX / EDX
+        cfgs[0].value_type = NPROBE_VAL_I32;
+
+        // Site 1: nprobe_target_fn2, sample [[rcx+0x8]+0x10]:u32 (inner->magic = 0x1337C0DE)
+        snprintf(cfgs[1].label, sizeof(cfgs[1].label), "fn2_deref2");
+        cfgs[1].rva = (uint64_t)(uintptr_t)&nprobe_target_fn2;
+        cfgs[1].sample_kind = NPROBE_SAMPLE_DEREF2;
+        cfgs[1].reg_index = 1u; // RCX
+        cfgs[1].value_type = NPROBE_VAL_U32;
+        cfgs[1].offset1 = 0x8;
+        cfgs[1].offset2 = 0x10;
+
+        int32_t src = OdtNProbe_Start(cfgs, 2u, &json);
+        if (src != 0 || !json || !json_validate_structure(json) || OdtNProbe_IsActive() != 1) {
+            fprintf(stderr, "FAIL[15a]: OdtNProbe_Start failed rc=%d active=%d json=%s\n",
+                src, OdtNProbe_IsActive(), json ? json : "(null)");
+            if (json) OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+
+        // Run main thread + background worker thread concurrently while hooked
+        InterlockedExchange(&g_nprobe_worker_go, 0);
+        HANDLE wt = CreateThread(NULL, 0, nprobe_worker_thread, NULL, 0, NULL);
+        InterlockedExchange(&g_nprobe_worker_go, 1);
+
+        double expected_sum = 0.0;
+        double actual_sum = 0.0;
+        for (int i = 0; i < 100; ++i) {
+            int32_t slot = (i % 4 == 0) ? -1 : (i % 4);
+            double r = nprobe_target_fn1(&g_nprobe_outer, slot, 3.25, 4.5);
+            double exp_r = 3.25 * 2.0 + 4.5 * 3.0 + (double)slot + 7.0;
+            if (fabs(r - exp_r) > 1e-9) {
+                fprintf(stderr, "FAIL[15b]: XMM/arg corruption! got=%.6f expected=%.6f\n", r, exp_r);
+                WaitForSingleObject(wt, 2000);
+                CloseHandle(wt);
+                OdtNProbe_Stop(NULL);
+                return 1;
+            }
+            actual_sum += r;
+            expected_sum += exp_r;
+            g_test_sink += nprobe_target_fn2(&g_nprobe_outer, (uint64_t)i);
+        }
+        WaitForSingleObject(wt, 5000);
+        CloseHandle(wt);
+        if (fabs(actual_sum - expected_sum) > 1e-6) {
+            fprintf(stderr, "FAIL[15b2]: accumulated sum mismatch got=%.6f expected=%.6f\n", actual_sum, expected_sum);
+            OdtNProbe_Stop(NULL);
+            return 1;
+        }
+
+        src = OdtNProbe_Stop(&json);
+        if (src != 0 || !json || !json_validate_structure(json) || OdtNProbe_IsActive() != 0) {
+            fprintf(stderr, "FAIL[15c]: OdtNProbe_Stop failed rc=%d active=%d json=%s\n",
+                src, OdtNProbe_IsActive(), json ? json : "(null)");
+            if (json) OdtHang_FreeString(json);
+            return 1;
+        }
+
+        // Verify exact byte-for-byte revert of both functions
+        if (memcmp(saved_fn1, (const void *)(uintptr_t)&nprobe_target_fn1, 16u) != 0 ||
+            memcmp(saved_fn2, (const void *)(uintptr_t)&nprobe_target_fn2, 16u) != 0)
+        {
+            fprintf(stderr, "FAIL[15d]: original function bytes were not restored identically!\n");
+            OdtHang_FreeString(json);
+            return 1;
+        }
+
+        // Verify call counts (100 main + 200 worker = 300 each), negative bucket "<0":75, and deref2 magic value 322420958
+        if (strstr(json, "\"calls\":300") == NULL ||
+            strstr(json, "\"<0\":75") == NULL ||
+            strstr(json, "322420958") == NULL ||
+            count_substr(json, "\"tid\":") < 4)
+        {
+            fprintf(stderr, "FAIL[15e]: unexpected probe metrics!\nJSON: %.1500s\n", json);
+            OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+
+        // Quick retaddr mode test on fn2
+        OdtNProbeSiteConfig rcfg;
+        memset(&rcfg, 0, sizeof(rcfg));
+        snprintf(rcfg.label, sizeof(rcfg.label), "fn2_retaddr");
+        rcfg.rva = (uint64_t)(uintptr_t)&nprobe_target_fn2;
+        rcfg.sample_kind = NPROBE_SAMPLE_DEREF1;
+        rcfg.reg_index = 4u; // RSP
+        rcfg.value_type = NPROBE_VAL_U64;
+        rcfg.offset1 = 0;
+        rcfg.flags = NPROBE_FLAG_RETADDR;
+        if (OdtNProbe_Start(&rcfg, 1u, &json) != 0) {
+            fprintf(stderr, "FAIL[15f]: retaddr start failed: %s\n", json ? json : "(null)");
+            if (json) OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+        for (int i = 0; i < 10; ++i) g_test_sink += nprobe_target_fn2(&g_nprobe_outer, (uint64_t)i);
+        OdtNProbe_Stop(&json);
+        if (!json || strstr(json, "\"calls\":10") == NULL || strstr(json, "\"is_retaddr\":true") == NULL || strstr(json, "\"count\":10") == NULL) {
+            fprintf(stderr, "FAIL[15g]: retaddr results mismatch: %.800s\n", json ? json : "(null)");
+            if (json) OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+        printf("  PASS[15]: multi-threaded 300-call reg/deref2/retaddr probe + XMM preservation + exact byte revert ok\n");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 16: Fail-closed validation (expected_bytes mismatch leaves code untouched)
+    // -------------------------------------------------------------------------
+    printf("[Test 16] Fail-closed validation (expected bytes mismatch)...\n");
+    {
+        uint8_t saved_fn1[16];
+        memcpy(saved_fn1, (const void *)(uintptr_t)&nprobe_target_fn1, 16u);
+        OdtNProbeSiteConfig bad;
+        memset(&bad, 0, sizeof(bad));
+        snprintf(bad.label, sizeof(bad.label), "bad_expected");
+        bad.rva = (uint64_t)(uintptr_t)&nprobe_target_fn1;
+        bad.expected_len = 4u;
+        bad.expected_bytes[0] = (uint8_t)(saved_fn1[0] ^ 0xFFu);
+        bad.expected_bytes[1] = 0xDE;
+        bad.expected_bytes[2] = 0xAD;
+        bad.expected_bytes[3] = 0xBE;
+
+        int32_t rc = OdtNProbe_Start(&bad, 1u, &json);
+        if (rc == 0 || OdtNProbe_IsActive() != 0 || !json || strstr(json, "expected bytes mismatch") == NULL) {
+            fprintf(stderr, "FAIL[16]: expected mismatch rejection failed (rc=%d active=%d json=%s)\n",
+                rc, OdtNProbe_IsActive(), json ? json : "(null)");
+            if (json) OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+        if (memcmp(saved_fn1, (const void *)(uintptr_t)&nprobe_target_fn1, 16u) != 0) {
+            fprintf(stderr, "FAIL[16]: code modified on failed start!\n");
+            return 1;
+        }
+        printf("  PASS[16]: expected_bytes mismatch cleanly rejected with zero code mutation\n");
     }
 
     printf("OK: all OdtHangWatch tests passed!\n");

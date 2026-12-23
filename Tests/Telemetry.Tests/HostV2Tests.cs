@@ -402,18 +402,22 @@ internal static class HostV2Tests
             assert(domHelp.Contains(d, StringComparison.Ordinal), $"CliHelp 'domains' missing domain '{d}'");
 
         string actHelp = CliHelp.GetHelpText("actions");
-        string[] all25Actions =
+        string[] all26Actions =
         {
             "core/set_config", "core/inspect", "core/screenshot", "core/modprofiler",
             "weather/set", "weather/lock", "raid/pose", "raid/freeze_cam", "raid/ads",
             "menu/state", "menu/select_character", "menu/start_raid", "menu/leave_raid",
             "bots/pause_ai", "bots/clear", "bots/spawn",
             "watchdogs/clear_errors", "debug/hang", "debug/burst",
-            "il2cpp/resolve_rva", "il2cpp/dump_type",
+            "il2cpp/resolve_rva", "il2cpp/dump_type", "il2cpp/list_types",
             "ue/eval", "ue/inspect", "ue/hooks", "ue/ui"
         };
-        foreach (string a in all25Actions)
+        foreach (string a in all26Actions)
             assert(actHelp.Contains(a, StringComparison.Ordinal), $"CliHelp 'actions' missing action '{a}'");
+
+        string typeHelp = CliHelp.GetHelpText("type");
+        foreach (string tok in new[] { "--assemblies", "--search", "--list", "--assembly", "--namespace", "--limit" })
+            assert(typeHelp.Contains(tok, StringComparison.Ordinal), $"CliHelp 'type' missing '{tok}'");
 
         string mutHelp = CliHelp.GetHelpText("mutators");
         foreach (string tok in new[] { "bepinex:", "unity:QualitySettings.", "eft:SunLight.", "eft:DistantShadow.enabled", "eft:Weather.", "eft:Bots.PauseAI", "camera_pan", "capture_screenshots" })

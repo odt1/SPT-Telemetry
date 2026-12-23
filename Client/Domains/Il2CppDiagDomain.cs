@@ -24,6 +24,29 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
     private static FieldInfo _injectedTypesField;
     private static bool _injectedTypesFieldChecked;
 
+    private static readonly object TypeIndexSync = new();
+    private static Il2CppTypeIndexEntry[] _typeIndex;
+    private static Il2CppAssemblySummary[] _assemblySummaries;
+
+    private sealed class Il2CppTypeIndexEntry
+    {
+        public IntPtr Klass;
+        public string Assembly;
+        public string Namespace;
+        public string ShortName;
+        public string FullName;
+        public uint Token;
+        public bool IsValueType;
+        public bool IsGeneric;
+    }
+
+    private sealed class Il2CppAssemblySummary
+    {
+        public string Assembly;
+        public int ClassCount;
+        public int NamespacesCount;
+    }
+
     public string Name => "il2cpp";
 
     public void Register(TelemetryRegistry registry)
@@ -31,6 +54,7 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
         registry.RegisterSnapshot("il2cpp", SnapshotIl2Cpp);
         registry.RegisterAction("il2cpp", "resolve_rva", ActionResolveRva, "rva", "addresses", "signature");
         registry.RegisterAction("il2cpp", "dump_type", ActionDumpType, "type", "include_inherited", "include_methods", "include_inherited_methods", "method_filter", "max_methods");
+        registry.RegisterAction("il2cpp", "list_types", ActionListTypes, "query", "assembly", "namespace", "assemblies_only", "limit", "refresh");
     }
 
     public void OnTick2Hz(ref WorldScalars scalars)
@@ -200,8 +224,27 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
         int maxMethods = Math.Clamp(body?.Value<int?>("max_methods") ?? 200, 1, 1000);
 
         IntPtr klass = ResolveIl2CppClassPointer(typeQuery, out string resolvedFrom);
-        if (klass == IntPtr.Zero)
+        if (klass == IntPtr.Zero && !typeQuery.StartsWith("@", StringComparison.Ordinal))
+        {
+            klass = ResolveFromLiveTypeIndex(typeQuery, out resolvedFrom, out var candidates, out int totalCandidates);
+            if (klass == IntPtr.Zero)
+            {
+                return new
+                {
+                    found = false,
+                    query = typeQuery,
+                    error = totalCandidates > 0
+                        ? $"Type '{typeQuery}' did not match a single live IL2CPP class ({totalCandidates} candidate(s) found)."
+                        : $"Could not resolve live IL2CPP class '{typeQuery}'. Use `telem type --search <substr>` or `telem type --assemblies` to browse loaded types.",
+                    candidates_count = totalCandidates,
+                    candidates = candidates
+                };
+            }
+        }
+        else if (klass == IntPtr.Zero)
+        {
             throw new TypeLoadException($"Could not resolve live IL2CPP class pointer for '{typeQuery}'.");
+        }
 
         Il2CppSymbolResolver.EnsureInitialized();
         ulong gaBase = Il2CppSymbolResolver.GameAssemblyBase;
@@ -380,6 +423,7 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
 
         return new
         {
+            found = true,
             query = typeQuery,
             resolved_from = resolvedFrom,
             class_name = clsName,
@@ -461,10 +505,310 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
     private static string FormatIl2CppClassName(IntPtr klass)
     {
         if (klass == IntPtr.Zero) return "?";
-        string ns = SafeIl2CppStr(() => IL2CPP.il2cpp_class_get_namespace_(klass));
         string nm = SafeIl2CppStr(() => IL2CPP.il2cpp_class_get_name_(klass)) ?? "?";
-        return string.IsNullOrEmpty(ns) ? nm : $"{ns}.{nm}";
+        var nest = new List<string>(2) { nm };
+        IntPtr cur = klass;
+        int guard = 0;
+        while (guard++ < 8)
+        {
+            IntPtr decl = IntPtr.Zero;
+            try { decl = IL2CPP.il2cpp_class_get_declaring_type(cur); } catch { }
+            if (decl == IntPtr.Zero || decl == cur) break;
+            string dName = SafeIl2CppStr(() => IL2CPP.il2cpp_class_get_name_(decl));
+            if (string.IsNullOrEmpty(dName)) break;
+            nest.Add(dName);
+            cur = decl;
+        }
+        nest.Reverse();
+        string ns = SafeIl2CppStr(() => IL2CPP.il2cpp_class_get_namespace_(cur));
+        string joined = string.Join("+", nest);
+        return string.IsNullOrEmpty(ns) ? joined : $"{ns}.{joined}";
     }
+
+    private static unsafe void EnsureLiveTypeIndex(bool forceRefresh = false)
+    {
+        lock (TypeIndexSync)
+        {
+            if (!forceRefresh && _typeIndex != null && _assemblySummaries != null)
+                return;
+
+            var entries = new List<Il2CppTypeIndexEntry>(36000);
+            var summaries = new List<Il2CppAssemblySummary>(160);
+
+            IntPtr domain = IL2CPP.il2cpp_domain_get();
+            if (domain != IntPtr.Zero)
+            {
+                uint asmCount = 0;
+                IntPtr* assemblies = IL2CPP.il2cpp_domain_get_assemblies(domain, ref asmCount);
+                if (assemblies != null && asmCount > 0)
+                {
+                    for (uint ai = 0; ai < asmCount; ai++)
+                    {
+                        IntPtr asm = assemblies[ai];
+                        if (asm == IntPtr.Zero) continue;
+                        IntPtr image = IntPtr.Zero;
+                        try { image = IL2CPP.il2cpp_assembly_get_image(asm); } catch { }
+                        if (image == IntPtr.Zero) continue;
+
+                        string rawAsm = SafeIl2CppStr(() => IL2CPP.il2cpp_image_get_name_(image)) ?? "(unnamed)";
+                        string asmName = rawAsm.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+                            ? rawAsm.Substring(0, rawAsm.Length - 4)
+                            : rawAsm;
+
+                        uint clsCount = 0;
+                        try { clsCount = IL2CPP.il2cpp_image_get_class_count(image); } catch { }
+                        var nsSet = new HashSet<string>(StringComparer.Ordinal);
+                        int validClasses = 0;
+
+                        for (uint ci = 0; ci < clsCount; ci++)
+                        {
+                            IntPtr klass = IntPtr.Zero;
+                            try { klass = IL2CPP.il2cpp_image_get_class(image, ci); } catch { }
+                            if (klass == IntPtr.Zero) continue;
+
+                            string shortName = SafeIl2CppStr(() => IL2CPP.il2cpp_class_get_name_(klass));
+                            if (string.IsNullOrEmpty(shortName) || string.Equals(shortName, "<Module>", StringComparison.Ordinal))
+                                continue;
+
+                            string fullName = FormatIl2CppClassName(klass);
+                            string ns = SafeIl2CppStr(() => IL2CPP.il2cpp_class_get_namespace_(klass)) ?? string.Empty;
+                            if (string.IsNullOrEmpty(ns))
+                            {
+                                int dot = fullName.LastIndexOf('.');
+                                if (dot > 0) ns = fullName.Substring(0, dot);
+                            }
+                            if (!string.IsNullOrEmpty(ns)) nsSet.Add(ns);
+
+                            uint token = 0;
+                            bool isVt = false;
+                            bool isGen = false;
+                            try { token = IL2CPP.il2cpp_class_get_type_token(klass); } catch { }
+                            try { isVt = IL2CPP.il2cpp_class_is_valuetype(klass); } catch { }
+                            try { isGen = IL2CPP.il2cpp_class_is_generic(klass); } catch { }
+
+                            entries.Add(new Il2CppTypeIndexEntry
+                            {
+                                Klass = klass,
+                                Assembly = asmName,
+                                Namespace = ns,
+                                ShortName = shortName,
+                                FullName = fullName,
+                                Token = token,
+                                IsValueType = isVt,
+                                IsGeneric = isGen
+                            });
+                            validClasses++;
+                        }
+
+                        summaries.Add(new Il2CppAssemblySummary
+                        {
+                            Assembly = asmName,
+                            ClassCount = validClasses,
+                            NamespacesCount = nsSet.Count
+                        });
+                    }
+                }
+            }
+
+            _typeIndex = entries.ToArray();
+            _assemblySummaries = summaries
+                .OrderByDescending(s => s.ClassCount)
+                .ThenBy(s => s.Assembly, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+    }
+
+    private static object ActionListTypes(JObject body)
+    {
+        bool assembliesOnly = body?.Value<bool?>("assemblies_only") ?? false;
+        bool refresh = body?.Value<bool?>("refresh") ?? false;
+        string query = body?.Value<string>("query")?.Trim() ?? string.Empty;
+        string asmFilter = body?.Value<string>("assembly")?.Trim() ?? string.Empty;
+        string nsFilter = body?.Value<string>("namespace")?.Trim() ?? string.Empty;
+        int limit = Math.Clamp(body?.Value<int?>("limit") ?? 80, 1, 5000);
+
+        if (asmFilter.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+            asmFilter = asmFilter.Substring(0, asmFilter.Length - 4);
+
+        EnsureLiveTypeIndex(refresh);
+        var index = _typeIndex ?? Array.Empty<Il2CppTypeIndexEntry>();
+        var summaries = _assemblySummaries ?? Array.Empty<Il2CppAssemblySummary>();
+
+        if (assembliesOnly)
+        {
+            var filteredAsm = string.IsNullOrEmpty(asmFilter) && string.IsNullOrEmpty(query)
+                ? summaries
+                : summaries.Where(s =>
+                    (string.IsNullOrEmpty(asmFilter) || s.Assembly.IndexOf(asmFilter, StringComparison.OrdinalIgnoreCase) >= 0) &&
+                    (string.IsNullOrEmpty(query) || s.Assembly.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)).ToArray();
+
+            return new
+            {
+                assemblies_only = true,
+                total_assemblies = summaries.Length,
+                matched_assemblies = filteredAsm.Length,
+                total_types = index.Length,
+                assemblies = filteredAsm.Take(limit).Select(s => new
+                {
+                    assembly = s.Assembly,
+                    class_count = s.ClassCount,
+                    namespaces_count = s.NamespacesCount
+                }).ToArray()
+            };
+        }
+
+        string[] terms = string.IsNullOrWhiteSpace(query)
+            ? Array.Empty<string>()
+            : query.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+
+        var matched = new List<(int Rank, Il2CppTypeIndexEntry Entry)>();
+        for (int i = 0; i < index.Length; i++)
+        {
+            var e = index[i];
+            if (!string.IsNullOrEmpty(asmFilter) && e.Assembly.IndexOf(asmFilter, StringComparison.OrdinalIgnoreCase) < 0)
+                continue;
+            if (!string.IsNullOrEmpty(nsFilter) && !e.Namespace.StartsWith(nsFilter, StringComparison.OrdinalIgnoreCase) &&
+                e.Namespace.IndexOf(nsFilter, StringComparison.OrdinalIgnoreCase) < 0)
+                continue;
+
+            if (terms.Length > 0)
+            {
+                bool allOk = true;
+                for (int ti = 0; ti < terms.Length; ti++)
+                {
+                    if (e.FullName.IndexOf(terms[ti], StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        allOk = false;
+                        break;
+                    }
+                }
+                if (!allOk) continue;
+            }
+
+            int rank = ScoreTypeMatch(e, query);
+            matched.Add((rank, e));
+        }
+
+        matched.Sort((a, b) =>
+        {
+            int c = a.Rank.CompareTo(b.Rank);
+            if (c != 0) return c;
+            c = a.Entry.FullName.Length.CompareTo(b.Entry.FullName.Length);
+            if (c != 0) return c;
+            return StringComparer.OrdinalIgnoreCase.Compare(a.Entry.FullName, b.Entry.FullName);
+        });
+
+        var items = matched.Take(limit).Select(x => new
+        {
+            full_name = x.Entry.FullName,
+            name = x.Entry.ShortName,
+            @namespace = x.Entry.Namespace,
+            assembly = x.Entry.Assembly,
+            token = x.Entry.Token != 0 ? $"0x{x.Entry.Token:X8}" : null,
+            is_value_type = x.Entry.IsValueType,
+            is_generic = x.Entry.IsGeneric
+        }).ToArray();
+
+        return new
+        {
+            assemblies_only = false,
+            query,
+            assembly_filter = asmFilter,
+            namespace_filter = nsFilter,
+            total_types_indexed = index.Length,
+            total_matched = matched.Count,
+            returned = items.Length,
+            truncated = matched.Count > items.Length,
+            types = items
+        };
+    }
+
+    private static IntPtr ResolveFromLiveTypeIndex(
+        string query,
+        out string resolvedFrom,
+        out object[] candidates,
+        out int totalCandidates)
+    {
+        resolvedFrom = null;
+        candidates = Array.Empty<object>();
+        totalCandidates = 0;
+
+        EnsureLiveTypeIndex(forceRefresh: false);
+        var index = _typeIndex ?? Array.Empty<Il2CppTypeIndexEntry>();
+        if (index.Length == 0) return IntPtr.Zero;
+
+        // 1. Exact full-name match (case-insensitive)
+        for (int i = 0; i < index.Length; i++)
+        {
+            if (string.Equals(index[i].FullName, query, StringComparison.OrdinalIgnoreCase))
+            {
+                resolvedFrom = $"live IL2CPP index -> {index[i].FullName} ({index[i].Assembly})";
+                return index[i].Klass;
+            }
+        }
+
+        // 2. Exact short-name matches: auto-resolve if unique, otherwise surface as top candidates
+        var shortHits = new List<Il2CppTypeIndexEntry>();
+        for (int i = 0; i < index.Length; i++)
+        {
+            if (string.Equals(index[i].ShortName, query, StringComparison.OrdinalIgnoreCase))
+                shortHits.Add(index[i]);
+        }
+
+        if (shortHits.Count == 1)
+        {
+            resolvedFrom = $"unique short-name -> {shortHits[0].FullName} ({shortHits[0].Assembly})";
+            return shortHits[0].Klass;
+        }
+
+        // 3. Gather ranked candidate suggestions ("Did you mean...")
+        var ranked = new List<(int Rank, Il2CppTypeIndexEntry Entry)>();
+        for (int i = 0; i < index.Length; i++)
+        {
+            var e = index[i];
+            if (e.FullName.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                ranked.Add((ScoreTypeMatch(e, query), e));
+        }
+
+        ranked.Sort((a, b) =>
+        {
+            int c = a.Rank.CompareTo(b.Rank);
+            if (c != 0) return c;
+            c = a.Entry.FullName.Length.CompareTo(b.Entry.FullName.Length);
+            if (c != 0) return c;
+            return StringComparer.OrdinalIgnoreCase.Compare(a.Entry.FullName, b.Entry.FullName);
+        });
+
+        totalCandidates = ranked.Count;
+        candidates = ranked.Take(20).Select(x => (object)new
+        {
+            full_name = x.Entry.FullName,
+            assembly = x.Entry.Assembly,
+            token = x.Entry.Token != 0 ? $"0x{x.Entry.Token:X8}" : null
+        }).ToArray();
+        return IntPtr.Zero;
+    }
+
+    private static int ScoreTypeMatch(Il2CppTypeIndexEntry e, string query)
+    {
+        if (string.IsNullOrEmpty(query))
+            return IsPrimaryGameAssembly(e.Assembly) ? 0 : 1;
+
+        int tier;
+        if (string.Equals(e.FullName, query, StringComparison.OrdinalIgnoreCase)) tier = 0;
+        else if (string.Equals(e.ShortName, query, StringComparison.OrdinalIgnoreCase)) tier = 1;
+        else if (e.ShortName.StartsWith(query, StringComparison.OrdinalIgnoreCase)) tier = 2;
+        else if (e.FullName.StartsWith(query, StringComparison.OrdinalIgnoreCase)) tier = 3;
+        else tier = 4;
+
+        return tier * 2 + (IsPrimaryGameAssembly(e.Assembly) ? 0 : 1);
+    }
+
+    private static bool IsPrimaryGameAssembly(string asm)
+        => string.Equals(asm, "Assembly-CSharp", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(asm, "RenderStack", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(asm, "CoreServices", StringComparison.OrdinalIgnoreCase)
+        || asm.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase);
 
     private static string SafeIl2CppStr(Func<string> fn)
     {

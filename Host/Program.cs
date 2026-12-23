@@ -837,15 +837,90 @@ internal static class Program
 
     private static int CmdType(string[] args)
     {
+        bool listAssemblies = HasFlag(args, "--assemblies");
+        string searchQuery = GetOpt(args, "--search", "-s");
+        string asmFilter = GetOpt(args, "--assembly", "-a");
+        string nsFilter = GetOpt(args, "--namespace", "-n");
+        bool listMode = HasFlag(args, "--list") || listAssemblies || searchQuery != null || !string.IsNullOrEmpty(asmFilter) || !string.IsNullOrEmpty(nsFilter);
+        bool refresh = HasFlag(args, "--refresh");
+        bool asJson = HasFlag(args, "--json");
+        string outPath = GetOpt(args, "--out", "-o");
+
+        if (listMode)
+        {
+            int limit = GetIntOpt(args, "--limit", 80);
+            string q = searchQuery ?? GetPositional(args, 0) ?? string.Empty;
+            var reqList = new StringBuilder("{");
+            reqList.Append($"\"assemblies_only\":{(listAssemblies ? "true" : "false")}");
+            reqList.Append($",\"limit\":{limit}");
+            if (refresh) reqList.Append(",\"refresh\":true");
+            if (!string.IsNullOrEmpty(q)) reqList.Append($",\"query\":{JsonStr(q)}");
+            if (!string.IsNullOrEmpty(asmFilter)) reqList.Append($",\"assembly\":{JsonStr(asmFilter)}");
+            if (!string.IsNullOrEmpty(nsFilter)) reqList.Append($",\"namespace\":{JsonStr(nsFilter)}");
+            reqList.Append('}');
+
+            using var listClient = new LiveHttpClient(timeoutSec: 25.0);
+            string listRaw = listClient.PostJsonRaw("/action/il2cpp/list_types", reqList.ToString());
+            if (asJson)
+            {
+                WriteOutput(listRaw, outPath);
+                return 0;
+            }
+
+            using var ldoc = JsonDocument.Parse(listRaw);
+            var ld = LiveHttpClient.UnwrapData(ldoc.RootElement);
+            string LS(JsonElement el, string name) => el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : "";
+            int LI(JsonElement el, string name) => el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int n) ? n : 0;
+
+            var lsb = new StringBuilder();
+            if (listAssemblies)
+            {
+                lsb.AppendLine($"# Loaded IL2CPP Assemblies ({LI(ld, "matched_assemblies")} / {LI(ld, "total_assemblies")} total, {LI(ld, "total_types"):N0} classes)");
+                lsb.AppendLine();
+                lsb.AppendLine("| Assembly | Classes | Namespaces |");
+                lsb.AppendLine("|---|---:|---:|");
+                if (ld.TryGetProperty("assemblies", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var a in arr.EnumerateArray())
+                        lsb.AppendLine($"| `{LS(a, "assembly")}` | {LI(a, "class_count")} | {LI(a, "namespaces_count")} |");
+                }
+            }
+            else
+            {
+                lsb.AppendLine($"# Live IL2CPP Types ({LI(ld, "returned")} shown / {LI(ld, "total_matched")} matched / {LI(ld, "total_types_indexed"):N0} indexed)");
+                var filters = new List<string>();
+                if (!string.IsNullOrEmpty(q)) filters.Add($"query=`{q}`");
+                if (!string.IsNullOrEmpty(asmFilter)) filters.Add($"assembly=`{asmFilter}`");
+                if (!string.IsNullOrEmpty(nsFilter)) filters.Add($"namespace=`{nsFilter}`");
+                if (filters.Count > 0) lsb.AppendLine($"- **Filters**: {string.Join(" | ", filters)}");
+                lsb.AppendLine();
+                lsb.AppendLine("| Full Name | Assembly | Token | Kind |");
+                lsb.AppendLine("|---|---|---|---|");
+                if (ld.TryGetProperty("types", out var tArr) && tArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var t in tArr.EnumerateArray())
+                    {
+                        bool isVt = t.TryGetProperty("is_value_type", out var vt) && vt.ValueKind == JsonValueKind.True;
+                        bool isGen = t.TryGetProperty("is_generic", out var gn) && gn.ValueKind == JsonValueKind.True;
+                        string kind = isVt ? (isGen ? "struct<T>" : "struct") : (isGen ? "class<T>" : "class");
+                        lsb.AppendLine($"| `{LS(t, "full_name")}` | `{LS(t, "assembly")}` | `{LS(t, "token")}` | {kind} |");
+                    }
+                }
+                if (ld.TryGetProperty("truncated", out var tr) && tr.ValueKind == JsonValueKind.True)
+                    lsb.AppendLine($"\n*(Showing first {LI(ld, "returned")} of {LI(ld, "total_matched")} matches; narrow with `--search`, `--assembly`, `--namespace`, or raise `--limit`)*");
+            }
+
+            WriteOutput(lsb.ToString(), outPath);
+            return 0;
+        }
+
         string target = GetPositional(args, 0)
-            ?? throw new ArgumentException("Usage: telem type <TypeName|'@ue'|'@camera'|'@player'> [--filter <substr>] [--no-methods] [--inherited-methods] [--declared-only] [--max-methods 80] [--json] (in PowerShell, quote '@...' aliases to prevent splatting)");
+            ?? throw new ArgumentException("Usage: telem type <TypeName|'@ue'|'@camera'|'@player'> [--filter <substr>] | telem type --assemblies | telem type --search <substr> [--assembly <name>] [--namespace <prefix>] [--limit 80] (in PowerShell, quote '@...' aliases to prevent splatting)");
         string filter = GetOpt(args, "--filter", "--method-filter");
         bool includeInherited = !HasFlag(args, "--declared-only");
         bool includeMethods = !HasFlag(args, "--no-methods");
         bool includeInheritedMethods = HasFlag(args, "--inherited-methods");
         int maxMethods = GetIntOpt(args, "--max-methods", 80);
-        bool asJson = HasFlag(args, "--json");
-        string outPath = GetOpt(args, "--out", "-o");
 
         var req = new StringBuilder("{");
         req.Append($"\"type\":{JsonStr(target)}");
@@ -868,6 +943,25 @@ internal static class Program
         var d = LiveHttpClient.UnwrapData(doc.RootElement);
         string S(JsonElement el, string name) => el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : "";
         int I(JsonElement el, string name) => el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int n) ? n : 0;
+
+        if (d.TryGetProperty("found", out var foundEl) && foundEl.ValueKind == JsonValueKind.False)
+        {
+            var msb = new StringBuilder();
+            msb.AppendLine($"# Type Not Found: `{S(d, "query")}`");
+            string errMsg = S(d, "error");
+            if (!string.IsNullOrEmpty(errMsg)) msb.AppendLine($"- {errMsg}");
+            if (d.TryGetProperty("candidates", out var cands) && cands.ValueKind == JsonValueKind.Array && cands.GetArrayLength() > 0)
+            {
+                msb.AppendLine();
+                msb.AppendLine($"## Did You Mean ({cands.GetArrayLength()} shown / {I(d, "candidates_count")} matched)");
+                msb.AppendLine("| Full Name | Assembly | Token |");
+                msb.AppendLine("|---|---|---|");
+                foreach (var c in cands.EnumerateArray())
+                    msb.AppendLine($"| `{S(c, "full_name")}` | `{S(c, "assembly")}` | `{S(c, "token")}` |");
+            }
+            WriteOutput(msb.ToString(), outPath);
+            return 2;
+        }
 
         var sb = new StringBuilder();
         sb.AppendLine($"# IL2CPP Type Layout: `{S(d, "class_name")}` (`{S(d, "assembly")}`)");

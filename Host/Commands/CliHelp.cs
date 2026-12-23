@@ -571,26 +571,41 @@ EXAMPLES
 
             "type" => """
 USAGE
-  telem type <TypeName|@ue|@camera|@player> [--filter <substr>] [--no-methods]
+  telem type <TypeName|'@ue'|'@camera'|'@player'> [--filter <substr>] [--no-methods]
              [--declared-only] [--inherited-methods] [--max-methods 80] [--json] [-o <file>]
+  telem type --assemblies [--limit 80] [--json] [-o <file>]
+  telem type --search <substr> [--assembly <name>] [--namespace <prefix>] [--limit 80] [--json]
+  telem type --list [--assembly <name>] [--namespace <prefix>] [--limit 80] [--json]
 
 DESCRIPTION
-  Queries POST /action/il2cpp/dump_type on the running SPT 5.0 IL2CPP VM and renders a compact
-  Markdown table of live Il2CppClass*, instance size, inheritance chain, every field with its live
-  native byte offset (0x...), and methods with live GameAssembly.dll+0xRVA and vtable slots.
+  Queries POST /action/il2cpp/dump_type or /action/il2cpp/list_types on the running SPT 5.0 IL2CPP VM.
+  Supports zero-knowledge discovery (--assemblies, --search, --list) plus full class layouts (live
+  Il2CppClass*, instance size, inheritance chain, native field offsets 0x..., method RVAs, vtable
+  slots). Unique short names (e.g. ActiveHealthController) auto-resolve; ambiguous or missing names
+  return top matching candidates. In PowerShell, single-quote '@...' shorthands to prevent splatting.
 
 OPTIONS
-  --filter <substr>    Filter fields and methods by case-insensitive substring
-  --no-methods         Skip method table (faster, fields only)
+  --assemblies         List all loaded IL2CPP assemblies with class and namespace counts
+  --search, -s <text>  Case-insensitive multi-term search across all live IL2CPP types
+  --list               List live IL2CPP types (combine with --assembly / --namespace / --limit)
+  --assembly, -a <str> Filter by assembly name (e.g. Assembly-CSharp, RenderStack)
+  --namespace, -n <s>  Filter by namespace prefix or substring (e.g. EFT.HealthSystem)
+  --limit N            Max assemblies/types returned in list/search mode (default: 80)
+  --refresh            Rebuild the cached live IL2CPP type index
+  --filter <substr>    Filter fields and methods in dump mode by case-insensitive substring
+  --no-methods         Skip method table in dump mode (faster, fields only)
   --declared-only      Show only fields declared directly on the type (skip base classes)
   --inherited-methods  Also include inherited base-class methods
-  --max-methods N      Max methods returned (default: 80)
+  --max-methods N      Max methods returned in dump mode (default: 80)
   --json               Emit raw JSON response instead of Markdown tables
   -o, --out <file>     Write output to a file
 
 EXAMPLES
+  telem type --assemblies
+  telem type --search HealthController
+  telem type --search Shadow --assembly RenderStack
   telem type EFT.Player --filter ManualUpdate
-  telem type @ue --no-methods
+  telem type '@player' --no-methods
 """,
 
             "rva" => """
@@ -1111,7 +1126,10 @@ IL2CPP & UNITYEXPLORER BRIDGE DOMAINS (SPT 5.0)
                         Body: {"rva":"0x6C2000","signature":true} | {"addresses":["0x..."]}
   il2cpp/dump_type      Dump live IL2CPP class layout (Il2CppClass*, instance size, inheritance chain, native
                         field offsets 0x..., and method RVAs + vtable slots) for any type or @shorthand.
+                        Unique short names auto-resolve; misses return ranked "Did you mean" candidates.
                         Body: {"type":"EFT.Player","include_inherited":true,"method_filter":"Update"}
+  il2cpp/list_types     Browse or search all loaded live IL2CPP assemblies and classes (zero-knowledge discovery).
+                        Body: {"assemblies_only":true} | {"query":"HealthController","assembly":"Assembly-CSharp","limit":80}
   ue/eval               [TRIPLE-GATED] Evaluate C# snippet via UnityExplorerXDX ConsoleScriptEvaluator.
                         Body: {"code":"UnityEngine.Time.frameCount","reset":false,"inspect":false,"add_usings":["EFT"]}
   ue/inspect            Open a live object or shorthand (@ue/@camera/@player/@gameworld) in UnityExplorer Inspector.

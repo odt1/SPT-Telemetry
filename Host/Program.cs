@@ -622,7 +622,7 @@ internal static class Program
             {
                 using var doc = JsonDocument.Parse(blackboxJson.TrimStart('\uFEFF'));
                 var root = doc.RootElement;
-                if (root.TryGetProperty("pid", out var pidEl) && pidEl.TryGetInt32(out int pid)) rec.Pid = pid;
+                if (root.TryGetProperty("pid", out var pidEl) && pidEl.ValueKind == JsonValueKind.Number && pidEl.TryGetInt32(out int pid)) rec.Pid = pid;
                 if (root.TryGetProperty("start_utc", out var utcEl) && utcEl.ValueKind == JsonValueKind.String) rec.CapturedUtc = utcEl.GetString() ?? string.Empty;
                 if (root.TryGetProperty("wine_proton", out var wpEl) && wpEl.ValueKind == JsonValueKind.String) rec.WineProton = wpEl.GetString() ?? string.Empty;
                 if (root.TryGetProperty("phase", out var phEl) && phEl.ValueKind == JsonValueKind.String) rec.Phase = phEl.GetString() ?? string.Empty;
@@ -631,7 +631,7 @@ internal static class Program
                 string screen = root.TryGetProperty("screen_type", out var scEl) && scEl.ValueKind == JsonValueKind.String ? (scEl.GetString() ?? string.Empty) : string.Empty;
                 bool inRaid = root.TryGetProperty("in_raid", out var irEl) && irEl.ValueKind == JsonValueKind.True;
                 bool isLoading = root.TryGetProperty("is_loading", out var ilEl) && ilEl.ValueKind == JsonValueKind.True;
-                long lastFrame = root.TryGetProperty("last_frame", out var lfEl) && lfEl.TryGetInt64(out long lf) ? lf : 0;
+                long lastFrame = root.TryGetProperty("last_frame", out var lfEl) && lfEl.ValueKind == JsonValueKind.Number && lfEl.TryGetInt64(out long lf) ? lf : 0;
                 rec.RipRegionKind = $"unclean_exit (screen={screen}, in_raid={inRaid}, is_loading={isLoading}, frame={lastFrame})";
 
                 if (root.TryGetProperty("breadcrumbs", out var bcEl) && bcEl.ValueKind == JsonValueKind.Array)
@@ -706,7 +706,7 @@ internal static class Program
         }
         if (d.TryGetProperty("bus", out var bus) && bus.ValueKind == JsonValueKind.Object)
         {
-            int cnt = bus.TryGetProperty("registered_count", out var bc) && bc.TryGetInt32(out int n) ? n : 0;
+            int cnt = bus.TryGetProperty("registered_count", out var bc) && bc.ValueKind == JsonValueKind.Number && bc.TryGetInt32(out int n) ? n : 0;
             sb.AppendLine($"- **TelemetryBus Contributors**: {cnt}");
         }
         WriteOutput(sb.ToString(), outPath);
@@ -783,7 +783,7 @@ internal static class Program
     {
         var targets = GetAllPositionals(args);
         if (targets.Count == 0)
-            throw new ArgumentException("Usage: telem inspect <Type.Member|@ue|@camera> [...] [--summary] [--filter <rx>] [--non-public] [--max-items 20] [--instance-id N] [--scene name]");
+            throw new ArgumentException("Usage: telem inspect <Type.Member|'@ue'|'@camera'> [...] [--summary] [--filter <rx>] [--non-public] [--max-items 20] [--instance-id N] [--scene name] (in PowerShell, quote '@...' aliases to prevent splatting)");
 
         bool nonPub = HasFlag(args, "--non-public");
         bool summary = HasFlag(args, "--summary");
@@ -838,7 +838,7 @@ internal static class Program
     private static int CmdType(string[] args)
     {
         string target = GetPositional(args, 0)
-            ?? throw new ArgumentException("Usage: telem type <TypeName|@ue|@camera|@player> [--filter <substr>] [--no-methods] [--inherited-methods] [--declared-only] [--max-methods 80] [--json]");
+            ?? throw new ArgumentException("Usage: telem type <TypeName|'@ue'|'@camera'|'@player'> [--filter <substr>] [--no-methods] [--inherited-methods] [--declared-only] [--max-methods 80] [--json] (in PowerShell, quote '@...' aliases to prevent splatting)");
         string filter = GetOpt(args, "--filter", "--method-filter");
         bool includeInherited = !HasFlag(args, "--declared-only");
         bool includeMethods = !HasFlag(args, "--no-methods");
@@ -867,7 +867,7 @@ internal static class Program
         using var doc = JsonDocument.Parse(raw);
         var d = LiveHttpClient.UnwrapData(doc.RootElement);
         string S(JsonElement el, string name) => el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : "";
-        int I(JsonElement el, string name) => el.TryGetProperty(name, out var v) && v.TryGetInt32(out int n) ? n : 0;
+        int I(JsonElement el, string name) => el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int n) ? n : 0;
 
         var sb = new StringBuilder();
         sb.AppendLine($"# IL2CPP Type Layout: `{S(d, "class_name")}` (`{S(d, "assembly")}`)");
@@ -904,7 +904,7 @@ internal static class Program
             foreach (var m in meths.EnumerateArray())
             {
                 string rva = S(m, "rva");
-                string slot = m.TryGetProperty("vtable_slot", out var sv) && sv.TryGetInt32(out int sn) ? sn.ToString() : "-";
+                string slot = m.TryGetProperty("vtable_slot", out var sv) && sv.ValueKind == JsonValueKind.Number && sv.TryGetInt32(out int sn) ? sn.ToString() : "-";
                 sb.AppendLine($"| `{(string.IsNullOrEmpty(rva) ? "-" : rva)}` | {slot} | `{S(m, "token")}` | `{S(m, "signature")}` |");
             }
         }
@@ -1082,7 +1082,7 @@ internal static class Program
             string scene = GetOpt(args, "--scene");
             bool showUi = !HasFlag(args, "--no-show");
             if (string.IsNullOrWhiteSpace(spec) && !instId.HasValue)
-                throw new ArgumentException("Usage: telem ue inspect <@camera|@player|Type.Member> [--instance-id N] [--scene name] [--no-show] [--close-all]");
+                throw new ArgumentException("Usage: telem ue inspect <'@camera'|'@player'|Type.Member> [--instance-id N] [--scene name] [--no-show] [--close-all] (in PowerShell, quote '@...' aliases to prevent splatting)");
 
             var sb = new StringBuilder("{");
             sb.Append($"\"show_ui\":{(showUi ? "true" : "false")}");

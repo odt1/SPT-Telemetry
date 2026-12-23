@@ -119,23 +119,23 @@ internal static class WaitsAndExplainEngine
             if (r.ValueKind != JsonValueKind.Object) return;
             if (off == 0)
             {
-                if (r.TryGetProperty("etw_qpc_offset_us", out var o) && o.TryGetInt64(out long ol) && ol != 0) off = ol;
-                else if (r.TryGetProperty("qpc_offset_us", out var o2) && o2.TryGetInt64(out long ol2) && ol2 != 0) off = ol2;
+                if (r.TryGetProperty("etw_qpc_offset_us", out var o) && o.ValueKind == JsonValueKind.Number && o.TryGetInt64(out long ol) && ol != 0) off = ol;
+                else if (r.TryGetProperty("qpc_offset_us", out var o2) && o2.ValueKind == JsonValueKind.Number && o2.TryGetInt64(out long ol2) && ol2 != 0) off = ol2;
             }
             if (freq == 0)
             {
-                if (r.TryGetProperty("etw_qpc_freq", out var fq) && fq.TryGetInt64(out long fl) && fl > 0) freq = fl;
-                else if (r.TryGetProperty("qpc_freq", out var fq2) && fq2.TryGetInt64(out long fl2) && fl2 > 0) freq = fl2;
+                if (r.TryGetProperty("etw_qpc_freq", out var fq) && fq.ValueKind == JsonValueKind.Number && fq.TryGetInt64(out long fl) && fl > 0) freq = fl;
+                else if (r.TryGetProperty("qpc_freq", out var fq2) && fq2.ValueKind == JsonValueKind.Number && fq2.TryGetInt64(out long fl2) && fl2 > 0) freq = fl2;
             }
             if (mainTid == 0)
             {
-                if (r.TryGetProperty("etw_main_tid", out var mt) && mt.TryGetInt32(out int m) && m > 0) mainTid = m;
-                else if (r.TryGetProperty("main_tid", out var mt2) && mt2.TryGetInt32(out int m2) && m2 > 0) mainTid = m2;
+                if (r.TryGetProperty("etw_main_tid", out var mt) && mt.ValueKind == JsonValueKind.Number && mt.TryGetInt32(out int m) && m > 0) mainTid = m;
+                else if (r.TryGetProperty("main_tid", out var mt2) && mt2.ValueKind == JsonValueKind.Number && mt2.TryGetInt32(out int m2) && m2 > 0) mainTid = m2;
             }
             if (renderTid == 0)
             {
-                if (r.TryGetProperty("etw_render_tid", out var rt) && rt.TryGetInt32(out int ri) && ri > 0) renderTid = ri;
-                else if (r.TryGetProperty("render_tid", out var rt2) && rt2.TryGetInt32(out int ri2) && ri2 > 0) renderTid = ri2;
+                if (r.TryGetProperty("etw_render_tid", out var rt) && rt.ValueKind == JsonValueKind.Number && rt.TryGetInt32(out int ri) && ri > 0) renderTid = ri;
+                else if (r.TryGetProperty("render_tid", out var rt2) && rt2.ValueKind == JsonValueKind.Number && rt2.TryGetInt32(out int ri2) && ri2 > 0) renderTid = ri2;
             }
         }
 
@@ -167,11 +167,11 @@ internal static class WaitsAndExplainEngine
         static int TryPid(JsonElement r)
         {
             if (r.ValueKind != JsonValueKind.Object) return 0;
-            if (r.TryGetProperty("pid", out var p) && p.TryGetInt32(out int pv) && pv > 0) return pv;
+            if (r.TryGetProperty("pid", out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out int pv) && pv > 0) return pv;
             if (r.TryGetProperty("status", out var st) && st.ValueKind == JsonValueKind.Object
-                && st.TryGetProperty("pid", out var sp) && sp.TryGetInt32(out int spv) && spv > 0) return spv;
+                && st.TryGetProperty("pid", out var sp) && sp.ValueKind == JsonValueKind.Number && sp.TryGetInt32(out int spv) && spv > 0) return spv;
             if (r.TryGetProperty("system", out var sys) && sys.ValueKind == JsonValueKind.Object
-                && sys.TryGetProperty("pid", out var syp) && syp.TryGetInt32(out int sypv) && sypv > 0) return sypv;
+                && sys.TryGetProperty("pid", out var syp) && syp.ValueKind == JsonValueKind.Number && syp.TryGetInt32(out int sypv) && sypv > 0) return sypv;
             return 0;
         }
 
@@ -1404,7 +1404,7 @@ internal static class WaitsAndExplainEngine
             if (!regenerate)
                 doc = cap.ReadJson("etw_butterfly.json");
 
-            bool isEmpty = doc == null || (doc.RootElement.TryGetProperty("total_main_samples", out var tms) && tms.TryGetDouble(out double tv) && tv <= 0.0);
+            bool isEmpty = doc == null || (doc.RootElement.TryGetProperty("total_main_samples", out var tms) && tms.ValueKind == JsonValueKind.Number && tms.TryGetDouble(out double tv) && tv <= 0.0);
             if ((regenerate || isEmpty) && cap.FileExists("trace.etl"))
             {
                 doc?.Dispose();
@@ -1480,7 +1480,7 @@ internal static class WaitsAndExplainEngine
         foreach (var item in arr.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) continue;
-            int tid = item.TryGetProperty("tid", out var tp) && tp.TryGetInt32(out int tv) ? tv : 0;
+            int tid = item.TryGetProperty("tid", out var tp) && tp.ValueKind == JsonValueKind.Number && tp.TryGetInt32(out int tv) ? tv : 0;
             string role = item.TryGetProperty("role", out var rp) ? (rp.GetString() ?? "Worker") : "Worker";
             double cpuMs = TryReadNum(item, "cpu_ms", "total_ms");
             double pct = TryReadNum(item, "pct_of_process", "pct");
@@ -1587,6 +1587,7 @@ internal static class WaitsAndExplainEngine
                 : (!string.IsNullOrEmpty(rawName) ? rawName : (sym ?? "?"));
             double samples = TryReadNum(h, "inclusive", "samples", "incl_hits", "uni_hits", "excl_hits");
             if (h.TryGetProperty("uni_hits", out var uh) && h.TryGetProperty("multi_hits", out var mh)
+                && uh.ValueKind == JsonValueKind.Number && mh.ValueKind == JsonValueKind.Number
                 && uh.TryGetDouble(out double u) && mh.TryGetDouble(out double m2))
                 samples = u + m2;
             double pct = TryReadNum(h, "pct", "incl_pct", "excl_pct");
@@ -1680,7 +1681,7 @@ internal static class WaitsAndExplainEngine
             {
                 foreach (var he in hArr.EnumerateArray())
                 {
-                    int hf = he.TryGetProperty("frame", out var fp) && fp.TryGetInt32(out int fv) ? fv : -99999;
+                    int hf = he.TryGetProperty("frame", out var fp) && fp.ValueKind == JsonValueKind.Number && fp.TryGetInt32(out int fv) ? fv : -99999;
                     if (Math.Abs(hf - r.Frame) <= 3)
                     {
                         hasDetails = true;

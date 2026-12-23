@@ -405,7 +405,7 @@ internal static class LiveOrchestrator
         {
             var dr = LiveHttpClient.UnwrapData(d.RootElement);
             if (dr.TryGetProperty("capture_dir", out var cd)) capDir = cd.GetString();
-            if (dr.TryGetProperty("estimated_sec", out var es) && es.TryGetDouble(out double ev)) estSec = ev;
+            if (dr.TryGetProperty("estimated_sec", out var es) && es.ValueKind == JsonValueKind.Number && es.TryGetDouble(out double ev)) estSec = ev;
         }
         Console.Error.WriteLine($"[bench] Running (~{estSec:F1}s) -> {capDir}");
 
@@ -1004,7 +1004,7 @@ internal static class LiveOrchestrator
         {
             using var doc = JsonDocument.Parse(json);
             var r = LiveHttpClient.UnwrapData(doc.RootElement);
-            if (r.TryGetProperty(prop, out var v) && v.TryGetInt32(out int n)) return n;
+            if (r.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int n)) return n;
         }
         catch { }
         return 0;

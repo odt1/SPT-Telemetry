@@ -198,7 +198,7 @@ internal static class DiffEngine
         {
             foreach (var item in arr.EnumerateArray())
             {
-                if (item.TryGetProperty("prefix", out var p) && item.TryGetProperty("count", out var c) && c.TryGetInt32(out int cnt))
+                if (item.TryGetProperty("prefix", out var p) && item.TryGetProperty("count", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetInt32(out int cnt))
                     map[p.GetString() ?? "(unnamed)"] = cnt;
             }
         }
@@ -244,10 +244,10 @@ internal static class DiffEngine
         if (doc == null) return (0, 0.0);
         if (doc.RootElement.TryGetProperty("render_textures", out var rts) && rts.ValueKind == JsonValueKind.Object)
         {
-            int c = rts.TryGetProperty("total_count", out var tc) && tc.TryGetInt32(out int ci) ? ci
-                : (rts.TryGetProperty("count", out var c2) && c2.TryGetInt32(out int ci2) ? ci2 : 0);
-            double mb = rts.TryGetProperty("total_mb", out var tm) && tm.TryGetDouble(out double md) ? md
-                : (rts.TryGetProperty("total_estimated_mb", out var tm2) && tm2.TryGetDouble(out double md2) ? md2 : 0.0);
+            int c = rts.TryGetProperty("total_count", out var tc) && tc.ValueKind == JsonValueKind.Number && tc.TryGetInt32(out int ci) ? ci
+                : (rts.TryGetProperty("count", out var c2) && c2.ValueKind == JsonValueKind.Number && c2.TryGetInt32(out int ci2) ? ci2 : 0);
+            double mb = rts.TryGetProperty("total_mb", out var tm) && tm.ValueKind == JsonValueKind.Number && tm.TryGetDouble(out double md) ? md
+                : (rts.TryGetProperty("total_estimated_mb", out var tm2) && tm2.ValueKind == JsonValueKind.Number && tm2.TryGetDouble(out double md2) ? md2 : 0.0);
             return (c, mb);
         }
         return (0, 0.0);

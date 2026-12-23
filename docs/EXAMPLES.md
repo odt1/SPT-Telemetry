@@ -316,9 +316,9 @@ $"Updated mipMapBias on {touched} textures"
 
 ---
 
-## 10. Deep Native & RenderThread Engineering: Pairing ETW + Binary Ninja With Live `nprobe` (`butterfly --tid render` + `nprobe`)
+## 10. Deep Native & RenderThread Engineering: Pairing ETW & Static Decompilers With Live `nprobe` (`butterfly --tid render` + `nprobe`)
 
-**The problem**: You are writing an advanced native or engine optimization mod (or investigating why `PresentWait` is stalling your MainThread for 4+ ms). Elevated WPR traces tell you `UnityPlayer.dll` or `GameAssembly.dll` is hot on the RenderThread, and your static disassembler (Binary Ninja / Ghidra) shows the machine code, *but* static code cannot tell you runtime value distributions: Is that loop processing `count = 3` or `count = 300`? Does `slot < 0` fire 2% or 90% of the time? Which callers actually invoke this native helper 50,000 times per second?
+**The problem**: You are writing an advanced native or engine optimization mod (or investigating why `PresentWait` is stalling your MainThread for 4+ ms). Elevated WPR traces tell you `UnityPlayer.dll` or `GameAssembly.dll` is hot on the RenderThread, and your static disassembler/decompiler (Ghidra, Binary Ninja, IDA Pro, etc.) shows the machine code, *but* static code cannot tell you runtime value distributions: Is that loop processing `count = 3` or `count = 300`? Does `slot < 0` fire 2% or 90% of the time? Which callers actually invoke this native helper 50,000 times per second?
 
 **What Telemetry does**:
 1. Captures QPC-aligned WPR ETW + Intel PresentMon traces (Administrator PowerShell) and streams a **~2-second per-frame-normalized RenderThread breakdown** via `telem butterfly --tid render` (automatically symbolizing registered `NativeCaves`, `UnityPlayer.dll` 256B RVA buckets, and offline `GameAssembly.dll` IL2CPP methods).

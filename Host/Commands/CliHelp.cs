@@ -783,9 +783,9 @@ USAGE
 
 DESCRIPTION
   Developer-only native x86-64 counter/histogram probe & crash-proof live memory peek powered by
-  OdtHangWatch.dll. Bridges static Binary Ninja / Ghidra analysis with exact live runtime distributions
-  (call counts/frame, per-thread TID splits, min/mean/max, 24-bucket signed/exact/log2 histograms,
-  top-16 exact values, or auto-symbolized caller return addresses).
+  OdtHangWatch.dll. Bridges static disassembler/decompiler analysis (Ghidra, Binary Ninja, IDA Pro)
+  with exact live runtime distributions (call counts/frame, per-thread TID splits, min/mean/max,
+  24-bucket signed/exact/log2 histograms, top-16 exact values, or auto-symbolized caller return addresses).
 
   SAFETY & GATING:
   - 'nprobe peek' is 100% read-only via ReadProcessMemory (requires Enable Remote Control or telem.dev on).

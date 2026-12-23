@@ -180,9 +180,9 @@ Never trust "feels smoother" numbers. Always compare before/after builds or conf
    ```
    Collects `LogOutput.log`, `Player.log`, `Player-prev.log`, `tushonka.log`, `tushonka.fault.*.log`, newest EFT `Logs/log_*/*`, sibling server `spt*.log`, and any pending `crash_raw*.json` with EFT closed.
 
-### E. Native Binary Analysis Loop: Binary Ninja + Live `telem nprobe`
+### E. Native Binary Analysis Loop: Static Disassembler/Decompiler + Live `telem nprobe`
 
-When analyzing native hotspots in `UnityPlayer.dll` or `GameAssembly.dll`, pair static whole-binary proof in Binary Ninja / Ghidra with live runtime distributions via `telem nprobe`:
+When analyzing native hotspots in `UnityPlayer.dll` or `GameAssembly.dll`, pair static whole-binary proof in your disassembler/decompiler (Ghidra, Binary Ninja, IDA Pro, etc.) with live runtime distributions via `telem nprobe`:
 
 1. **Discover and inspect live bytes safely (`nprobe peek`)**: Read globals, struct fields via pointer chains, or function prologues (`auto_patch_len` and `probeable` check) without touching executable code:
    ```powershell
@@ -200,7 +200,7 @@ When analyzing native hotspots in `UnityPlayer.dll` or `GameAssembly.dll`, pair 
    # Capture top 16 caller sites (auto-resolved to Module+0xRVA, IL2CPP, or NativeCave)
    .\telem.exe nprobe UnityPlayer.dll!0x112D1B0 --sample retaddr --duration 3
    ```
-   Pass `--file spec.json` (or pipe JSON via stdin) to probe up to 8 native sites simultaneously in one run. Always keep Binary Ninja as the authority for proving all writers and invalidation paths before shipping a permanent native patch.
+   Pass `--file spec.json` (or pipe JSON via stdin) to probe up to 8 native sites simultaneously in one run. Always keep your static disassembler/decompiler as the authority for proving all writers and invalidation paths before shipping a permanent native patch.
 
 ### F. Deep Windows ETW CPU Traces (`--wpr`, Optional Admin PowerShell)
 

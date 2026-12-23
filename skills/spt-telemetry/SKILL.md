@@ -118,7 +118,7 @@ Always run `doctor --json` and `caps --summary` first:
 2. Discover and inspect exact live field offsets and native RVAs: `.\telem.exe type --search Player` -> `.\telem.exe type EFT.Player --filter Health`.
 3. Click any object or UI panel in `F7 UnityExplorer` Mouse Inspector, then dump it from terminal: `.\telem.exe inspect '@ue' --summary` or `.\telem.exe type '@ue' --no-methods`.
 4. Prototype managed/Unity-API changes live without rebuilding: `@' EFT.CameraControl.CameraManager.Instance?.Camera?.name '@ | .\telem.exe eval`.
-5. For native `UnityPlayer.dll` / `GameAssembly.dll` hotspots found via `telem butterfly latest --tid render`, pair static Binary Ninja analysis with live `telem nprobe peek` and `telem nprobe <Module!0xRVA> --sample '[rcx+0x18]:u32'` (or `--sample retaddr`) to confirm exact runtime distributions before designing a native code cave.
+5. For native `UnityPlayer.dll` / `GameAssembly.dll` hotspots found via `telem butterfly latest --tid render`, pair static disassembler/decompiler analysis (Ghidra, Binary Ninja, IDA Pro, etc.) with live `telem nprobe peek` and `telem nprobe <Module!0xRVA> --sample '[rcx+0x18]:u32'` (or `--sample retaddr`) to confirm exact runtime distributions before designing a native code cave.
 
 ### B. `RenderStack` & Shader / `ComputeBuffer` Optimization
 1. Run `.\telem.exe gpuprobe --duration 4 --camera "FPS Camera"` to break down every `[rs]` `RenderStack` pass (RT CPU ms, GPU p50/p95 ms, `Dispatch`/`Draw`, upload KB, UAV read-after-write hazards, managed `ComputeBuffer`/`CommandBuffer.DispatchCompute` callers).

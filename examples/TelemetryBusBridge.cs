@@ -1,7 +1,9 @@
 // Copy-paste zero-dependency soft bridge to ODT-Telemetry v3.0 (SPT 5.0).
 // Drop this single file into any SPT 5.0 BepInEx 6 client mod project.
-// No NuGet package, no DLL reference, and no [BepInDependency] required:
-// if ODT-Telemetry is installed, registrations mount automatically; if absent, every call is a safe no-op.
+// No NuGet package or DLL reference is required. Optionally add
+// [BepInDependency("com.odt.telemetry", BepInDependency.DependencyFlags.SoftDependency)]
+// on your BasePlugin so ODT-Telemetry loads before your plugin; even without it, this bridge
+// automatically re-checks whenever new assemblies load and cleanly no-ops if ODT-Telemetry is absent.
 
 using System;
 using System.Collections.Generic;
@@ -12,6 +14,7 @@ namespace MyMod.Diagnostics;
 internal static class TelemetryBusBridge
 {
     private static bool _resolved;
+    private static int _lastAssemblyCount = -1;
     private static Type _busType;
     private static MethodInfo _regSnapshot;
     private static MethodInfo _regAction;
@@ -24,12 +27,15 @@ internal static class TelemetryBusBridge
 
     private static bool EnsureResolved()
     {
-        if (_resolved) return _busType != null;
-        _resolved = true;
+        if (_resolved) return true;
 
         try
         {
-            foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+            Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+            if (assemblies.Length == _lastAssemblyCount) return false;
+            _lastAssemblyCount = assemblies.Length;
+
+            foreach (Assembly asm in assemblies)
             {
                 if (asm == null || asm.IsDynamic) continue;
                 string name = asm.GetName()?.Name;
@@ -45,6 +51,7 @@ internal static class TelemetryBusBridge
                 _regCave = _busType.GetMethod("RegisterCaveRange", pubStatic);
                 _emitEvent = _busType.GetMethod("EmitEvent", pubStatic);
                 _emitEtw = _busType.GetMethod("EmitEtwMarker", pubStatic);
+                _resolved = true;
                 break;
             }
         }
@@ -53,13 +60,13 @@ internal static class TelemetryBusBridge
             _busType = null;
         }
 
-        return _busType != null;
+        return _resolved;
     }
 
     internal static bool RegisterSnapshot(
         string name,
         Func<Dictionary<string, string>, object> handler,
-        string sourceMod,
+        string sourceMod = "external",
         params string[] paramNames)
     {
         if (!EnsureResolved() || _regSnapshot == null) return false;
@@ -75,7 +82,7 @@ internal static class TelemetryBusBridge
         string domain,
         string verb,
         Func<Dictionary<string, object>, object> handler,
-        string sourceMod,
+        string sourceMod = "external",
         params string[] paramNames)
     {
         if (!EnsureResolved() || _regAction == null) return false;
@@ -92,13 +99,13 @@ internal static class TelemetryBusBridge
         string description,
         Func<string, object> get,
         Action<string, object> set,
-        Action<string, object> restore,
-        string sourceMod)
+        Action<string, object> restore = null,
+        string sourceMod = "external")
     {
         if (!EnsureResolved() || _regMutator == null) return false;
         try
         {
-            _regMutator.Invoke(null, new object[] { prefix, description, get, set, restore, sourceMod });
+            _regMutator.Invoke(null, new object[] { prefix, description, get, set, restore ?? set, sourceMod });
             return true;
         }
         catch { return false; }
@@ -108,8 +115,8 @@ internal static class TelemetryBusBridge
         string name,
         ulong startAddress,
         ulong endAddress,
-        string assemblyName,
-        string sourceMod)
+        string assemblyName = null,
+        string sourceMod = "external")
     {
         if (!EnsureResolved() || _regCave == null) return false;
         try

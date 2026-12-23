@@ -47,12 +47,15 @@ internal static class HostPaths
             if (!string.IsNullOrEmpty(val)) return val;
         }
 
-        string dir = AppContext.BaseDirectory;
-        for (int i = 0; i < 6 && !string.IsNullOrEmpty(dir); i++)
+        foreach (string start in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
         {
-            if (File.Exists(Path.Combine(dir, EftProcessName)))
-                return dir;
-            dir = Directory.GetParent(dir)?.FullName;
+            string dir = start;
+            for (int i = 0; i < 6 && !string.IsNullOrEmpty(dir); i++)
+            {
+                if (File.Exists(Path.Combine(dir, EftProcessName)))
+                    return dir;
+                dir = Directory.GetParent(dir)?.FullName;
+            }
         }
 
         return Directory.Exists(@"C:\Games\SPT5") ? @"C:\Games\SPT5" : @"C:\Games\SPT";
@@ -168,8 +171,9 @@ internal static class HostPaths
 
     public static string FindMonoGcExe()
     {
-        string cand = @"C:\Projects\tools\monogc\gcdescr.exe";
-        return File.Exists(cand) ? cand : FindOnPath("gcdescr.exe");
+        string env = Environment.GetEnvironmentVariable("TELEM_GCDESCR_EXE")?.Trim();
+        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
+        return FindOnPath("gcdescr.exe");
     }
 
     public static string ExtractEmbeddedWprp()

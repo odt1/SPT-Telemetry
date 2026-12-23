@@ -103,7 +103,7 @@ DEEP-DIVE REFERENCE TOPICS (run these for zero-context onboarding!)
   telem help <command>     Detailed flags, behavior, and copy-paste examples for any command above
   telem <command> --help   Same as 'telem help <command>'
   telem help domains       In-depth guide to all 17 snapshot domains, query params, and anomalies
-  telem help actions       All 25 live actions with exact JSON bodies, key=value, and PS 5.1 examples
+  telem help actions       All 26 live actions with exact JSON bodies, key=value, and PS 5.1 examples
   telem help mutators      All mutator keys (bepinex/unity/eft/ext) + ExperimentSpec & ProbeSpec JSON
   telem help env           Environment variables (TELEM_PORT/HOST), F12 safe defaults, PS 5.1 quoting
 """;
@@ -224,7 +224,7 @@ OPTIONS
 EXAMPLES
   telem diff baseline.zip degraded.zip
   telem diff latest~1 latest --only perf,memory,configs
-  telem diff good.zip bad.zip --only configs --guid enginefixes
+  telem diff good.zip bad.zip --only configs --guid mymod
 """,
 
             "explain" or "spikes" => """
@@ -296,7 +296,7 @@ OPTIONS
   <cap>             Capture/zip containing etw_butterfly.json or trace.etl (default: latest)
   --tid <sel>       Thread selector: main (default), render (hottest RenderThread), or numeric TID
   --symbol <regex>  Case-insensitive regex filter on module!symbol
-  --module <substr> Substring filter on module name (e.g. UnityPlayer, IL2CPP, NativeCave, coreclr)
+  --module <substr> Substring filter on module name (alias: --filter; e.g. UnityPlayer, IL2CPP, NativeCave)
   --callers         Print top callers for each matching symbol
   --callees         Print top callees for each matching symbol
   --regenerate      Force offline regeneration of etw_butterfly.json from trace.etl
@@ -408,7 +408,7 @@ OPTIONS
 EXAMPLES
   telem harmony player.zip --subsystems
   telem harmony player.zip --collisions-only
-  telem harmony player.zip --target "Player\.OnDead|Ragdoll" --owner "Hollywood|Ragdoll"
+  telem harmony player.zip --target "Player\.OnDead|Ragdoll" --owner "ModA|ModB"
 """,
 
             "configs" => """
@@ -428,7 +428,7 @@ OPTIONS
 
 EXAMPLES
   telem configs player.zip --changed-only
-  telem configs player.zip --guid enginefixes --changed-only
+  telem configs player.zip --guid mymod --changed-only
   telem configs latest --grep "F10|Shadow|Mip"
 """,
 
@@ -455,7 +455,7 @@ OPTIONS
 
 EXAMPLES
   telem snap mods,errors,memory,mipstreaming --summary
-  telem snap configs --guid com.odt.enginefixes --changed-only
+  telem snap configs --guid com.example.mymod --changed-only
   telem snap leaks --param now=true --param resources=true
   telem snap shadows,scene --from latest --summary
   telem snap harmony --param collisions_only=true -o harmony.json
@@ -490,7 +490,8 @@ USAGE
 
 DESCRIPTION
   Offline native crash forensic resolver for OdtHangWatch crash dumps:
-    1) Symbolizes GameAssembly.dll+RVA IL2CPP frames offline via methods.tsv (zero PDB required)
+    1) Symbolizes GameAssembly.dll+RVA IL2CPP frames offline via BepInEx/interop/MethodAddressToToken.db
+       or methods.tsv (zero PDB required)
     2) Symbolizes native module+RVA stack frames via WDK dbghelp.dll against offline PDBs
     3) Disassembles the faulting code bytes around RIP in-process via Iced (works for IL2CPP, PE,
        CoreCLR/Mono JIT, and native code caves)
@@ -570,15 +571,15 @@ OPTIONS
   --scene <name>    Restrict scene object lookup to a specific Unity scene name
   -o, --out <file>  Write JSON result to a file
 
-EXAMPLES
-  telem inspect @ue --summary
-  telem inspect @ue[0].transform.position @camera.farClipPlane
+EXAMPLES (PowerShell 5.1 safe: quote '@...' shorthands)
+  telem inspect '@ue' --summary
+  telem inspect '@ue[0].transform.position' '@camera.farClipPlane'
   telem inspect EFT.Player --filter Movement --non-public
 """,
 
             "type" => """
 USAGE
-  telem type <TypeName|'@ue'|'@camera'|'@player'> [--filter <substr>] [--no-methods]
+  telem type <TypeName|'@ue'|'@camera'|'@player'> [--filter <substr>] [--static] [--no-methods]
              [--declared-only] [--inherited-methods] [--max-methods 80] [--json] [-o <file>]
   telem type --assemblies [--limit 80] [--json] [-o <file>]
   telem type --search <substr> [--assembly <name>] [--namespace <prefix>] [--limit 80] [--json]
@@ -587,9 +588,10 @@ USAGE
 DESCRIPTION
   Queries POST /action/il2cpp/dump_type or /action/il2cpp/list_types on the running SPT 5.0 IL2CPP VM.
   Supports zero-knowledge discovery (--assemblies, --search, --list) plus full class layouts (live
-  Il2CppClass*, instance size, inheritance chain, native field offsets 0x..., method RVAs, vtable
-  slots). Unique short names (e.g. ActiveHealthController) auto-resolve; ambiguous or missing names
-  return top matching candidates. In PowerShell, single-quote '@...' shorthands to prevent splatting.
+  Il2CppClass*, instance size, inheritance chain, enum values, native field offsets 0x..., static
+  fields, method RVAs, vtable slots). Unique short names (e.g. ActiveHealthController) auto-resolve;
+  ambiguous or missing names return top matching candidates (exit code 2). In PowerShell, single-quote
+  '@...' shorthands to prevent splatting.
 
 OPTIONS
   --assemblies         List all loaded IL2CPP assemblies with class and namespace counts
@@ -599,7 +601,8 @@ OPTIONS
   --namespace, -n <s>  Filter by namespace prefix or substring (e.g. EFT.HealthSystem)
   --limit N            Max assemblies/types returned in list/search mode (default: 80)
   --refresh            Rebuild the cached live IL2CPP type index
-  --filter <substr>    Filter fields and methods in dump mode by case-insensitive substring
+  --filter <substr>    Filter fields, enum values, and methods in dump mode by substring
+  --static             Also display static/const fields table (shown automatically on static-only classes)
   --no-methods         Skip method table in dump mode (faster, fields only)
   --declared-only      Show only fields declared directly on the type (skip base classes)
   --inherited-methods  Also include inherited base-class methods
@@ -638,32 +641,39 @@ EXAMPLES
             "eval" => """
 USAGE
   telem eval "<code>" [--reset] [--inspect] [--using <ns1,ns2>] [--max-items 20] [-o <file>]
-  telem eval --file <script.cs|-> [--reset] [--inspect] [--using <ns1,ns2>] [-o <file>]
+  telem eval [--file <script.cs|-> | --stdin] [--reset] [--inspect] [--using <ns1,ns2>] [-o <file>]
 
 DESCRIPTION
   Evaluates a live C# expression or statement on the Unity main thread through UnityExplorerXDX's
   Mono.CSharp REPL (POST /action/ue/eval) and returns the structured JSON result, runtime type,
-  and compiler diagnostics.
+  and compiler diagnostics (exit code 2 on compile or runtime error).
+
+  NOTE (C# 5 SYNTAX):
+    UnityExplorerXDX's embedded Mono.CSharp evaluator compiles C# 5 syntax only: do not use C# 6+
+    string interpolation ($"...") or null-conditional operators (?.); use string.Format and explicit
+    != null checks instead.
 
   TRIPLE-GATED SECURITY:
-    Requires ALL THREE toggles enabled in BepInEx F12 (all default to false):
+    Requires ALL THREE toggles enabled in BepInEx F12 (all default to false), or 'telem.dev on' in ~:
       1) Enable HTTP Control Plane
       2) Enable Remote Control
       3) Enable Live C# Eval
 
 OPTIONS
-  "<code>"           Inline C# expression/statement (avoid double quotes in Windows PS 5.1; use --file -)
+  "<code>"           Inline C# expression/statement (avoid double quotes in Windows PS 5.1; pipe stdin)
   --file <path|->    Read C# code from file path, or '-' to read UTF-8 stdin
+  --stdin            Explicitly read C# code from UTF-8 stdin (auto-detected when piped)
   --reset            Reset the UnityExplorer C# REPL session before evaluating
   --inspect          Open the returned non-null object directly in UnityExplorer's Inspector tab
   --using <ns,...>   Comma-separated namespaces to import into the REPL session before evaluating
   --max-items N      Max collection items previewed in JSON result (default: 20)
   -o, --out <file>   Write JSON response to a file
 
-EXAMPLES (PowerShell 5.1 safe)
+EXAMPLES (PowerShell 5.1 + Mono.CSharp C# 5 safe)
   telem eval "UnityEngine.Time.frameCount"
   @'
-  EFT.CameraControl.CameraManager.Instance?.Camera?.name
+  var cm = EFT.CameraControl.CameraManager.Instance;
+  (cm != null && cm.Camera != null) ? cm.Camera.name : "none"
   '@ | telem eval --file - --inspect
 """,
 
@@ -681,9 +691,9 @@ DESCRIPTION
     - hooks    : List, toggle, or delete active UnityExplorer HookList entries
     - ui       : Show/hide UnityExplorer's overlay or start/stop MouseInspector (world/ui/stop)
 
-EXAMPLES
+EXAMPLES (PowerShell 5.1 safe: quote '@...' shorthands)
   telem ue status
-  telem ue inspect @camera
+  telem ue inspect '@camera'
   telem ue hooks list
   telem ue ui --hide
 """,
@@ -695,7 +705,7 @@ USAGE
 
 DESCRIPTION
   Executes any live control action on POST /action/<domain>/<verb>. Requires Enable Remote Control
-  in BepInEx F12. Run 'telem help actions' for all 25 actions, or 'telem caps --summary' to see
+  in BepInEx F12. Run 'telem help actions' for all 26 actions, or 'telem caps --summary' to see
   currently mounted actions. Piped stdin is read automatically even without '--file -'.
 
   POWERSHELL 5.1 QUOTING TIPS:
@@ -798,8 +808,8 @@ DESCRIPTION
 SAMPLE EXPRESSIONS (--sample)
   none                  Call counter + per-thread breakdown only (default)
   edx / rcx / r8d ...   Sample GPR (default i32 for 32-bit regs, u64 for 64-bit; override with :u32/:i64/:f32)
-  [rcx+0x18]:u32        1-level memory deref at reg+offset (null/non-canonical safely counted in bad_ptr)
-  [[rcx+0x8]+0x10]:i32  2-level pointer deref with bounds check on both pointers
+  [rcx+0x18]:u32        1-level memory deref at reg+offset (checks canonical user VA; verify with 'nprobe peek' first!)
+  [[rcx+0x8]+0x10]:i32  2-level pointer deref (fast direct read for hot loops; unmapped user-range pointers will fault)
   retaddr               Caller return address [rsp+0x0]:u64 (auto-resolved to Module+0xRVA / IL2CPP / Cave)
 
 OPTIONS
@@ -1107,7 +1117,7 @@ Combine multiple domains in one call: `telem snap mods,errors,memory,mipstreamin
 """;
 
     private static string GetActionsHelp() => """
-ODT-TELEMETRY v3.0 - ALL 25 LIVE ACTIONS (`telem action <domain>/<verb> [key=value | --file -]`)
+ODT-TELEMETRY v3.0 - ALL 26 LIVE ACTIONS (`telem action <domain>/<verb> [key=value | --file -]`)
 
 All live actions require 'Enable HTTP Control Plane' AND 'Enable Remote Control' in BepInEx F12.
 In Windows PowerShell 5.1, always pipe JSON via stdin ('--file -') so quotes are never stripped:
@@ -1278,7 +1288,9 @@ ODT-TELEMETRY v3.0 - MUTATORS, EXPERIMENT SPEC & PROBE SPEC
 ODT-TELEMETRY v3.0 - ENVIRONMENT, SAFE DEFAULTS & OPERATIONAL RULES
 
 1. ENVIRONMENT VARIABLES (all optional)
-   TELEM_SPT_PATH / SPT_PATH   SPT install root (auto-detected from parent dir, else C:\Games\SPT5)
+   TELEM_HOST                  Loopback host for live HTTP calls (default: 127.0.0.1)
+   TELEM_PORT                  Loopback port for live HTTP calls (default: 7777; also --port N)
+   TELEM_SPT_PATH / SPT_PATH   SPT install root (auto-detected from exe/cwd parent dirs, else C:\Games\SPT5)
    TELEM_IL2CPP_METHODS_TSV    Optional path to offline EFT methods.tsv for GameAssembly.dll crash symbols
    TELEM_CAPTURES_DIR          Captures root for latest[~N] and list (default: <SPT>\BepInEx\plugins\ODT-Telemetry\captures)
    TELEM_SYMBOLS_PATH          Offline _NT_SYMBOL_PATH for xperf & crash PDBs (default: srv*C:\symbols)
@@ -1286,11 +1298,12 @@ ODT-TELEMETRY v3.0 - ENVIRONMENT, SAFE DEFAULTS & OPERATIONAL RULES
    TELEM_WPR_EXE               Override path to optional wpr.exe (needed only for '--wpr')
    TELEM_XPERF_EXE             Override path to optional xperf.exe (needed only for '--wpr'/'waits')
    TELEM_PRESENTMON_EXE        Override path to optional PresentMon-*-x64.exe (needed only for '--presentmon')
+   TELEM_GCDESCR_EXE           Override path to optional legacy SPT 4.1 gcdescr.exe (default: PATH lookup)
 
 2. SAFE 24/7 CLIENT DEFAULTS (toggleable live in BepInEx F12 without restarting)
    Control Plane -> Enable HTTP Control Plane    : false  (no open loopback :7777 port by default)
-   Control Plane -> Enable Remote Control        : false  (blocks action/inspect/bench/probe/gpuprobe/alloc/smoke)
-   Control Plane -> Enable Live C# Eval          : false  (triple-gated; blocks ue/eval unless all 3 toggles are true)
+   Control Plane -> Enable Remote Control        : false  (blocks action/inspect/bench/probe/gpuprobe/alloc/smoke/nprobe peek)
+   Control Plane -> Enable Live C# Eval          : false  (triple-gated; blocks ue/eval and nprobe hooks unless all 3 toggles are true or 'telem.dev on')
    Watchdogs     -> Enable Freeze/Hitch Watchdog : true   (OdtHangWatch.dll + 64 KB mmap blackbox.bin)
    Watchdogs     -> Auto Save Freeze Dumps       : false  (keeps recovered freezes in memory for F10; hard crashes always write)
    Watchdogs     -> Enable Post-Raid Leak Scan   : false  (zero post-raid stutter; use 'snap leaks --param now=true')

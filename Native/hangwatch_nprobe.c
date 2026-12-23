@@ -1671,6 +1671,15 @@ ODT_EXPORT int32_t OdtNProbe_Stop(char **out_json) {
         for (uint32_t a = 0; a < g_nprobe.cave_alloc_count; ++a) {
             if (g_nprobe.cave_allocs[a]) VirtualFree(g_nprobe.cave_allocs[a], 0, MEM_RELEASE);
             g_nprobe.cave_allocs[a] = NULL;
+            g_nprobe.cave_alloc_sizes[a] = 0u;
+        }
+        g_nprobe.cave_alloc_count = 0u;
+    } else if (g_nprobe.cave_alloc_count > 0u) {
+        // Intentionally leak RX cave pages when a thread RIP could not be confirmed clear;
+        // detach them from tracking so a subsequent Start/cleanup can never write into or free them.
+        for (uint32_t a = 0; a < g_nprobe.cave_alloc_count; ++a) {
+            g_nprobe.cave_allocs[a] = NULL;
+            g_nprobe.cave_alloc_sizes[a] = 0u;
         }
         g_nprobe.cave_alloc_count = 0u;
     }

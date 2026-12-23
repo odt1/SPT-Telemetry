@@ -76,8 +76,8 @@ public static class SignalAnalyzer
         double sumEarly = 0.0, sumFixed = 0.0, sumUpdate = 0.0, sumPrelate = 0.0, sumPostlate = 0.0, sumPw = 0.0;
         int nEarly = 0, nFixed = 0, nUpdate = 0, nPrelate = 0, nPostlate = 0, nPw = 0;
         double sumMainCam = 0.0, sumOpticCam = 0.0, sumOtherCam = 0.0;
-        double sumDraws = 0.0, sumSetpass = 0.0, sumShadows = 0.0, sumBots = 0.0, sumDormant = 0.0, sumPhys = 0.0, sumGpuUtil = 0.0;
-        int nSetpass = 0, nDormant = 0, nPhys = 0, nGpuUtil = 0;
+        double sumDraws = 0.0, sumSetpass = 0.0, sumShadows = 0.0, sumBots = 0.0, sumBotsVisible = 0.0, sumDormant = 0.0, sumPhys = 0.0, sumGpuUtil = 0.0;
+        int nDraws = 0, nSetpass = 0, nDormant = 0, nPhys = 0, nGpuUtil = 0;
         int maxGpuTemp = -1;
         int gcFrames = 0;
         int fpsCapHits = 0;
@@ -107,10 +107,11 @@ public static class SignalAnalyzer
             sumMainCam += r.MainTotalMs;
             sumOpticCam += r.OpticTotalMs;
             sumOtherCam += r.OtherCamsMs;
-            sumDraws += r.DrawCalls;
+            if (r.DrawCalls >= 0) { sumDraws += r.DrawCalls; nDraws++; }
             if (r.Setpass >= 0) { sumSetpass += r.Setpass; nSetpass++; }
             sumShadows += r.ShadowCasters;
             sumBots += r.BotsAlive;
+            if (r.BotsVisible > 0) sumBotsVisible += r.BotsVisible;
             if (r.BotsDormant >= 0) { sumDormant += r.BotsDormant; nDormant++; }
             if (r.PhysicsBodies >= 0) { sumPhys += r.PhysicsBodies; nPhys++; }
             if (r.GpuUtilPct >= 0) { sumGpuUtil += r.GpuUtilPct; nGpuUtil++; }
@@ -155,10 +156,11 @@ public static class SignalAnalyzer
         dto.MainCamMeanMs = Math.Round(sumMainCam / rows.Count, 3);
         dto.OpticCamMeanMs = Math.Round(sumOpticCam / rows.Count, 3);
         dto.OtherCamsMeanMs = Math.Round(sumOtherCam / rows.Count, 3);
-        dto.DrawCallsMean = Math.Round(sumDraws / rows.Count, 1);
+        if (nDraws > 0) dto.DrawCallsMean = Math.Round(sumDraws / nDraws, 1);
         if (nSetpass > 0) dto.SetpassMean = Math.Round(sumSetpass / nSetpass, 1);
         dto.ShadowCastersMean = Math.Round(sumShadows / rows.Count, 1);
         dto.BotsAliveMean = Math.Round(sumBots / rows.Count, 1);
+        if (sumBotsVisible > 0) dto.BotsVisibleMean = Math.Round(sumBotsVisible / rows.Count, 1);
         if (nDormant > 0) dto.BotsDormantMean = Math.Round(sumDormant / nDormant, 1);
         if (nPhys > 0) dto.PhysicsBodiesMean = Math.Round(sumPhys / nPhys, 2);
         if (nGpuUtil > 0) dto.GpuUtilMeanPct = Math.Round(sumGpuUtil / nGpuUtil, 1);
@@ -771,15 +773,29 @@ public static class SignalAnalyzer
         var results = new List<CovariateBucketDiffDto>();
         if (rowsA == null || rowsB == null) return results;
 
-        (string Label, int Lo, int Hi)[] buckets =
-        {
-            ("0-600", 0, 600),
-            ("600-1000", 600, 1000),
-            ("1000-1400", 1000, 1400),
-            ("1400-1800", 1400, 1800),
-            ("1800-2400", 1800, 2400),
-            ("2400+", 2400, int.MaxValue)
-        };
+        bool hasDrawsA = rowsA.Any(r => r.DrawCalls >= 0);
+        bool hasDrawsB = rowsB.Any(r => r.DrawCalls >= 0);
+        bool useSetpass = !hasDrawsA || !hasDrawsB;
+
+        (string Label, int Lo, int Hi)[] buckets = useSetpass
+            ? new (string, int, int)[]
+            {
+                ("SetPass 0-300", 0, 300),
+                ("SetPass 300-600", 300, 600),
+                ("SetPass 600-900", 600, 900),
+                ("SetPass 900-1200", 900, 1200),
+                ("SetPass 1200-1800", 1200, 1800),
+                ("SetPass 1800+", 1800, int.MaxValue)
+            }
+            : new (string, int, int)[]
+            {
+                ("0-600", 0, 600),
+                ("600-1000", 600, 1000),
+                ("1000-1400", 1000, 1400),
+                ("1400-1800", 1400, 1800),
+                ("1800-2400", 1800, 2400),
+                ("2400+", 2400, int.MaxValue)
+            };
 
         foreach (var (label, lo, hi) in buckets)
         {
@@ -789,7 +805,9 @@ public static class SignalAnalyzer
             {
                 var r = rowsA[i];
                 if (r.IsSettle != 0 || r.IsScoped > 0 || r.CamCount > 1 || r.DtMs <= 0) continue;
-                if (r.DrawCalls >= lo && r.DrawCalls < hi) { aDt.Add(r.DtMs); aDrawSum += r.DrawCalls; }
+                int metric = useSetpass ? r.Setpass : r.DrawCalls;
+                if (metric < 0) continue;
+                if (metric >= lo && metric < hi) { aDt.Add(r.DtMs); aDrawSum += metric; }
             }
 
             var bDt = new List<double>();
@@ -798,7 +816,9 @@ public static class SignalAnalyzer
             {
                 var r = rowsB[i];
                 if (r.IsSettle != 0 || r.IsScoped > 0 || r.CamCount > 1 || r.DtMs <= 0) continue;
-                if (r.DrawCalls >= lo && r.DrawCalls < hi) { bDt.Add(r.DtMs); bDrawSum += r.DrawCalls; }
+                int metric = useSetpass ? r.Setpass : r.DrawCalls;
+                if (metric < 0) continue;
+                if (metric >= lo && metric < hi) { bDt.Add(r.DtMs); bDrawSum += metric; }
             }
 
             if (aDt.Count < minBucketFrames || bDt.Count < minBucketFrames) continue;

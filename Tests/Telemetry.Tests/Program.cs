@@ -14,7 +14,7 @@ using OdtTelemetry.Shared.Analysis;
 namespace OdtTelemetry.Tests;
 
 // Zero-NuGet offline self-check verifying preset JSON contracts, CSV header alignment
-// between RingRecorder.cs and Python bundle.py, phase interleaving logic, and MainThreadQueue semantics.
+// between RingRecorder.cs and Host CaptureStore.cs, phase interleaving logic, and MainThreadQueue semantics.
 internal static class Program
 {
     private static int _passed;

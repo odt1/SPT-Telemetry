@@ -50,7 +50,9 @@ In-game, open the `~` console and run **`telem.dev on`** (enables HTTP `:7777`, 
 .\telem.exe doctor --json
 .\telem.exe caps --summary
 
-# 2. Inspect live IL2CPP class layouts (real native field offsets 0x..., method RVAs, vtable slots)
+# 2. Discover & inspect live IL2CPP class layouts (real native field offsets 0x..., method RVAs, vtable slots)
+.\telem.exe type --assemblies
+.\telem.exe type --search HealthController
 .\telem.exe type EFT.Player --filter ManualUpdate
 .\telem.exe rva 0x6C2000 0x25F0FA0
 
@@ -96,6 +98,7 @@ UnityEngine.QualitySettings.shadowDistance
 
 # Deep Windows ETW CPU + CoreCLR JIT/Loader + Intel PresentMon capture (Administrator PowerShell)
 .\telem.exe capture --duration 15 --tag streets_etw --wpr --presentmon
+.\telem.exe butterfly latest --tid render --top 25
 ```
 
 ### 4. Plug Your Own Mod Into Telemetry (`TelemetryBus`)
@@ -112,7 +115,7 @@ Ships with [AGENTS.md](AGENTS.md) and [skills/spt-telemetry/SKILL.md](skills/spt
 
 Every measurement comes from Unity 6, IL2CPP, CoreCLR `.NET 10`, BepInXDX, Harmony, D3D11, and Windows OS ground truth:
 
-- **24/7 Client Recorder (`ODT-Telemetry.dll` + `ODT-Telemetry.Shared.dll`)**: Zero-allocation 70-column trailing 60-second frame ring (Unity 6 `PlayerLoop` stages, `PresentWait`, `SetPass`/`ShadowCasters`, Boehm + CoreCLR GC tracking, DXGI VRAM, NVML GPU clock/temp/throttle) plus a 19-column 1-hour `session_heartbeat.csv` ring (including `coreclr_heap_mb` and `il2cpp_pool_live`). Mounts **14 domains / 17 snapshots / 25 live actions**, including EFT 1.3.5.1 `RenderStack` pipelines, `HiZGpuCulling`, `MipStreaming`, `ObjectsFactory` pools, `il2cpp` runtime/patch health (`ModulePatch.Missing`, `SharedBodyGuard`, `[InlinedInto]`, `ClassInjector`), and soft-coupled `UnityExplorerXDX` integration.
+- **24/7 Client Recorder (`ODT-Telemetry.dll` + `ODT-Telemetry.Shared.dll`)**: Zero-allocation 70-column trailing 60-second frame ring (Unity 6 `PlayerLoop` stages, `PresentWait`, `SetPass`/`ShadowCasters`, Boehm + CoreCLR GC tracking, DXGI VRAM, NVML GPU clock/temp/throttle) plus a 19-column 1-hour `session_heartbeat.csv` ring (including `coreclr_heap_mb` and `il2cpp_pool_live`). Mounts **14 domains / 17 snapshots / 26 live actions**, including EFT 1.3.5.1 `RenderStack` pipelines, `HiZGpuCulling`, `MipStreaming`, `ObjectsFactory` pools, `il2cpp` runtime/patch health (`ModulePatch.Missing`, `SharedBodyGuard`, `[InlinedInto]`, `ClassInjector`), and soft-coupled `UnityExplorerXDX` integration.
 - **3-Layer Crash, Freeze & Hitch Watchdog (`ODT-Telemetry.Preloader.dll` + `OdtHangWatch.dll`)**: BepInEx 6 `BasePatcher` preloader loads `OdtHangWatch.dll` before plugins initialize, records boot/scene breadcrumbs into a 64 KB memory-mapped `blackbox.bin`, samples main-thread hitches (`>= 250 ms`), freezes (`>= 2,000 ms`), and sustained low-FPS bursts, and chains `SetUnhandledExceptionFilter` (never VEH/VCH) to write `crash_raw.json` directly from native Win32. Also harvests SPT 5.0 loader logs (`tushonka.log`, `tushonka.fault.*.log`).
 - **Five Zero-Idle-Overhead Profilers & Runners**: `gpuprobe` (4-frame non-stalling D3D11 GPU timestamps + `ID3D11DeviceContext` vtable counters + `ComputeBuffer` caller attribution), `probe` (time-boxed `ModulePatch` method profiler with `SharedBody`/`[InlinedInto]` guards), `nprobe` (triple-gated native x64 counter/histogram probe + SEH-free `ReadProcessMemory` live peek for static disassembler/decompiler workflows such as Ghidra, Binary Ninja, or IDA Pro), `alloc` (zero-native-DLL CoreCLR `.NET 10` `EventListener` + Boehm GC & `Il2CppObjectPool` delta profiler), and `bench` (bracketed flanking-baseline A/B sweeps with `camera_pan`, paired screenshots, `UNITY_EXPLORER_UI_OPEN`/`GPU_CLOCK_CONFOUND` guards, and guaranteed rollback).
 - **Standalone NativeAOT Host (`telem.exe`)**: Shares one `net10.0` library (`Shared/Telemetry.Shared.csproj`) with the plugin so offline `SUMMARY.md`, `REPORT.html`, `SignalAnalyzer`, `KnownIssuesEngine`, and `PrivacyScrubber` never drift.
@@ -122,7 +125,7 @@ Every measurement comes from Unity 6, IL2CPP, CoreCLR `.NET 10`, BepInXDX, Harmo
 - **`F10`** (always active): Flush a privacy-scrubbed replay `.zip` with `SUMMARY.md` and `REPORT.html`.
 - **`Shift+F10`** (requires `Enable HTTP Control Plane`): Trigger `telem.exe watch` without Alt-Tabbing.
 - **`Ctrl+F10`** (requires `Enable Remote Control`): Start or abort the configured benchmark preset.
-- **`~` Console Commands**: `telem.status`, `telem.flush [seconds]`, `telem.dev [on|off]` (in-memory only, never saved to `.cfg`), `telem.http [on|off]`, `telem.remote [on|off]`, `telem.bench [preset|abort|status]`, and `telem.ue`.
+- **`~` Console Commands**: `telem.status`, `telem.flush [seconds]`, `telem.dev [on|off|status]` (in-memory only, never saved to `.cfg`), `telem.http [on|off|status]`, `telem.remote [on|off|status]`, `telem.eval [on|off|status]`, `telem.bench [preset|abort|status]`, and `telem.ue`.
 - **Off by default for 24/7 safety**: `Enable HTTP Control Plane`, `Enable Remote Control`, `Enable Live C# Eval` (triple-gated), `Auto Save Freeze Dumps To Disk`, and `Enable Post-Raid Static Leak Scan`.
 
 ### Optional External Tools & Building From Source
@@ -142,7 +145,7 @@ Every measurement comes from Unity 6, IL2CPP, CoreCLR `.NET 10`, BepInXDX, Harmo
 - [docs/EXAMPLES.md](docs/EXAMPLES.md) - 12 real-world showcase cases for mod developers (live IL2CPP prototyping, leak hunting, player `.zip` triage, micro-stutters, GPU/RenderStack shaders, placebo-free A/B benches, native `nprobe` + ETW, and `TelemetryBus`)
 - [docs/WORKFLOWS.md](docs/WORKFLOWS.md) - Step-by-step developer playbooks (live dev loop, IL2CPP RE, shaders, memory leaks, A/B benchmarks, ETW)
 - [docs/MOD_INTEGRATION.md](docs/MOD_INTEGRATION.md) - Plug your own mod into Telemetry via zero-dep reflection or `TelemetryBus`
-- [docs/HTTP_API.md](docs/HTTP_API.md) - Complete loopback HTTP API, all 17 snapshots, all 25 actions, `LiveInspector`, and `ExperimentSpec`
+- [docs/HTTP_API.md](docs/HTTP_API.md) - Complete loopback HTTP API, all 17 snapshots, all 26 actions, `LiveInspector`, and `ExperimentSpec`
 - [docs/DATA_SCHEMA.md](docs/DATA_SCHEMA.md) - Capture `.zip` layout, 70-column `frames.csv`, 19-column `session_heartbeat.csv`, `BundleSummary` JSON, and SQL cookbook
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - Internal SPT 5.0 IL2CPP + CoreCLR `.NET 10` + NativeAOT architecture
 - [docs/PLAYER_BUG_REPORT_MODE.md](docs/PLAYER_BUG_REPORT_MODE.md) - 24/7 player safety defaults, crash watchdog layers, and privacy scrubbing rules

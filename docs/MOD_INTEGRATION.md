@@ -83,7 +83,7 @@ public void RegisterTelemetrySnapshots(Action<string, Func<Dictionary<string, st
 
 ### Soft-Coupled Drop-In Wrapper (Zero Hard Dependency)
 
-If you want to use `TelemetryBus` without requiring players to install `ODT-Telemetry`, copy [examples/TelemetryBusBridge.cs](../examples/TelemetryBusBridge.cs) straight into your mod project. It resolves `OdtTelemetry.TelemetryBus` once via `AppDomain.CurrentDomain.GetAssemblies()` and silently no-ops when `ODT-Telemetry` is not installed.
+If you want to use `TelemetryBus` without requiring players to install `ODT-Telemetry`, copy [examples/TelemetryBusBridge.cs](../examples/TelemetryBusBridge.cs) straight into your mod project and add `[BepInDependency("com.odt.telemetry", BepInDependency.DependencyFlags.SoftDependency)]` to your `BasePlugin` so `ODT-Telemetry` loads first when installed. The bridge resolves `OdtTelemetry.TelemetryBus` dynamically via `AppDomain.CurrentDomain.GetAssemblies()` (automatically re-checking whenever new assemblies load) and silently no-ops when `ODT-Telemetry` is not installed.
 
 Example usage in your `BasePlugin.Load()`:
 

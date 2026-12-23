@@ -171,6 +171,8 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
                 assembly_count = Il2CppSymbolResolver.AssemblyCount,
                 game_assembly_base = Il2CppSymbolResolver.GameAssemblyBase != 0 ? $"0x{Il2CppSymbolResolver.GameAssemblyBase:X}" : null,
                 game_assembly_size_bytes = Il2CppSymbolResolver.GameAssemblySize,
+                unity_player_base = Il2CppSymbolResolver.UnityPlayerBase != 0 ? $"0x{Il2CppSymbolResolver.UnityPlayerBase:X}" : null,
+                unity_player_size_bytes = Il2CppSymbolResolver.UnityPlayerSize,
                 registered_caves_count = caves.Length,
                 registered_caves = caves
             },
@@ -421,6 +423,28 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
             }
         }
 
+        bool isEnum = inheritance.Any(n => string.Equals(n, "System.Enum", StringComparison.Ordinal));
+        var enumValues = new List<object>();
+        if (isEnum)
+        {
+            try
+            {
+                Type managedEnum = CoreDomain.ResolveType(clsName);
+                if (managedEnum != null && managedEnum.IsEnum)
+                {
+                    string[] names = Enum.GetNames(managedEnum);
+                    Array vals = Enum.GetValues(managedEnum);
+                    for (int ei = 0; ei < names.Length && ei < vals.Length && ei < 512; ei++)
+                    {
+                        long numVal = 0;
+                        try { numVal = Convert.ToInt64(vals.GetValue(ei)); } catch { }
+                        enumValues.Add(new { name = names[ei], value = numVal, hex = $"0x{unchecked((ulong)numVal):X}" });
+                    }
+                }
+            }
+            catch { }
+        }
+
         return new
         {
             found = true,
@@ -433,9 +457,12 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
             instance_size = instanceSize,
             instance_size_hex = $"0x{instanceSize:X}",
             is_value_type = isValueType,
+            is_enum = isEnum,
             is_generic = isGeneric,
             is_inflated = isInflated,
             inheritance,
+            enum_values_count = enumValues.Count,
+            enum_values = enumValues,
             instance_fields_count = orderedInstanceFields.Length,
             instance_fields = orderedInstanceFields,
             static_fields_count = staticFields.Count,

@@ -15,7 +15,7 @@ flowchart LR
         HW["OdtHangWatch.dll (Hang + Crash blackbox.bin + Backtrace + D3D11 GPU Probe + Native Probe)"]
         SYM["Il2CppSymbolResolver (MethodAddressToToken.db + NativeCaves)"]
         RR["RingRecorder (70-col 36k ring) + SessionHeartbeatRing (19-col, 1 hr)"]
-        DOM["14x ITelemetryDomain (17 snapshots, 25 actions) + TelemetryBus"]
+        DOM["14x ITelemetryDomain (17 snapshots, 26 actions) + TelemetryBus"]
         UE["UnityExplorerBridgeDomain (soft reflection + triple-gated ue/eval)"]
         BR["BenchRunner (A/B + camera_pan + screenshots)"]
         GP["GpuProbeRunner (4-frame D3D11 TS + ComputeBuffer callers)"]
@@ -77,7 +77,7 @@ Compiles once to `net10.0` (deployed as `ODT-Telemetry.Shared.dll` with the plug
 ## 4. Fourteen Pluggable Domains (`ITelemetryDomain`)
 
 1. **`CoreDomain`**: `mods`, `configs`, `player_state`, `core/*` actions, IL2CPP-aware batched `LiveInspector` (`@ue`/`@camera`/`@player`/`@gameworld`, `Il2CppSystem.Collections.Generic` indexing), 2 Hz DXGI/NVML polling, and `ModOwnership`.
-2. **`Il2CppDiagDomain`**: `il2cpp`, `il2cpp/resolve_rva`, `il2cpp/dump_type` (live `il2cpp_field_get_offset` + method RVAs + vtable slots).
+2. **`Il2CppDiagDomain`**: `il2cpp`, `il2cpp/resolve_rva`, `il2cpp/dump_type` (live `il2cpp_field_get_offset` + enum values + method RVAs + vtable slots), `il2cpp/list_types` (live assembly and type discovery).
 3. **`UnityExplorerBridgeDomain`**: Soft-coupled reflection bridge (`ue`, triple-gated `ue/eval`, `ue/inspect`, `ue/hooks`, `ue/ui`, `@ue[N]` lookup, `UNITY_EXPLORER_UI_OPEN` bench guard).
 4. **`RaidControlDomain`**: `raid/pose`, `raid/freeze_cam` (`ModulePatch` on `InputManager.Update`/`FixedUpdate`), `raid/ads`, `menu/state`, `menu/leave_raid`.
 5. **`MenuAutomationDomain`**: `menu/select_character` (`CharacterSelectionScreenController`), `menu/start_raid` (`AsManaged()` task bridge + `MainMenuShowOperation.HealthController`).

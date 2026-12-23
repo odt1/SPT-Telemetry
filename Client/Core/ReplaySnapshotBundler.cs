@@ -846,16 +846,20 @@ internal static class ReplaySnapshotBundler
         try { machineName = Environment.MachineName; } catch { }
         try
         {
-            if (TarkovApplication.Exist(out var app) && app?.Session?.Profile != null)
+            if (TarkovApplication.Exist(out var app) && app != null && app.Session != null && app.Session.Profile != null)
             {
                 profileId = app.Session.Profile.Id;
                 profileName = app.Session.Profile.Nickname;
             }
-            else if (Singleton<GameWorld>.Instantiated && Singleton<GameWorld>.Instance?.MainPlayer?.Profile != null)
+            else if (Singleton<GameWorld>.Instantiated)
             {
-                var p = Singleton<GameWorld>.Instance.MainPlayer.Profile;
-                profileId = p.Id;
-                profileName = p.Nickname;
+                var gw = Singleton<GameWorld>.Instance;
+                var mp = gw != null ? gw.MainPlayer : null;
+                if (mp != null && mp.Profile != null)
+                {
+                    profileId = mp.Profile.Id;
+                    profileName = mp.Profile.Nickname;
+                }
             }
         }
         catch { }

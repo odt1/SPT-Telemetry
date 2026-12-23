@@ -1540,9 +1540,54 @@ internal static class WaitsAndExplainEngine
         if (targetTid <= 0)
             return $"Could not resolve thread '{tidSelector}' in '{cap.CaptureId}'.\n";
 
-        // Load registered NativeCaves + UnityPlayer/GameAssembly module bases from capture snapshots (if present)
+        // Load registered NativeCaves + UnityPlayer/GameAssembly module bases from capture snapshots.
+        // Prefer standalone snapshots/il2cpp.json -> symbol_resolver first (works without EngineFixes),
+        // then supplement with snapshots/enginefixes.json if present.
         ulong upBase = 0, upEnd = 0, gaBase = 0, gaEnd = 0;
         var caves = new List<(ulong Start, ulong End, string Name)>();
+        try
+        {
+            using var ilDoc = cap.ReadJson("snapshots/il2cpp.json");
+            if (ilDoc != null)
+            {
+                var root = ilDoc.RootElement;
+                JsonElement sr = root.TryGetProperty("symbol_resolver", out var srObj) && srObj.ValueKind == JsonValueKind.Object
+                    ? srObj
+                    : root;
+
+                if (sr.TryGetProperty("unity_player_base", out var upb) && upb.ValueKind == JsonValueKind.String &&
+                    TryParseHexU64(upb.GetString(), out ulong ub) && ub != 0)
+                {
+                    upBase = ub;
+                    ulong sz = sr.TryGetProperty("unity_player_size_bytes", out var us) && us.TryGetUInt64(out ulong sv) && sv > 0 ? sv : 0x2400000UL;
+                    upEnd = ub + sz;
+                }
+                if (sr.TryGetProperty("game_assembly_base", out var gab) && gab.ValueKind == JsonValueKind.String &&
+                    TryParseHexU64(gab.GetString(), out ulong gb) && gb != 0)
+                {
+                    gaBase = gb;
+                    ulong sz = sr.TryGetProperty("game_assembly_size_bytes", out var gs) && gs.TryGetUInt64(out ulong sv) && sv > 0 ? sv : 0x8000000UL;
+                    gaEnd = gb + sz;
+                }
+                JsonElement rc = default;
+                bool hasRc = (sr.TryGetProperty("registered_caves", out rc) && rc.ValueKind == JsonValueKind.Array)
+                    || (root.TryGetProperty("registered_caves", out rc) && rc.ValueKind == JsonValueKind.Array);
+                if (hasRc)
+                {
+                    foreach (var c in rc.EnumerateArray())
+                    {
+                        if (c.TryGetProperty("start_hex", out var sh) && c.TryGetProperty("end_hex", out var eh) &&
+                            TryParseHexU64(sh.GetString(), out ulong s) && TryParseHexU64(eh.GetString(), out ulong e) && e > s)
+                        {
+                            string cn = c.TryGetProperty("name", out var np) ? (np.GetString() ?? "cave") : "cave";
+                            if (!caves.Any(x => x.Start == s)) caves.Add((s, e, cn));
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
         try
         {
             using var efDoc = cap.ReadJson("snapshots/enginefixes.json");
@@ -1550,14 +1595,14 @@ internal static class WaitsAndExplainEngine
             {
                 if (nat.TryGetProperty("modules", out var mods) && mods.ValueKind == JsonValueKind.Object)
                 {
-                    if (mods.TryGetProperty("UnityPlayer.dll", out var up) && up.TryGetProperty("base", out var ub) &&
+                    if (upBase == 0 && mods.TryGetProperty("UnityPlayer.dll", out var up) && up.TryGetProperty("base", out var ub) &&
                         TryParseHexU64(ub.GetString(), out ulong b))
                     {
                         upBase = b;
                         ulong sz = up.TryGetProperty("size_of_image", out var us) && us.TryGetUInt64(out ulong sv) ? sv : 0x2400000UL;
                         upEnd = b + sz;
                     }
-                    if (mods.TryGetProperty("GameAssembly.dll", out var ga) && ga.TryGetProperty("base", out var gb) &&
+                    if (gaBase == 0 && mods.TryGetProperty("GameAssembly.dll", out var ga) && ga.TryGetProperty("base", out var gb) &&
                         TryParseHexU64(gb.GetString(), out ulong b2))
                     {
                         gaBase = b2;
@@ -1574,26 +1619,9 @@ internal static class WaitsAndExplainEngine
                         {
                             string cn = (p.TryGetProperty("cave_name", out var cnp) && cnp.ValueKind == JsonValueKind.String ? cnp.GetString() : null)
                                 ?? (p.TryGetProperty("id", out var idp) ? idp.GetString() : "cave");
-                            caves.Add((cAddr, cAddr + 0x10000UL, cn));
+                            if (!caves.Any(x => cAddr >= x.Start && cAddr < x.End))
+                                caves.Add((cAddr, cAddr + 0x10000UL, cn));
                         }
-                    }
-                }
-            }
-        }
-        catch { }
-
-        try
-        {
-            using var ilDoc = cap.ReadJson("snapshots/il2cpp.json");
-            if (ilDoc != null && ilDoc.RootElement.TryGetProperty("registered_caves", out var rc) && rc.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var c in rc.EnumerateArray())
-                {
-                    if (c.TryGetProperty("start_hex", out var sh) && c.TryGetProperty("end_hex", out var eh) &&
-                        TryParseHexU64(sh.GetString(), out ulong s) && TryParseHexU64(eh.GetString(), out ulong e) && e > s)
-                    {
-                        string cn = c.TryGetProperty("name", out var np) ? (np.GetString() ?? "cave") : "cave";
-                        if (!caves.Any(x => x.Start == s)) caves.Add((s, e, cn));
                     }
                 }
             }
@@ -1618,7 +1646,8 @@ internal static class WaitsAndExplainEngine
             if (!cols[3].Trim().Equals(tidStr, StringComparison.Ordinal)) return;
             if (!TryParseHexU64(cols[4].Trim(), out ulong ip)) return;
 
-            totalSamples++;
+            int weight = (cols.Length >= 9 && int.TryParse(cols[8].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) && w > 0) ? w : 1;
+            totalSamples += weight;
             string imgFunc = cols[7].Trim();
             string mod;
             string sym;
@@ -1631,8 +1660,8 @@ internal static class WaitsAndExplainEngine
                     mod = "NativeCaves";
                     sym = caves[i].Name;
                     matchedCave = true;
-                    modCounts[mod] = modCounts.TryGetValue(mod, out int mc) ? mc + 1 : 1;
-                    symCounts[(mod, sym)] = symCounts.TryGetValue((mod, sym), out int sc) ? sc + 1 : 1;
+                    modCounts[mod] = modCounts.TryGetValue(mod, out int mc) ? mc + weight : weight;
+                    symCounts[(mod, sym)] = symCounts.TryGetValue((mod, sym), out int sc) ? sc + weight : weight;
                     break;
                 }
             }
@@ -1662,8 +1691,8 @@ internal static class WaitsAndExplainEngine
                 sym = (!string.IsNullOrEmpty(fn) && fn != "***unknown***") ? fn : $"0x{ip & ~0xFFFUL:X}";
             }
 
-            modCounts[mod] = modCounts.TryGetValue(mod, out int m2) ? m2 + 1 : 1;
-            symCounts[(mod, sym)] = symCounts.TryGetValue((mod, sym), out int s2) ? s2 + 1 : 1;
+            modCounts[mod] = modCounts.TryGetValue(mod, out int m2) ? m2 + weight : weight;
+            symCounts[(mod, sym)] = symCounts.TryGetValue((mod, sym), out int s2) ? s2 + weight : weight;
         });
 
         var sb = new StringBuilder(2048);

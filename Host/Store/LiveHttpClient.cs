@@ -123,15 +123,34 @@ internal sealed class LiveHttpClient : IDisposable
             if (capsRaw.IndexOf("enginefixes", StringComparison.OrdinalIgnoreCase) < 0)
                 return false;
 
+            // Prefer SPT 5.0 TelemetryBus /snapshot/enginefixes (fast, zero-reflection) when mounted.
+            try
+            {
+                string efRaw = GetRaw("/snapshot/enginefixes");
+                using var efDoc = JsonDocument.Parse(efRaw);
+                var efRoot = UnwrapData(efDoc.RootElement);
+                if (efRoot.ValueKind == JsonValueKind.Object)
+                {
+                    if ((efRoot.TryGetProperty("master_enabled", out var me) && me.ValueKind == JsonValueKind.False)
+                        || (efRoot.TryGetProperty("disabled_all", out var da5) && da5.ValueKind == JsonValueKind.True))
+                    {
+                        Console.Error.WriteLine("[WARN] EngineFixes optimizations are currently OFF (master_enabled=false / disabled_all=true)!");
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            catch { }
+
             string raw = GetRaw("/snapshot/memory");
             using var doc = JsonDocument.Parse(raw);
             var r = UnwrapData(doc.RootElement);
             if ((r.TryGetProperty("enginefixes_health", out var ef) || r.TryGetProperty("enginefixes", out ef))
                 && ef.ValueKind == JsonValueKind.Object
-                && ef.TryGetProperty("disabled_all", out var da)
-                && da.ValueKind == JsonValueKind.True)
+                && ((ef.TryGetProperty("disabled_all", out var da) && da.ValueKind == JsonValueKind.True)
+                    || (ef.TryGetProperty("master_enabled", out var me2) && me2.ValueKind == JsonValueKind.False)))
             {
-                Console.Error.WriteLine("[WARN] EngineFixes 'Disable all fixes (A/B test)' is currently ON (disabled_all=true)!");
+                Console.Error.WriteLine("[WARN] EngineFixes optimizations are currently OFF (master_enabled=false / disabled_all=true)!");
                 return true;
             }
         }

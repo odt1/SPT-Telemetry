@@ -561,6 +561,8 @@ internal sealed class CaptureHandle : IDisposable
             if (leaksDoc != null) PopulateLeaks(summary, leaksDoc.RootElement);
         using (var gpuDoc = ReadSnapshot("gpuprobe"))
             if (gpuDoc != null) PopulateGpuProbe(summary, gpuDoc.RootElement);
+        using (var efDoc = ReadSnapshot("enginefixes") ?? ReadSnapshot("ext_enginefixes"))
+            if (efDoc != null) PopulateEngineFixesV5(summary, efDoc.RootElement);
 
         // 4. Raw-log fallback if no snapshots existed (user sent plain LogOutput.log / Player.log zip)
         if (summary.Mods.Count == 0)
@@ -807,18 +809,22 @@ internal sealed class CaptureHandle : IDisposable
         var ef = Obj(root, "enginefixes_health") ?? Obj(root, "enginefixes");
         if (ef.HasValue && Bool(ef.Value, "loaded") != false)
         {
-            bool disAll = Bool(ef.Value, "disabled_all") ?? false;
+            bool disAll = Bool(ef.Value, "disabled_all") ?? (Bool(ef.Value, "master_enabled") == false);
             string ver = Str(ef.Value, "version") ?? "?";
             int caves = Int(ef.Value, "active_cave_count") ?? Int(ef.Value, "active_caves") ?? Int(ef.Value, "caves_active") ?? 0;
             if (caves == 0 && ef.Value.TryGetProperty("active_caves", out var acArr) && acArr.ValueKind == JsonValueKind.Array)
                 caves = acArr.GetArrayLength();
-            int failed = Int(ef.Value, "failed_toggles_count") ?? 0;
+            int failed = Int(ef.Value, "failed_count") ?? Int(ef.Value, "failed_toggles_count") ?? 0;
             if (ef.Value.TryGetProperty("failed_toggles", out var ft) && ft.ValueKind == JsonValueKind.Array)
                 failed = Math.Max(failed, ft.GetArrayLength());
+            int? natActive = Int(ef.Value, "native_active");
+            int? natTotal = Int(ef.Value, "native_total");
             s.System.EngineFixesDisabledAll = disAll;
             s.System.EngineFixesBanner = disAll
-                ? $"v{ver} (**DISABLED ALL FIXES = TRUE**)"
-                : $"v{ver} (caves={caves}, failed_toggles={failed})";
+                ? $"v{ver} (**MASTER DISABLED / DISABLE-ALL**)"
+                : (natActive.HasValue && natTotal.HasValue
+                    ? $"v{ver} (native={natActive.Value}/{natTotal.Value}, caves={caves}, failed={failed})"
+                    : $"v{ver} (caves={caves}, failed_toggles={failed})");
         }
 
         var physMem = Obj(root, "physics_simulation");
@@ -1318,11 +1324,34 @@ internal sealed class CaptureHandle : IDisposable
         }
     }
 
+    private static void PopulateEngineFixesV5(BundleSummary s, JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return;
+        string ver = Str(root, "version") ?? "?";
+        bool disAll = Bool(root, "master_enabled") == false || Bool(root, "disabled_all") == true;
+        var nat = Obj(root, "native");
+        var counts = nat.HasValue ? Obj(nat.Value, "counts") : null;
+        var sysObj = Obj(root, "systems");
+
+        int? active = counts.HasValue ? Int(counts.Value, "active") : null;
+        int? total = counts.HasValue ? Int(counts.Value, "total") : null;
+        int caves = counts.HasValue ? (Int(counts.Value, "caves") ?? 0) : 0;
+        int failed = (counts.HasValue ? (Int(counts.Value, "failed") ?? 0) : 0)
+            + (sysObj.HasValue ? (Int(sysObj.Value, "faulted") ?? 0) : 0);
+
+        s.System.EngineFixesDisabledAll = disAll;
+        s.System.EngineFixesBanner = disAll
+            ? $"v{ver} (**MASTER DISABLED = OFF**)"
+            : (active.HasValue && total.HasValue
+                ? $"v{ver} (native={active.Value}/{total.Value}, caves={caves}, failed={failed})"
+                : $"v{ver} (caves={caves}, failed={failed})");
+    }
+
     private void PopulateModsFromRawLogOutput(BundleSummary s)
     {
         string log = ReadText("logs/LogOutput.log") ?? ReadText("LogOutput.log");
         if (string.IsNullOrWhiteSpace(log)) return;
-        var rx = new Regex(@"\[Info\s*:\s*BepInEx\]\s*Loading\s*\[(.+?)\s+([0-9][^\]]*)\]", RegexOptions.Compiled);
+        var rx = new Regex(@"\[Info\s*:\s*BepIn(?:Ex|XDX)\]\s*Loading\s*\[(.+?)\s+([0-9][^\]]*)\]", RegexOptions.Compiled);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (Match m in rx.Matches(log))
         {
@@ -1341,7 +1370,10 @@ internal sealed class CaptureHandle : IDisposable
         var notes = new List<string>();
         bool crash = raw.IndexOf("Crash!!!", StringComparison.OrdinalIgnoreCase) >= 0
             || raw.IndexOf("Access Violation", StringComparison.OrdinalIgnoreCase) >= 0
-            || raw.IndexOf("mono_add_process_object", StringComparison.OrdinalIgnoreCase) >= 0;
+            || raw.IndexOf("mono_add_process_object", StringComparison.OrdinalIgnoreCase) >= 0
+            || raw.IndexOf("il2cpp_", StringComparison.OrdinalIgnoreCase) >= 0
+            || (raw.IndexOf("GameAssembly.dll", StringComparison.OrdinalIgnoreCase) >= 0
+                && raw.IndexOf("ERROR: SymGetSymFromAddr64", StringComparison.OrdinalIgnoreCase) >= 0);
         if (crash)
         {
             notes.Add("CRASH MARKER detected in `Player-prev.log`!");
@@ -1353,7 +1385,7 @@ internal sealed class CaptureHandle : IDisposable
                 Domain = "logs",
                 Title = "Previous EFT session crashed (Crash!!! / Access Violation in Player-prev.log)",
                 Detail = "logs/Player-prev.log contains native crash markers from the prior game launch.",
-                Recommendation = "Run 'telem logs <cap> --file Player-prev --grep \"Crash|Violation|mono_\"' or check local CrashDumps."
+                Recommendation = "Run 'telem logs <cap> --file Player-prev --grep \"Crash|Violation|il2cpp_|mono_\"' or check local CrashDumps."
             });
         }
         int unloads = Regex.Matches(raw, @"Unloading \d+ Unused Serialized files").Count;

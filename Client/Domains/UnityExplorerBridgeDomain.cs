@@ -529,7 +529,11 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
         if (compiledDelegate == null)
         {
             sw.Stop();
-            bool hadErrors = errorsAfter > errorsBefore;
+            bool outputHasCompileError = !string.IsNullOrWhiteSpace(compilerOutput) &&
+                (compilerOutput.IndexOf(": error CS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 compilerOutput.IndexOf(": error ", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 compilerOutput.IndexOf("error CS", StringComparison.OrdinalIgnoreCase) >= 0);
+            bool hadErrors = errorsAfter > errorsBefore || outputHasCompileError;
             bool isIncomplete = !hadErrors && !string.IsNullOrEmpty(incompleteRemainder);
             if (isIncomplete)
             {
@@ -602,6 +606,13 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
 
         EventBus.Emit("ue_eval", "ue", new { kind = "expression", ok = true, elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2) });
 
+        string resultString = null;
+        if (retVal != null)
+        {
+            try { resultString = retVal.ToString(); }
+            catch (Exception ex) { resultString = $"<ToString threw {ex.GetType().Name}: {ex.Message}>"; }
+        }
+
         return new
         {
             ok = true,
@@ -609,7 +620,7 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
             elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 3),
             result_type = retVal?.GetType().FullName,
             result = LiveInspector.ToInspectValue(retVal, retVal?.GetType(), maxItems, depth: 0),
-            result_string = retVal?.ToString(),
+            result_string = resultString,
             compiler_output = string.IsNullOrWhiteSpace(compilerOutput) ? null : compilerOutput,
             opened_in_inspector = openedInUe
         };

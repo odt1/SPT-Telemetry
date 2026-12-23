@@ -190,9 +190,9 @@ public static class KnownIssuesEngine
                 Severity = FindingSeverity.High,
                 Category = "config",
                 Domain = "memory",
-                Title = "EngineFixes 'Disable all fixes (A/B test)' is currently ON",
-                Detail = "EngineFixes has disabled_all=true, so all EngineFixes optimizations are bypassed in this capture.",
-                Recommendation = "Turn OFF 'Disable all fixes (A/B test)' in BepInEx F12 unless intentionally running an A/B comparison."
+                Title = "EngineFixes optimizations are currently disabled (master OFF / disable-all ON)",
+                Detail = "EngineFixes reported master_enabled=false or disabled_all=true, so all EngineFixes optimizations are bypassed in this capture.",
+                Recommendation = "Re-enable EngineFixes in BepInEx F12 (Master Enabled = ON in 5.0, or Disable all fixes = OFF in 4.1) unless intentionally running an A/B comparison."
             });
         }
 
@@ -223,7 +223,7 @@ public static class KnownIssuesEngine
                 Category = "perf",
                 Domain = "system",
                 Title = "EFT Automatic RAM Cleaner (AutoEmptyWorkingSet) is ON with >= 28 GB RAM",
-                Detail = $"System has {sys.SystemRamMb} MB RAM, yet EFT's Automatic RAM Cleaner trims working-set pages on Esc/menu transitions, causing hard page-fault stutters.",
+                Detail = $"System has {sys.SystemRamMb} MB RAM, yet EFT's Automatic RAM Cleaner trims working-set pages on raid spawn and menu transitions, causing unnecessary hard page faults.",
                 Recommendation = "Disable 'Automatic RAM Cleaner' in EFT Game settings on systems with 32+ GB RAM."
             });
         }

@@ -44,6 +44,7 @@ internal static class DiffEngine
                 AppendRow(sb, "FPS p50", sumA.Frames.FpsP50, sumB.Frames.FpsP50, "F1");
                 AppendRow(sb, "dt p50 (ms)", sumA.Frames.P50DtMs, sumB.Frames.P50DtMs, "F3");
                 AppendRow(sb, "dt p95 (ms)", sumA.Frames.P95DtMs, sumB.Frames.P95DtMs, "F3");
+                AppendRow(sb, "dt p99 (ms)", sumA.Frames.P99DtMs, sumB.Frames.P99DtMs, "F3");
                 AppendRow(sb, "dt max (ms)", sumA.Frames.MaxDtMs, sumB.Frames.MaxDtMs, "F2");
                 AppendOptRow(sb, "Main Thread p50 (ms)", sumA.Frames.MainThreadP50Ms, sumB.Frames.MainThreadP50Ms, "F3");
                 AppendOptRow(sb, "Render Thread p50 (ms)", sumA.Frames.RenderThreadP50Ms, sumB.Frames.RenderThreadP50Ms, "F3");
@@ -51,9 +52,14 @@ internal static class DiffEngine
                 AppendOptRow(sb, "Stage PreLate (ms)", sumA.Frames.StagePrelateMeanMs, sumB.Frames.StagePrelateMeanMs, "F3");
                 AppendOptRow(sb, "Stage PostLate (ms)", sumA.Frames.StagePostlateMeanMs, sumB.Frames.StagePostlateMeanMs, "F3");
                 AppendOptRow(sb, "Stage PresentWait (ms)", sumA.Frames.StagePresentWaitMeanMs, sumB.Frames.StagePresentWaitMeanMs, "F3");
-                AppendOptRow(sb, "Draw Calls (mean)", sumA.Frames.DrawCallsMean, sumB.Frames.DrawCallsMean, "F1");
+                if (sumA.Frames.DrawCallsMean.HasValue || sumB.Frames.DrawCallsMean.HasValue)
+                    AppendOptRow(sb, "Draw Calls (mean)", sumA.Frames.DrawCallsMean, sumB.Frames.DrawCallsMean, "F1");
+                else if (sumA.Frames.SetpassMean.HasValue || sumB.Frames.SetpassMean.HasValue)
+                    AppendOptRow(sb, "SetPass (mean)", sumA.Frames.SetpassMean, sumB.Frames.SetpassMean, "F1");
                 AppendOptRow(sb, "Shadow Casters (mean)", sumA.Frames.ShadowCastersMean, sumB.Frames.ShadowCastersMean, "F1");
                 AppendOptRow(sb, "Bots Alive (mean)", sumA.Frames.BotsAliveMean, sumB.Frames.BotsAliveMean, "F1");
+                if (sumA.Frames.BotsVisibleMean.HasValue || sumB.Frames.BotsVisibleMean.HasValue)
+                    AppendOptRow(sb, "Bots Visible (mean)", sumA.Frames.BotsVisibleMean, sumB.Frames.BotsVisibleMean, "F1");
                 AppendOptRow(sb, "GPU Util (%)", sumA.Frames.GpuUtilMeanPct, sumB.Frames.GpuUtilMeanPct, "F1");
                 AppendOptRow(sb, "GPU Clock median (MHz)", sumA.Frames.GpuClockMedianMhz, sumB.Frames.GpuClockMedianMhz, "F0");
             }
@@ -85,8 +91,13 @@ internal static class DiffEngine
             var cov = SignalAnalyzer.CompareCovariateMatched(framesA, framesB);
             if (cov.Count > 0)
             {
-                sb.Append("\n### Draw-Call-Matched Comparison (Unscoped, Single-Camera)\n\n");
-                sb.Append("| Draw-Call Bucket | A n | A p50 ms | B n | B p50 ms | Delta ms | B/A Ratio |\n");
+                bool isSetpass = cov[0].BucketLabel.StartsWith("SetPass", StringComparison.OrdinalIgnoreCase);
+                sb.Append(isSetpass
+                    ? "\n### SetPass-Matched Comparison (Unscoped, Single-Camera)\n\n"
+                    : "\n### Draw-Call-Matched Comparison (Unscoped, Single-Camera)\n\n");
+                sb.Append(isSetpass
+                    ? "| SetPass Bucket | A n | A p50 ms | B n | B p50 ms | Delta ms | B/A Ratio |\n"
+                    : "| Draw-Call Bucket | A n | A p50 ms | B n | B p50 ms | Delta ms | B/A Ratio |\n");
                 sb.Append("|---|---:|---:|---:|---:|---:|---:|\n");
                 foreach (var b in cov)
                 {

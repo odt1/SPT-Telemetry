@@ -627,16 +627,44 @@ internal static class BundleSummaryBuilder
                 if (memSnap["enginefixes_health"] is JObject ef && ef.Value<bool?>("loaded") == true)
                 {
                     string ver = ef.Value<string>("version") ?? "?";
-                    bool disAll = ef.Value<bool?>("disabled_all") ?? false;
+                    bool disAll = ef.Value<bool?>("disabled_all") ?? (ef.Value<bool?>("master_enabled") == false);
                     int caves = ef.Value<int?>("active_cave_count") ?? 0;
-                    int failed = (ef["failed_toggles"] as JArray)?.Count ?? 0;
+                    int failed = ef.Value<int?>("failed_count") ?? (ef["failed_toggles"] as JArray)?.Count ?? 0;
+                    int? natActive = ef.Value<int?>("native_active");
+                    int? natTotal = ef.Value<int?>("native_total");
                     summary.System.EngineFixesDisabledAll = disAll;
                     summary.System.EngineFixesBanner = disAll
-                        ? $"v{ver} (**DISABLED ALL FIXES = TRUE**)"
-                        : $"v{ver} (caves={caves}, failed_toggles={failed})";
+                        ? $"v{ver} (**MASTER DISABLED / DISABLE-ALL**)"
+                        : (natActive.HasValue && natTotal.HasValue
+                            ? $"v{ver} (native={natActive.Value}/{natTotal.Value}, caves={caves}, failed={failed})"
+                            : $"v{ver} (caves={caves}, failed_toggles={failed})");
                 }
 
                 AddDomainAnomalies(summary, "memory", memSnap["anomalies"] as JArray);
+            }
+            catch { }
+        }
+
+        // enginefixes.json (SPT 5.0 TelemetryBus contributor snapshot, takes precedence over legacy 4.1 reflection)
+        if (TryGet("enginefixes", out var efSnap) || TryGet("ext_enginefixes", out efSnap))
+        {
+            try
+            {
+                string ver = efSnap.Value<string>("version") ?? "?";
+                bool disAll = efSnap.Value<bool?>("master_enabled") == false || efSnap.Value<bool?>("disabled_all") == true;
+                JObject natObj = efSnap["native"] as JObject;
+                JObject natCounts = natObj?["counts"] as JObject;
+                JObject sysObj = efSnap["systems"] as JObject;
+                int? active = natCounts?.Value<int?>("active");
+                int? total = natCounts?.Value<int?>("total");
+                int caves = natCounts?.Value<int?>("caves") ?? 0;
+                int failed = (natCounts?.Value<int?>("failed") ?? 0) + (sysObj?.Value<int?>("faulted") ?? 0);
+                summary.System.EngineFixesDisabledAll = disAll;
+                summary.System.EngineFixesBanner = disAll
+                    ? $"v{ver} (**MASTER DISABLED = OFF**)"
+                    : (active.HasValue && total.HasValue
+                        ? $"v{ver} (native={active.Value}/{total.Value}, caves={caves}, failed={failed})"
+                        : $"v{ver} (caves={caves}, failed={failed})");
             }
             catch { }
         }

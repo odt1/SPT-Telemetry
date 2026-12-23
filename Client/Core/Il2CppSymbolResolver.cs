@@ -67,6 +67,8 @@ internal static class Il2CppSymbolResolver
     private static string _mapPath;
     private static ulong _gameAssemblyBase;
     private static ulong _gameAssemblyEnd;
+    private static ulong _unityPlayerBase;
+    private static ulong _unityPlayerEnd;
     private static long[] _sortedRvas = Array.Empty<long>();
     private static int[] _tokens = Array.Empty<int>();
     private static int[] _assemblyIndices = Array.Empty<int>();
@@ -83,6 +85,8 @@ internal static class Il2CppSymbolResolver
     internal static string MapPath { get { EnsureInitialized(); return _mapPath; } }
     internal static ulong GameAssemblyBase { get { EnsureInitialized(); return _gameAssemblyBase; } }
     internal static ulong GameAssemblySize { get { EnsureInitialized(); return _gameAssemblyEnd > _gameAssemblyBase ? _gameAssemblyEnd - _gameAssemblyBase : 0UL; } }
+    internal static ulong UnityPlayerBase { get { EnsureInitialized(); return _unityPlayerBase; } }
+    internal static ulong UnityPlayerSize { get { EnsureInitialized(); return _unityPlayerEnd > _unityPlayerBase ? _unityPlayerEnd - _unityPlayerBase : 0UL; } }
     internal static int MethodCount { get { EnsureInitialized(); return _sortedRvas.Length; } }
     internal static int AssemblyCount { get { EnsureInitialized(); return _assemblyNames.Length; } }
 
@@ -180,8 +184,16 @@ internal static class Il2CppSymbolResolver
                     ulong size = unchecked((ulong)Math.Max(0, m.ModuleMemorySize));
                     _gameAssemblyBase = baseAddr;
                     _gameAssemblyEnd = baseAddr + size;
-                    return;
                 }
+                else if (string.Equals(m.ModuleName, "UnityPlayer.dll", StringComparison.OrdinalIgnoreCase))
+                {
+                    ulong baseAddr = unchecked((ulong)m.BaseAddress.ToInt64());
+                    ulong size = unchecked((ulong)Math.Max(0, m.ModuleMemorySize));
+                    _unityPlayerBase = baseAddr;
+                    _unityPlayerEnd = baseAddr + size;
+                }
+                if (_gameAssemblyBase != 0 && _unityPlayerBase != 0)
+                    return;
             }
         }
         catch { }
@@ -514,13 +526,14 @@ internal static class Il2CppSymbolResolver
         try
         {
             var loaded = Assembly.Load(asmName);
-            if (loaded != null)
-            {
-                LoadedAssemblyCache[asmName] = loaded;
-                return loaded;
-            }
+            LoadedAssemblyCache[asmName] = loaded;
+            return loaded;
         }
-        catch { }
+        catch
+        {
+            // Negative-cache misses so repeated RVA/method lookups never spam FirstChanceException.
+            LoadedAssemblyCache[asmName] = null;
+        }
 
         return null;
     }

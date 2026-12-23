@@ -665,7 +665,7 @@ internal sealed class RenderStackDomain : ITelemetryDomain
         var activeStack = TryGetPrimaryRenderStack(allowSceneScan: !fastMode);
         var pbrSky = FindFeature<PbrSky>(activeStack);
         var todSky = GetTodSky();
-        var sunLight = pbrSky?.Sun ?? GetTodSkyLight(todSky);
+        var sunLight = (pbrSky != null && pbrSky.Sun != null) ? pbrSky.Sun : GetTodSkyLight(todSky);
         var envMgr = EnvironmentManager.Instance;
         var rsDs = FindFeature<DistantShadows>(activeStack);
         var legacyDs = rsDs == null ? FindLegacyDistantShadow(allowSceneFallback: !fastMode) : null;

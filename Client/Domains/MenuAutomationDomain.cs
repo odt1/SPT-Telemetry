@@ -146,9 +146,13 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             }
         }
 
-        if (Singleton<AbstractGame>.Instantiated && Singleton<AbstractGame>.Instance?.TryCast<HideoutGame>() == null)
+        if (Singleton<AbstractGame>.Instantiated)
         {
-            throw new InvalidOperationException("Cannot start raid: an AbstractGame instance is already active.");
+            var ag = Singleton<AbstractGame>.Instance;
+            if (ag != null && ag.TryCast<HideoutGame>() == null)
+            {
+                throw new InvalidOperationException("Cannot start raid: an AbstractGame instance is already active.");
+            }
         }
 
         var currentScreen = EftScreenManager.Instance?.CurrentScreenController?.ScreenType;

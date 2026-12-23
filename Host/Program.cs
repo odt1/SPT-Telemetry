@@ -365,7 +365,7 @@ internal static class Program
     {
         string target = GetPositional(args, 0) ?? "latest";
         string sym = GetOpt(args, "--symbol");
-        string mod = GetOpt(args, "--module");
+        string mod = GetOpt(args, "--module", "--filter");
         string tidOpt = GetOpt(args, "--tid");
         bool callers = HasFlag(args, "--callers");
         bool callees = HasFlag(args, "--callees");
@@ -474,7 +474,12 @@ internal static class Program
             else
             {
                 string p = cap.FindSnapshotPath(domains[0]);
-                WriteOutput(p != null ? (cap.ReadText(p) ?? "{}") : $"Snapshot '{domains[0]}' not found in '{cap.CaptureId}'.\n", outPath);
+                if (p == null)
+                {
+                    WriteOutput($"Snapshot '{domains[0]}' not found in '{cap.CaptureId}'.\n", outPath);
+                    return 2;
+                }
+                WriteOutput(cap.ReadText(p) ?? "{}", outPath);
             }
             return 0;
         }
@@ -922,6 +927,7 @@ internal static class Program
         bool includeInherited = !HasFlag(args, "--declared-only");
         bool includeMethods = !HasFlag(args, "--no-methods");
         bool includeInheritedMethods = HasFlag(args, "--inherited-methods");
+        bool showStatic = HasFlag(args, "--static");
         int maxMethods = GetIntOpt(args, "--max-methods", 80);
 
         var req = new StringBuilder("{");
@@ -935,18 +941,19 @@ internal static class Program
 
         using var client = new LiveHttpClient(timeoutSec: 20.0);
         string raw = client.PostJsonRaw("/action/il2cpp/dump_type", req.ToString());
+        using var doc = JsonDocument.Parse(raw);
+        var d = LiveHttpClient.UnwrapData(doc.RootElement);
+        bool notFound = d.TryGetProperty("found", out var foundEl) && foundEl.ValueKind == JsonValueKind.False;
         if (asJson)
         {
             WriteOutput(raw, outPath);
-            return 0;
+            return notFound ? 2 : 0;
         }
 
-        using var doc = JsonDocument.Parse(raw);
-        var d = LiveHttpClient.UnwrapData(doc.RootElement);
         string S(JsonElement el, string name) => el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : "";
         int I(JsonElement el, string name) => el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int n) ? n : 0;
 
-        if (d.TryGetProperty("found", out var foundEl) && foundEl.ValueKind == JsonValueKind.False)
+        if (notFound)
         {
             var msb = new StringBuilder();
             msb.AppendLine($"# Type Not Found: `{S(d, "query")}`");
@@ -974,13 +981,34 @@ internal static class Program
             if (chain.Length > 0) sb.AppendLine($"- **Inheritance**: `{string.Join(" -> ", chain)}`");
         }
 
+        if (d.TryGetProperty("enum_values", out var evals) && evals.ValueKind == JsonValueKind.Array && evals.GetArrayLength() > 0)
+        {
+            var evRows = evals.EnumerateArray().ToList();
+            if (!string.IsNullOrEmpty(filter))
+                evRows = evRows.Where(e => S(e, "name").IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0).ToList();
+            sb.AppendLine();
+            sb.AppendLine($"## Enum Values ({evRows.Count} shown / {I(d, "enum_values_count")} total)");
+            if (evRows.Count > 0)
+            {
+                sb.AppendLine("| Name | Value | Hex |");
+                sb.AppendLine("|---|---:|---|");
+                foreach (var ev in evRows.Take(120))
+                {
+                    long valNum = ev.TryGetProperty("value", out var vv) && vv.TryGetInt64(out long lv) ? lv : 0L;
+                    sb.AppendLine($"| `{S(ev, "name")}` | `{valNum}` | `{S(ev, "hex")}` |");
+                }
+                if (evRows.Count > 120) sb.AppendLine($"*(+{evRows.Count - 120} more enum values; pass `--filter` or `--json`)*");
+            }
+        }
+
+        int instTotal = I(d, "instance_fields_count");
         if (d.TryGetProperty("instance_fields", out var flds) && flds.ValueKind == JsonValueKind.Array)
         {
             var rows = flds.EnumerateArray().ToList();
             if (!string.IsNullOrEmpty(filter))
                 rows = rows.Where(f => S(f, "name").IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0 || S(f, "type").IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0).ToList();
             sb.AppendLine();
-            sb.AppendLine($"## Instance Fields ({rows.Count} shown / {I(d, "instance_fields_count")} total)");
+            sb.AppendLine($"## Instance Fields ({rows.Count} shown / {instTotal} total)");
             if (rows.Count > 0)
             {
                 sb.AppendLine("| Offset | Field | Type | Declaring |");
@@ -988,6 +1016,28 @@ internal static class Program
                 foreach (var f in rows.Take(80))
                     sb.AppendLine($"| `{S(f, "offset_hex")}` | `{S(f, "name")}` | `{S(f, "type")}` | `{S(f, "declaring_type")}` |");
                 if (rows.Count > 80) sb.AppendLine($"*(+{rows.Count - 80} more fields; pass `--filter` or `--json`)*");
+            }
+        }
+
+        int staticTotal = I(d, "static_fields_count");
+        bool renderStatic = showStatic || (instTotal == 0 && staticTotal > 0 && !(d.TryGetProperty("enum_values", out var evCheck) && evCheck.ValueKind == JsonValueKind.Array && evCheck.GetArrayLength() > 0));
+        if (renderStatic && d.TryGetProperty("static_fields", out var sflds) && sflds.ValueKind == JsonValueKind.Array && sflds.GetArrayLength() > 0)
+        {
+            var srows = sflds.EnumerateArray().ToList();
+            if (!string.IsNullOrEmpty(filter))
+                srows = srows.Where(f => S(f, "name").IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0 || S(f, "type").IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0).ToList();
+            sb.AppendLine();
+            sb.AppendLine($"## Static / Const Fields ({srows.Count} shown / {staticTotal} total)");
+            if (srows.Count > 0)
+            {
+                sb.AppendLine("| Offset | Field | Type | Kind | Declaring |");
+                sb.AppendLine("|---|---|---|---|---|");
+                foreach (var f in srows.Take(80))
+                {
+                    bool isConst = f.TryGetProperty("is_const", out var cv) && cv.ValueKind == JsonValueKind.True;
+                    sb.AppendLine($"| `{S(f, "offset_hex")}` | `{S(f, "name")}` | `{S(f, "type")}` | {(isConst ? "const" : "static")} | `{S(f, "declaring_type")}` |");
+                }
+                if (srows.Count > 80) sb.AppendLine($"*(+{srows.Count - 80} more static fields; pass `--filter` or `--json`)*");
             }
         }
 
@@ -1109,6 +1159,10 @@ internal static class Program
         {
             code = fileArg == "-" ? Console.In.ReadToEnd() : File.ReadAllText(fileArg, Encoding.UTF8);
         }
+        else if (HasFlag(args, "--stdin"))
+        {
+            code = Console.In.ReadToEnd();
+        }
         else
         {
             var pos = GetAllPositionals(args);
@@ -1118,7 +1172,7 @@ internal static class Program
         }
 
         if (string.IsNullOrWhiteSpace(code) && !reset)
-            throw new ArgumentException("Usage: telem eval \"<code>\" [--file <path|->] [--reset] [--inspect] [--using <ns>] [--max-items 20]");
+            throw new ArgumentException("Usage: telem eval \"<code>\" [--file <path|->|--stdin] [--reset] [--inspect] [--using <ns>] [--max-items 20]");
 
         var sb = new StringBuilder("{");
         sb.Append($"\"code\":{JsonStr(code)}");
@@ -1353,7 +1407,7 @@ internal static class Program
             using var c = new LiveHttpClient(timeoutSec: 15.0);
             string raw = c.PostJsonRaw("/nprobe/peek", sb.ToString());
             WriteOutput(asJson ? raw : FormatNativePeekMarkdown(raw), outPath);
-            return 0;
+            return IsJsonPayloadFailure(raw) ? 2 : 0;
         }
 
         // Run mode: either --file <spec.json|-> / stdin JSON, or single-site positional target
@@ -1413,7 +1467,25 @@ internal static class Program
         client.PostJsonRaw("/nprobe/run", body);
         string result = PollUntilNotRunning(client, "/nprobe/status", dur + 15.0);
         WriteOutput(asJson ? result : FormatNativeProbeMarkdown(result), outPath);
-        return 0;
+        return IsJsonPayloadFailure(result) ? 2 : 0;
+    }
+
+    private static bool IsJsonPayloadFailure(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return true;
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var d = LiveHttpClient.UnwrapData(doc.RootElement);
+            if (d.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.False)
+                return true;
+            if (d.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(errEl.GetString()))
+                return true;
+            if (d.TryGetProperty("last_error", out var leEl) && leEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(leEl.GetString()))
+                return true;
+        }
+        catch { }
+        return false;
     }
 
     private static string FormatNativePeekMarkdown(string raw)
@@ -1896,7 +1968,7 @@ internal static class Program
     private static double? GetOptDoubleNullable(string[] args, string name) =>
         double.TryParse(GetOpt(args, name), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : null;
 
-    private static List<string> GetAllPositionals(string[] args, bool jsonTakesValue = false)
+    internal static List<string> GetAllPositionals(string[] args, bool jsonTakesValue = false)
     {
         var list = new List<string>();
         var optsWithVal = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -1907,7 +1979,8 @@ internal static class Program
             "--from", "--section", "--param", "--symbols", "--seconds", "--tag", "--duration",
             "--max-items", "--instance-id", "--scene", "--camera", "--probe", "--map", "--raids", "--raid-sec",
             "--port", "--preset", "--using", "--mouse", "--wpr-profile", "--method-filter", "--max-methods",
-            "--sample", "--expected", "--patch-len", "--label", "--chain", "--bytes"
+            "--sample", "--expected", "--patch-len", "--label", "--chain", "--bytes",
+            "--assembly", "-a", "--namespace", "-n", "--search", "-s"
         };
         if (jsonTakesValue) optsWithVal.Add("--json");
         for (int i = 0; i < args.Length; i++)

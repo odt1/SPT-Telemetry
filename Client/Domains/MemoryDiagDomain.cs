@@ -22,6 +22,7 @@ namespace OdtTelemetry.Domains;
 internal sealed class MemoryDiagDomain : ITelemetryDomain
 {
     private const double BytesPerMb = 1048576.0;
+    private static bool _gfxDriverMemUnsupported;
 
     public string Name => "memory";
 
@@ -359,12 +360,17 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         double unityReservedMb = Math.Round(Profiler.GetTotalReservedMemoryLong() / BytesPerMb, 2);
         double unityUnusedReservedMb = Math.Round(Profiler.GetTotalUnusedReservedMemoryLong() / BytesPerMb, 2);
         double unityGfxDriverMb = 0.0;
-        try
+        if (!_gfxDriverMemUnsupported)
         {
-            unityGfxDriverMb = Math.Round(Profiler.GetAllocatedMemoryForGraphicsDriver() / BytesPerMb, 2);
-        }
-        catch
-        {
+            try
+            {
+                unityGfxDriverMb = Math.Round(Profiler.GetAllocatedMemoryForGraphicsDriver() / BytesPerMb, 2);
+            }
+            catch
+            {
+                // Unity 6 Release builds strip this profiler counter; latch once to avoid 2 Hz FirstChanceException spam.
+                _gfxDriverMemUnsupported = true;
+            }
         }
 
         ReplaySnapshotBundler.QueryProcessMemoryBytes(out long workingSetBytes, out long privateBytes);
@@ -597,6 +603,58 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
         {
             Assembly asm = info.Instance.GetType().Assembly;
             Type gateType = asm.GetType("EngineFixes.Core.RuntimeGate");
+            if (gateType == null)
+            {
+                // SPT 5.0 EngineFixes publishes its full snapshot via TelemetryBus ("enginefixes").
+                // Mirror key counters here so memory.json consumers also see accurate 5.0 health.
+                string v5Ver = info.Metadata?.Version?.ToString();
+                bool masterEnabled = true;
+                int? nativeActive = null;
+                int? nativeTotal = null;
+                int activeCaveCount = 0;
+                int failedCount = 0;
+                try
+                {
+                    MethodInfo snapMi = info.Instance.GetType().GetMethod("BuildStatusSnapshot", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    if (snapMi?.Invoke(info.Instance, null) is IDictionary snapDict)
+                    {
+                        if (snapDict["version"] is string sv && !string.IsNullOrEmpty(sv)) v5Ver = sv;
+                        if (snapDict["master_enabled"] is bool me) masterEnabled = me;
+                        if (snapDict["native"] is IDictionary natDict && natDict["counts"] is IDictionary countsDict)
+                        {
+                            if (countsDict["active"] is int a) nativeActive = a;
+                            if (countsDict["total"] is int t) nativeTotal = t;
+                            if (countsDict["caves"] is int c) activeCaveCount = c;
+                            if (countsDict["failed"] is int f) failedCount += f;
+                        }
+                        if (snapDict["systems"] is IDictionary sysDict && sysDict["faulted"] is int sf)
+                        {
+                            failedCount += sf;
+                        }
+                    }
+                }
+                catch { }
+
+                if (failedCount > 0)
+                {
+                    anomalies.Add($"ENGINEFIXES_FAILED_TOGGLES:{failedCount}");
+                }
+
+                return new
+                {
+                    loaded = true,
+                    v5_telemetry_bus = true,
+                    snapshot = "enginefixes",
+                    version = v5Ver,
+                    master_enabled = masterEnabled,
+                    disabled_all = !masterEnabled,
+                    native_active = nativeActive,
+                    native_total = nativeTotal,
+                    active_cave_count = activeCaveCount,
+                    failed_count = failedCount
+                };
+            }
+
             Type patchEngineType = asm.GetType("EngineFixes.Core.NativePatchEngine");
 
             bool? inRaid = ReadStatic<bool?>(gateType, "InRaid");

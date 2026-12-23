@@ -44,7 +44,7 @@ This enables HTTP (`127.0.0.1:7777`), Remote Control, Live C# Eval, and Native P
 # 4. Push any Telemetry-found object straight into an interactive UnityExplorer tab
 .\telem.exe ue inspect '@camera'
 
-# 5. Prototype a C# fix live on the Unity main thread (triple-gated; zero build/restart)
+# 5. Prototype a C# 5 snippet live on the Unity main thread (triple-gated; Mono.CSharp uses string.Format, not $"...")
 @'
 int touched = 0;
 foreach (var tex in UnityEngine.Resources.FindObjectsOfTypeAll<UnityEngine.Texture2D>())
@@ -55,7 +55,7 @@ foreach (var tex in UnityEngine.Resources.FindObjectsOfTypeAll<UnityEngine.Textu
         touched++;
     }
 }
-$"Updated mipMapBias on {touched} textures"
+string.Format("Updated mipMapBias on {0} textures", touched)
 '@ | .\telem.exe eval
 ```
 
@@ -105,7 +105,8 @@ $"Updated mipMapBias on {touched} textures"
 .\telem.exe errors player_bug.zip --exclude-noise --dedupe
 
 # 3. Check multi-mod Harmony collisions, 18-subsystem Suspects, and SPT 5.0 IL2CPP patch health
-.\telem.exe harmony player_bug.zip --collisions-only --subsystems
+.\telem.exe harmony player_bug.zip --collisions-only
+.\telem.exe harmony player_bug.zip --subsystems
 
 # 4. Inspect every non-default config setting across every installed mod (no F12 screenshots needed)
 .\telem.exe configs player_bug.zip --changed-only
@@ -405,21 +406,25 @@ Drop [examples/TelemetryBusBridge.cs](../examples/TelemetryBusBridge.cs) into yo
 
 ```csharp
 // Expose live state to `telem snap mymod` and F10 zips
-TelemetryBusBridge.RegisterSnapshot("mymod", _ => BuildDiagnostics());
+TelemetryBusBridge.RegisterSnapshot("mymod", _ => BuildDiagnostics(), "com.example.mymod");
 
 // Expose a live remote action callable via `telem action mymod/reset_cache`
-TelemetryBusBridge.RegisterAction("mymod", "reset_cache", _ => { MyCache.Clear(); return new { cleared = true }; });
+TelemetryBusBridge.RegisterAction("mymod", "reset_cache", _ => { MyCache.Clear(); return new { cleared = true }; }, "com.example.mymod");
 
 // Expose a live A/B benchmark mutator usable inside `telem bench` presets ("target": "mymod:fast_path")
-TelemetryBusBridge.RegisterMutator("mymod",
-    get: key => key == "fast_path" ? (object)MyFeature.Enabled : null,
-    set: (key, val) => { if (key == "fast_path") MyFeature.SetEnabled(Convert.ToBoolean(val)); });
+TelemetryBusBridge.RegisterMutator(
+    prefix: "mymod:",
+    description: "Toggle MyMod runtime modes without touching BepInEx.cfg",
+    get: key => key == "mymod:fast_path" ? (object)MyFeature.Enabled : null,
+    set: (key, val) => { if (key == "mymod:fast_path") MyFeature.SetEnabled(Convert.ToBoolean(val)); },
+    restore: (key, saved) => { if (key == "mymod:fast_path" && saved is bool b) MyFeature.SetEnabled(b); },
+    sourceMod: "com.example.mymod");
 
 // Register custom native x64 code-cave address ranges so WPR ETW & `telem butterfly` symbolize your caves by name!
-TelemetryBusBridge.RegisterCaveRange("mymod_fast_scan_avx2", caveStart, caveEnd, "MyMod");
+TelemetryBusBridge.RegisterCaveRange("mymod_fast_scan_avx2", caveStart, caveEnd, "MyMod", "com.example.mymod");
 
 // Emit correlated markers into both frames/events.jsonl and Windows ETW (`ODT-SPT-Telemetry`)
 TelemetryBusBridge.EmitEvent("cache_rebuild", "mymod", new { entries = 1024 });
 ```
 
-See [docs/MOD_INTEGRATION.md](MOD_INTEGRATION.md) for the complete `TelemetryBus` API contract, [docs/HTTP_API.md](HTTP_API.md) for all 17 snapshots and 25 actions, and [docs/WORKFLOWS.md](WORKFLOWS.md) for step-by-step operational playbooks.
+See [docs/MOD_INTEGRATION.md](MOD_INTEGRATION.md) for the complete `TelemetryBus` API contract, [docs/HTTP_API.md](HTTP_API.md) for all 17 snapshots and 26 actions, and [docs/WORKFLOWS.md](WORKFLOWS.md) for step-by-step operational playbooks.

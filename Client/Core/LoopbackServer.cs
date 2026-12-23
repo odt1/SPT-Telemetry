@@ -447,7 +447,7 @@ internal sealed class LoopbackServer
                                 if (benchRes.Conflict)
                                 {
                                     statusCode = 409;
-                                    payload = new { error = "Another profiler (gpuprobe, surgical probe, or alloc profiler) is active; wait for it to finish or stop it before starting a benchmark." };
+                                    payload = new { error = "Another profiler (gpuprobe, surgical probe, alloc profiler, or native probe) is active; wait for it to finish or stop it before starting a benchmark." };
                                 }
                                 else
                                 {
@@ -470,7 +470,7 @@ internal sealed class LoopbackServer
                                 if (benchRes.Conflict)
                                 {
                                     statusCode = 409;
-                                    payload = new { error = "Another profiler (gpuprobe, surgical probe, or alloc profiler) is active; wait for it to finish or stop it before starting a benchmark." };
+                                    payload = new { error = "Another profiler (gpuprobe, surgical probe, alloc profiler, or native probe) is active; wait for it to finish or stop it before starting a benchmark." };
                                 }
                                 else
                                 {
@@ -514,10 +514,16 @@ internal sealed class LoopbackServer
                             var probeResult = await _mainThread.RunAsync(() =>
                             {
                                 EnsureRemoteControlEnabled(method, path);
-                                if (_bench.IsRunning)
-                                {
-                                    return (Conflict: true, Data: (object)null);
-                                }
+                                if (_bench != null && _bench.IsRunning)
+                                    return (Conflict: true, Msg: "Benchmark is active; wait for it to finish or abort before starting a probe.", Data: (object)null);
+                                if (_gpuProbe != null && _gpuProbe.IsRunning)
+                                    return (Conflict: true, Msg: "GPU probe is active; wait for it to finish before starting a surgical probe.", Data: (object)null);
+                                if (_alloc != null && _alloc.IsRunning)
+                                    return (Conflict: true, Msg: "Allocation profiler is active; wait for it to finish before starting a surgical probe.", Data: (object)null);
+                                if (_nativeProbe != null && _nativeProbe.IsRunning)
+                                    return (Conflict: true, Msg: "Native probe is active; stop it before starting a surgical probe.", Data: (object)null);
+                                if (_probes != null && _probes.IsRunning)
+                                    return (Conflict: true, Msg: "A surgical probe is already running.", Data: (object)null);
 
                                 ProbeSpec spec;
                                 if (!string.IsNullOrEmpty(preset))
@@ -542,13 +548,13 @@ internal sealed class LoopbackServer
                                 }
 
                                 string saveDir = explicitSaveDir ?? _recorder.ActiveCapture?.Directory;
-                                return (Conflict: false, Data: _probes.Start(spec, saveDir));
+                                return (Conflict: false, Msg: (string)null, Data: _probes.Start(spec, saveDir));
                             }).ConfigureAwait(false);
 
                             if (probeResult.Conflict)
                             {
                                 statusCode = 409;
-                                payload = new { error = "Benchmark is active; wait for it to finish or abort before starting a probe." };
+                                payload = new { error = probeResult.Msg };
                             }
                             else
                             {
@@ -586,6 +592,10 @@ internal sealed class LoopbackServer
                                     return (Conflict: true, Msg: "Benchmark is active; wait for it to finish or abort before starting a GPU probe.", Data: (object)null);
                                 if (_probes != null && _probes.IsRunning)
                                     return (Conflict: true, Msg: "Surgical Harmony probe is active; wait for it to finish before starting a GPU probe.", Data: (object)null);
+                                if (_alloc != null && _alloc.IsRunning)
+                                    return (Conflict: true, Msg: "Allocation profiler is active; wait for it to finish before starting a GPU probe.", Data: (object)null);
+                                if (_nativeProbe != null && _nativeProbe.IsRunning)
+                                    return (Conflict: true, Msg: "Native probe is active; stop it before starting a GPU probe.", Data: (object)null);
                                 if (_gpuProbe.IsRunning)
                                     return (Conflict: true, Msg: "A GPU probe is already running.", Data: (object)null);
                                 return (Conflict: false, Msg: (string)null, Data: _gpuProbe.Start(dur, trackBuffers, hookD3d, camFilter));
@@ -761,6 +771,12 @@ internal sealed class LoopbackServer
                                 EnsureRemoteControlEnabled(method, path);
                                 if (_bench != null && _bench.IsRunning)
                                     return (Conflict: true, Msg: "Benchmark is active; wait for it to finish or abort first.", Data: (object)null);
+                                if (_probes != null && _probes.IsRunning)
+                                    return (Conflict: true, Msg: "Surgical Harmony probe is active; wait for it to finish first.", Data: (object)null);
+                                if (_gpuProbe != null && _gpuProbe.IsRunning)
+                                    return (Conflict: true, Msg: "GPU probe is active; wait for it to finish first.", Data: (object)null);
+                                if (_nativeProbe != null && _nativeProbe.IsRunning)
+                                    return (Conflict: true, Msg: "Native probe is active; stop it first.", Data: (object)null);
                                 if (_alloc.IsRunning)
                                     return (Conflict: true, Msg: "An allocation profiler run is already active.", Data: (object)null);
 

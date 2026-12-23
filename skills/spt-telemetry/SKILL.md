@@ -1,7 +1,7 @@
 ---
 name: spt-telemetry
 description: >-
-  Zero-context operational runbook for SPT-Telemetry v3.0 (`telem.exe`) on SPT 5.0 (EFT 1.3.5.1+ IL2CPP, Unity 6000.5.7f1, BepInXDX 6, CoreCLR .NET 10): offline player `.zip` and zero-PDB `GameAssembly.dll` crash forensics, all 17 diagnostic domains, all 25 live control actions, live IL2CPP type/RVA inspection, `UnityExplorerXDX` bridge and triple-gated C# REPL eval, `TelemetryBus`, D3D11 GPU/RenderStack profiling, surgical `ModulePatch` probes, CoreCLR `EventListener` allocation profiling, and bracketed A/B benchmarking.
+  Zero-context operational runbook for SPT-Telemetry v3.0 (`telem.exe`) on SPT 5.0 (EFT 1.3.5.1+ IL2CPP, Unity 6000.5.7f1, BepInXDX 6, CoreCLR .NET 10): offline player `.zip` and zero-PDB `GameAssembly.dll` crash forensics, all 17 diagnostic domains, all 26 live control actions, live IL2CPP type/RVA inspection, `UnityExplorerXDX` bridge and triple-gated C# REPL eval, `TelemetryBus`, D3D11 GPU/RenderStack profiling, surgical `ModulePatch` probes, native x64 `nprobe`, CoreCLR `EventListener` allocation profiling, and bracketed A/B benchmarking.
 ---
 
 # SPT-Telemetry v3.0 - Zero-Context Mod Developer & Agent Skill
@@ -15,8 +15,8 @@ This runbook is completely self-contained: you need zero prior familiarity with 
 `SPT-Telemetry` v3.0 requires **zero Python, zero .NET runtime, zero DuckDB, and zero cooperation from other mods**. Everything shares one `net10.0` core (`Shared/Telemetry.Shared.csproj`):
 
 - **`BepInEx/patchers/ODT-Telemetry.Preloader.dll`** (BepInEx 6 `BasePatcher`): Loads `OdtHangWatch.dll` before plugins initialize, arms the 64 KB mmap `blackbox.bin` flight recorder, and records early-boot plugin loads.
-- **`BepInEx/plugins/ODT-Telemetry/ODT-Telemetry.dll` + `ODT-Telemetry.Shared.dll`**: In-game `BasePlugin` + `MonoBehaviour(IntPtr)` host running the 70-column frame ring (`36,000` frames), 19-column 1-hour `session_heartbeat.csv` ring (`coreclr_heap_mb`, `il2cpp_pool_live`), `Il2CppSymbolResolver` (`MethodAddressToToken.db`), 14 domains / 17 snapshots / 25 live actions, soft-coupled `UnityExplorerXDX` bridge (`ue` + triple-gated `ue/eval`), `TelemetryBus` extensibility API, `~` console commands (`telem.dev on`), privacy-scrubbed `F10` bundler (`SUMMARY.md` + `REPORT.html` + `tushonka.log`), and opt-in loopback HTTP server (`127.0.0.1:7777`).
-- **`OdtHangWatch.dll`**: Native Win32 UCRT64 C helper (zero `msvcrt.dll`) for freeze/hitch/low-FPS-burst sampling, chained `SetUnhandledExceptionFilter` crash dumps (never VEH/VCH), `OdtHang_CaptureBacktrace` caller unwind, DXGI/NVML telemetry, and 4-frame non-stalling D3D11 GPU timestamp + `ID3D11DeviceContext` vtable profiling. Managed allocation profiling uses CoreCLR `.NET 10` `EventListener` directly (no native alloc DLL).
+- **`BepInEx/plugins/ODT-Telemetry/ODT-Telemetry.dll` + `ODT-Telemetry.Shared.dll`**: In-game `BasePlugin` + `MonoBehaviour(IntPtr)` host running the 70-column frame ring (`36,000` frames), 19-column 1-hour `session_heartbeat.csv` ring (`coreclr_heap_mb`, `il2cpp_pool_live`), `Il2CppSymbolResolver` (`MethodAddressToToken.db`), 14 domains / 17 snapshots / 26 live actions, soft-coupled `UnityExplorerXDX` bridge (`ue` + triple-gated `ue/eval`), `TelemetryBus` extensibility API, `~` console commands (`telem.dev on`), privacy-scrubbed `F10` bundler (`SUMMARY.md` + `REPORT.html` + `tushonka.log`), and opt-in loopback HTTP server (`127.0.0.1:7777`).
+- **`OdtHangWatch.dll`**: Native Win32 UCRT64 C helper (zero `msvcrt.dll`) for freeze/hitch/low-FPS-burst sampling, chained `SetUnhandledExceptionFilter` crash dumps (never VEH/VCH), `OdtHang_CaptureBacktrace` caller unwind, DXGI/NVML telemetry, 4-frame non-stalling D3D11 GPU timestamp + `ID3D11DeviceContext` vtable profiling, and triple-gated native x64 counter/histogram probing + SEH-free `ReadProcessMemory` peek (`OdtNProbe_*`). Managed allocation profiling uses CoreCLR `.NET 10` `EventListener` directly (no native alloc DLL).
 - **`telem.exe`**: Self-contained NativeAOT `win-x64` executable. Every offline command transparently reads `.zip` archives, extracted capture directories, `CrashReport-*.zip`, raw `crash_raw.json`, bare capture names inside `TELEM_CAPTURES_DIR`, or `latest` / `latest~N`.
 
 ## 2. Step Zero: Bootstrap & Turning On Live Dev Mode
@@ -67,7 +67,7 @@ Always run `doctor --json` and `caps --summary` first:
 
 - **Read / Flush** (`Enable HTTP Control Plane` or `telem.dev on`): `doctor [--json]`, `status`, `caps [--summary]`, `snap <d1,d2,...> [--summary] [--guid g] [--changed-only] [--param k=v]`, `flush [--seconds 60] [--tag name]`, `watch [--port 7778] [--duration 10] [--wpr] [--wpr-profile cpu|deep] [--presentmon]`.
 - **Live IL2CPP RE & `UnityExplorerXDX`** (also requires `Enable Remote Control`; `eval` requires triple-gate `Enable Live C# Eval` or `telem.dev on`):
-  - `type <TypeName|@ue|@camera|@player> [--filter sub] [--no-methods] [--declared-only] [--max-methods 80] [--json]`
+  - `type <TypeName|'@ue'|'@camera'|'@player'> [--filter sub] [--static] [--no-methods] [--declared-only] [--max-methods 80] [--json]` or `type --assemblies` / `type --search <substr> [--assembly <name>] [--namespace <prefix>] [--limit 80]` / `type --list`
   - `inspect <Type.Member|@ue|@ue[N]|@camera|@optic|@player|@gameworld> [...] [--summary] [--filter rx] [--non-public] [--max-items 20]`
   - `ue [status | inspect <target> | hooks [list|toggle <N>|delete <N>] | ui [--show|--hide] [--mouse world|ui|stop]]`
   - `eval "<code>"` or `@' ... '@ | telem eval [--reset] [--inspect] [--using ns1,ns2]`
@@ -81,7 +81,7 @@ Always run `doctor --json` and `caps --summary` first:
   - `capture [--duration 10] [--tag name] [--wpr] [--wpr-profile cpu|deep] [--presentmon] [--probe <preset>] [--gpuprobe]` (Admin PowerShell only for `--wpr`/`--presentmon`)
   - `smoke [--map factory4_day] [--raids 2] [--raid-sec 15] [--check-leaks]`
 
-## 4. All 17 Snapshot Domains & All 25 Live Actions
+## 4. All 17 Snapshot Domains & All 26 Live Actions
 
 ### 17 Snapshots (`telem snap <name>`)
 1. `mods` - BepInEx 6 plugins, patchers, `native_hooks` (root proxy DLLs + injected overlays), `install_hygiene`.
@@ -102,14 +102,14 @@ Always run `doctor --json` and `caps --summary` first:
 16. `session_raids` - Cross-raid ledger (`load_sec`, `exfil_unload_sec`, RAM, Boehm/CoreCLR, bundles, pools, VRAM, mip uploads).
 17. `ui` - Passive zero-hook root `Canvas` inventory (`owner_mod_guid`, child `Graphic` count) and `Canvas.willRenderCanvasesField` subscribers.
 
-### 25 Live Actions (`telem action <domain>/<verb> [key=value]`)
+### 26 Live Actions (`telem action <domain>/<verb> [key=value]`)
 - **Core**: `core/set_config`, `core/inspect`, `core/screenshot`, `core/modprofiler`
 - **Weather**: `weather/set`, `weather/lock`
 - **Raid**: `raid/pose`, `raid/freeze_cam`, `raid/ads`
 - **Menu**: `menu/state`, `menu/select_character` (for EFT 1.3.5.1 `CharacterSelection` boot screen), `menu/start_raid`, `menu/leave_raid`
 - **Bots**: `bots/pause_ai`, `bots/clear`, `bots/spawn`
 - **Watchdogs / Debug**: `watchdogs/clear_errors`, `debug/hang`, `debug/burst`
-- **IL2CPP / UnityExplorer**: `il2cpp/resolve_rva`, `il2cpp/dump_type`, `ue/eval`, `ue/inspect`, `ue/hooks`, `ue/ui`
+- **IL2CPP / UnityExplorer**: `il2cpp/resolve_rva`, `il2cpp/dump_type`, `il2cpp/list_types`, `ue/eval`, `ue/inspect`, `ue/hooks`, `ue/ui`
 
 ## 5. High-Leverage Workflows
 
@@ -117,7 +117,7 @@ Always run `doctor --json` and `caps --summary` first:
 1. In-game press `~` -> `telem.dev on`.
 2. Discover and inspect exact live field offsets and native RVAs: `.\telem.exe type --search Player` -> `.\telem.exe type EFT.Player --filter Health`.
 3. Click any object or UI panel in `F7 UnityExplorer` Mouse Inspector, then dump it from terminal: `.\telem.exe inspect '@ue' --summary` or `.\telem.exe type '@ue' --no-methods`.
-4. Prototype managed/Unity-API changes live without rebuilding: `@' EFT.CameraControl.CameraManager.Instance?.Camera?.name '@ | .\telem.exe eval`.
+4. Prototype managed/Unity-API changes live without rebuilding (note: `Mono.CSharp` uses C# 5 syntax, so avoid `$""` and `?.`): `@' var cm = EFT.CameraControl.CameraManager.Instance; (cm != null && cm.Camera != null) ? cm.Camera.name : "none" '@ | .\telem.exe eval`.
 5. For native `UnityPlayer.dll` / `GameAssembly.dll` hotspots found via `telem butterfly latest --tid render`, pair static disassembler/decompiler analysis (Ghidra, Binary Ninja, IDA Pro, etc.) with live `telem nprobe peek` and `telem nprobe <Module!0xRVA> --sample '[rcx+0x18]:u32'` (or `--sample retaddr`) to confirm exact runtime distributions before designing a native code cave.
 
 ### B. `RenderStack` & Shader / `ComputeBuffer` Optimization

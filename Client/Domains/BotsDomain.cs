@@ -945,7 +945,6 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 Label = "BotMemory.ManualUpdate",
                 ParameterTypes = new[] { typeof(float).AssemblyQualifiedName }
             },
-            new() { Assembly = acAsm, Type = typeof(AimingManager).FullName, Method = nameof(AimingManager.ManualUpdate), Label = "AimingManager.ManualUpdate" },
             new() { Assembly = acAsm, Type = typeof(ShootData).FullName, Method = nameof(ShootData.ManualUpdate), Label = "ShootData.ManualUpdate" },
             new() { Assembly = acAsm, Type = typeof(BotWeaponManager).FullName, Method = nameof(BotWeaponManager.ManualUpdate), Label = "BotWeaponManager.ManualUpdate" },
             new() { Assembly = acAsm, Type = typeof(BotDoorOpener).FullName, Method = nameof(BotDoorOpener.ManualUpdate), Label = "BotDoorOpener.ManualUpdate" },
@@ -970,6 +969,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         string physExtType = typeof(PhysicsExtensions).FullName;
         string physAsm = typeof(Physics).Assembly.GetName().Name;
         string physType = typeof(Physics).FullName;
+        string physSceneType = typeof(PhysicsScene).FullName;
 
         Type v3 = typeof(Vector3);
         Type ray = typeof(Ray);
@@ -980,10 +980,10 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         Type hitArr = typeof(Il2CppStructArray<RaycastHit>);
         Type colArr = typeof(Il2CppReferenceArray<Collider>);
 
-        ProbeTargetSpec PhysSpec(string method, string label, params Type[] paramTypes) => new()
+        ProbeTargetSpec PhysSpec(string typeFullName, string method, string label, params Type[] paramTypes) => new()
         {
             Assembly = physAsm,
-            Type = physType,
+            Type = typeFullName,
             Method = method,
             Label = label,
             ParameterTypes = paramTypes.Select(t => t.AssemblyQualifiedName).ToArray()
@@ -991,14 +991,34 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
 
         var targets = new List<ProbeTargetSpec>
         {
+            // Unity 6 PhysicsScene entrypoints carry the overwhelming majority of direct IL2CPP callers
+            // (Physics.Raycast(v3,dir,hit,dist[,mask]) wrappers are mostly AOT-inlined in EFT 1.3.5.1).
+            PhysSpec(physSceneType, nameof(PhysicsScene.Raycast), "PhysicsScene.Raycast(v3,dir,hit,dist,mask,qti)", v3, v3, hitRef, f32, i32, qti),
+            PhysSpec(physSceneType, nameof(PhysicsScene.Raycast), "PhysicsScene.Raycast(v3,dir,hits[],dist,mask,qti)", v3, v3, hitArr, f32, i32, qti),
+            PhysSpec(physSceneType, nameof(PhysicsScene.Raycast), "PhysicsScene.Raycast(v3,dir,dist,mask,qti)", v3, v3, f32, i32, qti),
+            PhysSpec(physSceneType, nameof(PhysicsScene.SphereCast), "PhysicsScene.SphereCast(v3,r,dir,hit,dist,mask,qti)", v3, f32, v3, hitRef, f32, i32, qti),
+            PhysSpec(physType, nameof(Physics.Linecast), "Physics.Linecast(hit)", v3, v3, hitRef, i32, qti),
+            PhysSpec(physType, nameof(Physics.Linecast), "Physics.Linecast(bool)", v3, v3, i32, qti),
+            PhysSpec(physType, nameof(Physics.SphereCast), "Physics.SphereCast(ray,r,hit,dist,mask,qti)", ray, f32, hitRef, f32, i32, qti),
+            PhysSpec(physType, nameof(Physics.OverlapSphereNonAlloc), "Physics.OverlapSphereNonAlloc", v3, f32, colArr, i32, qti),
             new() { Assembly = acAsm, Type = physExtType, Method = nameof(PhysicsExtensions.Raycast), Label = "PhysicsExtensions.Raycast" },
-            PhysSpec(nameof(Physics.Raycast), "Physics.Raycast(v3,dir,hit,dist)", v3, v3, hitRef, f32),
-            PhysSpec(nameof(Physics.Raycast), "Physics.Raycast(v3,dir,hit,dist,mask)", v3, v3, hitRef, f32, i32),
-            PhysSpec(nameof(Physics.Raycast), "Physics.Raycast(ray,hit,dist,mask)", ray, hitRef, f32, i32),
-            PhysSpec(nameof(Physics.Raycast), "Physics.Raycast(ray,hit,dist,mask,qti)", ray, hitRef, f32, i32, qti),
-            PhysSpec(nameof(Physics.RaycastNonAlloc), "Physics.RaycastNonAlloc(v3,dir,hits,dist,mask,qti)", v3, v3, hitArr, f32, i32, qti),
-            PhysSpec(nameof(Physics.Linecast), "Physics.Linecast(hit)", v3, v3, hitRef, i32, qti),
-            PhysSpec(nameof(Physics.OverlapSphereNonAlloc), "Physics.OverlapSphereNonAlloc", v3, f32, colArr, i32, qti)
+            new()
+            {
+                Assembly = acAsm,
+                Type = physExtType,
+                Method = nameof(PhysicsExtensions.Linecast),
+                Label = "PhysicsExtensions.Linecast",
+                ParameterTypes = new[]
+                {
+                    v3.AssemblyQualifiedName,
+                    v3.AssemblyQualifiedName,
+                    hitRef.AssemblyQualifiedName,
+                    typeof(LayerMask).AssemblyQualifiedName,
+                    typeof(bool).AssemblyQualifiedName,
+                    hitArr.AssemblyQualifiedName,
+                    typeof(Il2CppSystem.Func<RaycastHit, bool>).AssemblyQualifiedName
+                }
+            }
         };
 
         return new ProbeSpec

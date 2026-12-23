@@ -229,11 +229,21 @@ internal sealed class SurgicalProbeRunner
                 int ilSize = 0;
                 try { ilSize = method.GetMethodBody()?.GetILAsByteArray()?.Length ?? 0; } catch { }
                 bool maybeInlined = ilSize > 0 && ilSize <= 48 && !method.IsVirtual && nativeRva == 0;
+                bool skipFullyInlined = false;
                 try
                 {
                     var inlAttr = method.GetCustomAttribute<InlinedIntoAttribute>();
                     var ccAttr = method.GetCustomAttribute<CallerCountAttribute>();
-                    if (inlAttr != null || (ccAttr != null && ccAttr.Count == 0))
+                    if (inlAttr != null && inlAttr.DirectCalls == 0)
+                    {
+                        string callersPreview = (inlAttr.Callers != null && inlAttr.Callers.Length > 0)
+                            ? string.Join(", ", inlAttr.Callers.Take(3))
+                            : "native callers";
+                        _warnings.Add(
+                            $"Skipped fully inlined IL2CPP method '{decl?.FullName}.{method.Name}' (DirectCalls=0, [InlinedInto({callersPreview})]).");
+                        skipFullyInlined = true;
+                    }
+                    else if (inlAttr != null || (ccAttr != null && ccAttr.Count == 0))
                     {
                         maybeInlined = true;
                         if (inlAttr != null && inlAttr.Callers != null && inlAttr.Callers.Length > 0)
@@ -244,6 +254,8 @@ internal sealed class SurgicalProbeRunner
                     }
                 }
                 catch { }
+
+                if (skipFullyInlined) continue;
 
                 var bucket = new MethodBucket
                 {

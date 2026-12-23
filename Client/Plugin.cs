@@ -182,7 +182,10 @@ public sealed class Plugin : BasePlugin
         _alloc = new AllocProfilerRunner();
         _gpuProbe = new GpuProbeRunner();
         _nativeProbe = new NativeProbeRunner();
-        _bench = new BenchRunner(_registry, _recorder, _probes, () => (_alloc != null && _alloc.IsRunning) || (_nativeProbe != null && _nativeProbe.IsRunning));
+        _bench = new BenchRunner(_registry, _recorder, _probes, () =>
+            (_alloc != null && _alloc.IsRunning)
+            || (_gpuProbe != null && _gpuProbe.IsRunning)
+            || (_nativeProbe != null && _nativeProbe.IsRunning));
 
         _raidLedger = new SessionRaidLedger();
         _raidLedger.Initialize();
@@ -867,7 +870,7 @@ public sealed class Plugin : BasePlugin
         string profileName = null;
         try
         {
-            if (TarkovApplication.Exist(out var app) && app?.Session?.Profile != null)
+            if (TarkovApplication.Exist(out var app) && app != null && app.Session != null && app.Session.Profile != null)
             {
                 profileId = app.Session.Profile.Id;
                 profileName = app.Session.Profile.Nickname;
@@ -905,7 +908,7 @@ public sealed class Plugin : BasePlugin
             captured_at_utc = DateTime.UtcNow.ToString("O"),
             version = ModInfo.DisplayVersion,
             runtime = "IL2CPP + CoreCLR .NET 10",
-            spt_version = "5.0.0",
+            spt_version = ModInfo.SptVersion,
             pid = CurrentPid,
             main_tid = mainTid,
             frame = Time.frameCount,
@@ -1053,10 +1056,11 @@ internal sealed class TelemetryConsoleCommands
         if (inst == null) { ConsoleScreen.LogError("ODT-Telemetry not initialized."); return; }
         if (IsStatusQuery(mode))
         {
+            string tag = Plugin.DevSessionOverride ? " (dev session override)" : string.Empty;
             ConsoleScreen.Log(
-                $"ODT-Telemetry dev gates: HTTP={(TelemetryConfig.EnableHttpControlPlane.Value ? "ON" : "OFF")}, " +
-                $"Remote={(TelemetryConfig.EnableRemoteControl.Value ? "ON" : "OFF")}, " +
-                $"Eval={(TelemetryConfig.EnableLiveCSharpEval.Value ? "ON" : "OFF")}");
+                $"ODT-Telemetry dev gates{tag}: HTTP={(Plugin.EffectiveHttpEnabled ? "ON" : "OFF")}, " +
+                $"Remote={(Plugin.EffectiveRemoteControlEnabled ? "ON" : "OFF")}, " +
+                $"Eval={(Plugin.EffectiveLiveCSharpEvalEnabled ? "ON" : "OFF")}");
             return;
         }
         ConsoleScreen.Log(inst.SetDevSessionNonPersisted(ParseToggleOn(mode)));
@@ -1067,7 +1071,8 @@ internal sealed class TelemetryConsoleCommands
     {
         if (IsStatusQuery(mode))
         {
-            ConsoleScreen.Log($"ODT-Telemetry HTTP control plane is {(TelemetryConfig.EnableHttpControlPlane.Value ? "ON" : "OFF")}");
+            string tag = Plugin.DevSessionOverride ? " (dev session override)" : string.Empty;
+            ConsoleScreen.Log($"ODT-Telemetry HTTP control plane is {(Plugin.EffectiveHttpEnabled ? "ON" : "OFF")}{tag}");
             return;
         }
         bool enable = ParseToggleOn(mode);
@@ -1080,7 +1085,8 @@ internal sealed class TelemetryConsoleCommands
     {
         if (IsStatusQuery(mode))
         {
-            ConsoleScreen.Log($"ODT-Telemetry Remote Control is {(TelemetryConfig.EnableRemoteControl.Value ? "ON" : "OFF")}");
+            string tag = Plugin.DevSessionOverride ? " (dev session override)" : string.Empty;
+            ConsoleScreen.Log($"ODT-Telemetry Remote Control is {(Plugin.EffectiveRemoteControlEnabled ? "ON" : "OFF")}{tag}");
             return;
         }
         bool enable = ParseToggleOn(mode);
@@ -1093,7 +1099,8 @@ internal sealed class TelemetryConsoleCommands
     {
         if (IsStatusQuery(mode))
         {
-            ConsoleScreen.Log($"ODT-Telemetry Live C# Eval is {(TelemetryConfig.EnableLiveCSharpEval.Value ? "ON" : "OFF")}");
+            string tag = Plugin.DevSessionOverride ? " (dev session override)" : string.Empty;
+            ConsoleScreen.Log($"ODT-Telemetry Live C# Eval is {(Plugin.EffectiveLiveCSharpEvalEnabled ? "ON" : "OFF")}{tag}");
             return;
         }
         bool enable = ParseToggleOn(mode);

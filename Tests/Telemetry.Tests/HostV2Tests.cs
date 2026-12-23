@@ -23,13 +23,14 @@ internal static class HostV2Tests
         run("Host v2: LiveOrchestrator watch CSRF, Host, Content-Type, and body-size hardening", () => TestWatchCsrfValidation(assert));
         run("Host v2: CaptureHandle parity, path-traversal guard, temp cleanup, DiffEngine, TriageEngine, and LogAndTimelineQuery", () => TestCaptureDiffTriageAndQueries(assert));
         run("Host v2: WaitsAndExplainEngine CSV quoting and Butterfly schema parsing", () => TestWaitsAndButterfly(assert));
-        run("Host v2: CliHelp covers every command, all 15 domains, all 19 actions, mutators, and env", () => TestCliHelpCoverage(assert));
+        run("Host v2: CliHelp covers every command, all 17 domains, all 26 actions, mutators, and env", () => TestCliHelpCoverage(assert));
         run("Host v2: Core-review regression invariants across Client, Native, Preloader, and Packaging", () => TestCoreReviewInvariants(modRoot, assert));
         run("Host v2: v2.0.1 live-capture regressions (WPR profile, gpuprobe 160/idempotency/callers, CaptureStore Private MB/status, ledger, leaks)", () => TestLiveCaptureRegressions(modRoot, assert));
         run("Host v2: v2.0.2 waits ReadyThread/wakers, PresentMon SUMMARY/diff/sql, ETW butterfly+JIT, app_version, watchdog fast-path, explain fallback", () => TestV202ForensicsAndClientFixes(modRoot, assert));
         run("Host v3 (SPT 5.0): Offline GameAssembly.dll IL2CPP crash symbolizer & SPT 5.0 Client/Preloader invariants", () => TestSpt5Il2CppPortInvariants(modRoot, assert));
         run("Host v3 (SPT 5.0 Phase 2): UnityExplorerXDX triple-gate, TelemetryBus, IL2CPP probe/gpuprobe guards, and CLI eval/ue help", () => TestSpt5Phase2Platform(modRoot, assert));
         run("Host v3 (SPT 5.0 Phase 3): RenderStack, RaidControl/MenuAutomation, MipStreaming, Culling+HiZ, Bots, Error/Leak/UI domains", () => TestSpt5Phase3Domains(modRoot, assert));
+        run("Host v3.0.0-alpha.1 pre-release regressions: Unity 6 SetPass/diff, BepInXDX logs, EF5 banner, CLI flags, native/client guards", () => TestV300Alpha1PreReleaseRegressions(modRoot, assert));
     }
 
     private static void TestHtmlEscapeAndKnownIssues(Action<bool, string> assert)
@@ -380,8 +381,8 @@ internal static class HostV2Tests
         {
             "doctor", "list", "report", "triage", "diff", "compare", "explain", "spikes",
             "waits", "butterfly", "logs", "timeline", "errors", "harmony", "configs", "snap",
-            "sql", "crash", "status", "caps", "action", "inspect", "flush", "probe", "gpuprobe",
-            "alloc", "bench", "capture", "smoke", "watch", "harvest"
+            "sql", "crash", "rva", "status", "caps", "action", "inspect", "type", "eval", "ue",
+            "flush", "probe", "nprobe", "gpuprobe", "alloc", "bench", "capture", "smoke", "watch", "harvest"
         };
         foreach (string c in cmds)
         {
@@ -389,6 +390,8 @@ internal static class HostV2Tests
             assert(!string.IsNullOrWhiteSpace(h) && h.Contains("USAGE", StringComparison.Ordinal),
                 $"Missing or malformed CLI help text for command '{c}'");
             assert(!h.Contains('\u2014') && !h.Contains('\u2013'), $"CLI help for '{c}' contains em/en dash");
+            assert(!h.Contains("com.odt.enginefixes", StringComparison.OrdinalIgnoreCase) && !h.Contains("Hollywood", StringComparison.OrdinalIgnoreCase),
+                $"CLI help for '{c}' should use generic mod names instead of concrete third-party mod names");
         }
 
         string domHelp = CliHelp.GetHelpText("domains");
@@ -1368,5 +1371,120 @@ internal static class HostV2Tests
             && wprp.Contains("Value=\"0x58\"", StringComparison.Ordinal)
             && wprp.Contains("Value=\"0x98\"", StringComparison.Ordinal),
             "tools/eft_cpu.wprp must include CoreCLR LoaderKeyword (0x8) and EndEnumeration (0x80) rundown keywords.");
+    }
+
+    private static void TestV300Alpha1PreReleaseRegressions(string modRoot, Action<bool, string> assert)
+    {
+        // 1. CLI flag parsing: --assembly / --namespace / --search must NOT leak values as positional args
+        var pos1 = OdtTelemetry.Host.Program.GetAllPositionals(new[] { "--list", "--assembly", "Assembly-CSharp", "--namespace", "EFT", "--limit", "50" });
+        assert(pos1.Count == 0, $"Expected 0 positionals when passing --assembly/--namespace, got [{string.Join(", ", pos1)}]");
+        var pos2 = OdtTelemetry.Host.Program.GetAllPositionals(new[] { "-s", "HealthController", "-a", "Assembly-CSharp", "-n", "EFT.HealthSystem" });
+        assert(pos2.Count == 0, $"Expected 0 positionals for -s/-a/-n flags, got [{string.Join(", ", pos2)}]");
+
+        // 2. Unity 6 Release DrawCalls == -1 -> DrawCallsMean is null, SetPassMean & SetPass-matched covariate diff work
+        var u6A = new List<FrameRow>();
+        var u6B = new List<FrameRow>();
+        for (int i = 0; i < 40; i++)
+        {
+            u6A.Add(new FrameRow { Frame = i + 1, TimeS = i * 0.016, DtMs = 12.0, DrawCalls = -1, Setpass = 720, CamCount = 1, BotsAlive = 30, BotsVisible = 14 });
+            u6B.Add(new FrameRow { Frame = i + 1, TimeS = i * 0.016, DtMs = 9.5, DrawCalls = -1, Setpass = 710, CamCount = 1, BotsAlive = 30, BotsVisible = 14 });
+        }
+        var sumA = SignalAnalyzer.SummarizeFrames(u6A);
+        assert(sumA.DrawCallsMean == null, $"Unity 6 DrawCalls=-1 must produce DrawCallsMean=null, got {sumA.DrawCallsMean}");
+        assert(sumA.SetpassMean.HasValue && Math.Abs(sumA.SetpassMean.Value - 720.0) < 0.1, $"Expected SetpassMean=720, got {sumA.SetpassMean}");
+        assert(sumA.BotsVisibleMean.HasValue && Math.Abs(sumA.BotsVisibleMean.Value - 14.0) < 0.1, $"Expected BotsVisibleMean=14, got {sumA.BotsVisibleMean}");
+
+        var cov = SignalAnalyzer.CompareCovariateMatched(u6A, u6B, minBucketFrames: 30);
+        assert(cov.Count == 1 && cov[0].BucketLabel == "SetPass 600-900" && Math.Abs(cov[0].DeltaP50Ms - (-2.5)) < 0.01,
+            $"Expected 1 SetPass 600-900 covariate bucket with -2.5ms delta, got count={cov.Count}");
+
+        // 3. DiffEngine Unity 6 SetPass + p99 + Bots Visible + CaptureStore BepInXDX raw log + EngineFixes 5.0 snapshot + IL2CPP Player-prev
+        string tmp = Path.Combine(Path.GetTempPath(), "odt_telem_v3a1_" + Guid.NewGuid().ToString("N"));
+        string dirA = Path.Combine(tmp, "u6A");
+        string dirB = Path.Combine(tmp, "u6B");
+        Directory.CreateDirectory(Path.Combine(dirA, "snapshots"));
+        Directory.CreateDirectory(Path.Combine(dirA, "logs"));
+        Directory.CreateDirectory(Path.Combine(dirB, "snapshots"));
+        try
+        {
+            var csvA = new StringBuilder("qpc_ticks,frame,time_s,is_settle,dt_ms,draw_calls,setpass,cam_count,bots_alive,bots_visible\n");
+            var csvB = new StringBuilder("qpc_ticks,frame,time_s,is_settle,dt_ms,draw_calls,setpass,cam_count,bots_alive,bots_visible\n");
+            for (int i = 0; i < 35; i++)
+            {
+                csvA.AppendLine($"{1000 + i},{i + 1},{(i * 0.016):F3},0,12.0,-1,720,1,30,14");
+                csvB.AppendLine($"{1000 + i},{i + 1},{(i * 0.016):F3},0,9.5,-1,710,1,30,14");
+            }
+            File.WriteAllText(Path.Combine(dirA, "frames.csv"), csvA.ToString(), Encoding.UTF8);
+            File.WriteAllText(Path.Combine(dirB, "frames.csv"), csvB.ToString(), Encoding.UTF8);
+            File.WriteAllText(Path.Combine(dirA, "logs", "LogOutput.log"),
+                "[Info   :  BepInXDX] Loading [ODT-Telemetry 3.0.0]\n[Info   :  BepInXDX] Loading [ODT-EngineFixes 1.0.0]\n",
+                Encoding.UTF8);
+            File.WriteAllText(Path.Combine(dirA, "logs", "Player-prev.log"),
+                "0x00007FF800001234 (GameAssembly) il2cpp_runtime_invoke\n",
+                Encoding.UTF8);
+            File.WriteAllText(Path.Combine(dirA, "snapshots", "enginefixes.json"), """
+            {
+              "version": "1.0.0-alpha.1+abc1234",
+              "master_enabled": true,
+              "systems": { "total": 6, "active": 6, "faulted": 0 },
+              "native": { "counts": { "total": 38, "active": 38, "caves": 21, "failed": 0 } }
+            }
+            """, Encoding.UTF8);
+            File.WriteAllText(Path.Combine(dirB, "snapshots", "enginefixes.json"), """
+            {
+              "version": "1.0.0-alpha.1+abc1234",
+              "master_enabled": false,
+              "systems": { "total": 6, "active": 0, "faulted": 0 },
+              "native": { "counts": { "total": 38, "active": 0, "caves": 0, "failed": 0 } }
+            }
+            """, Encoding.UTF8);
+
+            using var capA = CaptureHandle.Open(dirA);
+            using var capB = CaptureHandle.Open(dirB);
+            var sumCapA = capA.BuildSummary();
+            var sumCapB = capB.BuildSummary();
+
+            assert(sumCapA.Mods.Count == 2 && sumCapA.Mods.Any(m => m.Name == "ODT-Telemetry"),
+                $"Raw BepInXDX LogOutput.log parser should find 2 mods, got {sumCapA.Mods.Count}");
+            assert(sumCapA.Findings.Any(f => f.Id == "PREVIOUS_SESSION_CRASHED"),
+                "Player-prev.log containing il2cpp_ marker must raise PREVIOUS_SESSION_CRASHED");
+            assert(sumCapA.System.EngineFixesBanner.Contains("native=38/38", StringComparison.Ordinal) && !sumCapA.System.EngineFixesDisabledAll,
+                $"Expected EngineFixes 5.0 active banner, got '{sumCapA.System.EngineFixesBanner}'");
+            assert(sumCapB.System.EngineFixesDisabledAll && sumCapB.Findings.Any(f => f.Id == "ENGINEFIXES_DISABLED_ALL"),
+                "EngineFixes 5.0 master_enabled=false must set EngineFixesDisabledAll and raise ENGINEFIXES_DISABLED_ALL");
+
+            string diffMd = DiffEngine.RenderMarkdownDiff(capA, capB, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "perf" });
+            assert(diffMd.Contains("dt p99 (ms)", StringComparison.Ordinal)
+                && diffMd.Contains("SetPass (mean)", StringComparison.Ordinal)
+                && diffMd.Contains("Bots Visible (mean)", StringComparison.Ordinal)
+                && diffMd.Contains("SetPass-Matched Comparison", StringComparison.Ordinal)
+                && !diffMd.Contains("Draw Calls (mean)", StringComparison.Ordinal),
+                $"DiffEngine Unity 6 output unexpected:\n{diffMd}");
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+
+        // 4. Static invariants for P0/P1 pre-release fixes
+        string nprobeC = File.ReadAllText(Path.Combine(modRoot, "Native", "hangwatch_nprobe.c"), Encoding.UTF8);
+        assert(nprobeC.Contains("else if (g_nprobe.cave_alloc_count > 0u)", StringComparison.Ordinal),
+            "hangwatch_nprobe.c must clear cave_allocs when caves_clear == 0");
+
+        string targets = File.ReadAllText(Path.Combine(modRoot, "build", "Spt.Common.targets"), Encoding.UTF8);
+        assert(targets.Contains("'$(SptDeploy)' == 'true' and '$(Configuration)' == 'Debug'", StringComparison.Ordinal),
+            "Spt.Common.targets SptValidateMod must guard SptDeploy check with Configuration == Debug");
+
+        string probeCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "SurgicalProbeRunner.cs"), Encoding.UTF8);
+        assert(probeCs.Contains("inlAttr.DirectCalls == 0", StringComparison.Ordinal),
+            "SurgicalProbeRunner must skip fully inlined methods (DirectCalls == 0)");
+
+        string memCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MemoryDiagDomain.cs"), Encoding.UTF8);
+        assert(memCs.Contains("_gfxDriverMemUnsupported", StringComparison.Ordinal),
+            "MemoryDiagDomain must latch GetAllocatedMemoryForGraphicsDriver failures");
+
+        string bridgeCs = File.ReadAllText(Path.Combine(modRoot, "examples", "TelemetryBusBridge.cs"), Encoding.UTF8);
+        assert(bridgeCs.Contains("_lastAssemblyCount", StringComparison.Ordinal) && !bridgeCs.Contains("if (_resolved) return _busType != null;\r\n        _resolved = true;", StringComparison.Ordinal),
+            "examples/TelemetryBusBridge.cs must not permanently latch _resolved=true before ODT-Telemetry loads");
     }
 }

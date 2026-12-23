@@ -247,6 +247,7 @@ public sealed class FrameSummaryDto
     public double? SetpassMean { get; set; }
     public double? ShadowCastersMean { get; set; }
     public double? BotsAliveMean { get; set; }
+    public double? BotsVisibleMean { get; set; }
     public double? BotsDormantMean { get; set; }
     public double? PhysicsBodiesMean { get; set; }
     public double? GpuUtilMeanPct { get; set; }

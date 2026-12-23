@@ -19,7 +19,7 @@ $root = Split-Path $PSScriptRoot -Parent
 $clientProj = Join-Path $root 'Client\Telemetry.Client.csproj'
 $preloaderProj = Join-Path $root 'Preloader\Telemetry.Preloader.csproj'
 $hostProj = Join-Path $root 'Host\Telem.Cli.csproj'
-$extra = @()
+$extra = @('-p:SptDeploy=false')
 if ($SptPath) {
     $SptPath = $SptPath.TrimEnd('\', '/')
     $extra += "-p:SptPath=$SptPath"

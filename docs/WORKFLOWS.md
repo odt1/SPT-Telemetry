@@ -35,11 +35,12 @@ Traditional IL2CPP modding wastes hours restarting `EscapeFromTarkov.exe` just t
      ```powershell
      .\telem.exe ue inspect '@camera'
      ```
-5. **Prototype C# expressions live on the Unity main thread (`telem eval`)**:
+5. **Prototype C# expressions live on the Unity main thread (`telem eval`)** (note: `UnityExplorerXDX`'s `Mono.CSharp` REPL compiles C# 5 syntax, so use `string.Format` and explicit `!= null` checks instead of `$""` or `?.`):
    ```powershell
    @'
-   var cam = EFT.CameraControl.CameraManager.Instance?.Camera;
-   $"{cam?.name} far={cam?.farClipPlane} fov={cam?.fieldOfView}"
+   var cm = EFT.CameraControl.CameraManager.Instance;
+   var cam = cm != null ? cm.Camera : null;
+   cam != null ? string.Format("{0} far={1} fov={2}", cam.name, cam.farClipPlane, cam.fieldOfView) : "no camera"
    '@ | .\telem.exe eval
    ```
    Add `--inspect` to open the returned object directly in UnityExplorer, or `--using EFT.Visual,RenderStackStructure` to import extra namespaces.
@@ -200,7 +201,7 @@ When analyzing native hotspots in `UnityPlayer.dll` or `GameAssembly.dll`, pair 
    # Capture top 16 caller sites (auto-resolved to Module+0xRVA, IL2CPP, or NativeCave)
    .\telem.exe nprobe UnityPlayer.dll!0x112D1B0 --sample retaddr --duration 3
    ```
-   Pass `--file spec.json` (or pipe JSON via stdin) to probe up to 8 native sites simultaneously in one run. Always keep your static disassembler/decompiler as the authority for proving all writers and invalidation paths before shipping a permanent native patch.
+   Pass `--file spec.json` (or pipe JSON via stdin) to probe up to 8 native sites simultaneously in one run. Direct memory dereference expressions (`[reg+off]`, `[[reg+off1]+off2]`) perform fast non-SEH reads after a canonical-address check so hot loops stay near-zero overhead; always verify live pointer chains and offsets with `nprobe peek` before sampling dereferences. Always keep your static disassembler/decompiler as the authority for proving all writers and invalidation paths before shipping a permanent native patch.
 
 ### F. Deep Windows ETW CPU Traces (`--wpr`, Optional Admin PowerShell)
 

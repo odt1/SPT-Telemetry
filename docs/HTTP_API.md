@@ -7,7 +7,7 @@
 All three control-plane toggles under BepInEx **`F12` -> Control Plane** default to **`false`** so end users run with zero open local ports, zero remote control, and zero code-eval exposure. All three toggle live without restarting EFT:
 
 - **`Enable HTTP Control Plane`** (default `false`): Starts/stops the `127.0.0.1:<Listen Port>` listener and enables `Shift+F10`. Alone, it permits read/observation/capture endpoints (`GET /status`, `GET /capabilities`, `GET /snapshot/*`, `GET /*/status`, `POST /capture/*`, `POST /jit/resolve`, `POST /etw/marker`, and safe stop endpoints `/bench/abort`, `/alloc/stop`, `/gpuprobe/stop`).
-- **`Enable Remote Control`** (default `false`): Enables `POST /action/*`, `POST /bench/run`, `POST /probe/run`, `POST /gpuprobe/run`, `POST /alloc/run`, and `Ctrl+F10`. Requests while disabled return HTTP `403` (`"code": "remote_control_disabled"`). Turning it off live immediately aborts active runners and restores camera freeze, weather lock, and bot AI pause overrides.
+- **`Enable Remote Control`** (default `false`): Enables `POST /action/*`, `POST /bench/run`, `POST /probe/run`, `POST /gpuprobe/run`, `POST /alloc/run`, `POST /nprobe/peek`, and `Ctrl+F10`. Requests while disabled return HTTP `403` (`"code": "remote_control_disabled"`). Turning it off live immediately aborts active runners and restores camera freeze, weather lock, and bot AI pause overrides.
 - **`Enable Live C# Eval`** (default `false`, **triple-gated**): `POST /action/ue/eval` and `POST /nprobe/run` require **all three** gates (`Enable HTTP Control Plane` + `Enable Remote Control` + `Enable Live C# Eval`) or an active in-memory `telem.dev on` session, returning HTTP `403` otherwise. Read-only `POST /nprobe/peek` requires `Enable Remote Control` (or `telem.dev on`).
 - **In-memory dev shortcut (`~` console `telem.dev on` / `telem.dev off`)**: Sets an isolated in-memory `DevSessionOverride` flag without modifying any `ConfigEntry<bool>.Value`, so saving unrelated `F12` settings can never persist dev flags to `com.odt.telemetry.cfg`.
 - **CSRF & origin hardening**: Both `LoopbackServer` (`:7777`) and `telem.exe watch` (`:7778`) reject non-loopback `Host` headers, any `Origin` header, `Sec-Fetch-Site != none`, non-loopback `Referer`, `OPTIONS` preflights, and non-`application/json` `POST` bodies.
@@ -38,7 +38,7 @@ Every HTTP response returns `application/json; charset=utf-8` wrapped in a consi
 | `POST /action/<domain>/<verb>` | `.\telem.exe action <domain>/<verb> [key=value]` | Remote Control | Executes a live control action (`403` when disabled; `ue/eval` requires triple-gate) |
 | `POST /capture/start` / `stop` | `.\telem.exe capture` | HTTP | Starts/stops an in-game QPC-aligned capture and writes `frames.csv` asynchronously |
 | `POST /capture/flush` | `.\telem.exe flush` | HTTP | Flushes trailing ring + `session_heartbeat.csv` + live snapshots + `SUMMARY.md` + `REPORT.html` + scrubbed logs + `.zip` |
-| `POST /bench/run` / `GET /bench/status` / `POST /bench/abort` | `.\telem.exe bench` | Remote Control (`abort`: HTTP) | Runs, polls, or aborts a bracketed A/B sweep (`409` if `gpuprobe`/`probe`/`alloc` is active) |
+| `POST /bench/run` / `GET /bench/status` / `POST /bench/abort` | `.\telem.exe bench` | Remote Control (`abort`: HTTP) | Runs, polls, or aborts a bracketed A/B sweep (`409` if `gpuprobe`/`probe`/`alloc`/`nprobe` is active) |
 | `POST /probe/run` / `GET /probe/status` | `.\telem.exe probe` | Remote Control | Attaches time-boxed surgical `ModulePatch` method profiler |
 | `POST /nprobe/peek` | `.\telem.exe nprobe peek` | Remote Control | SEH-free, read-only live memory peek via `ReadProcessMemory` with optional pointer-chain traversal and x64 prologue length preview |
 | `POST /nprobe/run` / `GET /nprobe/status` / `POST /nprobe/stop` | `.\telem.exe nprobe` | Triple-gate (`stop`/`status`: HTTP) | Time-boxed (0.25-15 s) native x64 counter/histogram probe (up to 8 concurrent sites, stop-the-world RX trampolines, per-TID splits, 24-bucket signed/exact/log2 histograms, top-16 exact values or auto-symbolized `retaddr` callers) |
@@ -85,7 +85,7 @@ Every HTTP response returns `application/json; charset=utf-8` wrapped in a consi
 }
 ```
 
-## All 25 Built-In Control Actions (`POST /action/<domain>/<verb>`)
+## All 26 Built-In Control Actions (`POST /action/<domain>/<verb>`)
 
 - **Core**: `core/set_config` (`guid`, `section`, `key`, `value`, `persist=false`), `core/inspect`, `core/screenshot` (`path`, `super_size`), `core/modprofiler` (`headless`).
 - **Weather & Render**: `weather/set` (`cloud_density`, `fog`, `rain`, `wind_magnitude`, `hour`), `weather/lock` (`locked`).
@@ -95,7 +95,8 @@ Every HTTP response returns `application/json; charset=utf-8` wrapped in a consi
 - **Watchdogs & Debug**: `watchdogs/clear_errors` (`{}`), `debug/hang` (`ms`, `mode`), `debug/burst` (`samples`, `interval_ms`).
 - **IL2CPP RE**:
   - `il2cpp/resolve_rva`: `{"rva": "0x6C2000", "signature": true}` or `{"addresses": ["0x..."]}`.
-  - `il2cpp/dump_type`: `{"type": "EFT.Player", "include_inherited": true, "include_methods": true, "method_filter": "Update", "max_methods": 80}` (also accepts `@ue`, `@camera`, `@player`).
+  - `il2cpp/dump_type`: `{"type": "EFT.Player", "include_inherited": true, "include_methods": true, "method_filter": "Update", "max_methods": 80}` (also accepts `@ue`, `@camera`, `@player`; includes `enum_values` on enum types).
+  - `il2cpp/list_types`: `{"assemblies_only": true}` or `{"query": "HealthController", "assembly": "Assembly-CSharp", "namespace": "EFT", "limit": 80, "refresh": false}`.
 - **`UnityExplorerXDX` Bridge**:
   - `ue/eval` (**triple-gated**): `{"code": "UnityEngine.Time.frameCount", "reset": false, "inspect": false, "add_usings": ["EFT"], "max_items": 20}`.
   - `ue/inspect`: `{"type": "@camera", "show_ui": true}` or `{"close_all": true}`.

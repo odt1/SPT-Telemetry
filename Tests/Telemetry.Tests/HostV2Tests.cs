@@ -769,6 +769,77 @@ internal static class HostV2Tests
                 $"QueryButterfly missing threads section:\n{bfMd}");
             assert(bfMd.Contains("EngineFixes:CaveA", StringComparison.Ordinal) && bfMd.Contains("PerformMainLoop (900", StringComparison.Ordinal),
                 $"QueryButterfly missing JIT/cave hotspots or callers:\n{bfMd}");
+
+            // 3b. Two-pass TblSN SN-anchor resolution for stripped native callers/callees + duplicate (trimmed) merge
+            string snAnchorHtml = """
+            <html><body>
+            <a id='TblME'><h2>Modules by Exclusive Hits</h2></a><table><tbody>
+            <tr><td><p><a id='ME1'>UnityPlayer.dll</a></p></td><td>500</td><td>100.00%</td></tr>
+            </tbody></table>
+            <a id='TblSN'><h2>Functions by Multi-Inclusive Hits</h2></a><table><tbody>
+            <tr><td><a id='#SN1000' href='#MI1'>UnityPlayer.dll</a>!***unknown***</td><td>400</td><td>80.00%</td><td></td><td>0</td><td>0x00cf319f</td><td>0x00cf319f</td><td>0x0</td></tr>
+            <tr><tr class='fd'><td>&nbsp;--&gt; <a href='#MI1'>UnityPlayer.dll</a>!<a href='#SN2000'>***unknown***</a></td><td>368</td><td>73.60%</td><td>92.00%</td><td></td><td></td><td></td><td></td></tr>
+            <tr><td><a id='#SN2000' href='#MI1'>UnityPlayer.dll</a>!***unknown***</td><td>368</td><td>73.60%</td><td></td><td>0</td><td>0x00cc0d98</td><td>0x00cc0d98</td><td>0x0</td></tr>
+            <tr><tr class='fu'><td>&nbsp;&lt;-- <a href='#MI1'>UnityPlayer.dll</a>!<a href='#SN1000'>***unknown***</a></td><td>368</td><td>73.60%</td><td>100.00%</td><td></td><td></td><td></td><td></td></tr>
+            <tr><tr class='fd'><td>&nbsp;--&gt; <a href='#MI1'>UnityPlayer.dll</a>!<a href='#SN3000'>***unknown***</a></td><td>231</td><td>46.20%</td><td>62.77%</td><td></td><td></td><td></td><td></td></tr>
+            <tr><tr class='fd'><td>&nbsp;--&gt; <a href='#MI1'>UnityPlayer.dll</a>!<a href='#SN4000'>***unknown***</a></td><td>118</td><td>23.60%</td><td>32.07%</td><td></td><td></td><td></td><td></td></tr>
+            <tr><tr class='fd'><td>&nbsp;--&gt; <a href='#MI1'>UnityPlayer.dll</a>!***unknown*** (trimmed)</td><td>4</td><td>0.80%</td><td>1.09%</td><td></td><td></td><td></td><td></td></tr>
+            <tr><tr class='fd'><td>&nbsp;--&gt; <a href='#MI1'>UnityPlayer.dll</a>!***unknown*** (trimmed)</td><td>2</td><td>0.40%</td><td>0.54%</td><td></td><td></td><td></td><td></td></tr>
+            <tr><td><a id='#SN3000' href='#MI1'>UnityPlayer.dll</a>!***unknown***</td><td>231</td><td>46.20%</td><td></td><td>231</td><td>0x00499f87</td><td>0x00499f87</td><td>0x0</td></tr>
+            <tr><td><a id='#SN4000' href='#MI1'>UnityPlayer.dll</a>!***unknown***</td><td>118</td><td>23.60%</td><td></td><td>118</td><td>0x0049a040</td><td>0x0049a040</td><td>0x0</td></tr>
+            </tbody></table>
+            </body></html>
+            """;
+            var parsedSn = WaitsAndExplainEngine.ParseXperfButterflyHtml(snAnchorHtml);
+            var fnCc0d = parsedSn.Functions.FirstOrDefault(f => f.Name == "UnityPlayer.dll!+0xCC0D98");
+            assert(fnCc0d != null, "Expected UnityPlayer.dll!+0xCC0D98 from SN-anchored TblSN");
+            assert(fnCc0d.Callers.Count == 1 && fnCc0d.Callers[0].Name == "UnityPlayer.dll!+0xCF319F",
+                $"Expected resolved caller UnityPlayer.dll!+0xCF319F, got '{fnCc0d.Callers.FirstOrDefault()?.Name}'");
+            assert(fnCc0d.Callees.Count == 3
+                && fnCc0d.Callees[0].Name == "UnityPlayer.dll!+0x499F87"
+                && fnCc0d.Callees[1].Name == "UnityPlayer.dll!+0x49A040"
+                && fnCc0d.Callees[2].Name == "UnityPlayer.dll!***unknown*** (trimmed)"
+                && Math.Abs(fnCc0d.Callees[2].Hits - 6.0) < 0.01,
+                $"Expected resolved callees + merged (trimmed) sum=6, got {string.Join(", ", fnCc0d.Callees.Select(c => $"{c.Name}:{c.Hits}"))}");
+
+            // 3c. Multi-thread SampledProfile aggregation & Markdown renderer (--tid workers / --tid all)
+            string[] mtLines =
+            {
+                "SampledProfile, 1000, EscapeFromTarkov.exe (8944), 100, 0x00007ff000100120, 0, EscapeFromTarkov.exe!0x1, UnityPlayer.dll!0x00007ff000100120, 10, Unbatched",
+                "SampledProfile, 1010, EscapeFromTarkov.exe (8944), 200, 0x00007ff000200040, 1, UnityPlayer.dll!0x2, UnityPlayer.dll!0x00007ff000200040, 8, Unbatched",
+                "SampledProfile, 1020, EscapeFromTarkov.exe (8944), 301, 0x00007ff100000050, 2, UnityPlayer.dll!0x3, \"Unknown\"!0x00007ff100000050, 5, Unbatched",
+                "SampledProfile, 1030, EscapeFromTarkov.exe (8944), 302, 0x00007ff100000060, 3, UnityPlayer.dll!0x3, \"Unknown\"!0x00007ff100000060, 7, Unbatched",
+                "SampledProfile, 1040, EscapeFromTarkov.exe (8944), 303, 0x00007ff900010020, 4, nvwgf2umx.dll!0x4, nvwgf2umx.dll!0x00007ff900010020, 4, Unbatched",
+                "SampledProfile, 1050, wpr.exe (9999), 777, 0x00007ff900010020, 5, wpr.exe!0x5, ntoskrnl.exe!KiIdleLoop, 99, Unbatched"
+            };
+            var mtCaves = new List<(ulong Start, ulong End, string Name)> { (0x00007ff100000000UL, 0x00007ff100001000UL, "worker_simd_cave") };
+            var mtThreads = new List<EtwThreadCpuEntry>
+            {
+                new() { Pid = 8944, Tid = 100, CpuMs = 500.0, PctOfProcess = 40.0 },
+                new() { Pid = 8944, Tid = 200, CpuMs = 300.0, PctOfProcess = 24.0 },
+                new() { Pid = 8944, Tid = 301, CpuMs = 150.0, PctOfProcess = 12.0 },
+                new() { Pid = 8944, Tid = 302, CpuMs = 200.0, PctOfProcess = 16.0 },
+                new() { Pid = 8944, Tid = 303, CpuMs = 100.0, PctOfProcess = 8.0 }
+            };
+            var workersAgg = WaitsAndExplainEngine.AggregateSampledProfileLines(
+                mtLines,
+                (tid, _, rowPid) => rowPid == 8944 && tid != 100 && tid != 200,
+                upBase: 0x00007ff000000000UL, upEnd: 0x00007ff002000000UL,
+                gaBase: 0, gaEnd: 0,
+                mtCaves,
+                trackPerSymbolThreads: true);
+            assert(workersAgg.TotalSamples == 16 && workersAgg.PerTidSamples.Count == 3 && !workersAgg.PerTidSamples.ContainsKey(100) && !workersAgg.PerTidSamples.ContainsKey(200),
+                $"Workers aggregation mismatch: total={workersAgg.TotalSamples}, tids={workersAgg.PerTidSamples.Count}");
+            assert(workersAgg.SymbolCounts[("NativeCaves", "worker_simd_cave")] == 12 && workersAgg.SymbolTids[("NativeCaves", "worker_simd_cave")].Count == 2,
+                "Expected NativeCaves!worker_simd_cave to aggregate 12 samples across 2 worker threads");
+            string workersMd = WaitsAndExplainEngine.RenderMultiThreadProfileMarkdown(
+                "cap_mt", "All Worker Threads", isMultiThread: true, frameCountRaw: 100, mainTid: 100, renderTid: 200,
+                mtThreads, new HashSet<int> { 301, 302, 303 }, workersAgg, null, null, 20);
+            assert(workersMd.Contains("Per-Thread CPU & Sample Breakdown", StringComparison.Ordinal)
+                && workersMd.Contains("Worker (nvwgf2umx.dll)", StringComparison.Ordinal)
+                && workersMd.Contains("Total Process CPU", StringComparison.Ordinal)
+                && workersMd.Contains("`NativeCaves!worker_simd_cave` | 12 | 0.120 | 75.00% | 2 |", StringComparison.Ordinal),
+                $"Unexpected workers markdown:\n{workersMd}");
         }
         finally
         {

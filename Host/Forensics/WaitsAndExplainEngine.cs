@@ -106,6 +106,8 @@ internal static class WaitsAndExplainEngine
     private static readonly Regex TdCellRx = new("<td[^>]*>(.*?)</td>", RegexOptions.Compiled | RegexOptions.Singleline | RegexOptions.IgnoreCase);
     private static readonly Regex TrRowRx = new("<tr\\b([^>]*)>(.*?)</tr>", RegexOptions.Compiled | RegexOptions.Singleline | RegexOptions.IgnoreCase);
     private static readonly Regex ClassAttrRx = new("class=['\"]([^'\"]+)['\"]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex SnIdAttrRx = new("\\bid=['\"]#?(SN[0-9a-fA-F]+)['\"]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex SnHrefAttrRx = new("\\bhref=['\"]#(SN[0-9a-fA-F]+)['\"]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     public static (long OffsetUs, long QpcFreq, int MainTid, int RenderTid) ReadEtwAlignment(CaptureHandle cap)
     {
@@ -805,10 +807,53 @@ internal static class WaitsAndExplainEngine
         }
 
         // Parse TblSN (multi-inclusive callers & callees; note xperf nests <tr><tr class='fi'> without closing outer <tr>!)
+        // Two-pass over TblSN:
+        //   Pass 1 maps every header row's SN anchor (e.g. id='#SNf2d4540') to its normalized Module!+0xRVA / IL2CPP identity.
+        //   Pass 2 resolves fu/fd neighbor href='#SN...' links through that map so stripped native / IL2CPP callers & callees
+        //   never degrade to 'UnityPlayer.dll!***unknown***' or 'GameAssembly.dll!***unknown***'.
         string snTable = ExtractTable(html, "TblSN");
         if (!string.IsNullOrEmpty(snTable))
         {
             string[] trParts = Regex.Split(snTable, "<tr\\b", RegexOptions.IgnoreCase);
+            var snAnchorToName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 1; i < trParts.Length; i++)
+            {
+                string part = trParts[i];
+                int endIdx = part.IndexOf("</tr>", StringComparison.OrdinalIgnoreCase);
+                string seg = endIdx >= 0 ? part.Substring(0, endIdx) : part;
+                int gt = seg.IndexOf('>');
+                if (gt < 0) continue;
+                string attrs = seg.Substring(0, gt);
+                string inner = seg.Substring(gt + 1);
+                var cm = ClassAttrRx.Match(attrs);
+                if (cm.Success && !string.IsNullOrWhiteSpace(cm.Groups[1].Value)) continue;
+
+                var idm = SnIdAttrRx.Match(inner);
+                if (!idm.Success) continue;
+                var tds = ReadCells(inner);
+                if (tds.Count < 6 || string.IsNullOrEmpty(tds[0])) continue;
+                ulong rva = TryParseRvaCell(tds, 5);
+                NormalizeFunctionIdentity(tds[0], rva, out string normName, out _, out _);
+                if (!string.IsNullOrEmpty(normName))
+                    snAnchorToName[idm.Groups[1].Value] = normName;
+            }
+
+            static void AddOrMergeNeighbor(List<ButterflyNeighborEntry> list, string name, double hits, double pct, int maxEntries)
+            {
+                for (int k = 0; k < list.Count; k++)
+                {
+                    if (string.Equals(list[k].Name, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        list[k].Hits += hits;
+                        list[k].Pct = Math.Round(list[k].Pct + pct, 2);
+                        return;
+                    }
+                }
+                if (list.Count < maxEntries)
+                    list.Add(new ButterflyNeighborEntry { Name = name, Hits = hits, Pct = pct });
+            }
+
             ButterflyFunctionEntry cur = null;
             for (int i = 1; i < trParts.Length; i++)
             {
@@ -846,17 +891,18 @@ internal static class WaitsAndExplainEngine
                         parsed.Functions.Add(cur);
                     }
                 }
-                else if (cls == "fu" && cur != null && tds.Count >= 3 && cur.Callers.Count < 6)
+                else if ((cls == "fu" || cls == "fd") && cur != null && tds.Count >= 3)
                 {
                     string nm = tds[0];
-                    if (nm.StartsWith("<--", StringComparison.Ordinal)) nm = nm.Substring(3).Trim();
-                    cur.Callers.Add(new ButterflyNeighborEntry { Name = nm, Hits = ParseNum(tds[1]), Pct = ParsePct(tds[2]) });
-                }
-                else if (cls == "fd" && cur != null && tds.Count >= 3 && cur.Callees.Count < 6)
-                {
-                    string nm = tds[0];
-                    if (nm.StartsWith("-->", StringComparison.Ordinal)) nm = nm.Substring(3).Trim();
-                    cur.Callees.Add(new ButterflyNeighborEntry { Name = nm, Hits = ParseNum(tds[1]), Pct = ParsePct(tds[2]) });
+                    if (cls == "fu" && nm.StartsWith("<--", StringComparison.Ordinal)) nm = nm.Substring(3).Trim();
+                    else if (cls == "fd" && nm.StartsWith("-->", StringComparison.Ordinal)) nm = nm.Substring(3).Trim();
+
+                    var hm = SnHrefAttrRx.Match(inner);
+                    if (hm.Success && snAnchorToName.TryGetValue(hm.Groups[1].Value, out string resolvedNeighbor))
+                        nm = resolvedNeighbor;
+
+                    var targetList = cls == "fu" ? cur.Callers : cur.Callees;
+                    AddOrMergeNeighbor(targetList, nm, ParseNum(tds[1]), ParsePct(tds[2]), maxEntries: 8);
                 }
             }
         }
@@ -1444,7 +1490,8 @@ internal static class WaitsAndExplainEngine
             if (symRx == null && string.IsNullOrEmpty(moduleFilter)
                 && r.TryGetProperty("threads", out var thArr) && thArr.ValueKind == JsonValueKind.Array && thArr.GetArrayLength() > 0)
             {
-                RenderThreadCpuTable(sb, thArr, Math.Min(topN, 12));
+                int frameCount = cap.ReadFrames().Count;
+                RenderThreadCpuTable(sb, thArr, Math.Min(topN, 15), frameCount);
             }
 
             // Safely support BOTH list and dict schemas for modules_excl / modules_incl!
@@ -1477,6 +1524,288 @@ internal static class WaitsAndExplainEngine
         }
     }
 
+    internal sealed class MultiThreadSampledProfileResult
+    {
+        public int TotalSamples { get; set; }
+        public Dictionary<int, int> PerTidSamples { get; } = new();
+        public Dictionary<int, string> PerTidStartModule { get; } = new();
+        public Dictionary<string, int> ModuleCounts { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<(string Mod, string Sym), int> SymbolCounts { get; } = new();
+        public Dictionary<(string Mod, string Sym), HashSet<int>> SymbolTids { get; } = new();
+    }
+
+    internal static bool TryParseProcessPidField(string procField, out string procName, out int pid)
+    {
+        procName = string.Empty;
+        pid = 0;
+        if (string.IsNullOrWhiteSpace(procField)) return false;
+        string s = procField.Trim();
+        int openParen = s.LastIndexOf('(');
+        int closeParen = s.LastIndexOf(')');
+        if (openParen > 0 && closeParen > openParen)
+        {
+            procName = s.Substring(0, openParen).Trim();
+            return int.TryParse(s.Substring(openParen + 1, closeParen - openParen - 1).Trim(),
+                NumberStyles.Integer, CultureInfo.InvariantCulture, out pid);
+        }
+        procName = s;
+        return false;
+    }
+
+    internal static void FeedSampledProfileLine(
+        string line,
+        MultiThreadSampledProfileResult result,
+        Func<int, string, int, bool> includePredicate,
+        ulong upBase,
+        ulong upEnd,
+        ulong gaBase,
+        ulong gaEnd,
+        List<(ulong Start, ulong End, string Name)> caves,
+        bool trackPerSymbolThreads)
+    {
+        if (string.IsNullOrEmpty(line)) return;
+        ReadOnlySpan<char> trimmed = line.AsSpan().TrimStart();
+        if (!trimmed.StartsWith("SampledProfile,", StringComparison.Ordinal)) return;
+        string[] cols = trimmed.ToString().Split(',');
+        // 0:SampledProfile, 1:TimeStamp, 2:Process Name (PID), 3:ThreadID, 4:PrgrmCtr, 5:CPU, 6:ThreadStartImage!Function, 7:Image!Function, 8:Count
+        if (cols.Length < 8) return;
+        if (!int.TryParse(cols[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int tid) || tid <= 0) return;
+        TryParseProcessPidField(cols[2], out string procName, out int rowPid);
+        if (!includePredicate(tid, procName, rowPid)) return;
+        if (!TryParseHexU64(cols[4].Trim(), out ulong ip)) return;
+
+        int weight = (cols.Length >= 9 && int.TryParse(cols[8].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) && w > 0) ? w : 1;
+        result.TotalSamples += weight;
+        result.PerTidSamples[tid] = result.PerTidSamples.TryGetValue(tid, out int tc) ? tc + weight : weight;
+
+        if (!result.PerTidStartModule.ContainsKey(tid))
+        {
+            string startImg = cols[6].Trim();
+            int sbang = startImg.IndexOf('!');
+            string startMod = (sbang > 0 ? startImg.Substring(0, sbang) : startImg).Trim().Trim('"');
+            if (!string.IsNullOrEmpty(startMod) && !startMod.Equals("Unknown", StringComparison.OrdinalIgnoreCase) && !startMod.Equals("***unknown***", StringComparison.OrdinalIgnoreCase))
+                result.PerTidStartModule[tid] = startMod;
+        }
+
+        string imgFunc = cols[7].Trim();
+        string mod = null;
+        string sym = null;
+
+        if (caves != null)
+        {
+            for (int i = 0; i < caves.Count; i++)
+            {
+                if (ip >= caves[i].Start && ip < caves[i].End)
+                {
+                    mod = "NativeCaves";
+                    sym = caves[i].Name;
+                    break;
+                }
+            }
+        }
+
+        if (mod == null)
+        {
+            if (upBase != 0 && ip >= upBase && ip < upEnd)
+            {
+                ulong rvaBucket = (ip - upBase) & ~0xFFUL;
+                mod = "UnityPlayer.dll";
+                sym = $"0x{rvaBucket:X7}";
+            }
+            else if (gaBase != 0 && ip >= gaBase && ip < gaEnd)
+            {
+                ulong rva = ip - gaBase;
+                mod = "GameAssembly.dll";
+                sym = CrashSymbolizer.TryResolveOfflineIl2CppRva(rva, null, out string resolved, out _) && !string.IsNullOrEmpty(resolved)
+                    ? resolved
+                    : $"0x{rva & ~0xFFUL:X7}";
+            }
+            else
+            {
+                int bang = imgFunc.IndexOf('!');
+                mod = (bang > 0 ? imgFunc.Substring(0, bang) : imgFunc).Trim().Trim('"');
+                if (string.IsNullOrEmpty(mod) || mod.Equals("Unknown", StringComparison.OrdinalIgnoreCase) || mod == "***unknown***")
+                    mod = ip >= 0xFFFF000000000000UL ? "Kernel" : "***unknown***";
+                string fn = bang > 0 && bang + 1 < imgFunc.Length ? imgFunc.Substring(bang + 1).Trim().Trim('"') : "";
+                sym = (!string.IsNullOrEmpty(fn) && fn != "***unknown***" && !fn.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
+                    ? fn
+                    : $"0x{ip & ~0xFFFUL:X}";
+            }
+        }
+
+        result.ModuleCounts[mod] = result.ModuleCounts.TryGetValue(mod, out int mc) ? mc + weight : weight;
+        var key = (mod, sym);
+        result.SymbolCounts[key] = result.SymbolCounts.TryGetValue(key, out int sc) ? sc + weight : weight;
+        if (trackPerSymbolThreads)
+        {
+            if (!result.SymbolTids.TryGetValue(key, out var set))
+            {
+                set = new HashSet<int>();
+                result.SymbolTids[key] = set;
+            }
+            set.Add(tid);
+        }
+    }
+
+    internal static MultiThreadSampledProfileResult AggregateSampledProfileLines(
+        IEnumerable<string> lines,
+        Func<int, string, int, bool> includePredicate,
+        ulong upBase,
+        ulong upEnd,
+        ulong gaBase,
+        ulong gaEnd,
+        List<(ulong Start, ulong End, string Name)> caves,
+        bool trackPerSymbolThreads)
+    {
+        var result = new MultiThreadSampledProfileResult();
+        foreach (string line in lines)
+            FeedSampledProfileLine(line, result, includePredicate, upBase, upEnd, gaBase, gaEnd, caves, trackPerSymbolThreads);
+        return result;
+    }
+
+    internal static string RenderMultiThreadProfileMarkdown(
+        string captureId,
+        string tidLabel,
+        bool isMultiThread,
+        int frameCountRaw,
+        int mainTid,
+        int renderTid,
+        List<EtwThreadCpuEntry> allProcessThreads,
+        HashSet<int> selectedTidsForCpu,
+        MultiThreadSampledProfileResult agg,
+        string symbolRegex,
+        string moduleFilter,
+        int topN)
+    {
+        int frameCount = Math.Max(1, frameCountRaw);
+        var cpuByTid = new Dictionary<int, EtwThreadCpuEntry>();
+        double totalProcCpuMs = 0.0;
+        if (allProcessThreads != null)
+        {
+            foreach (var th in allProcessThreads)
+            {
+                cpuByTid[th.Tid] = th;
+                totalProcCpuMs += th.CpuMs;
+            }
+        }
+
+        double selectedCpuMs = 0.0;
+        if (selectedTidsForCpu != null)
+        {
+            foreach (int tid in selectedTidsForCpu)
+            {
+                if (cpuByTid.TryGetValue(tid, out var th))
+                    selectedCpuMs += th.CpuMs;
+            }
+        }
+        else
+        {
+            foreach (int tid in agg.PerTidSamples.Keys)
+            {
+                if (cpuByTid.TryGetValue(tid, out var th))
+                    selectedCpuMs += th.CpuMs;
+            }
+        }
+
+        var sb = new StringBuilder(3072);
+        sb.Append($"# ETW Thread Profile: `{captureId}` - {tidLabel}\n\n");
+        if (isMultiThread)
+        {
+            int activeThreads = Math.Max(agg.PerTidSamples.Count, selectedTidsForCpu?.Count ?? 0);
+            sb.Append($"- **Active Threads**: `{activeThreads}` | **Frames**: `{frameCountRaw:N0}` | **Total Samples**: `{agg.TotalSamples:N0}` (`{(double)agg.TotalSamples / frameCount:F3}/fr`)\n");
+            if (totalProcCpuMs > 0)
+            {
+                double selPct = selectedCpuMs * 100.0 / totalProcCpuMs;
+                sb.Append($"- **Selected CSwitch CPU**: `{selectedCpuMs:F1} ms` (`{selectedCpuMs / frameCount:F3} ms/fr`, `{selPct:F1}%` of process) | **Total Process CPU**: `{totalProcCpuMs:F1} ms` (`{totalProcCpuMs / frameCount:F3} ms/fr`)\n");
+            }
+            sb.Append('\n');
+        }
+        else
+        {
+            sb.Append($"- **Total Samples**: `{agg.TotalSamples:N0}` | **Frames**: `{frameCountRaw:N0}` | **Samples/frame**: `{(double)agg.TotalSamples / frameCount:F3}`");
+            if (selectedCpuMs > 0)
+                sb.Append($" | **CSwitch CPU**: `{selectedCpuMs:F1} ms` (`{selectedCpuMs / frameCount:F3} ms/fr`)");
+            sb.Append("\n\n");
+        }
+
+        if (agg.TotalSamples == 0)
+        {
+            sb.Append("_No SampledProfile events found for the selected thread(s) in trace.etl._\n");
+            return sb.ToString();
+        }
+
+        if (isMultiThread)
+        {
+            var allTids = new HashSet<int>(agg.PerTidSamples.Keys);
+            if (selectedTidsForCpu != null)
+            {
+                foreach (int t in selectedTidsForCpu)
+                    if (cpuByTid.TryGetValue(t, out var ce) && ce.CpuMs >= 1.0)
+                        allTids.Add(t);
+            }
+
+            var threadRows = allTids.Select(tid =>
+            {
+                cpuByTid.TryGetValue(tid, out var csw);
+                agg.PerTidSamples.TryGetValue(tid, out int smp);
+                agg.PerTidStartModule.TryGetValue(tid, out string startMod);
+                string role = tid == mainTid ? "MainThread"
+                    : tid == renderTid ? "RenderThread"
+                    : (!string.IsNullOrEmpty(startMod) ? $"Worker ({startMod})" : "Worker");
+                return (Tid: tid, Role: role, CpuMs: csw?.CpuMs ?? 0.0, Pct: csw?.PctOfProcess ?? 0.0, Samples: smp);
+            })
+            .OrderByDescending(x => x.CpuMs > 0 ? x.CpuMs : x.Samples)
+            .ToList();
+
+            int threadLimit = Math.Max(topN, 16);
+            sb.Append("## Per-Thread CPU & Sample Breakdown\n\n| TID | Role | CSwitch CPU ms | ms/fr | % Process | Samples | Samples/fr |\n|---:|---|---:|---:|---:|---:|---:|\n");
+            foreach (var r in threadRows.Take(threadLimit))
+            {
+                sb.Append($"| {r.Tid} | {r.Role} | {r.CpuMs:F1} | {r.CpuMs / frameCount:F3} | {r.Pct:F1}% | {r.Samples:N0} | {(double)r.Samples / frameCount:F3} |\n");
+            }
+            double sumCpu = threadRows.Sum(x => x.CpuMs);
+            double sumPct = totalProcCpuMs > 0 ? sumCpu * 100.0 / totalProcCpuMs : 0.0;
+            sb.Append($"| **Total ({threadRows.Count} threads)** | | **{sumCpu:F1}** | **{sumCpu / frameCount:F3}** | **{sumPct:F1}%** | **{agg.TotalSamples:N0}** | **{(double)agg.TotalSamples / frameCount:F3}** |\n\n");
+        }
+
+        var symRx = !string.IsNullOrEmpty(symbolRegex) ? new Regex(symbolRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled, UserRegexTimeout) : null;
+        string pctColHeader = isMultiThread ? "% Selected" : "% Thread";
+
+        sb.Append($"## Exclusive by Module\n\n| Module | Samples | Samples/fr | {pctColHeader} |\n|---|---:|---:|---:|\n");
+        int modsShown = 0;
+        int modLimit = Math.Max(topN, 20);
+        foreach (var kv in agg.ModuleCounts.OrderByDescending(x => x.Value))
+        {
+            if (!string.IsNullOrEmpty(moduleFilter) && kv.Key.IndexOf(moduleFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+            sb.Append($"| `{kv.Key}` | {kv.Value:N0} | {(double)kv.Value / frameCount:F3} | {kv.Value * 100.0 / agg.TotalSamples:F2}% |\n");
+            if (++modsShown >= modLimit) break;
+        }
+
+        if (isMultiThread)
+            sb.Append($"\n## Top Exclusive Hotspots (256B RVA Buckets / Caves / IL2CPP)\n\n| Module!Symbol | Samples | Samples/fr | {pctColHeader} | Threads |\n|---|---:|---:|---:|---:|\n");
+        else
+            sb.Append($"\n## Top Exclusive Hotspots (256B RVA Buckets / Caves / IL2CPP)\n\n| Module!Symbol | Samples | Samples/fr | {pctColHeader} |\n|---|---:|---:|---:|\n");
+
+        int shown = 0;
+        foreach (var kv in agg.SymbolCounts.OrderByDescending(x => x.Value))
+        {
+            if (!string.IsNullOrEmpty(moduleFilter) && kv.Key.Mod.IndexOf(moduleFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+            string full = $"{kv.Key.Mod}!{kv.Key.Sym}";
+            if (symRx != null && !symRx.IsMatch(full)) continue;
+            if (isMultiThread)
+            {
+                int tCount = agg.SymbolTids.TryGetValue(kv.Key, out var tset) ? tset.Count : 0;
+                sb.Append($"| `{full}` | {kv.Value:N0} | {(double)kv.Value / frameCount:F3} | {kv.Value * 100.0 / agg.TotalSamples:F2}% | {tCount} |\n");
+            }
+            else
+            {
+                sb.Append($"| `{full}` | {kv.Value:N0} | {(double)kv.Value / frameCount:F3} | {kv.Value * 100.0 / agg.TotalSamples:F2}% |\n");
+            }
+            if (++shown >= topN) break;
+        }
+        return sb.ToString();
+    }
+
     private static string QueryButterflyForTid(CaptureHandle cap, string tidSelector, string symbolRegex, string moduleFilter, int topN)
     {
         string xperf = HostPaths.FindXperfExe();
@@ -1490,55 +1819,104 @@ internal static class WaitsAndExplainEngine
             return $"Cannot query --tid '{tidSelector}' for '{cap.CaptureId}': failed to materialize trace.etl.\n";
 
         var (_, _, mainTid, renderTid) = ReadEtwAlignment(cap);
-        int targetTid = 0;
-        string tidLabel = tidSelector;
+        int pid = ReadCapturePid(cap);
+        var allProcessThreads = QueryEtwThreadCpu(etlPath, pid > 0 ? pid : null, out _);
+        if (pid <= 0 && allProcessThreads.Count > 0) pid = allProcessThreads[0].Pid;
+        if (mainTid <= 0 && allProcessThreads.Count > 0) mainTid = allProcessThreads[0].Tid;
 
-        if (tidSelector.Equals("render", StringComparison.OrdinalIgnoreCase))
+        // Resolve RenderThread TID if not recorded in alignment/status (needed for 'render' and 'workers')
+        if (renderTid <= 0)
         {
-            if (renderTid > 0)
+            using var bfDoc = cap.ReadJson("etw_butterfly.json");
+            if (bfDoc != null && bfDoc.RootElement.TryGetProperty("threads", out var thArr) && thArr.ValueKind == JsonValueKind.Array)
             {
-                targetTid = renderTid;
-            }
-            else
-            {
-                // Fall back to hottest non-MainThread worker from etw_butterfly.json or CSwitch rollup
-                using var bfDoc = cap.ReadJson("etw_butterfly.json");
-                if (bfDoc != null && bfDoc.RootElement.TryGetProperty("threads", out var thArr) && thArr.ValueKind == JsonValueKind.Array)
+                double bestCpu = -1;
+                foreach (var item in thArr.EnumerateArray())
                 {
-                    double bestCpu = -1;
-                    foreach (var item in thArr.EnumerateArray())
-                    {
-                        if (item.ValueKind != JsonValueKind.Object) continue;
-                        int tid = item.TryGetProperty("tid", out var tp) && tp.TryGetInt32(out int tv) ? tv : 0;
-                        string role = item.TryGetProperty("role", out var rp) ? (rp.GetString() ?? "") : "";
-                        double cpu = TryReadNum(item, "cpu_ms", "total_ms");
-                        if (tid <= 0 || tid == mainTid || role.Equals("MainThread", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (role.Contains("Render", StringComparison.OrdinalIgnoreCase)) { targetTid = tid; break; }
-                        if (cpu > bestCpu) { bestCpu = cpu; targetTid = tid; }
-                    }
-                }
-                if (targetTid <= 0)
-                {
-                    int pid = ReadCapturePid(cap);
-                    var threads = QueryEtwThreadCpu(etlPath, pid > 0 ? pid : null, out _);
-                    var cand = threads.FirstOrDefault(t => t.Tid != mainTid);
-                    if (cand != null) targetTid = cand.Tid;
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    int tid = item.TryGetProperty("tid", out var tp) && tp.TryGetInt32(out int tv) ? tv : 0;
+                    string role = item.TryGetProperty("role", out var rp) ? (rp.GetString() ?? "") : "";
+                    double cpu = TryReadNum(item, "cpu_ms", "total_ms");
+                    if (tid <= 0 || tid == mainTid || role.Equals("MainThread", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (role.Contains("Render", StringComparison.OrdinalIgnoreCase)) { renderTid = tid; break; }
+                    if (cpu > bestCpu) { bestCpu = cpu; renderTid = tid; }
                 }
             }
-            tidLabel = $"RenderThread (TID {targetTid})";
+            if (renderTid <= 0)
+            {
+                var cand = allProcessThreads.FirstOrDefault(t => t.Tid != mainTid);
+                if (cand != null) renderTid = cand.Tid;
+            }
         }
-        else if (int.TryParse(tidSelector, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedTid) && parsedTid > 0)
+
+        bool isAll = tidSelector.Equals("all", StringComparison.OrdinalIgnoreCase);
+        bool isWorkers = tidSelector.Equals("workers", StringComparison.OrdinalIgnoreCase);
+        bool isRender = tidSelector.Equals("render", StringComparison.OrdinalIgnoreCase);
+        var explicitTids = new HashSet<int>();
+        string tidLabel;
+        bool isMultiThread;
+
+        if (isAll)
         {
-            targetTid = parsedTid;
-            tidLabel = $"TID {targetTid}";
+            tidLabel = pid > 0 ? $"All Process Threads (PID {pid})" : "All Process Threads";
+            isMultiThread = true;
+        }
+        else if (isWorkers)
+        {
+            tidLabel = $"All Worker Threads (excl. MainThread {mainTid} & RenderThread {renderTid})";
+            isMultiThread = true;
+        }
+        else if (isRender)
+        {
+            if (renderTid <= 0)
+                return $"Could not resolve thread '{tidSelector}' in '{cap.CaptureId}'.\n";
+            explicitTids.Add(renderTid);
+            tidLabel = $"RenderThread (TID {renderTid})";
+            isMultiThread = false;
         }
         else
         {
-            return $"Invalid --tid '{tidSelector}'. Expected 'main', 'render', or a positive numeric TID.\n";
+            string[] parts = tidSelector.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (parts.Length == 0)
+                return $"Invalid --tid '{tidSelector}'. Expected 'main', 'render', 'workers', 'all', or positive numeric TID(s).\n";
+            foreach (string p in parts)
+            {
+                if (!int.TryParse(p, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedTid) || parsedTid <= 0)
+                    return $"Invalid --tid '{tidSelector}'. Expected 'main', 'render', 'workers', 'all', or positive numeric TID(s).\n";
+                explicitTids.Add(parsedTid);
+            }
+            isMultiThread = explicitTids.Count > 1;
+            tidLabel = isMultiThread
+                ? $"Selected Threads ({string.Join(", ", explicitTids.OrderBy(x => x))})"
+                : $"TID {explicitTids.First()}";
         }
 
-        if (targetTid <= 0)
-            return $"Could not resolve thread '{tidSelector}' in '{cap.CaptureId}'.\n";
+        var pidTids = new HashSet<int>(allProcessThreads.Select(t => t.Tid));
+        HashSet<int> selectedTidsForCpu = null;
+        Func<int, string, int, bool> includePredicate;
+
+        if (isAll)
+        {
+            selectedTidsForCpu = new HashSet<int>(pidTids);
+            includePredicate = (tid, procName, rowPid) =>
+                (pid > 0 && rowPid == pid)
+                || pidTids.Contains(tid)
+                || (pid <= 0 && procName.StartsWith("EscapeFromTarkov", StringComparison.OrdinalIgnoreCase));
+        }
+        else if (isWorkers)
+        {
+            selectedTidsForCpu = new HashSet<int>(pidTids.Where(t => t != mainTid && t != renderTid));
+            includePredicate = (tid, procName, rowPid) =>
+                tid != mainTid && tid != renderTid && (
+                    (pid > 0 && rowPid == pid)
+                    || pidTids.Contains(tid)
+                    || (pid <= 0 && procName.StartsWith("EscapeFromTarkov", StringComparison.OrdinalIgnoreCase)));
+        }
+        else
+        {
+            selectedTidsForCpu = explicitTids;
+            includePredicate = (tid, _, _) => explicitTids.Contains(tid);
+        }
 
         // Load registered NativeCaves + UnityPlayer/GameAssembly module bases from capture snapshots.
         // Prefer standalone snapshots/il2cpp.json -> symbol_resolver first (works without EngineFixes),
@@ -1629,101 +2007,24 @@ internal static class WaitsAndExplainEngine
         catch { }
 
         var frames = cap.ReadFrames();
-        int frameCount = Math.Max(1, frames.Count);
-
-        var modCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var symCounts = new Dictionary<(string Mod, string Sym), int>();
-        int totalSamples = 0;
-        string tidStr = targetTid.ToString(CultureInfo.InvariantCulture);
-
+        var agg = new MultiThreadSampledProfileResult();
         string args = $"-quiet -tle -i \"{etlPath}\" -a dumper -provider {KernelPerfInfoProviderGuid}";
         RunProcessStreamingUtf8Safe(xperf, args, line =>
-        {
-            ReadOnlySpan<char> trimmed = line.AsSpan().TrimStart();
-            if (!trimmed.StartsWith("SampledProfile,", StringComparison.Ordinal)) return;
-            string[] cols = trimmed.ToString().Split(',');
-            if (cols.Length < 8) return;
-            if (!cols[3].Trim().Equals(tidStr, StringComparison.Ordinal)) return;
-            if (!TryParseHexU64(cols[4].Trim(), out ulong ip)) return;
+            FeedSampledProfileLine(line, agg, includePredicate, upBase, upEnd, gaBase, gaEnd, caves, isMultiThread));
 
-            int weight = (cols.Length >= 9 && int.TryParse(cols[8].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) && w > 0) ? w : 1;
-            totalSamples += weight;
-            string imgFunc = cols[7].Trim();
-            string mod;
-            string sym;
-
-            bool matchedCave = false;
-            for (int i = 0; i < caves.Count; i++)
-            {
-                if (ip >= caves[i].Start && ip < caves[i].End)
-                {
-                    mod = "NativeCaves";
-                    sym = caves[i].Name;
-                    matchedCave = true;
-                    modCounts[mod] = modCounts.TryGetValue(mod, out int mc) ? mc + weight : weight;
-                    symCounts[(mod, sym)] = symCounts.TryGetValue((mod, sym), out int sc) ? sc + weight : weight;
-                    break;
-                }
-            }
-            if (matchedCave) return;
-
-            if (upBase != 0 && ip >= upBase && ip < upEnd)
-            {
-                ulong rvaBucket = (ip - upBase) & ~0xFFUL;
-                mod = "UnityPlayer.dll";
-                sym = $"0x{rvaBucket:X7}";
-            }
-            else if (gaBase != 0 && ip >= gaBase && ip < gaEnd)
-            {
-                ulong rva = ip - gaBase;
-                mod = "GameAssembly.dll";
-                sym = CrashSymbolizer.TryResolveOfflineIl2CppRva(rva, null, out string resolved, out _) && !string.IsNullOrEmpty(resolved)
-                    ? resolved
-                    : $"0x{rva & ~0xFFUL:X7}";
-            }
-            else
-            {
-                int bang = imgFunc.IndexOf('!');
-                mod = bang > 0 ? imgFunc.Substring(0, bang).Trim() : imgFunc;
-                if (string.IsNullOrEmpty(mod) || mod == "***unknown***")
-                    mod = ip >= 0xFFFF000000000000UL ? "Kernel" : "***unknown***";
-                string fn = bang > 0 && bang + 1 < imgFunc.Length ? imgFunc.Substring(bang + 1).Trim() : "";
-                sym = (!string.IsNullOrEmpty(fn) && fn != "***unknown***") ? fn : $"0x{ip & ~0xFFFUL:X}";
-            }
-
-            modCounts[mod] = modCounts.TryGetValue(mod, out int m2) ? m2 + weight : weight;
-            symCounts[(mod, sym)] = symCounts.TryGetValue((mod, sym), out int s2) ? s2 + weight : weight;
-        });
-
-        var sb = new StringBuilder(2048);
-        sb.Append($"# ETW Thread Profile: `{cap.CaptureId}` - {tidLabel}\n\n");
-        sb.Append($"- **Total Samples**: `{totalSamples:N0}` | **Frames**: `{frames.Count:N0}` | **Samples/frame**: `{(double)totalSamples / frameCount:F3}`\n\n");
-        if (totalSamples == 0)
-        {
-            sb.Append("_No SampledProfile events found for this TID in trace.etl._\n");
-            return sb.ToString();
-        }
-
-        var symRx = !string.IsNullOrEmpty(symbolRegex) ? new Regex(symbolRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled, UserRegexTimeout) : null;
-
-        sb.Append("## Exclusive by Module\n\n| Module | Samples | Samples/fr | % Thread |\n|---|---:|---:|---:|\n");
-        foreach (var kv in modCounts.OrderByDescending(x => x.Value))
-        {
-            if (!string.IsNullOrEmpty(moduleFilter) && kv.Key.IndexOf(moduleFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
-            sb.Append($"| `{kv.Key}` | {kv.Value:N0} | {(double)kv.Value / frameCount:F3} | {kv.Value * 100.0 / totalSamples:F2}% |\n");
-        }
-
-        sb.Append("\n## Top Exclusive Hotspots (256B RVA Buckets / Caves / IL2CPP)\n\n| Module!Symbol | Samples | Samples/fr | % Thread |\n|---|---:|---:|---:|\n");
-        int shown = 0;
-        foreach (var kv in symCounts.OrderByDescending(x => x.Value))
-        {
-            if (!string.IsNullOrEmpty(moduleFilter) && kv.Key.Mod.IndexOf(moduleFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
-            string full = $"{kv.Key.Mod}!{kv.Key.Sym}";
-            if (symRx != null && !symRx.IsMatch(full)) continue;
-            sb.Append($"| `{full}` | {kv.Value:N0} | {(double)kv.Value / frameCount:F3} | {kv.Value * 100.0 / totalSamples:F2}% |\n");
-            if (++shown >= topN) break;
-        }
-        return sb.ToString();
+        return RenderMultiThreadProfileMarkdown(
+            cap.CaptureId,
+            tidLabel,
+            isMultiThread,
+            frames.Count,
+            mainTid,
+            renderTid,
+            allProcessThreads,
+            selectedTidsForCpu,
+            agg,
+            symbolRegex,
+            moduleFilter,
+            topN);
     }
 
     private static bool TryParseHexU64(string raw, out ulong val)
@@ -1735,7 +2036,7 @@ internal static class WaitsAndExplainEngine
         return ulong.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out val);
     }
 
-    private static void RenderThreadCpuTable(StringBuilder sb, JsonElement arr, int topN)
+    private static void RenderThreadCpuTable(StringBuilder sb, JsonElement arr, int topN, int frameCount = 0)
     {
         var rows = new List<(int Tid, string Role, double CpuMs, double Pct)>();
         foreach (var item in arr.EnumerateArray())
@@ -1749,11 +2050,29 @@ internal static class WaitsAndExplainEngine
         }
         if (rows.Count == 0) return;
 
-        sb.Append("## Top Process Threads (CSwitch CPU)\n\n| TID | Role | CPU ms | % Process |\n|---:|---|---:|---:|\n");
-        foreach (var row in rows.OrderByDescending(x => x.CpuMs).Take(topN))
-            sb.Append("| ").Append(row.Tid).Append(" | ").Append(row.Role).Append(" | ")
-              .Append(row.CpuMs.ToString("F1")).Append(" | ").Append(row.Pct.ToString("F1")).Append("% |\n");
-        sb.Append('\n');
+        var top = rows.OrderByDescending(x => x.CpuMs).Take(topN).ToList();
+        double sumMs = top.Sum(x => x.CpuMs);
+        double sumPct = top.Sum(x => x.Pct);
+        if (frameCount > 0)
+        {
+            sb.Append("## Top Process Threads (CSwitch CPU)\n\n| TID | Role | CPU ms | ms/fr | % Process |\n|---:|---|---:|---:|---:|\n");
+            foreach (var row in top)
+                sb.Append("| ").Append(row.Tid).Append(" | ").Append(row.Role).Append(" | ")
+                  .Append(row.CpuMs.ToString("F1")).Append(" | ").Append((row.CpuMs / frameCount).ToString("F3"))
+                  .Append(" | ").Append(row.Pct.ToString("F1")).Append("% |\n");
+            sb.Append("| **Total (top ").Append(top.Count).Append(")** | | **").Append(sumMs.ToString("F1"))
+              .Append("** | **").Append((sumMs / frameCount).ToString("F3")).Append("** | **")
+              .Append(sumPct.ToString("F1")).Append("%** |\n\n");
+        }
+        else
+        {
+            sb.Append("## Top Process Threads (CSwitch CPU)\n\n| TID | Role | CPU ms | % Process |\n|---:|---|---:|---:|\n");
+            foreach (var row in top)
+                sb.Append("| ").Append(row.Tid).Append(" | ").Append(row.Role).Append(" | ")
+                  .Append(row.CpuMs.ToString("F1")).Append(" | ").Append(row.Pct.ToString("F1")).Append("% |\n");
+            sb.Append("| **Total (top ").Append(top.Count).Append(")** | | **").Append(sumMs.ToString("F1"))
+              .Append("** | **").Append(sumPct.ToString("F1")).Append("%** |\n\n");
+        }
     }
 
     private static void RenderModuleTable(StringBuilder sb, JsonElement root, string prop, string title, string modFilter, int topN)
@@ -1857,10 +2176,10 @@ internal static class WaitsAndExplainEngine
             sb.Append(")\n");
 
             if (showCallers && h.TryGetProperty("callers", out var cl) && cl.ValueKind == JsonValueKind.Array)
-                foreach (var c in cl.EnumerateArray().Take(6))
+                foreach (var c in cl.EnumerateArray().Take(8))
                     sb.Append("  - caller: `").Append(FormatButterflyNeighbor(c)).Append("`\n");
             if (showCallees && h.TryGetProperty("callees", out var ce) && ce.ValueKind == JsonValueKind.Array)
-                foreach (var c in ce.EnumerateArray().Take(6))
+                foreach (var c in ce.EnumerateArray().Take(8))
                     sb.Append("  - callee: `").Append(FormatButterflyNeighbor(c)).Append("`\n");
         }
         sb.Append('\n');

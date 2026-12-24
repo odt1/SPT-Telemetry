@@ -99,6 +99,8 @@ UnityEngine.QualitySettings.shadowDistance
 # Deep Windows ETW CPU + CoreCLR JIT/Loader + Intel PresentMon capture (Administrator PowerShell)
 .\telem.exe capture --duration 15 --tag streets_etw --wpr --presentmon
 .\telem.exe butterfly latest --tid render --top 25
+.\telem.exe butterfly latest --tid workers --top 25
+.\telem.exe butterfly latest --tid all --top 25
 ```
 
 ### 4. Plug Your Own Mod Into Telemetry (`TelemetryBus`)

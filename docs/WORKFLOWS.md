@@ -224,8 +224,10 @@ When analyzing native hotspots in `UnityPlayer.dll` or `GameAssembly.dll`, pair 
    ```powershell
    .\telem.exe butterfly latest --module IL2CPP --top 20
    .\telem.exe butterfly latest --tid render --top 25
+   .\telem.exe butterfly latest --tid workers --top 25
+   .\telem.exe butterfly latest --tid all --top 25
    .\telem.exe butterfly latest --module UnityPlayer --callers --callees
    .\telem.exe waits latest --tid main
    .\telem.exe explain latest --top 5
    ```
-   `telem.exe` splits `GameAssembly.dll` into `IL2CPP:<Assembly>` buckets and `***unknown***` into CoreCLR/NativeCave buckets independently with zero double-counting, supports `--tid render` (or any numeric TID) for fast ~2 s per-frame-normalized RenderThread / worker breakdowns (resolving registered `NativeCaves`, `UnityPlayer.dll` 256B RVA buckets, and offline `GameAssembly.dll` IL2CPP RVAs), and always passes `-quiet` and strictly offline `_NT_SYMBOL_PATH` (`srv*C:\symbols`) to `xperf`.
+   `telem.exe` splits `GameAssembly.dll` into `IL2CPP:<Assembly>` buckets and `***unknown***` into CoreCLR/NativeCave buckets independently with zero double-counting, resolves stripped native and IL2CPP caller/callee chains via `SN` anchors, supports `--tid render`, `--tid workers` (all non-Main/non-Render worker threads combined), `--tid all` (full process rollup with total `CSwitch CPU ms/fr`), or comma-separated numeric TIDs for fast ~2 s per-frame-normalized breakdowns (resolving registered `NativeCaves`, `UnityPlayer.dll` 256B RVA buckets, and offline `GameAssembly.dll` IL2CPP RVAs), and always passes `-quiet` and strictly offline `_NT_SYMBOL_PATH` (`srv*C:\symbols`) to `xperf`.

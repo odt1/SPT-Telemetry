@@ -51,7 +51,7 @@ Always run `doctor --json` and `caps --summary` first:
 | `diff` (`compare`) | `[<A>] [<B>] [--only perf,memory,mipstreaming,scene,configs,errors,hangs,harmony] [--guid g]` | Covariate-matched perf diff, Boehm/CoreCLR/pool/VRAM/config/error/Harmony diff |
 | `explain` (`spikes`) | `[<cap>] [--top 5] [--min-ms 30] [--frame N]` | Cross-references worst spikes across `frames.csv`, `events.jsonl`, `errors.json`, `hangs.json`, ETW, and CSwitch waits |
 | `waits` | `[<cap>] [--tid main\|render\|<id>] [--min-gap-ms 5] [--window-sec 5] [--frame N]` | Off-CPU ETW `CSwitch` + `ReadyThread` waker analysis from `trace.etl` (optional `xperf`) |
-| `butterfly` | `[<cap>] [--tid main\|render\|<TID>] [--symbol re] [--module sub] [--callers] [--callees]` | ETW CPU hotspot rollup from `etw_butterfly.json`, or `--tid render` / `<TID>` fast per-frame RenderThread breakdown directly from `trace.etl` |
+| `butterfly` | `[<cap>] [--tid main\|render\|workers\|all\|<TID>[,<TID>...]] [--symbol re] [--module sub] [--callers] [--callees]` | ETW CPU hotspot rollup from `etw_butterfly.json` (with resolved native/IL2CPP caller/callee chains), or `--tid render` / `workers` / `all` / `<TID>` fast per-frame thread & multi-worker breakdowns directly from `trace.etl` |
 | `logs` | `[<cap>] [--file all\|LogOutput\|Player\|Player-prev\|tushonka\|eft:*\|spt] [--grep re] [--around-frame N]` | Search logs inside `.zip`/dir without extraction |
 | `timeline` | `[<cap>] [--window f1:f2] [--last-sec N] [--limit 120]` | Merged event + bot/ragdoll/physics/GC/spike timeline |
 | `errors` | `[<cap>] [--filter re] [--exclude-noise] [--dedupe] [--since-frame F]` | Deduplicated errors prioritizing `COROUTINE_KILLED` and splitting throwing vs ancestor `DMD` patchers |

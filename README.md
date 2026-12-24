@@ -1,8 +1,10 @@
 # SPT-Telemetry
 
-> **v3.0 (`3.0.0-alpha.1`)** - Built for **SPT 5.0.x** (Unity `6000.5.7f1` IL2CPP, `BepInXDX` / BepInEx 6, CoreCLR `.NET 10`), with full backwards-compatible offline analysis for legacy SPT 4.1 bundles.
+> **v3.0 (`3.0.1`)** - Built for **SPT 5.0.x** (Unity `6000.5.7f1` IL2CPP, `BepInXDX` / BepInEx 6, CoreCLR `.NET 10`), with full backwards-compatible offline analysis for legacy SPT 4.1 bundles.
 
 One-button last-60-seconds bug reports, early-boot crash capture, microsecond performance profiling, live IL2CPP inspection, and automated A/B benchmarking for SPT 5.0 players and mod developers.
+
+> **Mod developers - start here**: Head straight to **[docs/EXAMPLES.md](docs/EXAMPLES.md)** for 12 practical, copy-ready real-world walkthroughs (live IL2CPP discovery and zero-restart C# prototyping, memory/wrapper leak hunting, player `.zip` triage, shader/GPU profiling, placebo-free A/B benchmarks, native x64 probing, multi-thread ETW, and `TelemetryBus` integration) before reading the reference docs below.
 
 ---
 
@@ -19,9 +21,11 @@ No extra apps, no runtimes, and no configuration needed:
 
 ---
 
-## For Mod Developers: 5-Minute Zero-Context Quickstart
+## For Mod Developers: Start With `docs/EXAMPLES.md`
 
-Extract `SPT-Telemetry-Host/telem.exe` anywhere on Windows x64. It is a single self-contained native executable (no Python, no .NET runtime, and no external packages required).
+**Best starting point**: Read **[docs/EXAMPLES.md](docs/EXAMPLES.md)** first. It walks through 12 complete, real-world scenarios showing everything `telem.exe` can do in practice (from zero-rebuild live IL2CPP prototyping and `UnityExplorerXDX` inspection to leak hunting, GPU pass profiling, native x64 probes, and plugging your own mod into `F10` reports).
+
+Extract `SPT-Telemetry-Host/telem.exe` anywhere on Windows x64. It is a single self-contained native executable (no Python, no .NET runtime, and no external packages required). Quick command cheat sheet below:
 
 ### 1. Offline Bug-Report & Crash Triage (Zero Game Connection Needed)
 

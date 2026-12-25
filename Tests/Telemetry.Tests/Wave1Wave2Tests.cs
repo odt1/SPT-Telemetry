@@ -169,6 +169,31 @@ internal static class Wave1Wave2Tests
         assert(!scrubbedLog.Contains("ffeeddccbbaa998877665544", StringComparison.OrdinalIgnoreCase), "FIKA connected peer ProfileId leaked");
         assert(!scrubbedLog.Contains("SECRET99", StringComparison.Ordinal), "FIKA Raid Code leaked");
 
+        // Cross-install sibling SPT roots (shared Player.log / server log) + /ws/session/<24hex>
+        string crossInstallLog = string.Join("\n", new[]
+        {
+            "[Geometry] Loading Concrete_block_04 from C:/Games/SPT5/EscapeFromTarkov_Data/StreamingAssets\\Acoustics\\foo.xrageo",
+            "[Info] Created new launch settings in C:\\Games\\SPT5\\SPT_Runtime\\user\\mods\\fika-server\\assets\\settings.json",
+            "[Info] [WebSocket Request] /ws/session/6b2aad57d2767585fc94978b",
+            "[Info] Sibling mod path E:\\My Games\\SPT-Dev\\BepInEx\\plugins\\Mod.dll"
+        });
+        var headlessCtx = new ScrubContext
+        {
+            UserProfileDir = @"C:\Users\Alice",
+            GameRootDir = @"C:\Games\SPT5FIKA",
+            ProfileId = "6b2dd957fe50cc5e8c5b57ed",
+            ProfileNickname = "headless_bot",
+            MachineName = "ALICE-RIG-01"
+        };
+        string scrubbedCross = PrivacyScrubber.ScrubText(crossInstallLog, headlessCtx, isJson: false);
+        assert(!scrubbedCross.Contains("C:/Games/SPT5/", StringComparison.OrdinalIgnoreCase), $"Sibling forward-slash SPT path leaked: {scrubbedCross}");
+        assert(!scrubbedCross.Contains(@"C:\Games\SPT5\", StringComparison.OrdinalIgnoreCase), $"Sibling backslash SPT path leaked: {scrubbedCross}");
+        assert(!scrubbedCross.Contains(@"E:\My Games\SPT-Dev\", StringComparison.OrdinalIgnoreCase), $"Sibling spaced SPT path leaked: {scrubbedCross}");
+        assert(!scrubbedCross.Contains("6b2aad57d2767585fc94978b", StringComparison.OrdinalIgnoreCase), $"Peer /ws/session/ ProfileId leaked: {scrubbedCross}");
+        assert(scrubbedCross.Contains("<SPT_ROOT>/EscapeFromTarkov_Data", StringComparison.Ordinal), "Sibling forward-slash path must normalize to <SPT_ROOT>/");
+        assert(scrubbedCross.Contains(@"<SPT_ROOT>\SPT_Runtime", StringComparison.Ordinal), "Sibling backslash path must normalize to <SPT_ROOT>\\");
+        assert(scrubbedCross.Contains("/ws/session/<PROFILE_ID>", StringComparison.Ordinal), "/ws/session/<24hex> must redact to /ws/session/<PROFILE_ID>");
+
         // ReDoS bound test: 20k spaces after Password must complete fast and still scrub following line
         string redosInput = "Password" + new string(' ', 20000) + "not_a_match\nAuthorization: Bearer topSecretJwt123456";
         var sw = Stopwatch.StartNew();
@@ -354,6 +379,24 @@ internal static class Wave1Wave2Tests
         string hangWatch = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "HangWatchdog.cs"));
         assert(hangWatch.Contains("capExceedsHitch", StringComparison.Ordinal),
             "HangWatchdog must suppress hitch sampling when targetFrameRate cap exceeds hitch threshold");
+        assert(hangWatch.Contains("if (Il2CppSymbolResolver.IsHeadlessRuntime()) return false;", StringComparison.Ordinal),
+            "HangWatchdog must skip DXGI/NVML queries consistently on headless runtimes");
+
+        string loopbackCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "LoopbackServer.cs"));
+        assert(loopbackCs.Contains("DefaultHeadlessListenPort = 7779", StringComparison.Ordinal)
+            && loopbackCs.Contains("ResolveEffectiveStartPort", StringComparison.Ordinal)
+            && loopbackCs.Contains("reservedHostWatchPort", StringComparison.Ordinal),
+            "LoopbackServer must default headless to port 7779 and skip reservedHostWatchPort during auto-stepping");
+
+        string raidCtrlCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RaidControlDomain.cs"));
+        assert(raidCtrlCs.Contains("IsHeadlessRaidStarted", StringComparison.Ordinal)
+            && raidCtrlCs.Contains("IsAbstractGameInRaid", StringComparison.Ordinal),
+            "RaidControlDomain must handle HeadlessGame status for is_loading and menu/leave_raid");
+
+        string mipCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "MipStreamingDomain.cs"));
+        assert(mipCs.Contains("status == GameStatus.Started && Il2CppSymbolResolver.IsHeadlessRuntime()", StringComparison.Ordinal)
+            && mipCs.Contains("!isHeadless && gpuVramMb > 0", StringComparison.Ordinal),
+            "MipStreamingDomain must clear is_loading once HeadlessGame starts and guard VRAM fallback on headless");
 
         string botsDomain = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "BotsDomain.cs"));
         assert(botsDomain.Contains("IsObservedAI", StringComparison.Ordinal),
@@ -372,5 +415,7 @@ internal static class Wave1Wave2Tests
             "hangwatch_nprobe.c must use ReadProcessMemory for DEREF1/DEREF2");
         assert(nprobeC.Contains("InterlockedExchange(&g_nprobe.active, 2)", StringComparison.Ordinal),
             "hangwatch_nprobe.c must keep sticky active=2 state on failed OdtNProbe_Stop revert");
+        assert(nprobeC.Contains("0x7FE00000ULL", StringComparison.Ordinal) && nprobeC.Contains("far_cave", StringComparison.Ordinal) && nprobeC.Contains("use_far_cave", StringComparison.Ordinal),
+            "hangwatch_nprobe.c must search full +/-2046 MB near-RIP window and support 14-byte FF 25 far-cave fallback");
     }
 }

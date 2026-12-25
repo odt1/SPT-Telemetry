@@ -69,7 +69,7 @@ internal static class TelemetryConfig
             "Listen Port",
             7777,
             new ConfigDescription(
-                "Loopback HTTP port on 127.0.0.1 used when 'Enable HTTP Control Plane' is enabled.",
+                "Loopback HTTP port on 127.0.0.1 used when 'Enable HTTP Control Plane' is enabled (headless instances default to 7779 and auto-step if occupied so the game client keeps 7777).",
                 new AcceptableValueRange<int>(1, 65535)));
 
         HostWatchPort = config.Bind(

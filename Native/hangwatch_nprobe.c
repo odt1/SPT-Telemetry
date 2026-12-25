@@ -26,9 +26,9 @@
 #define NPROBE_HIST_BUCKETS     24u
 #define NPROBE_TOP_SLOTS        16u
 #define NPROBE_TID_SLOTS        16u
-#define NPROBE_MAX_STOLEN       24u
+#define NPROBE_MAX_STOLEN       32u
 #define NPROBE_MAX_EXPECTED     32u
-#define NPROBE_CAVE_STRIDE      384u
+#define NPROBE_CAVE_STRIDE      512u
 #define NPROBE_PATCH_MAX_TRIES  32u
 #define NPROBE_PATCH_FIXPOINT   8u
 #define NPROBE_STACK_THREADS    256u
@@ -95,6 +95,7 @@ typedef struct NProbeSiteRuntime {
     uint8_t *cave_base;
     uint8_t *cave_entry;
     size_t   cave_size;
+    uint8_t  is_far_cave;
 
     volatile LONG64 in_flight;
     volatile LONG64 total_calls;
@@ -123,6 +124,9 @@ typedef struct NProbeState {
 } NProbeState;
 
 static NProbeState g_nprobe = { .lock = SRWLOCK_INIT };
+#ifdef ODT_HANG_TEST
+static int g_nprobe_force_far_cave = 0;
+#endif
 
 // -----------------------------------------------------------------------------
 // Compact x86-64 instruction-length & relocation decoder
@@ -671,7 +675,7 @@ static int nprobe_stw_execute(
 }
 
 // -----------------------------------------------------------------------------
-// Near-RIP RW -> RX cave allocator (within +/- 1.5 GB of target site)
+// Near-RIP RW -> RX cave allocator (within +/- 2046 MB of target site)
 // -----------------------------------------------------------------------------
 
 static uint8_t *nprobe_alloc_near_rip(uintptr_t target, size_t size) {
@@ -681,35 +685,57 @@ static uint8_t *nprobe_alloc_near_rip(uintptr_t target, size_t size) {
     if (gran < 0x10000u) gran = 0x10000u;
     size = (size + gran - 1u) & ~(gran - 1u);
 
-    const uintptr_t max_dist = 0x60000000ULL; // 1.5 GB (safe margin inside +/-2 GB rel32)
+    const uintptr_t max_dist = 0x7FE00000ULL; // 2046 MB (full +/-2 GB rel32 reach with 2 MB margin)
     uintptr_t min_addr = (target > max_dist) ? (target - max_dist) : 0x10000u;
-    uintptr_t max_addr = target + max_dist;
+    uintptr_t max_addr = (target <= UINTPTR_MAX - max_dist) ? (target + max_dist) : UINTPTR_MAX;
     if (min_addr < (uintptr_t)si.lpMinimumApplicationAddress)
         min_addr = (uintptr_t)si.lpMinimumApplicationAddress;
     if (max_addr > (uintptr_t)si.lpMaximumApplicationAddress)
         max_addr = (uintptr_t)si.lpMaximumApplicationAddress;
+    if (max_addr <= min_addr || (max_addr - min_addr) < size)
+        return NULL;
 
     // Scan upward from target first, then downward
     for (int dir = 0; dir < 2; ++dir) {
         uintptr_t probe = (dir == 0)
-            ? ((target + gran) & ~(gran - 1u))
+            ? ((target <= UINTPTR_MAX - gran) ? ((target + gran) & ~(gran - 1u)) : max_addr)
             : ((target > gran) ? ((target - gran) & ~(gran - 1u)) : 0u);
-        while ((dir == 0 && probe + size <= max_addr) || (dir == 1 && probe >= min_addr)) {
+        while ((dir == 0 && probe < max_addr && (max_addr - probe) >= size) ||
+               (dir == 1 && probe >= min_addr)) {
             MEMORY_BASIC_INFORMATION mbi;
             if (VirtualQuery((LPCVOID)probe, &mbi, sizeof(mbi)) == 0) break;
             if (mbi.State == MEM_FREE) {
-                uintptr_t region_start = ((uintptr_t)mbi.BaseAddress + gran - 1u) & ~(gran - 1u);
-                uintptr_t region_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+                uintptr_t region_start = (uintptr_t)mbi.BaseAddress;
+                uintptr_t region_end = (mbi.RegionSize <= UINTPTR_MAX - region_start)
+                    ? (region_start + mbi.RegionSize)
+                    : max_addr;
+                if (region_start < min_addr) region_start = min_addr;
+                if (region_end > max_addr) region_end = max_addr;
+                region_start = (region_start + gran - 1u) & ~(gran - 1u);
                 if (region_end > region_start && (region_end - region_start) >= size) {
-                    uintptr_t cand = (dir == 0) ? region_start : ((region_end - size) & ~(gran - 1u));
-                    if (cand >= min_addr && cand + size <= max_addr) {
-                        void *mem = VirtualAlloc((LPVOID)cand, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-                        if (mem) return (uint8_t *)mem;
+                    uintptr_t max_cand = (region_end - size) & ~(gran - 1u);
+                    // Try up to 8 stepped 64 KB candidates within the free region in case of transient races
+                    for (int attempt = 0; attempt < 8; ++attempt) {
+                        uintptr_t step = (uintptr_t)attempt * gran;
+                        uintptr_t cand;
+                        if (dir == 0) {
+                            if (step > max_cand - region_start) break;
+                            cand = region_start + step;
+                        } else {
+                            if (step > max_cand - region_start) break;
+                            cand = max_cand - step;
+                        }
+                        if (cand >= min_addr && cand <= max_addr && (max_addr - cand) >= size) {
+                            void *mem = VirtualAlloc((LPVOID)cand, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                            if (mem) return (uint8_t *)mem;
+                        }
                     }
                 }
             }
             if (dir == 0) {
-                uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+                uintptr_t base = (uintptr_t)mbi.BaseAddress;
+                if (mbi.RegionSize == 0u || mbi.RegionSize > UINTPTR_MAX - base) break;
+                uintptr_t next = base + mbi.RegionSize;
                 if (next <= probe) break;
                 probe = (next + gran - 1u) & ~(gran - 1u);
             } else {
@@ -1017,21 +1043,33 @@ static size_t nprobe_emit_trampoline(
             memcpy(&orig_rel, site->orig_bytes + src_off + rel_off, 4u);
             intptr_t abs_target = (intptr_t)(site->site_addr + src_off + ii->len) + (intptr_t)orig_rel;
             intptr_t new_rel = abs_target - (intptr_t)(dst + dst_insn_off + ii->len);
-            if (new_rel < INT32_MIN || new_rel > INT32_MAX) return 0u;
-            int32_t r32 = (int32_t)new_rel;
-            memcpy(dst + dst_insn_off + rel_off, &r32, 4u);
+            if (new_rel >= INT32_MIN && new_rel <= INT32_MAX) {
+                int32_t r32 = (int32_t)new_rel;
+                memcpy(dst + dst_insn_off + rel_off, &r32, 4u);
+            } else {
+                // Rewrite E9 rel32 into 14-byte absolute jump (zero register clobber)
+                n = dst_insn_off;
+                EMIT2(0xFF, 0x25);
+                EMITU32(0u);
+                EMITU64((uint64_t)(uintptr_t)abs_target);
+            }
             ended_with_jmp = 1;
         }
         src_off += ii->len;
     }
 
     if (!ended_with_jmp) {
-        // jmp rel32 back to site_addr + stolen_len
+        // jmp rel32 back to site_addr + stolen_len (or 14-byte FF 25 abs jmp for far caves)
         intptr_t ret_addr = (intptr_t)(site->site_addr + site->stolen_len);
         intptr_t rel = ret_addr - (intptr_t)(dst + n + 5u);
-        if (rel < INT32_MIN || rel > INT32_MAX) return 0u;
-        EMIT1(0xE9);
-        EMITU32((int32_t)rel);
+        if (rel >= INT32_MIN && rel <= INT32_MAX) {
+            EMIT1(0xE9);
+            EMITU32((int32_t)rel);
+        } else {
+            EMIT2(0xFF, 0x25);
+            EMITU32(0u);
+            EMITU64((uint64_t)(uintptr_t)ret_addr);
+        }
     }
 
     #undef EMIT1
@@ -1139,6 +1177,7 @@ static char *nprobe_build_state_json(int is_active, const char *error_msg) {
         NP_JW_PRINTF(jb, "\"address\":\"0x%llX\",", (unsigned long long)(uintptr_t)s->site_addr);
         NP_JW_PRINTF(jb, "\"cave\":\"0x%llX\",", (unsigned long long)(uintptr_t)s->cave_entry);
         NP_JW_PRINTF(jb, "\"stolen_len\":%u,", s->stolen_len);
+        NP_JW_PRINTF(jb, "\"far_cave\":%s,", s->is_far_cave ? "true" : "false");
         NP_JW_PUTS(jb, "\"orig_bytes\":"); NP_JW_STR(jb, orig_hex); NP_JW_PUTS(jb, ",");
         NP_JW_PRINTF(jb, "\"sample_kind\":%u,", (unsigned)s->cfg.sample_kind);
         NP_JW_PUTS(jb, "\"reg\":"); NP_JW_STR(jb, nprobe_reg_name(s->cfg.reg_index)); NP_JW_PUTS(jb, ",");
@@ -1432,7 +1471,11 @@ ODT_EXPORT int32_t OdtNProbe_Start(
 
     NProbeInsnInfo decoded_insns[NPROBE_MAX_SITES][16];
     uint32_t decoded_counts[NPROBE_MAX_SITES];
+    uint8_t peek_bufs[NPROBE_MAX_SITES][NPROBE_MAX_EXPECTED];
+    SIZE_T peek_lens[NPROBE_MAX_SITES];
     memset(decoded_counts, 0, sizeof(decoded_counts));
+    memset(peek_bufs, 0, sizeof(peek_bufs));
+    memset(peek_lens, 0, sizeof(peek_lens));
 
     // Phase 1: Resolve, validate, and decode every site BEFORE mutating any code.
     HANDLE self = GetCurrentProcess();
@@ -1469,12 +1512,13 @@ ODT_EXPORT int32_t OdtNProbe_Start(
             }
         }
 
-        uint8_t peek[NPROBE_MAX_EXPECTED];
+        uint8_t *peek = peek_bufs[i];
         SIZE_T got = 0;
-        if (!ReadProcessMemory(self, rt->site_addr, peek, sizeof(peek), &got) || got < 5u) {
+        if (!ReadProcessMemory(self, rt->site_addr, peek, NPROBE_MAX_EXPECTED, &got) || got < 5u) {
             snprintf(err_buf, sizeof(err_buf), "Site '%s': target 0x%llX is not readable", rt->cfg.label, (unsigned long long)addr);
             goto fail_cleanup;
         }
+        peek_lens[i] = got;
 
         // Verify expected bytes if specified
         if (rt->cfg.expected_len > 0u) {
@@ -1552,26 +1596,110 @@ ODT_EXPORT int32_t OdtNProbe_Start(
         memcpy(rt->orig_bytes, peek, rt->stolen_len);
     }
 
-    // Phase 2: Allocate near-RIP RW cave pages (grouped by distance <= 1 GB), emit trampolines, lock RX.
+    // Phase 2: Allocate near-RIP RW cave pages (within +/-2046 MB), falling back to a 14-byte
+    // FF 25 absolute jump into any 64-bit cave when +/-2 GB VA space is exhausted (e.g. low-VA DLLs).
     for (uint32_t i = 0; i < site_count; ++i) {
         NProbeSiteRuntime *rt = &g_nprobe.sites[i];
         uint8_t *alloc_base = NULL;
-        for (uint32_t a = 0; a < g_nprobe.cave_alloc_count; ++a) {
-            intptr_t d = (intptr_t)g_nprobe.cave_allocs[a] - (intptr_t)rt->site_addr;
-            if (d >= -(intptr_t)0x40000000LL && d <= (intptr_t)0x40000000LL) {
-                alloc_base = g_nprobe.cave_allocs[a];
-                break;
+        int use_far_cave = 0;
+
+#ifdef ODT_HANG_TEST
+        int skip_near = g_nprobe_force_far_cave;
+#else
+        const int skip_near = 0;
+#endif
+        if (!skip_near) {
+            for (uint32_t a = 0; a < g_nprobe.cave_alloc_count; ++a) {
+                intptr_t d = (intptr_t)g_nprobe.cave_allocs[a] - (intptr_t)rt->site_addr;
+                if (d >= -(intptr_t)0x70000000LL && d <= (intptr_t)0x70000000LL) {
+                    alloc_base = g_nprobe.cave_allocs[a];
+                    break;
+                }
+            }
+            if (!alloc_base) {
+                alloc_base = nprobe_alloc_near_rip((uintptr_t)rt->site_addr, 0x10000u);
+                if (alloc_base) {
+                    g_nprobe.cave_allocs[g_nprobe.cave_alloc_count] = alloc_base;
+                    g_nprobe.cave_alloc_sizes[g_nprobe.cave_alloc_count] = 0x10000u;
+                    g_nprobe.cave_alloc_count++;
+                }
             }
         }
+
         if (!alloc_base) {
-            alloc_base = nprobe_alloc_near_rip((uintptr_t)rt->site_addr, 0x10000u);
-            if (!alloc_base) {
-                snprintf(err_buf, sizeof(err_buf), "Site '%s': failed to allocate near-RIP cave within +/-1.5 GB", rt->cfg.label);
+            // Near-RIP (+/-2 GB) exhausted: attempt fail-closed 14-byte FF 25 absolute-jump fallback.
+            if (rt->cfg.patch_len >= 5u && rt->cfg.patch_len < 14u) {
+                snprintf(err_buf, sizeof(err_buf),
+                    "Site '%s': no free 64 KB cave within +/-2 GB and explicit patch_len=%u is < 14 bytes required for far-jump fallback",
+                    rt->cfg.label, rt->cfg.patch_len);
                 goto fail_cleanup;
             }
-            g_nprobe.cave_allocs[g_nprobe.cave_alloc_count] = alloc_base;
-            g_nprobe.cave_alloc_sizes[g_nprobe.cave_alloc_count] = 0x10000u;
-            g_nprobe.cave_alloc_count++;
+            uint32_t far_target_len = (rt->cfg.patch_len >= 14u) ? rt->cfg.patch_len : 14u;
+            size_t far_pos = 0u;
+            uint32_t far_ic = 0u;
+            NProbeInsnInfo far_insns[16];
+            const char *far_reason = NULL;
+            while (far_pos < far_target_len && far_pos < peek_lens[i] && far_ic < 16u) {
+                NProbeInsnInfo ii = nprobe_decode_insn(peek_bufs[i] + far_pos, peek_lens[i] - far_pos);
+                if (!ii.valid) { far_reason = "unsupported opcode in first 14 bytes"; break; }
+                if (ii.is_unsafe_ctrl) { far_reason = "CALL/RET/branch in first 14 bytes"; break; }
+                if (ii.is_jmp_rel32) { far_reason = "JMP rel32 in first 14 bytes"; break; }
+                if (ii.has_rip_rel) { far_reason = "RIP-relative instruction in first 14 bytes cannot relocate >2 GB"; break; }
+                far_insns[far_ic++] = ii;
+                far_pos += ii.len;
+            }
+            if (far_reason != NULL) {
+                snprintf(err_buf, sizeof(err_buf),
+                    "Site '%s': no free 64 KB cave within +/-2 GB and 14-byte far-jump fallback rejected (%s)",
+                    rt->cfg.label, far_reason);
+                goto fail_cleanup;
+            }
+            if (rt->cfg.patch_len >= 14u && far_pos != rt->cfg.patch_len) {
+                snprintf(err_buf, sizeof(err_buf),
+                    "Site '%s': explicit patch_len=%u splits an instruction (boundary=%u)",
+                    rt->cfg.label, rt->cfg.patch_len, (unsigned)far_pos);
+                goto fail_cleanup;
+            }
+            if (far_pos < 14u || far_pos > NPROBE_MAX_STOLEN) {
+                snprintf(err_buf, sizeof(err_buf),
+                    "Site '%s': no free 64 KB cave within +/-2 GB and 14-byte far-jump fallback decoded %u bytes (out of [14..%u])",
+                    rt->cfg.label, (unsigned)far_pos, NPROBE_MAX_STOLEN);
+                goto fail_cleanup;
+            }
+
+            // Re-check site overlap with expanded stolen_len
+            for (uint32_t j = 0; j < site_count; ++j) {
+                if (j == i) continue;
+                uintptr_t a0 = (uintptr_t)rt->site_addr;
+                uintptr_t b0 = (uintptr_t)g_nprobe.sites[j].site_addr;
+                size_t jlen = g_nprobe.sites[j].stolen_len;
+                if (a0 < b0 + jlen && b0 < a0 + far_pos) {
+                    snprintf(err_buf, sizeof(err_buf),
+                        "Site '%s' far-jump patch (%u B) overlaps site '%s'",
+                        rt->cfg.label, (unsigned)far_pos, g_nprobe.sites[j].cfg.label);
+                    goto fail_cleanup;
+                }
+            }
+
+            if (g_nprobe.cave_alloc_count > 0u) {
+                alloc_base = g_nprobe.cave_allocs[0];
+            } else {
+                alloc_base = (uint8_t *)VirtualAlloc(NULL, 0x10000u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (!alloc_base) {
+                    snprintf(err_buf, sizeof(err_buf), "Site '%s': failed to allocate far cave (err=%lu)", rt->cfg.label, (unsigned long)GetLastError());
+                    goto fail_cleanup;
+                }
+                g_nprobe.cave_allocs[g_nprobe.cave_alloc_count] = alloc_base;
+                g_nprobe.cave_alloc_sizes[g_nprobe.cave_alloc_count] = 0x10000u;
+                g_nprobe.cave_alloc_count++;
+            }
+
+            rt->stolen_len = (uint32_t)far_pos;
+            rt->is_far_cave = 1u;
+            decoded_counts[i] = far_ic;
+            memcpy(decoded_insns[i], far_insns, far_ic * sizeof(NProbeInsnInfo));
+            memcpy(rt->orig_bytes, peek_bufs[i], far_pos);
+            use_far_cave = 1;
         }
 
         rt->cave_base = alloc_base;
@@ -1583,16 +1711,27 @@ ODT_EXPORT int32_t OdtNProbe_Start(
         }
         rt->cave_size = emitted;
 
-        // Build E9 rel32 + NOP pad
-        intptr_t rel = (intptr_t)rt->cave_entry - (intptr_t)(rt->site_addr + 5u);
-        if (rel < INT32_MIN || rel > INT32_MAX) {
-            snprintf(err_buf, sizeof(err_buf), "Site '%s': cave rel32 overflow", rt->cfg.label);
-            goto fail_cleanup;
+        if (!use_far_cave) {
+            // Build E9 rel32 + NOP pad
+            intptr_t rel = (intptr_t)rt->cave_entry - (intptr_t)(rt->site_addr + 5u);
+            if (rel < INT32_MIN || rel > INT32_MAX) {
+                snprintf(err_buf, sizeof(err_buf), "Site '%s': cave rel32 overflow", rt->cfg.label);
+                goto fail_cleanup;
+            }
+            rt->patch_bytes[0] = 0xE9u;
+            int32_t r32 = (int32_t)rel;
+            memcpy(rt->patch_bytes + 1u, &r32, 4u);
+            for (uint32_t k = 5u; k < rt->stolen_len; ++k) rt->patch_bytes[k] = 0x90u;
+        } else {
+            // Build 14-byte FF 25 00 00 00 00 <u64 cave_entry> + NOP pad (zero register clobber)
+            rt->patch_bytes[0] = 0xFFu;
+            rt->patch_bytes[1] = 0x25u;
+            uint32_t zero32 = 0u;
+            memcpy(rt->patch_bytes + 2u, &zero32, 4u);
+            uint64_t target64 = (uint64_t)(uintptr_t)rt->cave_entry;
+            memcpy(rt->patch_bytes + 6u, &target64, 8u);
+            for (uint32_t k = 14u; k < rt->stolen_len; ++k) rt->patch_bytes[k] = 0x90u;
         }
-        rt->patch_bytes[0] = 0xE9u;
-        int32_t r32 = (int32_t)rel;
-        memcpy(rt->patch_bytes + 1u, &r32, 4u);
-        for (uint32_t k = 5u; k < rt->stolen_len; ++k) rt->patch_bytes[k] = 0x90u;
     }
 
     // Lock all cave pages PAGE_EXECUTE_READ (W^X)

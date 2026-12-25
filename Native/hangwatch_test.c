@@ -203,6 +203,16 @@ __attribute__((noinline)) static uint64_t nprobe_target_fn2(const NProbeTestOute
     return sum;
 }
 
+__attribute__((noinline)) static double nprobe_target_far_fn(const NProbeTestOuter *obj, int32_t slot, double x0, double x1) {
+    // Clean >= 14 byte register/stack prologue with zero RIP-relative operands (like typical IL2CPP prologues).
+    volatile uint64_t a = (uint64_t)(uintptr_t)obj;
+    volatile uint64_t b = (uint64_t)(uint32_t)slot;
+    volatile uint64_t c = a ^ (b * 2654435761ULL);
+    double acc = x0 + x0 + x1 + x1 + x1 + (double)slot;
+    if (obj && c != 0ULL) acc += (double)obj->count_field;
+    return acc;
+}
+
 static volatile LONG g_nprobe_worker_go = 0;
 static NProbeTestInner g_nprobe_inner = { 0, 0, 0x1337C0DEu, -42 };
 static NProbeTestOuter g_nprobe_outer = { 0, &g_nprobe_inner, 0, 7u };
@@ -1104,6 +1114,87 @@ int main(void) {
             return 1;
         }
         printf("  PASS[16]: expected_bytes mismatch cleanly rejected with zero code mutation\n");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 17: Far-cave 14-byte FF 25 fallback (simulates +/-2 GB VA exhaustion)
+    // -------------------------------------------------------------------------
+    printf("[Test 17] Far-cave 14-byte FF 25 fallback (RIP-rel reject + clean prologue exec/revert)...\n");
+    {
+        // 17a: nprobe_target_fn1 has a RIP-relative global access in its first 14 bytes -> must fail closed
+        uint8_t saved_fn1[32];
+        memcpy(saved_fn1, (const void *)(uintptr_t)&nprobe_target_fn1, sizeof(saved_fn1));
+
+        OdtNProbeSiteConfig rcfg;
+        memset(&rcfg, 0, sizeof(rcfg));
+        snprintf(rcfg.label, sizeof(rcfg.label), "fn1_far_reject");
+        rcfg.rva = (uint64_t)(uintptr_t)&nprobe_target_fn1;
+        rcfg.sample_kind = NPROBE_SAMPLE_REG;
+        rcfg.reg_index = 2u;
+        rcfg.value_type = NPROBE_VAL_I32;
+
+        g_nprobe_force_far_cave = 1;
+        int32_t rrc = OdtNProbe_Start(&rcfg, 1u, &json);
+        g_nprobe_force_far_cave = 0;
+        if (rrc == 0 || !json || strstr(json, "RIP-relative") == NULL ||
+            memcmp(saved_fn1, (const void *)(uintptr_t)&nprobe_target_fn1, sizeof(saved_fn1)) != 0) {
+            fprintf(stderr, "FAIL[17a]: expected RIP-rel far-cave rejection with zero code mutation (rc=%d json=%s)\n",
+                rrc, json ? json : "(null)");
+            if (json) OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+
+        // 17b: nprobe_target_far_fn has a clean >= 14 byte prologue -> far-cave FF 25 must succeed & revert
+        uint8_t saved_far[32];
+        memcpy(saved_far, (const void *)(uintptr_t)&nprobe_target_far_fn, sizeof(saved_far));
+
+        OdtNProbeSiteConfig fcfg;
+        memset(&fcfg, 0, sizeof(fcfg));
+        snprintf(fcfg.label, sizeof(fcfg.label), "far_cave_ok");
+        fcfg.rva = (uint64_t)(uintptr_t)&nprobe_target_far_fn;
+        fcfg.sample_kind = NPROBE_SAMPLE_REG;
+        fcfg.reg_index = 2u; // RDX (slot)
+        fcfg.value_type = NPROBE_VAL_I32;
+
+        g_nprobe_force_far_cave = 1;
+        int32_t frc = OdtNProbe_Start(&fcfg, 1u, &json);
+        g_nprobe_force_far_cave = 0;
+        if (frc != 0 || !json || !json_validate_structure(json) || strstr(json, "\"far_cave\":true") == NULL) {
+            fprintf(stderr, "FAIL[17b]: far-cave OdtNProbe_Start failed rc=%d json=%s\n",
+                frc, json ? json : "(null)");
+            if (json) OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+
+        for (int i = 0; i < 64; ++i) {
+            int32_t slot = (i % 4 == 0) ? -1 : (i % 4);
+            double r = nprobe_target_far_fn(&g_nprobe_outer, slot, 2.5, 1.75);
+            double exp_r = 2.5 * 2.0 + 1.75 * 3.0 + (double)slot + 7.0;
+            if (fabs(r - exp_r) > 1e-9) {
+                fprintf(stderr, "FAIL[17c]: far-cave XMM/arg corruption! got=%.6f expected=%.6f\n", r, exp_r);
+                OdtNProbe_Stop(NULL);
+                return 1;
+            }
+        }
+
+        frc = OdtNProbe_Stop(&json);
+        if (frc != 0 || !json || !json_validate_structure(json) ||
+            strstr(json, "\"calls\":64") == NULL || strstr(json, "\"far_cave\":true") == NULL ||
+            strstr(json, "\"<0\":16") == NULL) {
+            fprintf(stderr, "FAIL[17d]: far-cave OdtNProbe_Stop mismatch rc=%d json=%.900s\n",
+                frc, json ? json : "(null)");
+            if (json) OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+
+        if (memcmp(saved_far, (const void *)(uintptr_t)&nprobe_target_far_fn, sizeof(saved_far)) != 0) {
+            fprintf(stderr, "FAIL[17e]: far-cave revert did not restore all 32 original bytes!\n");
+            return 1;
+        }
+        printf("  PASS[17]: far-cave RIP-rel rejection + 14-byte FF 25 probe + XMM preservation + exact 32-byte revert ok\n");
     }
 
     printf("OK: all OdtHangWatch tests passed!\n");

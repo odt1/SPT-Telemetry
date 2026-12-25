@@ -164,6 +164,16 @@ internal static class PrivacyScrubber
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexTimeout);
 
+    private static readonly Regex WsSessionHexRegex = new(
+        @"(?<prefix>/ws/session/)[0-9a-fA-F]{24}\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexTimeout);
+
+    private static readonly Regex SiblingSptRootRegex = new(
+        @"(?<![A-Za-z0-9_\\/:])[A-Za-z]:(?:\\\\|\\|/)[^\r\n""'<>|*?:;,\t]{1,320}?(?<sep>\\\\|\\|/)(?=(?:EscapeFromTarkov(?:_Data|\.exe)|SPT_Runtime|BepInEx)(?:\\\\|\\|/|$|[\s""',;)\]}]))",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexTimeout);
+
     private static readonly HashSet<string> GenericNicknameStopwords = new(StringComparer.OrdinalIgnoreCase)
     {
         "bot", "scav", "usec", "bear", "pmc", "player", "main", "true", "false", "null", "none",
@@ -570,6 +580,9 @@ internal static class PrivacyScrubber
         s = SafeReplace(s, LinuxHomePathRegex, m =>
             m.Groups["drive"].Value + m.Groups["mid"].Value + "<USER>");
 
+        // 2b. Sibling SPT/EFT install roots appearing in shared Player.log or SPT server logs
+        s = SafeReplace(s, SiblingSptRootRegex, "<SPT_ROOT>${sep}");
+
         // 3. Session cookies, tokens, auth headers, CLI tokens
         s = SafeReplace(s, PhpSessIdRegex, "${prefix}<REDACTED>");
         s = SafeReplace(s, AuthHeaderQuotedRegex, "${prefix}<REDACTED>");
@@ -648,8 +661,9 @@ internal static class PrivacyScrubber
         s = SafeReplace(s, FikaPeerConnectedRegex, "${prefix}<PROFILE_ID>${suffix}");
         s = SafeReplace(s, FikaRaidCodeRegex, "${prefix}<REDACTED>");
 
-        // 7. Structured JSON profile_id / nickname / last_aggressor fields and SPT profile filenames
+        // 7. Structured JSON profile_id / nickname / last_aggressor fields and SPT profile/session paths
         s = SafeReplace(s, ProfilePathHexRegex, "${prefix}<PROFILE_ID>${suffix}");
+        s = SafeReplace(s, WsSessionHexRegex, "${prefix}<PROFILE_ID>");
         s = SafeReplace(s, JsonProfileIdRegex, m =>
         {
             string val = m.Groups["val"].Value;

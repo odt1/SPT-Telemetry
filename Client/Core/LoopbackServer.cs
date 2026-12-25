@@ -39,9 +39,13 @@ internal sealed class LoopbackServer
         public RequestTimeoutException(string message) : base(message) { }
     }
 
+    internal const int DefaultListenPort = 7777;
+    internal const int DefaultHeadlessListenPort = 7779;
+
     private readonly object _lifecycleLock = new();
     private readonly SemaphoreSlim _requestGate = new(MaxConcurrentRequests, MaxConcurrentRequests);
     private int _port;
+    private int _configuredBasePort;
     private readonly MainThreadQueue _mainThread;
     private readonly TelemetryRegistry _registry;
     private readonly RingRecorder _recorder;
@@ -119,6 +123,13 @@ internal sealed class LoopbackServer
 
     internal void Start() => Start(Port);
 
+    internal static int ResolveEffectiveStartPort(int configuredPort, bool isHeadless, int? cliOverride)
+    {
+        if (cliOverride.HasValue) return cliOverride.Value;
+        if (isHeadless && configuredPort == DefaultListenPort) return DefaultHeadlessListenPort;
+        return configuredPort;
+    }
+
     internal static int? TryReadCliPortOverride()
     {
         try
@@ -149,25 +160,30 @@ internal sealed class LoopbackServer
         return null;
     }
 
-    internal void Start(int port)
+    internal void Start(int port, int reservedHostWatchPort = 7778)
     {
         lock (_lifecycleLock)
         {
             int? cliOverride = TryReadCliPortOverride();
-            int basePort = cliOverride ?? port;
-            bool allowHeadlessAutoStep = !cliOverride.HasValue && Il2CppSymbolResolver.IsHeadlessRuntime();
+            bool isHeadless = Il2CppSymbolResolver.IsHeadlessRuntime();
+            int basePort = ResolveEffectiveStartPort(port, isHeadless, cliOverride);
 
-            if (IsRunning && _port == basePort) return;
+            if (IsRunning && Volatile.Read(ref _configuredBasePort) == basePort) return;
             if (IsRunning)
             {
                 StopLocked();
             }
 
-            int maxAttempts = allowHeadlessAutoStep ? 16 : 1;
+            bool allowAutoStep = !cliOverride.HasValue;
+            int maxAttempts = allowAutoStep ? 16 : 1;
             Exception lastEx = null;
-            for (int offset = 0; offset < maxAttempts; offset++)
+            int candidatePort = basePort;
+            for (int attempt = 0; attempt < maxAttempts; attempt++, candidatePort++)
             {
-                int candidatePort = basePort + offset;
+                if (allowAutoStep && candidatePort == reservedHostWatchPort && candidatePort != basePort)
+                {
+                    candidatePort++;
+                }
                 if (candidatePort > 65535) break;
 
                 CancellationTokenSource cts = null;
@@ -179,6 +195,7 @@ internal sealed class LoopbackServer
                     listener.Prefixes.Add($"http://127.0.0.1:{candidatePort}/");
                     listener.Start();
                     Volatile.Write(ref _port, candidatePort);
+                    Volatile.Write(ref _configuredBasePort, basePort);
                     var activeListener = listener;
                     var token = cts.Token;
                     _cts = cts;
@@ -186,12 +203,20 @@ internal sealed class LoopbackServer
                     Volatile.Write(ref _listener, activeListener);
                     listener = null;
                     _loopTask = Task.Run(() => AcceptLoopAsync(activeListener, token));
-                    string note = offset > 0 ? $" (auto-stepped from {basePort} for multi-instance headless)" : string.Empty;
+                    string note = string.Empty;
+                    if (isHeadless && !cliOverride.HasValue && port == DefaultListenPort && candidatePort == DefaultHeadlessListenPort)
+                    {
+                        note = " (headless default; keeps 7777 free for game client)";
+                    }
+                    else if (candidatePort != basePort)
+                    {
+                        note = $" (auto-stepped from {basePort}; port busy)";
+                    }
                     Plugin.Log?.LogInfo(
                         $"[ODT-Telemetry] Control plane listening on http://127.0.0.1:{candidatePort}/{note} (remote_control={(RemoteControlEnabled ? "on" : "off")})");
                     return;
                 }
-                catch (HttpListenerException hlex) when (offset + 1 < maxAttempts)
+                catch (HttpListenerException hlex) when (attempt + 1 < maxAttempts)
                 {
                     lastEx = hlex;
                     if (listener != null)

@@ -646,10 +646,44 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         };
     }
 
+    internal static bool IsHeadlessRaidStarted()
+    {
+        if (!Il2CppSymbolResolver.IsHeadlessRuntime()) return false;
+        try
+        {
+            if (Singleton<AbstractGame>.Instantiated)
+            {
+                var ag = Singleton<AbstractGame>.Instance;
+                if (ag != null && ag.Status == GameStatus.Started && ag.TryCast<HideoutGame>() == null)
+                {
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    internal static bool IsAbstractGameInRaid(AbstractGame game, GameWorld gw, bool isHeadless)
+    {
+        if (game == null) return false;
+        if (game.InRaid) return true;
+        if (!isHeadless) return false;
+        if (game.TryCast<HideoutGame>() != null) return false;
+        GameStatus status = game.Status;
+        return status == GameStatus.Started
+            || status == GameStatus.Starting
+            || status == GameStatus.Running
+            || status == GameStatus.Runned
+            || IsGameWorldInRaid(gw);
+    }
+
     private object ActionLeaveRaid(JsonObject body)
     {
+        bool isHeadless = IsHeadlessRuntime();
         AbstractGame game = Singleton<AbstractGame>.Instantiated ? Singleton<AbstractGame>.Instance : null;
-        if (game == null || !game.InRaid)
+        GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+        if (!IsAbstractGameInRaid(game, gw, isHeadless))
         {
             throw new InvalidOperationException("No active local raid to leave.");
         }
@@ -659,7 +693,6 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             throw new InvalidOperationException($"Cannot leave raid: raid is already {game.Status}.");
         }
 
-        bool isHeadless = IsHeadlessRuntime();
         bool forceDisconnectPeers = body.GetBool("force_disconnect_peers") ?? false;
         if (!forceDisconnectPeers && BotsDomain.TryGetFikaConnectedPeerCount(out int fikaHumans, out bool fikaHeadless)
             && ((fikaHeadless && fikaHumans > 0) || (!fikaHeadless && fikaHumans > 1)))
@@ -669,10 +702,9 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         }
 
         string profileId = game.ProfileId;
-        if (string.IsNullOrEmpty(profileId) && Singleton<GameWorld>.Instantiated)
+        if (string.IsNullOrEmpty(profileId) && gw != null)
         {
-            var gw = Singleton<GameWorld>.Instance;
-            var player = gw != null ? gw.MainPlayer : null;
+            var player = gw.MainPlayer;
             if (player != null && player.Profile != null)
             {
                 profileId = player.ProfileId;

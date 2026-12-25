@@ -233,7 +233,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
                 anomalies.Add($"VRAM_OVERSUBSCRIBED:dxgi_usage={localUsageMb:F0}MB,dxgi_budget={localBudgetMb:F0}MB");
             }
         }
-        else if (gpuVramMb > 0 && estimatedTotalGpuMb >= gpuVramMb * 0.95)
+        else if (!isHeadless && gpuVramMb > 0 && estimatedTotalGpuMb >= gpuVramMb * 0.95)
         {
             anomalies.Add($"VRAM_OVERSUBSCRIBED:est_gpu={estimatedTotalGpuMb:F0}MB,gpu_vram={gpuVramMb}MB");
         }
@@ -363,9 +363,14 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         {
             if (Singleton<AbstractGame>.Instantiated && Singleton<AbstractGame>.Instance != null)
             {
-                GameStatus status = Singleton<AbstractGame>.Instance.Status;
+                var ag = Singleton<AbstractGame>.Instance;
+                GameStatus status = ag.Status;
                 if (status == GameStatus.Starting || status == GameStatus.Stopping || status == GameStatus.SoftStopping)
                     return true;
+                // Fika.Headless stays on TimeHasComeScreenController during an active raid;
+                // once HeadlessGame reaches GameStatus.Started it is no longer loading.
+                if (status == GameStatus.Started && Il2CppSymbolResolver.IsHeadlessRuntime() && ag.TryCast<HideoutGame>() == null)
+                    return false;
             }
         }
         catch { }

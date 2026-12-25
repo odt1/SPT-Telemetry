@@ -19,7 +19,7 @@ No extra apps, no runtimes, and no configuration needed:
 
 **Upgrading from `3.0.0` or `3.0.1`**: `3.0.2` removes the bundled `Newtonsoft.Json.dll` (now using built-in `.NET 10` `System.Text.Json`) so it can never shadow `BepInEx\interop\Newtonsoft.Json.dll`. The preloader removes any leftover `BepInEx\plugins\ODT-Telemetry\Newtonsoft.Json.dll` automatically before plugins load, or you can delete that file manually after extracting.
 
-**Coop / FIKA & Headless compatibility**: When running on a FIKA server with mod-check enabled, add `"com.odt.telemetry"` to `client.mods.optional` in the FIKA server config so individual players can install Telemetry without requiring every peer to match. Multi-instance FIKA Headless setups use per-PID blackbox files (`blackbox_<pid>.bin`) and support `-telem-port=<port>` (or automatic port stepping starting from `7777`).
+**Coop / FIKA & Headless compatibility**: When running on a FIKA server with mod-check enabled, add `"com.odt.telemetry"` to `client.mods.optional` in the FIKA server config so individual players can install Telemetry without requiring every peer to match. Multi-instance FIKA Headless setups use per-PID blackbox files (`blackbox_<pid>.bin`) and default their HTTP control plane to port `7779` (auto-stepping if occupied, or configurable via `-telem-port=<port>`) so the game client keeps `7777` and `telem watch` keeps `7778`.
 
 **Automatic privacy protection**: OS usernames, Windows/Linux/Wine user paths, install folders, machine names, profile IDs and nicknames, tokens, sensitive config values, and external server addresses are redacted automatically from every file inside the `.zip` (including `REPORT.html`, logs, and crash dumps).
 

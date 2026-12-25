@@ -309,6 +309,7 @@ internal sealed class HangWatchdog
         localBudgetMb = 0;
         nonlocalUsageMb = 0;
         nonlocalBudgetMb = 0;
+        if (Il2CppSymbolResolver.IsHeadlessRuntime()) return false;
         if (!EnsureNativeLoaded()) return false;
         try
         {
@@ -329,6 +330,7 @@ internal sealed class HangWatchdog
     internal static bool TryQueryGpuInfo(out GpuLiveInfo info)
     {
         info = default;
+        if (Il2CppSymbolResolver.IsHeadlessRuntime()) return false;
         if (!EnsureNativeLoaded()) return false;
         try
         {

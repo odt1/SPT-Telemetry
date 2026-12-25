@@ -323,6 +323,7 @@ public sealed class Plugin : BasePlugin
         if (_server == null) return;
         bool wantHttp = EffectiveHttpEnabled;
         int desiredPort = ResolveConfiguredListenPort();
+        int watchPort = ResolveConfiguredHostWatchPort();
 
         if (!wantHttp)
         {
@@ -334,15 +335,7 @@ public sealed class Plugin : BasePlugin
             return;
         }
 
-        if (_server.IsRunning && _server.Port != desiredPort)
-        {
-            _server.Stop();
-        }
-
-        if (!_server.IsRunning)
-        {
-            _server.Start(desiredPort);
-        }
+        _server.Start(desiredPort, watchPort);
     }
 
     private void SyncControlPlaneFromConfig()
@@ -460,8 +453,10 @@ public sealed class Plugin : BasePlugin
                 _raidLedger?.Tick2Hz(ref scalars, _lastScreenType);
                 _heartbeatRing?.Tick2Hz(ref scalars, _recorder, ErrorWatchdogDomain.RealErrorsTotal);
 
-                bool isLoading = OdtTelemetry.Shared.Analysis.DiagHeuristics.IsLoadingOrPreRaidScreen(_lastScreenType)
-                    || (!scalars.InRaid && !scalars.InHideout && UnityEngine.SceneManagement.SceneManager.sceneCount > 1);
+                bool headlessRaidStarted = scalars.InRaid && RaidControlDomain.IsHeadlessRaidStarted();
+                bool isLoading = !headlessRaidStarted && (
+                    OdtTelemetry.Shared.Analysis.DiagHeuristics.IsLoadingOrPreRaidScreen(_lastScreenType)
+                    || (!scalars.InRaid && !scalars.InHideout && UnityEngine.SceneManagement.SceneManager.sceneCount > 1));
                 HangWatchdog.SetGameplayContext(scalars.InRaid, isLoading, _lastScreenType ?? "Unknown");
                 ReplaySnapshotBundler.QueryProcessMemoryBytes(out _, out long privBytes);
                 float boehmMb = (float)Il2CppSymbolResolver.GetBoehmUsedMb();

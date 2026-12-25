@@ -81,7 +81,8 @@ foreach ($dirName in @('docs', 'skills', 'examples')) {
         Copy-Item -LiteralPath $srcDir -Destination $dstDir -Recurse -Force
         Get-ChildItem -LiteralPath $dstDir -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue |
             Remove-Item -Recurse -Force
-        Get-ChildItem -LiteralPath $dstDir -Recurse -File -Include '*.pyc', '*.pyo' -ErrorAction SilentlyContinue |
+        Get-ChildItem -LiteralPath $dstDir -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in '.pyc', '.pyo' } |
             Remove-Item -Force
     }
 }
@@ -105,7 +106,8 @@ $stagedPresets = @(Get-ChildItem -LiteralPath $presetsStage -Filter '*.json' -Fi
 if ($stagedPresets.Count -eq 0) {
     throw "Packaging aborted - no preset JSON files staged under $presetsStage."
 }
-$forbidden = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Include '*.pdb', '*.pyc', '*.pyo', 'Newtonsoft.Json.dll' -ErrorAction SilentlyContinue)
+$forbidden = @(Get-ChildItem -LiteralPath $stage -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -in '.pdb', '.pyc', '.pyo' -or $_.Name -ieq 'Newtonsoft.Json.dll' })
 if ($forbidden.Count -gt 0) {
     throw ("Packaging aborted - forbidden file(s) staged (debug/cache or interop-shadowing DLL):`n  " + (($forbidden | ForEach-Object { $_.FullName }) -join "`n  "))
 }

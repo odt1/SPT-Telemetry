@@ -45,7 +45,7 @@ internal static class PrivacyScrubber
     };
 
     private static readonly Regex AuthHeaderQuotedRegex = new(
-        @"(?<prefix>(?<![?&])(?:\bAuthorization|\bX-Api-Key|\bApiKey|\bapi_key|\bAccessToken|\baccess_token|\bRefreshToken|\brefresh_token|\bSessionToken|\bsession_token|\bSessionId|\bsession_id|\bAuthToken|\bauth_token|\bPassword|\bPasswd|\bSecret|\bWebhookUrl|\bwebhook_url)[ \t]{0,8}""?[ \t]{0,8}[:=][ \t]{0,8}""(?:(?:Bearer|Basic)[ \t]+)?)(?<val>[^""\r\n]{4,})(?="")",
+        @"(?<prefix>(?<![?&])(?:\bAuthorization|\bX-Api-Key|\bApiKey|\bapi_key|\bAccessToken|\baccess_token|\bRefreshToken|\brefresh_token|\bSessionToken|\bsession_token|\bSessionId|\bsession_id|\bAuthToken|\bauth_token|\bPassword|\bPasswd|\bSecret|\bWebhookUrl|\bwebhook_url)[ \t]{0,8}(?:\\?"")?[ \t]{0,8}[:=][ \t]{0,8})(?:(?<open>"")(?<scheme>(?:Bearer|Basic)[ \t]+)?(?<val>(?:\\.|[^""\\\r\n]){4,})(?="")|(?<open>\\"")(?<scheme>(?:Bearer|Basic)[ \t]+)?(?<val>(?:\\\\|[^""\\\r\n]){4,})(?=\\""))",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -100,7 +100,7 @@ internal static class PrivacyScrubber
         RegexTimeout);
 
     private static readonly Regex BracketedIpv6WithPortRegex = new(
-        @"\[(?<ip>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[A-Za-z0-9_.\-]+)?)\](?<port>:\d{2,5})?",
+        @"\[(?<ip>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){0,3}(?:%[A-Za-z0-9_.\-]+)?)\](?<port>:\d{2,5})?",
         RegexOptions.Compiled,
         RegexTimeout);
 
@@ -110,7 +110,7 @@ internal static class PrivacyScrubber
         RegexTimeout);
 
     private static readonly Regex ContextIpv6Regex = new(
-        @"(?<prefix>\b(?:(?:ips?|host|endpoint|peer|remote|server|client|address)[ \t]{0,8}""?[ \t]{0,8}[:=][ \t]{0,8}""?|connect(?:ing|ed)?[ \t]+to(?:[ \t]{0,8}[:=][ \t]{0,8}|[ \t]{1,8})""?))(?<ip>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[A-Za-z0-9_.\-]+)?)(?![0-9A-Fa-f:])",
+        @"(?<prefix>\b(?:(?:ips?|host|endpoint|peer|remote|server|client|address)[ \t]{0,8}""?[ \t]{0,8}[:=][ \t]{0,8}""?|connect(?:ing|ed)?[ \t]+to(?:[ \t]{0,8}[:=][ \t]{0,8}|[ \t]{1,8})""?))(?<ip>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){0,3}(?:%[A-Za-z0-9_.\-]+)?)(?![0-9A-Fa-f:.])",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -124,13 +124,23 @@ internal static class PrivacyScrubber
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
+    private static readonly Regex FikaPingingCheckingRegex = new(
+        @"(?<prefix>\bChecking\s+)(?<ip>[^\s,\r\n]+)(?<suffix>\s+which\s+is\s+IPv[46]\b)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex FikaPingingPickedRegex = new(
+        @"(?<prefix>\bPicked\s+candidate\s+)(?<ip>(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|\[?[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){0,3}(?:%[A-Za-z0-9_.\-]+)?\]?))(?<port>:\d{2,5})\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
     private static readonly Regex BareIpv4InListRegex = new(
         @"(?<![\d.])(?<ip>(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![\d.])",
         RegexOptions.Compiled,
         RegexTimeout);
 
     private static readonly Regex BareIpv6InListRegex = new(
-        @"(?<![0-9A-Fa-f:])(?<ip>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[A-Za-z0-9_.\-]+)?)(?![0-9A-Fa-f:])",
+        @"(?<![0-9A-Fa-f:])(?<ip>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){0,3}(?:%[A-Za-z0-9_.\-]+)?)(?![0-9A-Fa-f:.])",
         RegexOptions.Compiled,
         RegexTimeout);
 
@@ -145,12 +155,12 @@ internal static class PrivacyScrubber
         RegexTimeout);
 
     private static readonly Regex FikaPeerConnectedRegex = new(
-        @"(?<prefix>\()[0-9a-fA-F]{24}(?<suffix>\)\s+connected\s+with\b)",
+        @"(?<user>[^\s(\r\n]{1,64}\s+)?(?<prefix>\()[0-9a-fA-F]{24}(?<suffix>\)\s+connected\s+with\b)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
     private static readonly Regex FikaRaidCodeRegex = new(
-        @"(?<prefix>\bRaid\s*Code\s*[:=]\s*""?)(?<val>[^\s""',}\r\n]+)",
+        @"(?<prefix>\bRaid\s*Code""?\s*[:=]\s*""?)(?<val>[^\s""',}\r\n]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -175,12 +185,17 @@ internal static class PrivacyScrubber
         RegexTimeout);
 
     private static readonly Regex FikaServerProfileIdRegex = new(
-        @"(?<prefix>(?:\bSent\s+WS\s+FikaHeadlessStartRaid\s+to\s+|\bCoop\s+session\s+|\bDeleted\s+match\s+\[|\bassets[\\/]+scripts[\\/]+|\[SPTarkov\.Server\.Core\.Services\.Profile\.ProfileMigrationService\]\s+))[0-9a-fA-F]{24}\b",
+        @"(?<prefix>(?:\bSent\s+WS\s+FikaHeadlessStartRaid\s+to\s+|\bCoop\s+session\s+|\bDeleted\s+match\s+\[|\bassets[\\/]+scripts[\\/]+|\bfor\s+headless\s+profile\s+|\blaunch\s+settings\s+for\s+|\[SPTarkov\.Server\.Core\.Services\.Profile\.ProfileMigrationService\]\s+))[0-9a-fA-F]{24}\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexTimeout);
+
+    private static readonly Regex FikaDownloadedProfileRegex = new(
+        @"\b[0-9a-fA-F]{24}(?<suffix>\s+has\s+downloaded\s+their\s+profile\b)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexTimeout);
 
     private static readonly Regex SiblingSptRootRegex = new(
-        @"(?<![A-Za-z0-9_\\/])[A-Za-z]:(?:\\\\|\\|/)[^\r\n""'<>|*?:;,\t]{1,320}?(?<sep>\\\\|\\|/)(?=(?:EscapeFromTarkov(?:_Data|\.exe)|SPT_Runtime|BepInEx)(?:\\\\|\\|/|$|[\s""',;)\]}]))",
+        @"(?:(?<=file:///)|(?<![A-Za-z0-9_\\/]))[A-Za-z]:(?:\\\\|\\|/)[^\r\n""'<>|*?:;,\t]{1,320}?(?<sep>\\\\|\\|/)(?=(?:EscapeFromTarkov(?:_Data|\.exe)|SPT_Runtime|BepInEx)(?:\\\\|\\|/|$|[\s""',;)\]}]))",
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexTimeout);
 
@@ -240,13 +255,30 @@ internal static class PrivacyScrubber
         "forcebindip",
         "bindip",
         "authkey",
+        "authorization",
+        "raidcode",
         "sessionid"
     };
+
+    private static readonly HashSet<string> IpContextJsonKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ip", "ips", "host", "hosts", "endpoint", "endpoints", "peer", "peers",
+        "remote", "server", "client", "address", "addresses"
+    };
+
+    private static bool IsIpContextJsonKey(string propName)
+    {
+        if (string.IsNullOrWhiteSpace(propName)) return false;
+        string trimmed = propName.Trim();
+        if (IpContextJsonKeys.Contains(trimmed)) return true;
+        return trimmed.EndsWith("_ip", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("_ips", StringComparison.OrdinalIgnoreCase);
+    }
 
     internal static bool IsSensitiveConfigKey(string key)
     {
         if (string.IsNullOrWhiteSpace(key)) return false;
-        string normalized = key.Replace(" ", string.Empty).Replace("-", string.Empty);
+        string normalized = key.Replace(" ", string.Empty).Replace("-", string.Empty).Replace("_", string.Empty);
         for (int i = 0; i < SensitiveConfigKeyTokens.Length; i++)
         {
             if (normalized.IndexOf(SensitiveConfigKeyTokens[i], StringComparison.OrdinalIgnoreCase) >= 0)
@@ -419,19 +451,39 @@ internal static class PrivacyScrubber
             {
                 string k = keys[i];
                 JsonNode child = obj[k];
-                if (child == null) continue;
-                if (isSensitiveCfgObj &&
-                    (string.Equals(k, "value", StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(k, "default_value", StringComparison.OrdinalIgnoreCase)) &&
-                    TryGetExactString(child, out string cfgVal))
+                if (child != null)
                 {
-                    obj[k] = JsonValue.Create(ScrubConfigValue(cfgSection, cfgKey, cfgVal));
-                    continue;
+                    if (isSensitiveCfgObj &&
+                        (string.Equals(k, "value", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(k, "default_value", StringComparison.OrdinalIgnoreCase)) &&
+                        TryGetExactString(child, out string cfgVal))
+                    {
+                        child = JsonValue.Create(ScrubConfigValue(cfgSection, cfgKey, cfgVal));
+                        obj[k] = child;
+                    }
+                    else
+                    {
+                        JsonNode replacement = ScrubJsonNodeRecursive(child, k, ctx);
+                        if (!ReferenceEquals(replacement, child))
+                        {
+                            child = replacement;
+                            obj[k] = child;
+                        }
+                    }
                 }
-                JsonNode replacement = ScrubJsonNodeRecursive(child, k, ctx);
-                if (!ReferenceEquals(replacement, child))
+
+                // Also scrub PII appearing in object property keys (paths, ProfileId, MachineName).
+                string scrubbedKey = ScrubPlainText(k, ctx, isJson: true);
+                if (!string.Equals(scrubbedKey, k, StringComparison.Ordinal))
                 {
-                    obj[k] = replacement;
+                    obj.Remove(k);
+                    string finalKey = scrubbedKey;
+                    int suffix = 2;
+                    while (obj.ContainsKey(finalKey))
+                    {
+                        finalKey = $"{scrubbedKey}_{suffix++}";
+                    }
+                    obj[finalKey] = child;
                 }
             }
             return obj;
@@ -443,7 +495,8 @@ internal static class PrivacyScrubber
             {
                 JsonNode child = arr[i];
                 if (child == null) continue;
-                JsonNode replacement = ScrubJsonNodeRecursive(child, null, ctx);
+                // Propagate parent property name so array-wrapped IPs/secrets (e.g. {"ips":["192.168.1.42"]}) retain key context.
+                JsonNode replacement = ScrubJsonNodeRecursive(child, propName, ctx);
                 if (!ReferenceEquals(replacement, child))
                 {
                     arr[i] = replacement;
@@ -531,8 +584,7 @@ internal static class PrivacyScrubber
                 string.Equals(propName, "ServerUrl", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(propName, "HostUrl", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(propName, "RemoteUrl", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(propName, "MatchmakerUrl", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(propName, "WebhookUrl", StringComparison.OrdinalIgnoreCase))
+                string.Equals(propName, "MatchmakerUrl", StringComparison.OrdinalIgnoreCase))
             {
                 if (!IsLoopbackUrl(val))
                 {
@@ -548,6 +600,14 @@ internal static class PrivacyScrubber
                 {
                     return "<REDACTED>";
                 }
+            }
+            else if (IsIpContextJsonKey(propName))
+            {
+                string ipScrubbed = SafeReplace(val, BareIpv4InListRegex, im =>
+                    IsLoopbackOrWildcardIp(im.Groups["ip"].Value) ? im.Value : "<REMOTE_IP>");
+                ipScrubbed = SafeReplace(ipScrubbed, BareIpv6InListRegex, im =>
+                    IsNonLoopbackIpv6(im.Groups["ip"].Value) ? "<REMOTE_IP>" : im.Value);
+                return ScrubPlainText(ipScrubbed, ctx, isJson: true);
             }
         }
 
@@ -595,7 +655,7 @@ internal static class PrivacyScrubber
 
         // 3. Session cookies, tokens, auth headers, CLI tokens
         s = SafeReplace(s, PhpSessIdRegex, "${prefix}<REDACTED>");
-        s = SafeReplace(s, AuthHeaderQuotedRegex, "${prefix}<REDACTED>");
+        s = SafeReplace(s, AuthHeaderQuotedRegex, "${prefix}${open}${scheme}<REDACTED>");
         s = SafeReplace(s, AuthHeaderRegex, "${prefix}<REDACTED>");
         s = SafeReplace(s, JsonCookieHeaderRegex, "${prefix}<REDACTED>\"");
         s = SafeReplace(s, PlainCookieHeaderRegex, "${prefix}<REDACTED>");
@@ -640,12 +700,46 @@ internal static class PrivacyScrubber
 
         s = SafeReplace(s, FikaHostResponseIpsRegex, m =>
         {
-            string list = m.Groups["list"].Value;
-            list = SafeReplace(list, BareIpv4InListRegex, im =>
-                IsLoopbackOrWildcardIp(im.Groups["ip"].Value) ? im.Value : "<REMOTE_IP>");
-            list = SafeReplace(list, BareIpv6InListRegex, im =>
-                IsNonLoopbackIpv6(im.Groups["ip"].Value) ? "<REMOTE_IP>" : im.Value);
-            return m.Groups["prefix"].Value + list;
+            string rawList = m.Groups["list"].Value;
+            string[] parts = rawList.Split(';');
+            for (int pi = 0; pi < parts.Length; pi++)
+            {
+                string tok = parts[pi].Trim();
+                if (tok.Length == 0) continue;
+                string cleaned = SafeReplace(tok, BareIpv4InListRegex, im =>
+                    IsLoopbackOrWildcardIp(im.Groups["ip"].Value) ? im.Value : "<REMOTE_IP>");
+                cleaned = SafeReplace(cleaned, BareIpv6InListRegex, im =>
+                    IsNonLoopbackIpv6(im.Groups["ip"].Value) ? "<REMOTE_IP>" : im.Value);
+                // Also scrub DDNS/domain hostnames configured in Force IP lists (e.g. myhome.duckdns.org)
+                if (string.Equals(cleaned, tok, StringComparison.Ordinal) &&
+                    tok.IndexOf('.') > 0 &&
+                    !IsLoopbackHost(tok) &&
+                    !IsSafePublicHost(tok) &&
+                    tok.IndexOf(' ') < 0)
+                {
+                    cleaned = "<REMOTE_HOST>";
+                }
+                parts[pi] = cleaned;
+            }
+            return m.Groups["prefix"].Value + string.Join(";", parts);
+        });
+
+        s = SafeReplace(s, FikaPingingCheckingRegex, m =>
+        {
+            string ip = m.Groups["ip"].Value.Trim('[', ']');
+            if (IsLoopbackOrWildcardIp(ip) || IsLoopbackHost(ip)) return m.Value;
+            if (SafeIsMatch(BareIpv4InListRegex, ip) || IsNonLoopbackIpv6(ip))
+                return m.Groups["prefix"].Value + "<REMOTE_IP>" + m.Groups["suffix"].Value;
+            return m.Value;
+        });
+
+        s = SafeReplace(s, FikaPingingPickedRegex, m =>
+        {
+            string ip = m.Groups["ip"].Value.Trim('[', ']');
+            if (IsLoopbackOrWildcardIp(ip) || IsLoopbackHost(ip)) return m.Value;
+            if (SafeIsMatch(BareIpv4InListRegex, ip) || IsNonLoopbackIpv6(ip))
+                return m.Groups["prefix"].Value + "<REMOTE_IP>" + m.Groups["port"].Value;
+            return m.Value;
         });
 
         s = SafeReplace(s, IpWithPortRegex, m =>
@@ -678,13 +772,18 @@ internal static class PrivacyScrubber
 
         s = SafeReplace(s, FikaPeerConnRegex, "${prefix}<PROFILE_ID>");
         s = SafeReplace(s, FikaQueueingProfileRegex, "${prefix}<PLAYER>, <PROFILE_ID>");
-        s = SafeReplace(s, FikaPeerConnectedRegex, "${prefix}<PROFILE_ID>${suffix}");
+        s = SafeReplace(s, FikaPeerConnectedRegex, m =>
+        {
+            string userPart = m.Groups["user"].Success ? "<PLAYER> " : string.Empty;
+            return userPart + m.Groups["prefix"].Value + "<PROFILE_ID>" + m.Groups["suffix"].Value;
+        });
         s = SafeReplace(s, FikaRaidCodeRegex, "${prefix}<REDACTED>");
 
         // 7. Structured JSON profile_id / nickname / last_aggressor fields and SPT profile/session paths
         s = SafeReplace(s, ProfilePathHexRegex, "${prefix}<PROFILE_ID>${suffix}");
         s = SafeReplace(s, WsSessionHexRegex, "${prefix}<PROFILE_ID>");
         s = SafeReplace(s, FikaServerProfileIdRegex, "${prefix}<PROFILE_ID>");
+        s = SafeReplace(s, FikaDownloadedProfileRegex, "<PROFILE_ID>${suffix}");
         s = SafeReplace(s, JsonProfileIdRegex, m =>
         {
             string val = m.Groups["val"].Value;
@@ -956,22 +1055,24 @@ internal static class PrivacyScrubber
     private static bool IsNonLoopbackIpv6(string ip)
     {
         if (string.IsNullOrWhiteSpace(ip)) return false;
-        string trimmed = ip.Trim();
+        string trimmed = ip.Trim().Trim('[', ']');
         int pct = trimmed.IndexOf('%');
         if (pct >= 0) trimmed = trimmed.Substring(0, pct);
-        if (string.Equals(trimmed, "::1", StringComparison.Ordinal)
-            || string.Equals(trimmed, "::", StringComparison.Ordinal)
-            || string.Equals(trimmed, "0:0:0:0:0:0:0:1", StringComparison.Ordinal)
-            || string.Equals(trimmed, "0:0:0:0:0:0:0:0", StringComparison.Ordinal))
+        if (trimmed.IndexOf(':') < 0) return false;
+        if (!System.Net.IPAddress.TryParse(trimmed, out var parsed) ||
+            parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
         {
             return false;
         }
-        if (trimmed.Contains("::", StringComparison.Ordinal))
-            return trimmed.Length > 2;
-        int colons = 0;
-        for (int i = 0; i < trimmed.Length; i++)
-            if (trimmed[i] == ':') colons++;
-        return colons == 7;
+        if (System.Net.IPAddress.IsLoopback(parsed) || parsed.Equals(System.Net.IPAddress.IPv6Any))
+        {
+            return false;
+        }
+        if (parsed.IsIPv4MappedToIPv6)
+        {
+            return !IsLoopbackOrWildcardIp(parsed.MapToIPv4().ToString());
+        }
+        return true;
     }
 
     private static bool IsSafePublicHost(string host)

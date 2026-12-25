@@ -296,35 +296,112 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
             }
             catch { }
         }
-        else if (val is Il2CppObjectBase ilDict && (ilDict.GetType().FullName ?? string.Empty).StartsWith("Il2CppSystem.Collections.Generic.Dictionary`", StringComparison.Ordinal))
+        else if (val is Il2CppObjectBase ilCol)
         {
+            // Il2CppSystem.Collections.Generic.* wrappers implement Il2CppSystem.Collections.IEnumerable
+            // (or expose duck-typed GetEnumerator/MoveNext/Current), NOT BCL System.Collections.IEnumerable.
+            string colFullName = ilCol.GetType().FullName ?? string.Empty;
+            if (colFullName.StartsWith("Il2CppSystem.Collections.Generic.Dictionary`", StringComparison.Ordinal))
+            {
+                try
+                {
+                    var t = ilCol.GetType();
+                    var keysObj = t.GetProperty("Keys", BindingFlags.Public | BindingFlags.Instance)?.GetValue(ilCol);
+                    var valsObj = t.GetProperty("Values", BindingFlags.Public | BindingFlags.Instance)?.GetValue(ilCol);
+                    InspectIl2CppCollection(keysObj, modGuid, modName, typeName, $"{fieldName}[key]", inRaid, findings);
+                    InspectIl2CppCollection(valsObj, modGuid, modName, typeName, $"{fieldName}[val]", inRaid, findings);
+                }
+                catch { }
+            }
+            else if (colFullName.StartsWith("Il2CppSystem.Collections.", StringComparison.Ordinal))
+            {
+                InspectIl2CppCollection(ilCol, modGuid, modName, typeName, $"{fieldName}[]", inRaid, findings);
+            }
+        }
+    }
+
+    private static void InspectIl2CppCollection(
+        object col,
+        string modGuid,
+        string modName,
+        string typeName,
+        string label,
+        bool inRaid,
+        List<object> findings)
+    {
+        if (col == null || findings.Count >= MaxFindings) return;
+        if (col is IEnumerable bclSeq && col is not string)
+        {
+            int count = 0;
             try
             {
-                var t = ilDict.GetType();
-                var keysObj = t.GetProperty("Keys", BindingFlags.Public | BindingFlags.Instance)?.GetValue(ilDict);
-                var valsObj = t.GetProperty("Values", BindingFlags.Public | BindingFlags.Instance)?.GetValue(ilDict);
-                if (keysObj is IEnumerable kSeq)
+                foreach (object item in bclSeq)
                 {
-                    int kc = 0;
-                    foreach (object k in kSeq)
-                    {
-                        if (++kc > MaxCollectionEntries || findings.Count >= MaxFindings) break;
-                        if (k is Il2CppObjectBase)
-                            InspectCandidateValue(k, modGuid, modName, typeName, $"{fieldName}[key]", inRaid, findings, 1);
-                    }
-                }
-                if (valsObj is IEnumerable vSeq)
-                {
-                    int vc = 0;
-                    foreach (object v in vSeq)
-                    {
-                        if (++vc > MaxCollectionEntries || findings.Count >= MaxFindings) break;
-                        if (v is Il2CppObjectBase)
-                            InspectCandidateValue(v, modGuid, modName, typeName, $"{fieldName}[val]", inRaid, findings, 1);
-                    }
+                    if (++count > MaxCollectionEntries || findings.Count >= MaxFindings) break;
+                    if (item is Il2CppObjectBase)
+                        InspectCandidateValue(item, modGuid, modName, typeName, label, inRaid, findings, 1);
                 }
             }
             catch { }
+            return;
+        }
+
+        // Duck-typed GetEnumerator() / MoveNext() / Current works across Il2CppSystem.Collections.Generic
+        // List<T>, HashSet<T>, Queue<T>, Stack<T>, Dictionary.KeyCollection, and Dictionary.ValueCollection.
+        object enumerator = null;
+        try
+        {
+            var getEnum = col.GetType().GetMethod("GetEnumerator", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (getEnum != null)
+            {
+                enumerator = getEnum.Invoke(col, null);
+            }
+            else if (col is Il2CppObjectBase ilBase)
+            {
+                var ilEnum = ilBase.TryCast<Il2CppSystem.Collections.IEnumerable>();
+                if (ilEnum != null) enumerator = ilEnum.GetEnumerator();
+            }
+            if (enumerator == null) return;
+
+            var et = enumerator.GetType();
+            var moveNext = et.GetMethod("MoveNext", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            var currentProp = et.GetProperty("Current", BindingFlags.Public | BindingFlags.Instance);
+            if (moveNext == null || currentProp == null) return;
+
+            int count = 0;
+            while (count < MaxCollectionEntries && findings.Count < MaxFindings)
+            {
+                if (moveNext.Invoke(enumerator, null) is not bool hasNext || !hasNext) break;
+                count++;
+                object item = currentProp.GetValue(enumerator);
+                if (item == null) continue;
+                if (item is Il2CppObjectBase ilItem)
+                {
+                    string itemFull = ilItem.GetType().FullName ?? string.Empty;
+                    if (itemFull.StartsWith("Il2CppSystem.Collections.Generic.KeyValuePair`", StringComparison.Ordinal))
+                    {
+                        var kvType = ilItem.GetType();
+                        object k = kvType.GetProperty("Key", BindingFlags.Public | BindingFlags.Instance)?.GetValue(ilItem);
+                        object v = kvType.GetProperty("Value", BindingFlags.Public | BindingFlags.Instance)?.GetValue(ilItem);
+                        if (k is Il2CppObjectBase)
+                            InspectCandidateValue(k, modGuid, modName, typeName, $"{label}[key]", inRaid, findings, 1);
+                        if (v is Il2CppObjectBase)
+                            InspectCandidateValue(v, modGuid, modName, typeName, $"{label}[val]", inRaid, findings, 1);
+                    }
+                    else
+                    {
+                        InspectCandidateValue(ilItem, modGuid, modName, typeName, label, inRaid, findings, 1);
+                    }
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (enumerator is IDisposable disp)
+            {
+                try { disp.Dispose(); } catch { }
+            }
         }
     }
 

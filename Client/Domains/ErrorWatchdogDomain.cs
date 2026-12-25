@@ -758,6 +758,14 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
 
     private object ActionClearErrors(JsonObject body)
     {
+        // Drain any queued raw errors before resetting buckets/counters so pre-clear errors
+        // cannot reappear on the next 2 Hz tick.
+        while (_pendingRawErrors.TryDequeue(out _))
+        {
+            Interlocked.Decrement(ref _pendingRawCount);
+        }
+        Interlocked.Exchange(ref _pendingRawCount, 0);
+
         lock (_errorLock)
         {
             _errors.Clear();

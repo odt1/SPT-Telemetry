@@ -14,7 +14,26 @@ internal static class TelemetryJson
     private sealed class IntPtrStringConverter : JsonConverter<IntPtr>
     {
         public override IntPtr Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
-            => reader.TokenType == JsonTokenType.Number ? (IntPtr)reader.GetInt64() : IntPtr.Zero;
+        {
+            if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out long v))
+                return (IntPtr)v;
+            if (reader.TokenType == JsonTokenType.String)
+            {
+                string s = reader.GetString()?.Trim();
+                if (!string.IsNullOrEmpty(s))
+                {
+                    if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
+                        ulong.TryParse(s.Substring(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong hv))
+                        return (IntPtr)unchecked((long)hv);
+                    if (long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out long dv))
+                        return (IntPtr)dv;
+                }
+                return IntPtr.Zero;
+            }
+            if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                reader.Skip();
+            return IntPtr.Zero;
+        }
 
         public override void Write(Utf8JsonWriter writer, IntPtr value, JsonSerializerOptions options)
             => writer.WriteStringValue($"0x{value.ToInt64():X}");
@@ -23,7 +42,26 @@ internal static class TelemetryJson
     private sealed class UIntPtrStringConverter : JsonConverter<UIntPtr>
     {
         public override UIntPtr Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
-            => reader.TokenType == JsonTokenType.Number ? (UIntPtr)reader.GetUInt64() : UIntPtr.Zero;
+        {
+            if (reader.TokenType == JsonTokenType.Number && reader.TryGetUInt64(out ulong v))
+                return (UIntPtr)v;
+            if (reader.TokenType == JsonTokenType.String)
+            {
+                string s = reader.GetString()?.Trim();
+                if (!string.IsNullOrEmpty(s))
+                {
+                    if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
+                        ulong.TryParse(s.Substring(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong hv))
+                        return (UIntPtr)hv;
+                    if (ulong.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong dv))
+                        return (UIntPtr)dv;
+                }
+                return UIntPtr.Zero;
+            }
+            if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                reader.Skip();
+            return UIntPtr.Zero;
+        }
 
         public override void Write(Utf8JsonWriter writer, UIntPtr value, JsonSerializerOptions options)
             => writer.WriteStringValue($"0x{value.ToUInt64():X}");
@@ -34,7 +72,11 @@ internal static class TelemetryJson
         public override bool CanConvert(Type typeToConvert) => typeof(MemberInfo).IsAssignableFrom(typeToConvert);
 
         public override MemberInfo Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
-            => null;
+        {
+            if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                reader.Skip();
+            return null;
+        }
 
         public override void Write(Utf8JsonWriter writer, MemberInfo value, JsonSerializerOptions options)
         {
@@ -43,6 +85,119 @@ internal static class TelemetryJson
                 writer.WriteStringValue(t.FullName ?? t.Name);
             else
                 writer.WriteStringValue(value.DeclaringType != null ? $"{value.DeclaringType.FullName}.{value.Name}" : value.Name);
+        }
+    }
+
+    // Prevents System.Text.Json infinite recursion (MaxDepth 64) on Unity value types whose
+    // properties return the same struct type (Vector2/3/4.normalized, Quaternion.normalized,
+    // Color.linear / Color.gamma), because ReferenceHandler.IgnoreCycles does not track structs.
+    // Matched by FullName so Telemetry.Tests compiles without UnityEngine references.
+    private sealed class UnityMathStructConverterFactory : JsonConverterFactory
+    {
+        private static readonly Dictionary<string, string[]> TypeFields = new(StringComparer.Ordinal)
+        {
+            ["UnityEngine.Vector2"] = new[] { "x", "y" },
+            ["UnityEngine.Vector3"] = new[] { "x", "y", "z" },
+            ["UnityEngine.Vector4"] = new[] { "x", "y", "z", "w" },
+            ["UnityEngine.Quaternion"] = new[] { "x", "y", "z", "w" },
+            ["UnityEngine.Color"] = new[] { "r", "g", "b", "a" },
+            ["UnityEngine.Color32"] = new[] { "r", "g", "b", "a" },
+        };
+
+        public override bool CanConvert(Type typeToConvert)
+            => typeToConvert != null && typeToConvert.IsValueType && typeToConvert.FullName != null
+                && TypeFields.ContainsKey(typeToConvert.FullName);
+
+        public override JsonConverter CreateConverter(Type typeToConvert, JsonSerializerOptions options)
+        {
+            string[] names = TypeFields[typeToConvert.FullName!];
+            Type convType = typeof(UnityMathStructConverter<>).MakeGenericType(typeToConvert);
+            return (JsonConverter)Activator.CreateInstance(convType, new object[] { names });
+        }
+
+        private sealed class UnityMathStructConverter<T> : JsonConverter<T> where T : struct
+        {
+            private readonly (string Name, FieldInfo Field, PropertyInfo Prop)[] _members;
+
+            public UnityMathStructConverter(string[] names)
+            {
+                _members = new (string, FieldInfo, PropertyInfo)[names.Length];
+                for (int i = 0; i < names.Length; i++)
+                {
+                    var fi = typeof(T).GetField(names[i], BindingFlags.Instance | BindingFlags.Public);
+                    var pi = fi == null ? typeof(T).GetProperty(names[i], BindingFlags.Instance | BindingFlags.Public) : null;
+                    _members[i] = (names[i], fi, pi);
+                }
+            }
+
+            public override T Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            {
+                if (reader.TokenType != JsonTokenType.StartObject)
+                {
+                    if (reader.TokenType == JsonTokenType.StartArray) reader.Skip();
+                    return default;
+                }
+                object boxed = default(T);
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                {
+                    if (reader.TokenType != JsonTokenType.PropertyName) continue;
+                    string propName = reader.GetString();
+                    reader.Read();
+                    bool matched = false;
+                    for (int i = 0; i < _members.Length; i++)
+                    {
+                        if (!string.Equals(_members[i].Name, propName, StringComparison.OrdinalIgnoreCase)) continue;
+                        matched = true;
+                        if (reader.TokenType == JsonTokenType.Number)
+                        {
+                            if (_members[i].Field != null)
+                            {
+                                Type ft = _members[i].Field.FieldType;
+                                _members[i].Field.SetValue(boxed, ft == typeof(byte) ? reader.GetByte() : (object)reader.GetSingle());
+                            }
+                            else if (_members[i].Prop?.CanWrite == true)
+                            {
+                                Type pt = _members[i].Prop.PropertyType;
+                                _members[i].Prop.SetValue(boxed, pt == typeof(byte) ? reader.GetByte() : (object)reader.GetSingle());
+                            }
+                        }
+                        else if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                        {
+                            reader.Skip();
+                        }
+                        break;
+                    }
+                    if (!matched && reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                        reader.Skip();
+                }
+                return (T)boxed;
+            }
+
+            public override void Write(Utf8JsonWriter writer, T value, JsonSerializerOptions options)
+            {
+                writer.WriteStartObject();
+                object boxed = value;
+                for (int i = 0; i < _members.Length; i++)
+                {
+                    object v = _members[i].Field != null
+                        ? _members[i].Field.GetValue(boxed)
+                        : _members[i].Prop?.GetValue(boxed);
+                    if (v is float f)
+                    {
+                        if (float.IsNaN(f) || float.IsInfinity(f)) writer.WriteNull(_members[i].Name);
+                        else writer.WriteNumber(_members[i].Name, f);
+                    }
+                    else if (v is byte b) writer.WriteNumber(_members[i].Name, b);
+                    else if (v is double d)
+                    {
+                        if (double.IsNaN(d) || double.IsInfinity(d)) writer.WriteNull(_members[i].Name);
+                        else writer.WriteNumber(_members[i].Name, d);
+                    }
+                    else if (v is int iv) writer.WriteNumber(_members[i].Name, iv);
+                    else writer.WriteNull(_members[i].Name);
+                }
+                writer.WriteEndObject();
+            }
         }
     }
 
@@ -78,6 +233,7 @@ internal static class TelemetryJson
         opts.Converters.Add(new IntPtrStringConverter());
         opts.Converters.Add(new UIntPtrStringConverter());
         opts.Converters.Add(new MemberInfoStringConverter());
+        opts.Converters.Add(new UnityMathStructConverterFactory());
         if (snakeCase)
         {
             opts.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;

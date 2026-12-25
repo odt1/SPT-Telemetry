@@ -126,8 +126,29 @@ internal static class LiveOrchestrator
 
             if (usePresentMon && !string.IsNullOrEmpty(pmExe) && !string.IsNullOrEmpty(capDir))
             {
-                string pmCsv = Path.Combine(capDir, "presentmon.csv");
-                pmProc = StartBackgroundProcess(pmExe, $"--process_name EscapeFromTarkov.exe --output_file \"{pmCsv}\" --stop_existing_session --no_console_stats");
+                int targetPid = 0;
+                bool isHeadless = false;
+                try
+                {
+                    using var stDoc = client.GetJson("/status");
+                    var stData = LiveHttpClient.UnwrapData(stDoc.RootElement);
+                    targetPid = TryGetIntCi(stData, "pid", "Pid") ?? 0;
+                    isHeadless = TryGetBoolCi(stData, "is_headless", "IsHeadless") == true
+                        || (stData.TryGetProperty("system", out var sysEl) && sysEl.ValueKind == JsonValueKind.Object
+                            && TryGetBoolCi(sysEl, "is_headless", "IsHeadless") == true);
+                }
+                catch { }
+
+                if (isHeadless)
+                {
+                    Console.Error.WriteLine("[WARN] Skipping PresentMon on headless runtime (no D3D11 swapchain).");
+                }
+                else
+                {
+                    string pmCsv = Path.Combine(capDir, "presentmon.csv");
+                    string procArg = targetPid > 0 ? $"--process_id {targetPid}" : "--process_name EscapeFromTarkov.exe";
+                    pmProc = StartBackgroundProcess(pmExe, $"{procArg} --output_file \"{pmCsv}\" --stop_existing_session --no_console_stats");
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(probePreset))
@@ -843,9 +864,16 @@ internal static class LiveOrchestrator
             return (403, "Forbidden: browser Sec-Fetch-Site blocked");
         if (contentLength > 16384)
             return (413, "Request body too large");
-        if ((hasEntityBody || contentLength > 0) && (string.IsNullOrEmpty(contentType) || contentType.IndexOf("application/json", StringComparison.OrdinalIgnoreCase) < 0))
+        if ((hasEntityBody || contentLength > 0) && !string.Equals(ExtractWatchMediaType(contentType), "application/json", StringComparison.OrdinalIgnoreCase))
             return (415, "Unsupported Media Type: expected application/json");
         return (200, null);
+    }
+
+    private static string ExtractWatchMediaType(string contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType)) return string.Empty;
+        int semi = contentType.IndexOf(';');
+        return (semi >= 0 ? contentType.Substring(0, semi) : contentType).Trim();
     }
 
     internal static int RunWatch(int listenPort, double durationSec, bool useWpr, bool usePresentMon, string wprProfile = null)
@@ -892,14 +920,17 @@ internal static class LiveOrchestrator
             string tag = "hotkey";
             try
             {
+                using var readCts = new CancellationTokenSource(3000);
                 using var ms = new MemoryStream();
                 byte[] buf = new byte[4096];
-                int total = 0, read;
-                while ((read = req.InputStream.Read(buf, 0, Math.Min(buf.Length, 16384 - total))) > 0)
+                int total = 0;
+                while (total < 16384)
                 {
+                    int toRead = Math.Min(buf.Length, 16384 - total);
+                    int read = req.InputStream.ReadAsync(buf, 0, toRead, readCts.Token).GetAwaiter().GetResult();
+                    if (read <= 0) break;
                     ms.Write(buf, 0, read);
                     total += read;
-                    if (total >= 16384) break;
                 }
                 string body = Encoding.UTF8.GetString(ms.ToArray());
                 if (!string.IsNullOrWhiteSpace(body))

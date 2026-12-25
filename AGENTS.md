@@ -1,6 +1,6 @@
 # AGENTS.md - Zero-Context Complete Guide for AI Coding Agents
 
-This document is designed for an AI coding agent or mod developer arriving with **zero prior context** about `SPT-Telemetry` v3.0 (installed as `ODT-Telemetry`). Reading this file alone gives you the complete SPT 5.0 IL2CPP mental model, architecture, bundle anatomy, live discovery workflow, all 17 snapshots, all 26 actions, RE/debugging shortcuts, safety rules, and build commands.
+This document is designed for an AI coding agent or mod developer arriving with **zero prior context** about `SPT-Telemetry` v3.0 (installed as `ODT-Telemetry`). Reading this file alone gives you the complete SPT 5.0 IL2CPP mental model, architecture, bundle anatomy, live discovery workflow, all 17 snapshots, all 27 actions, RE/debugging shortcuts, safety rules, and build commands.
 
 ## 1. What SPT-Telemetry v3.0 Is (SPT 5.0 IL2CPP + CoreCLR .NET 10)
 
@@ -11,7 +11,7 @@ It consists of four binaries built around one shared `net10.0` analysis library 
 1. **`BepInEx/patchers/ODT-Telemetry.Preloader.dll`** (BepInEx 6 `BasePatcher`): Loads before plugins initialize, loads `OdtHangWatch.dll`, arms the 64 KB mmap `blackbox.bin` flight recorder, and records early-boot plugin loads via BepInEx `ILogListener`.
 2. **`BepInEx/plugins/ODT-Telemetry/ODT-Telemetry.dll` + `ODT-Telemetry.Shared.dll`**: In-game `BasePlugin` + `MonoBehaviour(IntPtr)` host. Runs the zero-alloc 70-column frame flight recorder (`RingRecorder` with Unity 6 `PlayerLoop` stages + Boehm & CoreCLR GC tracking), 19-column 1-hour `SessionHeartbeatRing` (including `coreclr_heap_mb` and `il2cpp_pool_live`), `Il2CppSymbolResolver` (zero-PDB `GameAssembly.dll` resolution via `MethodAddressToToken.db`), soft-coupled `UnityExplorerXDX` bridge (`ue` domain + triple-gated `ue/eval` REPL), public `TelemetryBus` extensibility API for companion mods, `F10` privacy-scrubbed bundler (`SUMMARY.md` + `REPORT.html` + `tushonka.log`), `~` console commands (`telem.dev`, `telem.status`, `telem.ue`, `telem.flush`, `telem.bench`), and opt-in loopback HTTP control plane (`127.0.0.1:7777`).
 3. **`BepInEx/plugins/ODT-Telemetry/OdtHangWatch.dll`** (Native Win32 UCRT64 C helper, zero `msvcrt.dll` imports): Off-thread freeze/hitch/low-FPS-burst sampler, chained `SetUnhandledExceptionFilter` crash handler (strictly never VEH or VCH), `blackbox.bin` mmap ring, `OdtHang_CaptureBacktrace` native caller unwind helper, DXGI VRAM + NVML GPU telemetry, 4-frame non-stalling D3D11 GPU timestamp + `ID3D11DeviceContext` vtable profiler, and triple-gated native x64 counter/histogram probe + SEH-free `ReadProcessMemory` memory peek (`OdtNProbe_*`). Live managed allocation profiling uses CoreCLR `.NET 10` `EventListener` directly (no `OdtAllocProf.dll`).
-4. **`telem.exe`** (Self-Contained NativeAOT `win-x64` CLI): Zero Python/.NET/DuckDB required. Works offline on any `.zip`, capture directory, raw logs, or `crash_raw.json` (including offline `MethodAddressToToken.db` + `System.Reflection.Metadata` symbolization of `GameAssembly.dll`) and live against `http://127.0.0.1:7777` (configurable via `--port` or `TELEM_PORT` / `TELEM_HOST`).
+4. **`telem.exe`** (Self-Contained NativeAOT `win-x64` CLI): Zero Python/.NET/DuckDB required. Works offline on any `.zip`, capture directory, raw logs, or `crash_raw.json` (including offline `MethodAddressToToken.db` + `System.Reflection.Metadata` symbolization of `GameAssembly.dll`) and live against `http://127.0.0.1:7777` (headless defaults to `:7779`; configurable via `--port` or `TELEM_PORT` / `TELEM_HOST`).
 
 ## 2. Cold-Start Bootstrap (Always Run First)
 
@@ -24,10 +24,10 @@ Always check environment and live mounted capabilities before calling any live e
 
 Read these fields from `doctor --json` and `caps --summary`:
 
-- `control_plane.reachable`, `control_plane.version`, `control_plane.remote_control_enabled`: Whether `EscapeFromTarkov.exe` is running with `Enable HTTP Control Plane` (`:7777`) and `Enable Remote Control` turned on (all control-plane toggles default to `false` for 24/7 player safety). In-game `~` console shortcut `telem.dev on` sets an in-memory-only override (`DevSessionOverride`, never mutating `ConfigEntry` values or writing to `.cfg`).
+- `control_plane.reachable`, `control_plane.version`, `control_plane.remote_control_enabled`: Whether `EscapeFromTarkov.exe` is running with `Enable HTTP Control Plane` (`:7777` on normal clients, `:7779` by default on `Fika.Headless`) and `Enable Remote Control` turned on (all control-plane toggles default to `false` for 24/7 player safety). In-game `~` console shortcut `telem.dev on` sets an in-memory-only override (`DevSessionOverride`, never mutating `ConfigEntry` values or writing to `.cfg`).
 - `is_admin`: Only `--wpr` and `--presentmon` require Administrator PowerShell. All offline commands and all live snapshots, `inspect`, `type`, `rva`, `eval`, `ue`, `action`, `gpuprobe`, `probe`, `nprobe`, `alloc`, `bench`, `smoke`, and frametime `capture` run non-elevated.
 - `il2cpp`: Auto-discovered `BepInEx\interop\MethodAddressToToken.db` and optional RE workspace `methods.tsv`.
-- `caps --summary`: Exact list of mounted snapshots (17 built-in + any `TelemetryBus` external snapshots), actions (26 built-in + external), mutators, probe presets, and `TelemetryBus` contributors.
+- `caps --summary`: Exact list of mounted snapshots (17 built-in + any `TelemetryBus` external snapshots), actions (27 built-in + external), mutators, probe presets, and `TelemetryBus` contributors.
 
 ### Built-In On-Demand CLI Help & SPT 5.0 RE Shortcuts
 
@@ -35,7 +35,7 @@ Read these fields from `doctor --json` and `caps --summary`:
 .\telem.exe --help                          # Overview of all offline & live commands
 .\telem.exe help <command>                  # Detailed usage, flags, and PS 5.1 examples
 .\telem.exe help domains                    # All 17 snapshot domains, params, and anomalies
-.\telem.exe help actions                    # All 26 live actions with payloads
+.\telem.exe help actions                    # All 27 live actions with payloads
 .\telem.exe type --assemblies               # List all loaded live IL2CPP assemblies + class counts
 .\telem.exe type --search HealthController  # Zero-knowledge live IL2CPP class search
 .\telem.exe type EFT.Player --filter Update # Live IL2CPP field offsets (0x...), method RVAs & vtable slots
@@ -93,27 +93,28 @@ Read any domain live (`telem snap <domain> [--param k=v]`) or offline (`telem sn
 16. **`session_raids`** (`Plugin` / `SessionRaidLedger` | params: none): Cross-raid progression table (`load_sec`, `exfil_unload_sec`, private RAM, Boehm/CoreCLR heaps, non-streaming textures, AssetBundles, `ObjectsFactory` pools, DXGI VRAM, mip uploads).
 17. **`ui`** (`UiDiagDomain` | params: none): Passive zero-hook root Unity `Canvas` inventory (`owner_mod_guid`, child `Graphic` count) and `Canvas.willRenderCanvasesField` subscriber count.
 
-## 6. All 26 Live Actions, Mutators & 5 Time-Boxed Runners
+## 6. All 27 Live Actions, Mutators & 5 Time-Boxed Runners
 
 All live actions require `Enable HTTP Control Plane` + `Enable Remote Control` (or `telem.dev on` in `~` console). Use `telem action <domain>/<verb> key=value ...` or pipe JSON stdin (`@' {...} '@ | telem action <domain>/<verb>`).
 
 | Action | Example Payload / Args | Purpose |
 |---|---|---|
 | `core/set_config` | `guid=... section=... key=... value=true persist=false` | Update any BepInEx `ConfigEntry` live (default `persist=false`) |
+| `core/mutator` | `target=eft:Bots.PauseAI` / `target=mymod:fast_path value=false` | Read or update any registered mutator live (`bepinex:*`, `unity:*`, `eft:*`, or `TelemetryBus`) |
 | `core/inspect` | `{"op":"find_objects"\|"get_member"\|"set_member"}` or `{"queries":[...]}` | Live Unity/C# inspector (up to 64 batched queries; CLI shortcut: `telem inspect`) |
 | `core/screenshot` | `path=shot.png super_size=1` | Capture viewport PNG (confined to `captures/`) |
 | `core/modprofiler` | `headless=true` | Toggle ModProfiler headless mode if present |
 | `weather/set` | `cloud_density=-1.0 fog=0 rain=0 hour=12` | Override EFT weather immediately (`WeatherControllerRs` or `Mono`) |
 | `weather/lock` | `locked=true` | Lock/unlock weather against dynamic drift |
-| `raid/pose` | `save=spot1` / `load=spot1` / `action=list` / `action=delete name=spot1` | Save/load deterministic player position & camera pose |
+| `raid/pose` | `save=spot1` / `load=spot1` / `action=list` | Save, load, or list deterministic player position & camera poses |
 | `raid/freeze_cam` | `enabled=true` | Freeze/unfreeze player input (`ModulePatch` on `InputManager`) |
 | `raid/ads` | `aiming=true aim_index=0` | Toggle ADS / optic aiming state |
 | `menu/state` | `{}` | Query current screen, raid state, Hideout state, and profile |
 | `menu/select_character` | `mode=Pve` | Select character slot on EFT 1.3.5.1 `CharacterSelection` screen to enter `MainMenu` |
-| `menu/start_raid` | `location=factory4_day bot_amount=Low` | Start offline raid from `MainMenu` or `HideoutGame` |
-| `menu/leave_raid` | `exit_status=Survived` | Exit current raid cleanly (`Survived`, `Killed`, `Runner`, `MissingInAction`, `Left`) |
+| `menu/start_raid` | `location=factory4_day bot_amount=Low fika_host=false` | Start offline raid from `MainMenu` or `HideoutGame` (pass `fika_host=true` under FIKA) |
+| `menu/leave_raid` | `exit_status=Survived force_disconnect_peers=false` | Exit current raid cleanly (`Survived`, `Killed`, `Runner`, `MissingInAction`, `Left`) |
 | `bots/pause_ai` | `paused=true` | Pause/resume bot AI ticks via `ModulePatch` without despawning bots |
-| `bots/clear` | `{}` | Despawn active bots in raid |
+| `bots/clear` | `force_desync=false` | Despawn active bots in raid (guarded while FIKA peers are connected unless `force_desync=true`) |
 | `bots/spawn` | `count=5 role=assault difficulty=normal` | Request additional bot spawns in raid |
 | `watchdogs/clear_errors` | `{}` | Reset accumulated error buckets in `ErrorWatchdogDomain` |
 | `debug/hang` | `ms=2500 mode=managed` | Inject synthetic main-thread stall to verify `OdtHangWatch` |

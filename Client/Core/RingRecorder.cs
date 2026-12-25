@@ -979,7 +979,7 @@ internal sealed class RingRecorder
 
     private byte ClassifyCamera(Camera cam)
     {
-        if (cam == null) return 3;
+        if (cam is null || cam.Pointer == IntPtr.Zero) return 3;
 
         int id = cam.GetInstanceID();
         if (_camKindCache.TryGetValue(id, out byte cached))

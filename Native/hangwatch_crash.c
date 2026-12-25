@@ -66,8 +66,14 @@ static HANDLE        g_bb_mapping        = NULL;
 static OdtBlackBox  *g_bb_view           = NULL;
 static LPTOP_LEVEL_EXCEPTION_FILTER g_orig_uef      = NULL;
 static LPTOP_LEVEL_EXCEPTION_FILTER volatile g_rechained_uef = NULL;
-static DWORD                        g_uef_depth_tls = TLS_OUT_OF_INDEXES;
-static volatile LONG                g_uef_depth_fb  = 0;
+// Lock-free, zero-heap per-thread UEF recursion table (avoids TlsSetValue expansion heap allocs).
+#define ODT_UEF_DEPTH_SLOTS 16u
+typedef struct OdtUefDepthSlot {
+    volatile LONG tid;
+    volatile LONG depth;
+} OdtUefDepthSlot;
+static OdtUefDepthSlot g_uef_depth_slots[ODT_UEF_DEPTH_SLOTS];
+static volatile LONG   g_uef_depth_fb = 0;
 static char          g_wine_info[128];
 
 static SRWLOCK       g_crash_mod_lock    = SRWLOCK_INIT;
@@ -545,19 +551,47 @@ static void handle_fatal_exception_once(EXCEPTION_POINTERS *ep) {
     }
 }
 
+static LONG uef_depth_enter(DWORD tid, int *out_slot) {
+    LONG key = (LONG)(tid ? tid : 1u);
+    *out_slot = -1;
+    for (uint32_t i = 0; i < ODT_UEF_DEPTH_SLOTS; ++i) {
+        LONG cur = InterlockedCompareExchange(&g_uef_depth_slots[i].tid, 0, 0);
+        if (cur == key) {
+            *out_slot = (int)i;
+            return InterlockedIncrement(&g_uef_depth_slots[i].depth);
+        }
+    }
+    for (uint32_t i = 0; i < ODT_UEF_DEPTH_SLOTS; ++i) {
+        if (InterlockedCompareExchange(&g_uef_depth_slots[i].tid, key, 0) == 0) {
+            *out_slot = (int)i;
+            return InterlockedIncrement(&g_uef_depth_slots[i].depth);
+        }
+        if (InterlockedCompareExchange(&g_uef_depth_slots[i].tid, 0, 0) == key) {
+            *out_slot = (int)i;
+            return InterlockedIncrement(&g_uef_depth_slots[i].depth);
+        }
+    }
+    return InterlockedIncrement(&g_uef_depth_fb);
+}
+
+static void uef_depth_leave(int slot) {
+    if (slot >= 0 && (uint32_t)slot < ODT_UEF_DEPTH_SLOTS) {
+        if (InterlockedDecrement(&g_uef_depth_slots[slot].depth) <= 0) {
+            InterlockedExchange(&g_uef_depth_slots[slot].depth, 0);
+            InterlockedExchange(&g_uef_depth_slots[slot].tid, 0);
+        }
+    } else {
+        InterlockedDecrement(&g_uef_depth_fb);
+    }
+}
+
 static LONG WINAPI odt_unhandled_exception_filter(EXCEPTION_POINTERS *ep) {
     handle_fatal_exception_once(ep);
 
-    // Break mutual recursion per-thread (lockless TLS) when Unity/CoreCLR saved our preloader
-    // filter as its prev_uef and OdtCrash_RechainHandlers later saved Unity's filter as g_rechained_uef.
-    LONG depth = 0;
-    if (g_uef_depth_tls != TLS_OUT_OF_INDEXES) {
-        uintptr_t cur = (uintptr_t)TlsGetValue(g_uef_depth_tls);
-        depth = (LONG)(cur + 1u);
-        TlsSetValue(g_uef_depth_tls, (LPVOID)(uintptr_t)depth);
-    } else {
-        depth = InterlockedIncrement(&g_uef_depth_fb);
-    }
+    // Break mutual recursion per-thread (zero-heap static lock-free table) when Unity/CoreCLR saved our
+    // preloader filter as its prev_uef and OdtCrash_RechainHandlers later saved Unity's filter as g_rechained_uef.
+    int depth_slot = -1;
+    LONG depth = uef_depth_enter(GetCurrentThreadId(), &depth_slot);
 
     LPTOP_LEVEL_EXCEPTION_FILTER rechained =
         (LPTOP_LEVEL_EXCEPTION_FILTER)InterlockedCompareExchangePointer(
@@ -572,11 +606,7 @@ static LONG WINAPI odt_unhandled_exception_filter(EXCEPTION_POINTERS *ep) {
     }
     LONG rc = next ? next(ep) : EXCEPTION_CONTINUE_SEARCH;
 
-    if (g_uef_depth_tls != TLS_OUT_OF_INDEXES) {
-        TlsSetValue(g_uef_depth_tls, (LPVOID)(uintptr_t)(depth > 0 ? (depth - 1) : 0));
-    } else {
-        InterlockedDecrement(&g_uef_depth_fb);
-    }
+    uef_depth_leave(depth_slot);
     return rc;
 }
 
@@ -592,8 +622,6 @@ ODT_EXPORT int32_t OdtCrash_Init(const wchar_t *captures_dir, const wchar_t *bla
         return 0;
     }
 
-    g_uef_depth_tls = TlsAlloc();
-
     if (captures_dir && captures_dir[0] != L'\0') {
         wcsncpy(g_crash_cap_dir, captures_dir, CAPTURES_DIR_LEN - 1u);
         g_crash_cap_dir[CAPTURES_DIR_LEN - 1u] = L'\0';
@@ -605,7 +633,7 @@ ODT_EXPORT int32_t OdtCrash_Init(const wchar_t *captures_dir, const wchar_t *bla
         g_crash_bb_path[DUMP_PATH_LEN - 1u] = L'\0';
 
         // Preserve any previous dirty blackbox -> .prev ONLY if the owning PID has already exited
-        // (prevents multi-instance FIKA Headless processes sharing one folder from clobbering live siblings).
+        // (or matches our own recycled PID, since OdtCrash_Init runs once before we create our file).
         HANDLE hPrev = CreateFileW(g_crash_bb_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hPrev != INVALID_HANDLE_VALUE) {
             uint32_t hdr[4] = { 0, 0, 0, 0 }; // magic, version, pid, clean_exit
@@ -613,7 +641,7 @@ ODT_EXPORT int32_t OdtCrash_Init(const wchar_t *captures_dir, const wchar_t *bla
             int should_preserve = 0;
             if (ReadFile(hPrev, hdr, (DWORD)sizeof(hdr), &nr, NULL) && nr == (DWORD)sizeof(hdr) &&
                 hdr[0] == ODT_BB_MAGIC && hdr[1] == ODT_BB_VERSION && hdr[3] == 0u &&
-                !is_pid_currently_alive(hdr[2])) {
+                (hdr[2] == (uint32_t)GetCurrentProcessId() || !is_pid_currently_alive(hdr[2]))) {
                 should_preserve = 1;
             }
             CloseHandle(hPrev);

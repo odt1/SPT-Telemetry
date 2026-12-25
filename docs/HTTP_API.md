@@ -89,9 +89,9 @@ Every HTTP response returns `application/json; charset=utf-8` wrapped in a consi
 
 - **Core**: `core/set_config` (`guid`, `section`, `key`, `value`, `persist=false`), `core/mutator` (`target`, `op`: `get`|`set`, `value`), `core/inspect`, `core/screenshot` (`path`, `super_size`), `core/modprofiler` (`headless`).
 - **Weather & Render**: `weather/set` (`cloud_density`, `fog`, `rain`, `wind_magnitude`, `hour`), `weather/lock` (`locked`).
-- **Raid Control**: `raid/pose` (`save` | `load` | `action:list/delete`), `raid/freeze_cam` (`enabled`), `raid/ads` (`aiming`, `aim_index`).
-- **Menu Automation**: `menu/state` (`{}`), `menu/select_character` (`mode`: `"Pve"` default or `"Regular"`), `menu/start_raid` (`location`, `bot_amount`, `difficulty`, `side`, `time`, `bosses`, `allow_locked`), `menu/leave_raid` (`exit_status`).
-- **Bots**: `bots/pause_ai` (`paused`), `bots/clear` (`{}`), `bots/spawn` (`count`, `role`, `difficulty`).
+- **Raid Control**: `raid/pose` (`save` | `load` | `action:list`), `raid/freeze_cam` (`enabled`), `raid/ads` (`aiming`, `aim_index`).
+- **Menu Automation**: `menu/state` (`{}`), `menu/select_character` (`mode`: `"Pve"` default or `"Regular"`), `menu/start_raid` (`location`, `bot_amount`, `difficulty`, `side`, `time`, `bosses`, `allow_locked`, `fika_host`), `menu/leave_raid` (`exit_status`, `confirm_gear_loss`, `force_disconnect_peers`).
+- **Bots**: `bots/pause_ai` (`paused`), `bots/clear` (`force_desync`), `bots/spawn` (`count`, `role`, `difficulty`).
 - **Watchdogs & Debug**: `watchdogs/clear_errors` (`{}`), `debug/hang` (`ms`, `mode`), `debug/burst` (`samples`, `interval_ms`).
 - **IL2CPP RE**:
   - `il2cpp/resolve_rva`: `{"rva": "0x6C2000", "signature": true}` or `{"addresses": ["0x..."]}`.

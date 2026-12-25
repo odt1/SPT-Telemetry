@@ -1,7 +1,7 @@
 ---
 name: spt-telemetry
 description: >-
-  Zero-context operational runbook for SPT-Telemetry v3.0 (`telem.exe`) on SPT 5.0 (EFT 1.3.5.1+ IL2CPP, Unity 6000.5.7f1, BepInXDX 6, CoreCLR .NET 10): offline player `.zip` and zero-PDB `GameAssembly.dll` crash forensics, all 17 diagnostic domains, all 26 live control actions, live IL2CPP type/RVA inspection, `UnityExplorerXDX` bridge and triple-gated C# REPL eval, `TelemetryBus`, D3D11 GPU/RenderStack profiling, surgical `ModulePatch` probes, native x64 `nprobe`, CoreCLR `EventListener` allocation profiling, and bracketed A/B benchmarking.
+  Zero-context operational runbook for SPT-Telemetry v3.0 (`telem.exe`) on SPT 5.0 (EFT 1.3.5.1+ IL2CPP, Unity 6000.5.7f1, BepInXDX 6, CoreCLR .NET 10): offline player `.zip` and zero-PDB `GameAssembly.dll` crash forensics, all 17 diagnostic domains, all 27 live control actions, live IL2CPP type/RVA inspection, `UnityExplorerXDX` bridge and triple-gated C# REPL eval, `TelemetryBus`, D3D11 GPU/RenderStack profiling, surgical `ModulePatch` probes, native x64 `nprobe`, CoreCLR `EventListener` allocation profiling, and bracketed A/B benchmarking.
 ---
 
 # SPT-Telemetry v3.0 - Zero-Context Mod Developer & Agent Skill
@@ -15,7 +15,7 @@ This runbook is completely self-contained: you need zero prior familiarity with 
 `SPT-Telemetry` v3.0 requires **zero Python, zero .NET runtime, zero DuckDB, and zero cooperation from other mods**. Everything shares one `net10.0` core (`Shared/Telemetry.Shared.csproj`):
 
 - **`BepInEx/patchers/ODT-Telemetry.Preloader.dll`** (BepInEx 6 `BasePatcher`): Loads `OdtHangWatch.dll` before plugins initialize, arms the 64 KB mmap `blackbox.bin` flight recorder, and records early-boot plugin loads.
-- **`BepInEx/plugins/ODT-Telemetry/ODT-Telemetry.dll` + `ODT-Telemetry.Shared.dll`**: In-game `BasePlugin` + `MonoBehaviour(IntPtr)` host running the 70-column frame ring (`36,000` frames), 19-column 1-hour `session_heartbeat.csv` ring (`coreclr_heap_mb`, `il2cpp_pool_live`), `Il2CppSymbolResolver` (`MethodAddressToToken.db`), 14 domains / 17 snapshots / 26 live actions, soft-coupled `UnityExplorerXDX` bridge (`ue` + triple-gated `ue/eval`), `TelemetryBus` extensibility API, `~` console commands (`telem.dev on`), privacy-scrubbed `F10` bundler (`SUMMARY.md` + `REPORT.html` + `tushonka.log`), and opt-in loopback HTTP server (`127.0.0.1:7777`).
+- **`BepInEx/plugins/ODT-Telemetry/ODT-Telemetry.dll` + `ODT-Telemetry.Shared.dll`**: In-game `BasePlugin` + `MonoBehaviour(IntPtr)` host running the 70-column frame ring (`36,000` frames), 19-column 1-hour `session_heartbeat.csv` ring (`coreclr_heap_mb`, `il2cpp_pool_live`), `Il2CppSymbolResolver` (`MethodAddressToToken.db`), 14 domains / 17 snapshots / 27 live actions, soft-coupled `UnityExplorerXDX` bridge (`ue` + triple-gated `ue/eval`), `TelemetryBus` extensibility API, `~` console commands (`telem.dev on`), privacy-scrubbed `F10` bundler (`SUMMARY.md` + `REPORT.html` + `tushonka.log`), and opt-in loopback HTTP server (`127.0.0.1:7777`, or `:7779` by default on `Fika.Headless`).
 - **`OdtHangWatch.dll`**: Native Win32 UCRT64 C helper (zero `msvcrt.dll`) for freeze/hitch/low-FPS-burst sampling, chained `SetUnhandledExceptionFilter` crash dumps (never VEH/VCH), `OdtHang_CaptureBacktrace` caller unwind, DXGI/NVML telemetry, 4-frame non-stalling D3D11 GPU timestamp + `ID3D11DeviceContext` vtable profiling, and triple-gated native x64 counter/histogram probing + SEH-free `ReadProcessMemory` peek (`OdtNProbe_*`). Managed allocation profiling uses CoreCLR `.NET 10` `EventListener` directly (no native alloc DLL).
 - **`telem.exe`**: Self-contained NativeAOT `win-x64` executable. Every offline command transparently reads `.zip` archives, extracted capture directories, `CrashReport-*.zip`, raw `crash_raw.json`, bare capture names inside `TELEM_CAPTURES_DIR`, or `latest` / `latest~N`.
 
@@ -28,7 +28,7 @@ Always run `doctor --json` and `caps --summary` first:
 .\telem.exe caps --summary
 ```
 
-- **Turning on live dev tools cleanly**: All control-plane switches default to `false` for 24/7 player safety. In-game, press `~` and run **`telem.dev on`** to enable HTTP `:7777`, Remote Control, and Live C# Eval strictly in memory (never written to `com.odt.telemetry.cfg`, auto-reverts on restart; run `telem.dev off` to clear). Alternatively toggle individual switches live in BepInEx `F12` -> `Control Plane`.
+- **Turning on live dev tools cleanly**: All control-plane switches default to `false` for 24/7 player safety. In-game, press `~` and run **`telem.dev on`** to enable HTTP (`:7777` on normal clients, `:7779` by default on `Fika.Headless`), Remote Control, and Live C# Eval strictly in memory (never written to `com.odt.telemetry.cfg`, auto-reverts on restart; run `telem.dev off` to clear). Alternatively toggle individual switches live in BepInEx `F12` -> `Control Plane`. Target a specific instance with `.\telem.exe --port 7779 <command>` (or `TELEM_PORT=7779`).
 - **Elevation**: Only `--wpr` / `--wpr-profile` and `--presentmon` require an **Administrator PowerShell**. Every offline command and every live read, `inspect`, `type`, `rva`, `eval`, `ue`, `action`, `gpuprobe`, `probe`, `alloc`, `bench`, `smoke`, and frametime-only `capture` runs in a normal non-elevated shell.
 - **Built-in embedded CLI help**: `.\telem.exe --help`, `.\telem.exe help <command>`, `.\telem.exe help domains`, `.\telem.exe help actions`, `.\telem.exe help mutators`, `.\telem.exe help env`.
 
@@ -81,7 +81,7 @@ Always run `doctor --json` and `caps --summary` first:
   - `capture [--duration 10] [--tag name] [--wpr] [--wpr-profile cpu|deep] [--presentmon] [--probe <preset>] [--gpuprobe]` (Admin PowerShell only for `--wpr`/`--presentmon`)
   - `smoke [--map factory4_day] [--raids 2] [--raid-sec 15] [--check-leaks]`
 
-## 4. All 17 Snapshot Domains & All 26 Live Actions
+## 4. All 17 Snapshot Domains & All 27 Live Actions
 
 ### 17 Snapshots (`telem snap <name>`)
 1. `mods` - BepInEx 6 plugins, patchers, `native_hooks` (root proxy DLLs + injected overlays), `install_hygiene`.
@@ -102,8 +102,8 @@ Always run `doctor --json` and `caps --summary` first:
 16. `session_raids` - Cross-raid ledger (`load_sec`, `exfil_unload_sec`, RAM, Boehm/CoreCLR, bundles, pools, VRAM, mip uploads).
 17. `ui` - Passive zero-hook root `Canvas` inventory (`owner_mod_guid`, child `Graphic` count) and `Canvas.willRenderCanvasesField` subscribers.
 
-### 26 Live Actions (`telem action <domain>/<verb> [key=value]`)
-- **Core**: `core/set_config`, `core/inspect`, `core/screenshot`, `core/modprofiler`
+### 27 Live Actions (`telem action <domain>/<verb> [key=value]`)
+- **Core**: `core/set_config`, `core/mutator`, `core/inspect`, `core/screenshot`, `core/modprofiler`
 - **Weather**: `weather/set`, `weather/lock`
 - **Raid**: `raid/pose`, `raid/freeze_cam`, `raid/ads`
 - **Menu**: `menu/state`, `menu/select_character` (for EFT 1.3.5.1 `CharacterSelection` boot screen), `menu/start_raid`, `menu/leave_raid`

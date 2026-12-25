@@ -1163,8 +1163,8 @@ WEATHER & RENDER DOMAIN
                         Body: {"locked":true}
 
 RAID CONTROL DOMAIN
-  raid/pose             Save, load, list, or delete reproducible player camera/position poses in raid.
-                        Body: {"save":"spot1"} | {"load":"spot1"} | {"action":"list"} | {"action":"delete","name":"spot1"}
+  raid/pose             Save, load, or list reproducible player camera/position poses in raid.
+                        Body: {"save":"spot1"} | {"load":"spot1"} | {"action":"list"}
   raid/freeze_cam       Freeze/unfreeze player camera rotation and movement during benchmarks.
                         Body: {"enabled":true}
   raid/ads              Toggle optic/ADS aiming state and optional optic magnification/aim index.
@@ -1177,16 +1177,20 @@ MENU AUTOMATION DOMAIN
                         and enter MainMenu (mode: "Pve" default, or "Regular").
                         Body: {"mode":"Pve"}
   menu/start_raid       Start an offline SPT raid from MainMenu OR HideoutGame (unloads Hideout safely).
+                        Pass "fika_host":true to host a FIKA raid when Fika.Core is installed.
                         Body: {"location":"factory4_day","bot_amount":"AsOnline","difficulty":"AsOnline",
-                               "side":"Pmc","time":"CURR","bosses":true,"allow_locked":false}
-  menu/leave_raid       Exit the current raid cleanly back to MainMenu.
-                        Body: {"exit_status":"Left"}  (Survived | Killed | Runner | MissingInAction | Left)
+                               "side":"Pmc","time":"CURR","bosses":true,"allow_locked":false,"fika_host":false}
+  menu/leave_raid       Exit the current raid cleanly back to MainMenu (guarded against gear-loss status
+                        without confirm_gear_loss=true and against connected FIKA peers without
+                        force_disconnect_peers=true).
+                        Body: {"exit_status":"Survived","confirm_gear_loss":false,"force_disconnect_peers":false}
 
 BOTS DOMAIN
   bots/pause_ai         Pause/resume bot AI ticks without despawning bots (isolates AI CPU vs skinning).
                         Body: {"paused":true}  (also accepts "enabled")
-  bots/clear            Despawn active bots in the current raid.
-                        Body: {}
+  bots/clear            Despawn active bots in the current raid (guarded while FIKA peers are connected
+                        unless "force_desync":true is passed).
+                        Body: {"force_desync":false}
   bots/spawn            Request additional bot spawns in raid.
                         Body: {"count":5,"role":"assault","difficulty":"normal"}
 

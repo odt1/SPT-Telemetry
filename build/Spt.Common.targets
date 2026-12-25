@@ -100,13 +100,20 @@
       <_SptObsoleteRel Include="@(_SptPriorRel)" Exclude="@(_SptCurrentRel)" />
       <_SptObsoleteFiles Include="@(_SptObsoleteRel->'$(SptDeployDir)%(Identity)')" />
     </ItemGroup>
-    <Delete Files="@(_SptObsoleteFiles)" Condition="'@(_SptObsoleteFiles)' != ''" ContinueOnError="WarnAndContinue" />
+    <Delete Files="@(_SptObsoleteFiles)" Condition="'@(_SptObsoleteFiles)' != ''" ContinueOnError="WarnAndContinue">
+      <Output TaskParameter="DeletedFiles" ItemName="_SptDeletedObsoleteFiles" />
+    </Delete>
+    <ItemGroup Condition="'@(_SptObsoleteFiles)' != ''">
+      <_SptRemainingObsoleteFiles Include="@(_SptObsoleteFiles)" Exclude="@(_SptDeletedObsoleteFiles)" />
+      <_SptRemainingObsoleteRel Include="@(_SptRemainingObsoleteFiles->'$([System.IO.Path]::GetRelativePath($(SptDeployDir), %(FullPath)))')" />
+    </ItemGroup>
 
     <Copy SourceFiles="@(_SptPayload)" DestinationFiles="@(_SptPayload->'$(SptDeployDir)%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true" Retries="2" RetryDelayMilliseconds="500" />
     <ItemGroup>
       <_SptMarkerLines Include="Deployed by $(SptRepoRoot) from $(MSBuildProjectFullPath)" />
       <_SptMarkerLines Include="@(_SptPayload->'%(RecursiveDir)%(Filename)%(Extension)')" />
+      <_SptMarkerLines Include="@(_SptRemainingObsoleteRel)" Condition="'@(_SptRemainingObsoleteRel)' != ''" />
     </ItemGroup>
     <WriteLinesToFile File="$(_SptDeployMarker)" Lines="@(_SptMarkerLines)" Overwrite="true" WriteOnlyWhenDifferent="true" />
     <Message Importance="High" Text="$(MSBuildProjectName) -> deployed to $(SptDeployDir)" />

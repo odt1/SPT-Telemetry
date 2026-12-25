@@ -492,7 +492,7 @@ internal static class BundleSummaryBuilder
                         bool isInteropShadow = ws.StartsWith("INTEROP_SHADOW_DLL", StringComparison.OrdinalIgnoreCase);
                         string kind = ws.Split(':')[0];
                         string detailToken = ws.Length > kind.Length + 1 ? ws.Substring(kind.Length + 1) : string.Empty;
-                        string suffix = new string(detailToken.Where(c => char.IsLetterOrDigit(c) || c == '_').Take(24).ToArray()).ToUpperInvariant();
+                        string suffix = new string(detailToken.Where(c => char.IsLetterOrDigit(c) || c == '_').Take(48).ToArray()).ToUpperInvariant();
                         string id = string.IsNullOrEmpty(suffix)
                             ? $"INSTALL_HYGIENE_{kind}_{warnIdx}"
                             : $"INSTALL_HYGIENE_{kind}_{suffix}";
@@ -521,31 +521,35 @@ internal static class BundleSummaryBuilder
         // configs.json (or configs_changed.json)
         if (TryGet("configs", out var cfgObj) || TryGet("configs_changed", out cfgObj))
         {
-            if (cfgObj.GetArray("entries") is JsonArray arr)
+            try
             {
-                foreach (var c in arr.OfType<JsonObject>())
+                if (cfgObj.GetArray("entries") is JsonArray arr)
                 {
-                    string sec = c.GetString("section") ?? string.Empty;
-                    string key = c.GetString("key") ?? string.Empty;
-                    string rawVal = c.GetString("value") ?? string.Empty;
-                    string rawDef = c.GetString("default_value") ?? string.Empty;
-                    if (PrivacyScrubber.IsSensitiveConfigKey(sec, key))
+                    foreach (var c in arr.OfType<JsonObject>())
                     {
-                        rawVal = PrivacyScrubber.ScrubConfigValue(sec, key, rawVal);
-                        rawDef = PrivacyScrubber.ScrubConfigValue(sec, key, rawDef);
+                        string sec = c.GetString("section") ?? string.Empty;
+                        string key = c.GetString("key") ?? string.Empty;
+                        string rawVal = c.GetString("value") ?? string.Empty;
+                        string rawDef = c.GetString("default_value") ?? string.Empty;
+                        if (PrivacyScrubber.IsSensitiveConfigKey(sec, key))
+                        {
+                            rawVal = PrivacyScrubber.ScrubConfigValue(sec, key, rawVal);
+                            rawDef = PrivacyScrubber.ScrubConfigValue(sec, key, rawDef);
+                        }
+                        summary.Configs.Add(new ConfigEntryDto
+                        {
+                            Guid = c.GetString("guid") ?? string.Empty,
+                            PluginName = c.GetString("plugin_name") ?? string.Empty,
+                            Section = sec,
+                            Key = key,
+                            Value = rawVal,
+                            DefaultValue = rawDef,
+                            IsDefault = c.GetBool("is_default") ?? !(c.GetBool("changed") ?? false)
+                        });
                     }
-                    summary.Configs.Add(new ConfigEntryDto
-                    {
-                        Guid = c.GetString("guid") ?? string.Empty,
-                        PluginName = c.GetString("plugin_name") ?? string.Empty,
-                        Section = sec,
-                        Key = key,
-                        Value = rawVal,
-                        DefaultValue = rawDef,
-                        IsDefault = c.GetBool("is_default") ?? !(c.GetBool("changed") ?? false)
-                    });
                 }
             }
+            catch { }
         }
 
         // errors.json
@@ -914,27 +918,31 @@ internal static class BundleSummaryBuilder
         // session_raids.json
         if (TryGet("session_raids", out var srObj) && srObj.GetArray("raids") is JsonArray raidsArr)
         {
-            foreach (var r in raidsArr.OfType<JsonObject>())
+            try
             {
-                var endObj = r.GetObject("end");
-                summary.SessionRaids.Add(new RaidLedgerRowDto
+                foreach (var r in raidsArr.OfType<JsonObject>())
                 {
-                    RaidIndex = r.GetInt("raid_index") ?? 0,
-                    Map = r.GetString("map") ?? string.Empty,
-                    DurationSec = r.GetDouble("duration_sec"),
-                    LoadSec = r.GetDouble("load_sec"),
-                    UnloadSec = r.GetDouble("exfil_unload_sec") ?? r.GetDouble("unload_sec"),
-                    EndPrivateMb = r.GetDouble("end_private_mb") ?? endObj.GetDouble("process_private_mb"),
-                    EndMonoMb = r.GetDouble("end_mono_heap_mb") ?? endObj.GetDouble("mono_used_mb"),
-                    EndNonstreamTexMb = r.GetDouble("end_non_streaming_mb") ?? endObj.GetDouble("non_streaming_tex_mb"),
-                    EndBundles = r.GetInt("end_bundle_count") ?? endObj.GetInt("bundle_count"),
-                    EndPools = r.GetInt("end_pools_count") ?? endObj.GetInt("pools_count"),
-                    EndDontDestroyPools = r.GetInt("end_dont_destroy_pools_count") ?? endObj.GetInt("dont_destroy_pools_count"),
-                    EndDxgiLocalMb = r.GetDouble("end_dxgi_local_mb") ?? endObj.GetDouble("dxgi_local_mb"),
-                    EndDxgiNonlocalMb = r.GetDouble("end_dxgi_nonlocal_mb") ?? endObj.GetDouble("dxgi_nonlocal_mb"),
-                    MipUploadsDelta = r.GetULong("mip_uploads_delta")
-                });
+                    var endObj = r.GetObject("end");
+                    summary.SessionRaids.Add(new RaidLedgerRowDto
+                    {
+                        RaidIndex = r.GetInt("raid_index") ?? 0,
+                        Map = r.GetString("map") ?? string.Empty,
+                        DurationSec = r.GetDouble("duration_sec"),
+                        LoadSec = r.GetDouble("load_sec"),
+                        UnloadSec = r.GetDouble("exfil_unload_sec") ?? r.GetDouble("unload_sec"),
+                        EndPrivateMb = r.GetDouble("end_private_mb") ?? endObj.GetDouble("process_private_mb"),
+                        EndMonoMb = r.GetDouble("end_mono_heap_mb") ?? endObj.GetDouble("mono_used_mb"),
+                        EndNonstreamTexMb = r.GetDouble("end_non_streaming_mb") ?? endObj.GetDouble("non_streaming_tex_mb"),
+                        EndBundles = r.GetInt("end_bundle_count") ?? endObj.GetInt("bundle_count"),
+                        EndPools = r.GetInt("end_pools_count") ?? endObj.GetInt("pools_count"),
+                        EndDontDestroyPools = r.GetInt("end_dont_destroy_pools_count") ?? endObj.GetInt("dont_destroy_pools_count"),
+                        EndDxgiLocalMb = r.GetDouble("end_dxgi_local_mb") ?? endObj.GetDouble("dxgi_local_mb"),
+                        EndDxgiNonlocalMb = r.GetDouble("end_dxgi_nonlocal_mb") ?? endObj.GetDouble("dxgi_nonlocal_mb"),
+                        MipUploadsDelta = r.GetULong("mip_uploads_delta")
+                    });
+                }
             }
+            catch { }
         }
     }
 

@@ -82,8 +82,9 @@ typedef struct GpuProbeState {
     volatile LONG in_render_cb;
     volatile LONG in_hook_cb;
     volatile LONG probe_gen;
+    volatile LONG ring_open;        // 0 = closed/uninitialized (.bss), 1 = open
     int pass_count;
-    int active_slot;
+    volatile LONG active_slot_plus1; // 0 = no active slot (.bss), slot+1 = active ring slot
     int active_pass;
     uint32_t frame_seq;
 
@@ -143,7 +144,8 @@ static uint64_t gpu_query_buffer_bytes(ID3D11Resource *res) {
 
 static GpuPassCounters *gpu_current_counters(void) {
     if (!InterlockedCompareExchange(&g_gpu.active, 0, 0)) return NULL;
-    int slot = g_gpu.active_slot;
+    if (InterlockedCompareExchange(&g_gpu.ring_open, 0, 0) == 0) return NULL;
+    int slot = (int)InterlockedCompareExchange(&g_gpu.active_slot_plus1, 0, 0) - 1;
     int pass = g_gpu.active_pass;
     if (slot < 0 || slot >= GPU_RING_FRAMES) return NULL;
     if (pass < 0 || pass >= g_gpu.pass_count || pass >= GPU_MAX_PASSES) return NULL;
@@ -607,6 +609,38 @@ static void gpu_retire_slot(GpuFrameSlot *s) {
     s->in_flight = 0;
 }
 
+static LONG gpu_advance_probe_gen_locked(void) {
+    LONG next_gen = (InterlockedIncrement(&g_gpu.probe_gen) & 0x0F);
+    if (next_gen == 0) {
+        next_gen = (InterlockedIncrement(&g_gpu.probe_gen) & 0x0F);
+    }
+    return next_gen;
+}
+
+static int gpu_close_and_release_ring_locked(uint32_t frame_wait_ms, uint32_t drain_ms) {
+    // Allow an in-flight mid-frame RenderThread GPU_EVT_FRAME_END to close the active
+    // disjoint query cleanly while probe_gen is still valid and ring_open == 1.
+    if (frame_wait_ms > 0u && InterlockedCompareExchange(&g_gpu.ring_open, 0, 0) != 0) {
+        int64_t wait_deadline = qpc_now() + ((int64_t)frame_wait_ms * g_qpc_freq) / 1000LL;
+        while (InterlockedCompareExchange(&g_gpu.active_slot_plus1, 0, 0) > 0) {
+            if (qpc_now() >= wait_deadline) break;
+            Sleep(1);
+        }
+    }
+
+    // Fence off all future RenderThread callbacks BEFORE draining and releasing queries.
+    InterlockedExchange(&g_gpu.ring_open, 0);
+    (void)gpu_advance_probe_gen_locked();
+
+    int drained = gpu_drain_callbacks_locked(drain_ms);
+    if (drained) {
+        g_gpu.active_pass = -1;
+        InterlockedExchange(&g_gpu.active_slot_plus1, 0);
+        gpu_release_ring_locked();
+    }
+    return drained;
+}
+
 static void gpu_begin_frame_slot_rt(void) {
     int slot = (int)(g_gpu.frame_seq % GPU_RING_FRAMES);
     GpuFrameSlot *s = &g_gpu.ring[slot];
@@ -615,7 +649,7 @@ static void gpu_begin_frame_slot_rt(void) {
     memset(s->rt_start_qpc, 0, sizeof(s->rt_start_qpc));
     memset(s->rt_end_qpc, 0, sizeof(s->rt_end_qpc));
     s->pass_count = g_gpu.pass_count;
-    g_gpu.active_slot = slot;
+    InterlockedExchange(&g_gpu.active_slot_plus1, (LONG)(slot + 1));
     g_gpu.active_pass = -1;
     g_gpu.recent_uav_count = 0;
     if (s->disjoint_q) g_gpu.ctx->lpVtbl->Begin(g_gpu.ctx, (ID3D11Asynchronous *)s->disjoint_q);
@@ -623,7 +657,7 @@ static void gpu_begin_frame_slot_rt(void) {
 }
 
 static void gpu_end_frame_slot_rt(void) {
-    int slot = g_gpu.active_slot;
+    int slot = (int)InterlockedCompareExchange(&g_gpu.active_slot_plus1, 0, 0) - 1;
     if (slot >= 0 && slot < GPU_RING_FRAMES) {
         GpuFrameSlot *s = &g_gpu.ring[slot];
         if (s->frame_end_q) g_gpu.ctx->lpVtbl->End(g_gpu.ctx, (ID3D11Asynchronous *)s->frame_end_q);
@@ -632,25 +666,30 @@ static void gpu_end_frame_slot_rt(void) {
         g_gpu.frame_seq++;
     }
     g_gpu.active_pass = -1;
-    g_gpu.active_slot = -1;
+    InterlockedExchange(&g_gpu.active_slot_plus1, 0);
 }
 
 static void __stdcall odt_gpu_render_event(int event_id) {
     InterlockedIncrement(&g_gpu.in_render_cb);
-    int kind = event_id & GPU_EVT_MASK;
-    int ev_gen = (event_id & GPU_EVT_GEN_MASK) >> GPU_EVT_GEN_SHIFT;
-    int cur_gen = (int)(InterlockedCompareExchange(&g_gpu.probe_gen, 0, 0) & 0x0F);
-
-    if (!InterlockedCompareExchange(&g_gpu.active, 0, 0) || !g_gpu.ctx) {
-        // If stopped mid-frame after FRAME_BEGIN, close the active disjoint query cleanly on RenderThread.
-        if (g_gpu.ctx && kind == GPU_EVT_FRAME_END && ev_gen == cur_gen && g_gpu.active_slot >= 0) {
-            gpu_end_frame_slot_rt();
-        }
+    if (InterlockedCompareExchange(&g_gpu.ring_open, 0, 0) == 0 || !g_gpu.ctx) {
         InterlockedDecrement(&g_gpu.in_render_cb);
         return;
     }
 
+    int kind = event_id & GPU_EVT_MASK;
+    int ev_gen = (event_id & GPU_EVT_GEN_MASK) >> GPU_EVT_GEN_SHIFT;
+    int cur_gen = (int)(InterlockedCompareExchange(&g_gpu.probe_gen, 0, 0) & 0x0F);
+
     if (ev_gen != cur_gen) {
+        InterlockedDecrement(&g_gpu.in_render_cb);
+        return;
+    }
+
+    if (!InterlockedCompareExchange(&g_gpu.active, 0, 0)) {
+        // If stopped mid-frame after FRAME_BEGIN, close the active disjoint query cleanly on RenderThread.
+        if (kind == GPU_EVT_FRAME_END && InterlockedCompareExchange(&g_gpu.active_slot_plus1, 0, 0) > 0) {
+            gpu_end_frame_slot_rt();
+        }
         InterlockedDecrement(&g_gpu.in_render_cb);
         return;
     }
@@ -659,18 +698,18 @@ static void __stdcall odt_gpu_render_event(int event_id) {
 
     if (kind == GPU_EVT_FRAME_BEGIN) {
         // Auto-close any open frame slot (e.g., if lastCam stopped rendering mid-probe).
-        if (g_gpu.active_slot >= 0) {
+        if (InterlockedCompareExchange(&g_gpu.active_slot_plus1, 0, 0) > 0) {
             gpu_end_frame_slot_rt();
         }
         gpu_begin_frame_slot_rt();
     } else if (kind == GPU_EVT_FRAME_END) {
         gpu_end_frame_slot_rt();
     } else if (kind == GPU_EVT_PASS_BEGIN) {
-        if (g_gpu.active_slot < 0) {
+        if (InterlockedCompareExchange(&g_gpu.active_slot_plus1, 0, 0) <= 0) {
             // Fallback in case a camera pipeline skipped the FrameBegin CameraEvent.
             gpu_begin_frame_slot_rt();
         }
-        int slot = g_gpu.active_slot;
+        int slot = (int)InterlockedCompareExchange(&g_gpu.active_slot_plus1, 0, 0) - 1;
         if (slot >= 0 && slot < GPU_RING_FRAMES && idx >= 0 && idx < g_gpu.pass_count && idx < GPU_MAX_PASSES) {
             GpuFrameSlot *s = &g_gpu.ring[slot];
             s->counters[idx].seen = 1;
@@ -679,7 +718,7 @@ static void __stdcall odt_gpu_render_event(int event_id) {
             if (s->pass_start_q[idx]) g_gpu.ctx->lpVtbl->End(g_gpu.ctx, (ID3D11Asynchronous *)s->pass_start_q[idx]);
         }
     } else if (kind == GPU_EVT_PASS_END) {
-        int slot = g_gpu.active_slot;
+        int slot = (int)InterlockedCompareExchange(&g_gpu.active_slot_plus1, 0, 0) - 1;
         if (slot >= 0 && slot < GPU_RING_FRAMES && idx >= 0 && idx < g_gpu.pass_count && idx < GPU_MAX_PASSES) {
             GpuFrameSlot *s = &g_gpu.ring[slot];
             if (s->pass_end_q[idx]) g_gpu.ctx->lpVtbl->End(g_gpu.ctx, (ID3D11Asynchronous *)s->pass_end_q[idx]);
@@ -744,19 +783,15 @@ ODT_EXPORT int __cdecl OdtGpu_StartProbe(int pass_count, int hook_d3d_context) {
 
     InterlockedExchange(&g_gpu.active, 0);
     gpu_uninstall_vtable_hooks_locked();
-    if (!gpu_drain_callbacks_locked(250u)) {
+    if (!gpu_close_and_release_ring_locked(0u, 250u)) {
         ReleaseSRWLockExclusive(&g_gpu.lock);
         return -4;
     }
-    gpu_release_ring_locked();
 
-    LONG next_gen = (InterlockedIncrement(&g_gpu.probe_gen) & 0x0F);
-    if (next_gen == 0) {
-        next_gen = (InterlockedIncrement(&g_gpu.probe_gen) & 0x0F);
-    }
+    LONG next_gen = gpu_advance_probe_gen_locked();
 
     g_gpu.pass_count = pass_count;
-    g_gpu.active_slot = -1;
+    InterlockedExchange(&g_gpu.active_slot_plus1, 0);
     g_gpu.active_pass = -1;
     g_gpu.frame_seq = 0;
     g_gpu.frames_sampled = 0;
@@ -793,6 +828,7 @@ ODT_EXPORT int __cdecl OdtGpu_StartProbe(int pass_count, int hook_d3d_context) {
         gpu_install_vtable_hooks_locked();
     }
 
+    InterlockedExchange(&g_gpu.ring_open, 1);
     InterlockedExchange(&g_gpu.active, 1);
     ReleaseSRWLockExclusive(&g_gpu.lock);
     return (int)next_gen;
@@ -802,12 +838,7 @@ ODT_EXPORT int __cdecl OdtGpu_StopProbe(void) {
     AcquireSRWLockExclusive(&g_gpu.lock);
     InterlockedExchange(&g_gpu.active, 0);
     gpu_uninstall_vtable_hooks_locked();
-    int drained = gpu_drain_callbacks_locked(250u);
-    if (drained) {
-        g_gpu.active_pass = -1;
-        g_gpu.active_slot = -1;
-        gpu_release_ring_locked();
-    }
+    int drained = gpu_close_and_release_ring_locked(50u, 250u);
     ReleaseSRWLockExclusive(&g_gpu.lock);
     return drained ? 0 : -1;
 }
@@ -836,10 +867,10 @@ ODT_EXPORT int __cdecl OdtGpu_PollResultsJson(char **out_json) {
     *out_json = NULL;
 
     AcquireSRWLockExclusive(&g_gpu.lock);
-    // Drain RenderThread callbacks BEFORE reading accumulators when stopped so we never race RenderThread writes.
+    // Fence and drain RenderThread callbacks BEFORE reading accumulators when stopped so we never race RenderThread writes.
     int is_active = (InterlockedCompareExchange(&g_gpu.active, 0, 0) != 0);
     if (!is_active) {
-        if (!gpu_drain_callbacks_locked(250u)) {
+        if (!gpu_close_and_release_ring_locked(0u, 250u)) {
             ReleaseSRWLockExclusive(&g_gpu.lock);
             return -3;
         }
@@ -885,11 +916,6 @@ ODT_EXPORT int __cdecl OdtGpu_PollResultsJson(char **out_json) {
     }
 
     jw_puts(&jw, "]}");
-    if (!is_active) {
-        g_gpu.active_pass = -1;
-        g_gpu.active_slot = -1;
-        gpu_release_ring_locked();
-    }
     ReleaseSRWLockExclusive(&g_gpu.lock);
 
     if (jw.err || !jw.buf) {

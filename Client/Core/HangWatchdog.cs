@@ -262,6 +262,7 @@ internal sealed class HangWatchdog
     private int _lastLowFpsArmed = -1;
     private int _cachedLowFpsThreshMs = 50;
     private int _cachedHitchMs = 250;
+    private int _cachedFreezeMs = 2000;
     private readonly List<Task> _pendingFreezeWrites = new();
 
     internal bool IsRunning => _running;
@@ -415,6 +416,7 @@ internal sealed class HangWatchdog
         uint lowFpsSustainMs = (uint)Math.Clamp(TelemetryConfig.LowFpsBurstSustainMs?.Value ?? 3000, 500, 30000);
         _cachedLowFpsThreshMs = (int)lowFpsThreshMs;
         _cachedHitchMs = (int)hitchMs;
+        _cachedFreezeMs = (int)freezeMs;
         _lastLowFpsArmed = -1;
 
         try
@@ -472,8 +474,9 @@ internal sealed class HangWatchdog
         // Suppress during BepInEx Chainloader bootstrap (frame < 2) and whenever an intentional low
         // targetFrameRate cap (e.g. Fika.Headless idle targetFrameRate = 1 -> 1000 ms/frame) exceeds
         // or approaches the hitch threshold so the watchdog does not storm SuspendThread at 1 Hz.
-        bool capExceedsHitch = targetFrameRate > 0 && _cachedHitchMs > 0
-            && (1000.0 / targetFrameRate) >= _cachedHitchMs * 0.85;
+        int activeThreshMs = _cachedHitchMs > 0 ? _cachedHitchMs : _cachedFreezeMs;
+        bool capExceedsHitch = targetFrameRate > 0 && activeThreshMs > 0
+            && (1000.0 / targetFrameRate) >= activeThreshMs * 0.85;
         int suppress = (Volatile.Read(ref _suppressDepth) > 0 || frame < 2 || capExceedsHitch) ? 1 : 0;
 
         // Disarm sustained low-FPS bursts while unfocused, during startup, or when FPS is intentionally capped near threshold.

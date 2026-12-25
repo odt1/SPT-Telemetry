@@ -391,13 +391,18 @@ internal static class ReplaySnapshotBundler
 
             try
             {
+                // Serialize SessionDeltaSummary with SnakeCaseLower so Host CaptureStore
+                // (TelemetryJsonContext.Default.SessionDeltaSummary) reads every field cleanly.
+                object sessionDeltaNode = payload.SessionDelta != null
+                    ? TelemetryJson.FromObject(payload.SessionDelta, TelemetryJson.SnakeCaseOptions)
+                    : null;
                 statusJsonText = SerializeIndented(new
                 {
                     captured_at_utc = payload.CapturedAtUtc,
                     status = payload.Status,
                     system = payload.SystemInfo,
                     server_mods = serverModsInfo,
-                    session_delta = payload.SessionDelta
+                    session_delta = sessionDeltaNode
                 });
                 WriteTextAtomic(Path.Combine(handle.Directory, "status.json"), statusJsonText);
             }

@@ -68,6 +68,8 @@ internal sealed unsafe class NativeProbeRunner
     private static extern void OdtHang_FreeString(IntPtr ptr);
 
     private bool _running;
+    private bool _revertPending;
+    private float _nextRevertRetryAt;
     private float _startAt;
     private float _endAt;
     private int _startFrame;
@@ -75,7 +77,7 @@ internal sealed unsafe class NativeProbeRunner
     private double _lastDurationSec;
     private JsonObject _lastResult;
 
-    internal bool IsRunning => _running;
+    internal bool IsRunning => _running || _revertPending || (HangWatchdog.IsNativeLoaded && OdtNProbe_IsActive() != 0);
 
     internal object PeekMemory(string targetSpec, string moduleOverride, string rvaOverride, long[] chainOffsets, uint readBytes)
     {
@@ -244,23 +246,27 @@ internal sealed unsafe class NativeProbeRunner
 
     internal void Tick()
     {
-        if (!_running) return;
-        if (Time.realtimeSinceStartup >= _endAt)
+        if (_running && Time.realtimeSinceStartup >= _endAt)
         {
             FinishInternal("completed");
+            return;
+        }
+        if (_revertPending && Time.realtimeSinceStartup >= _nextRevertRetryAt)
+        {
+            FinishInternal("revert_retry");
         }
     }
 
     internal object StopEarly()
     {
-        if (_running || (HangWatchdog.EnsureNativeLoaded() && OdtNProbe_IsActive() != 0))
+        if (IsRunning)
             return FinishInternal("stopped_early");
         return GetStatus();
     }
 
     internal void Shutdown()
     {
-        if (_running || (HangWatchdog.EnsureNativeLoaded() && OdtNProbe_IsActive() != 0))
+        if (IsRunning)
         {
             try { FinishInternal("shutdown"); }
             catch { }
@@ -269,13 +275,14 @@ internal sealed unsafe class NativeProbeRunner
 
     internal object GetStatus()
     {
-        if (_running)
+        if (_running || _revertPending || (HangWatchdog.IsNativeLoaded && OdtNProbe_IsActive() != 0))
         {
-            float rem = Math.Max(0f, _endAt - Time.realtimeSinceStartup);
+            float rem = _running ? Math.Max(0f, _endAt - Time.realtimeSinceStartup) : 0f;
             int rc = OdtNProbe_GetStatusJson(out IntPtr jsonPtr);
             string json = TakeNativeString(jsonPtr);
             JsonObject obj = (rc == 0 && !string.IsNullOrEmpty(json)) ? TelemetryJson.ParseObject(json) : new JsonObject();
             obj["running"] = true;
+            obj["revert_pending"] = _revertPending || !_running;
             obj["remaining_sec"] = Math.Round(rem, 2);
             obj["frames_elapsed"] = Math.Max(0, Time.frameCount - _startFrame);
             return obj;
@@ -301,14 +308,28 @@ internal sealed unsafe class NativeProbeRunner
 
         int rc = OdtNProbe_Stop(out IntPtr jsonPtr);
         string json = TakeNativeString(jsonPtr);
+        bool stillActive = rc != 0 || (HangWatchdog.IsNativeLoaded && OdtNProbe_IsActive() != 0);
         JsonObject obj = !string.IsNullOrEmpty(json)
             ? TelemetryJson.ParseObject(json)
-            : new JsonObject { ["active"] = false, ["error"] = $"OdtNProbe_Stop failed (rc={rc})" };
+            : new JsonObject { ["active"] = stillActive, ["error"] = $"OdtNProbe_Stop failed (rc={rc})" };
 
-        obj["running"] = false;
         obj["stop_reason"] = reason;
         obj["frames_elapsed"] = frames;
 
+        if (stillActive)
+        {
+            _revertPending = true;
+            _nextRevertRetryAt = Time.realtimeSinceStartup + 0.25f;
+            obj["running"] = true;
+            obj["revert_pending"] = true;
+            obj["stop_rc"] = rc;
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] Native probe stop pending revert ({reason}, rc={rc}); will retry automatically.");
+            return obj;
+        }
+
+        _revertPending = false;
+        obj["running"] = false;
+        obj["revert_pending"] = false;
         EnrichResult(obj, frames);
         _lastResult = obj;
 

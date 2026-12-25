@@ -519,17 +519,21 @@ internal sealed class LoopbackServer
                                 var benchRes = await _mainThread.RunAsync(() =>
                                 {
                                     EnsureRemoteControlEnabled(method, path);
+                                    if (_bench != null && _bench.IsRunning)
+                                        return (Conflict: true, Msg: "A benchmark is already running or finalizing.", Data: (object)null);
+                                    if (_recorder != null && _recorder.IsCapturing)
+                                        return (Conflict: true, Msg: "Stop active capture before starting a benchmark.", Data: (object)null);
                                     if ((_gpuProbe != null && _gpuProbe.IsRunning)
                                         || (_probes != null && _probes.IsRunning)
                                         || (_alloc != null && _alloc.IsRunning)
                                         || (_nativeProbe != null && _nativeProbe.IsRunning))
-                                        return (Conflict: true, Data: (object)null);
-                                    return (Conflict: false, Data: _bench.StartFromPresetFile(presetPath, _capturesRoot, tagOverride));
+                                        return (Conflict: true, Msg: "Another profiler (gpuprobe, surgical probe, alloc profiler, or native probe) is active; wait for it to finish or stop it before starting a benchmark.", Data: (object)null);
+                                    return (Conflict: false, Msg: (string)null, Data: _bench.StartFromPresetFile(presetPath, _capturesRoot, tagOverride));
                                 }).ConfigureAwait(false);
                                 if (benchRes.Conflict)
                                 {
                                     statusCode = 409;
-                                    payload = new { error = "Another profiler (gpuprobe, surgical probe, alloc profiler, or native probe) is active; wait for it to finish or stop it before starting a benchmark." };
+                                    payload = new { error = benchRes.Msg };
                                 }
                                 else
                                 {
@@ -542,17 +546,21 @@ internal sealed class LoopbackServer
                                 var benchRes = await _mainThread.RunAsync(() =>
                                 {
                                     EnsureRemoteControlEnabled(method, path);
+                                    if (_bench != null && _bench.IsRunning)
+                                        return (Conflict: true, Msg: "A benchmark is already running or finalizing.", Data: (object)null);
+                                    if (_recorder != null && _recorder.IsCapturing)
+                                        return (Conflict: true, Msg: "Stop active capture before starting a benchmark.", Data: (object)null);
                                     if ((_gpuProbe != null && _gpuProbe.IsRunning)
                                         || (_probes != null && _probes.IsRunning)
                                         || (_alloc != null && _alloc.IsRunning)
                                         || (_nativeProbe != null && _nativeProbe.IsRunning))
-                                        return (Conflict: true, Data: (object)null);
-                                    return (Conflict: false, Data: _bench.Start(spec, _capturesRoot, tagOverride));
+                                        return (Conflict: true, Msg: "Another profiler (gpuprobe, surgical probe, alloc profiler, or native probe) is active; wait for it to finish or stop it before starting a benchmark.", Data: (object)null);
+                                    return (Conflict: false, Msg: (string)null, Data: _bench.Start(spec, _capturesRoot, tagOverride));
                                 }).ConfigureAwait(false);
                                 if (benchRes.Conflict)
                                 {
                                     statusCode = 409;
-                                    payload = new { error = "Another profiler (gpuprobe, surgical probe, alloc profiler, or native probe) is active; wait for it to finish or stop it before starting a benchmark." };
+                                    payload = new { error = benchRes.Msg };
                                 }
                                 else
                                 {
@@ -739,15 +747,33 @@ internal sealed class LoopbackServer
                             {
                                 if (chainNode is JsonArray chArr)
                                 {
+                                    if (chArr.Count > 16)
+                                    {
+                                        throw new ArgumentException($"Pointer chain length {chArr.Count} exceeds maximum of 16 hops.");
+                                    }
                                     if (chArr.Count > 0)
                                     {
                                         chain = new long[chArr.Count];
                                         for (int ci = 0; ci < chArr.Count; ci++)
                                         {
                                             JsonNode ct = chArr[ci];
-                                            chain[ci] = ct.IsIntegerNode(out long intVal)
-                                                ? intVal
-                                                : OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseInt64HexOrDec(ct.AsString(), $"chain[{ci}]");
+                                            if (ct == null)
+                                            {
+                                                throw new ArgumentException($"chain[{ci}] must be an integer or hex/decimal offset string (got null).");
+                                            }
+                                            if (ct.IsIntegerNode(out long intVal))
+                                            {
+                                                chain[ci] = intVal;
+                                            }
+                                            else
+                                            {
+                                                string rawOff = ct.AsString();
+                                                if (string.IsNullOrWhiteSpace(rawOff))
+                                                {
+                                                    throw new ArgumentException($"chain[{ci}] must be a non-empty integer or hex/decimal offset string.");
+                                                }
+                                                chain[ci] = OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseInt64HexOrDec(rawOff, $"chain[{ci}]");
+                                            }
                                         }
                                     }
                                 }
@@ -956,6 +982,36 @@ internal sealed class LoopbackServer
             {
                 statusCode = 408;
                 payload = new { error = ex.Message, code = "request_timeout" };
+            }
+            catch (TimeoutException ex)
+            {
+                statusCode = 504;
+                payload = new { error = ex.Message, code = "main_thread_timeout" };
+            }
+            catch (KeyNotFoundException ex)
+            {
+                statusCode = 404;
+                payload = new { error = ex.Message, code = "not_found", exception = ex.GetType().FullName };
+            }
+            catch (FileNotFoundException ex)
+            {
+                statusCode = 404;
+                payload = new { error = ex.Message, code = "not_found", exception = ex.GetType().FullName };
+            }
+            catch (MissingMemberException ex)
+            {
+                statusCode = 404;
+                payload = new { error = ex.Message, code = "not_found", exception = ex.GetType().FullName };
+            }
+            catch (TypeLoadException ex)
+            {
+                statusCode = 404;
+                payload = new { error = ex.Message, code = "not_found", exception = ex.GetType().FullName };
+            }
+            catch (OperationCanceledException ex)
+            {
+                statusCode = 503;
+                payload = new { error = ex.Message, code = "service_unavailable" };
             }
             catch (JsonException ex)
             {
@@ -1322,7 +1378,8 @@ internal sealed class LoopbackServer
             throw new UnsupportedMediaTypeException("POST requests with a non-empty body must specify Content-Type: application/json.");
         }
 
-        using var readCts = new CancellationTokenSource(BodyReadTimeoutMs);
+        // Single timeout authority (delayTask) avoids racing readCts against delayTask.
+        using var readCts = new CancellationTokenSource();
         using var delayCts = new CancellationTokenSource();
         using var ms = new MemoryStream();
         byte[] buffer = new byte[8192];

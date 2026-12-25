@@ -483,6 +483,34 @@ internal sealed class RenderStackDomain : ITelemetryDomain
             }
         }
 
+        public object GetDisplayValue(string target)
+        {
+            switch (target.ToLowerInvariant())
+            {
+                case "eft:distantshadow.enabled":
+                {
+                    var st = (SavedDistantShadowState)Get(target);
+                    return st.RsDistantShadows != null ? st.RsWasEnabled : st.LegacyWasEnabled;
+                }
+                case "eft:weather.clouddensity":
+                    return ((SavedWeatherState)Get(target)).CloudDensity;
+                case "eft:weather.fog":
+                    return ((SavedWeatherState)Get(target)).Fog;
+                case "eft:weather.rain":
+                    return ((SavedWeatherState)Get(target)).Rain;
+                case "eft:weather.windmagnitude":
+                    return ((SavedWeatherState)Get(target)).WindMagnitude;
+                case "eft:weather.hour":
+                {
+                    var st = (SavedWeatherState)Get(target);
+                    var dt = st.HasTodDateTime ? st.PrevTodGameDateTime : st.DebugDateTime;
+                    return Math.Round(dt.Hour + (dt.Minute / 60.0) + (dt.Second / 3600.0), 3);
+                }
+                default:
+                    return Get(target);
+            }
+        }
+
         public void Set(string target, JsonNode value)
         {
             switch (target.ToLowerInvariant())

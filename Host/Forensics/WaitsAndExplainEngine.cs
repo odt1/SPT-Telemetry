@@ -2324,7 +2324,7 @@ internal static class WaitsAndExplainEngine
             // (runs for both legacy etw_samples.csv and v2/v3 --wpr captures where etwRows is empty).
             if (hasEtl && offUs != 0 && r.DtMs >= 15.0 && onCpuCount < r.DtMs * 0.5)
             {
-                long sUs = (long)((qStart * 1_000_000.0 / freq) - offUs) - 2000;
+                long sUs = Math.Max(0L, (long)((qStart * 1_000_000.0 / freq) - offUs) - 2000);
                 long eUs = (long)((qEnd * 1_000_000.0 / freq) - offUs) + 2000;
                 var waits = ExtractOffCpuWaits(etlPath, mainTid, sUs, eUs, minGapMs: 4.0, topN: 3);
                 if (waits.Count > 0)

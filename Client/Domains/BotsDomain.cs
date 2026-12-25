@@ -370,7 +370,8 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
     public void Set(string target, JsonNode value)
     {
         if (!CanHandle(target)) throw new ArgumentException($"Unsupported bot mutator '{target}'.");
-        SetAiPaused(value.AsBool() == true);
+        if (value == null) throw new ArgumentException($"Mutator '{target}' requires a non-null boolean value.");
+        SetAiPaused((bool)CoreDomain.ConvertTokenToType(value, typeof(bool)));
     }
 
     public void Restore(string target, object savedState)

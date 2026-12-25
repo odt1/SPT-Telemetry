@@ -1539,10 +1539,11 @@ internal static class HostV2Tests
             try { Directory.Delete(tmp, recursive: true); } catch { }
         }
 
-        // 4. Static invariants for P0/P1 pre-release fixes
+        // 4. Static invariants for P0/P1 pre-release fixes (updated for H5: retain cave_allocs + active=2 until drained)
         string nprobeC = File.ReadAllText(Path.Combine(modRoot, "Native", "hangwatch_nprobe.c"), Encoding.UTF8);
-        assert(nprobeC.Contains("else if (g_nprobe.cave_alloc_count > 0u)", StringComparison.Ordinal),
-            "hangwatch_nprobe.c must clear cave_allocs when caves_clear == 0");
+        assert(nprobeC.Contains("g_nprobe.cave_alloc_count > 0u", StringComparison.Ordinal)
+            && nprobeC.Contains("InterlockedExchange(&g_nprobe.active, 2)", StringComparison.Ordinal),
+            "hangwatch_nprobe.c must retain cave_allocs and sticky active=2 when caves_clear == 0 or !all_idle");
 
         string targets = File.ReadAllText(Path.Combine(modRoot, "build", "Spt.Common.targets"), Encoding.UTF8);
         assert(targets.Contains("'$(SptDeploy)' == 'true' and '$(Configuration)' == 'Debug'", StringComparison.Ordinal),

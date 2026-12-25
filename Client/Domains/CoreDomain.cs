@@ -366,6 +366,10 @@ internal sealed class CoreDomain : ITelemetryDomain
         {
             ResolveConfigTarget(target, out var config, out var entry);
             EnsureConfigMutationAllowed(config, entry);
+            if (value == null)
+            {
+                throw new ArgumentException($"Config entry '[{entry.Definition.Section}] {entry.Definition.Key}' requires a non-null value.");
+            }
             object converted = ConvertTokenToType(value, entry.SettingType);
             bool prevSave = config.SaveOnConfigSet;
             config.SaveOnConfigSet = false;
@@ -533,7 +537,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         if (token == null)
         {
             if (underlying != null || !targetType.IsValueType) return null;
-            return Activator.CreateInstance(targetType);
+            throw new ArgumentException($"Value cannot be null for non-nullable type '{targetType.Name}'.");
         }
 
         Type t = underlying ?? targetType;
@@ -594,6 +598,10 @@ internal sealed class CoreDomain : ITelemetryDomain
 
         if (t.IsPrimitive || t == typeof(decimal))
         {
+            if (token is not JsonValue)
+            {
+                throw new FormatException($"Expected scalar value for '{t.Name}', got {token.GetType().Name}.");
+            }
             object raw = token.IsStringNode(out string strRaw) ? strRaw : token.GetRawPrimitive();
             return Convert.ChangeType(raw, t, CultureInfo.InvariantCulture);
         }
@@ -610,6 +618,10 @@ internal sealed class CoreDomain : ITelemetryDomain
         }
         catch
         {
+            if (token is not JsonValue)
+            {
+                throw new FormatException($"Cannot convert {token.GetType().Name} to '{t.Name}'.");
+            }
             object raw = token.IsStringNode(out string strRaw) ? strRaw : token.GetRawPrimitive();
             return Convert.ChangeType(raw, t, CultureInfo.InvariantCulture);
         }
@@ -1250,9 +1262,9 @@ internal sealed class CoreDomain : ITelemetryDomain
         {
             throw new ArgumentException("core/set_config requires 'guid', 'section', and 'key'.");
         }
-        if (!hasValue)
+        if (!hasValue || valueToken == null)
         {
-            throw new ArgumentException("core/set_config requires 'value'.");
+            throw new ArgumentException("core/set_config requires a non-null 'value'.");
         }
 
         if (IsProtectedControlPlaneConfig(guid, section))
@@ -1298,19 +1310,21 @@ internal sealed class CoreDomain : ITelemetryDomain
         }
 
         object actualNew = entry.BoxedValue;
-        object emittedVal = ToJsonSafeValue(actualNew, entry.SettingType);
+        object oldDisplay = ToJsonSafeValue(oldValue, entry.SettingType);
+        object newDisplay = ToJsonSafeValue(actualNew, entry.SettingType);
         bool scrubEvents = TelemetryConfig.ScrubPersonalInfo == null || TelemetryConfig.ScrubPersonalInfo.Value;
         if (scrubEvents)
         {
             bool sens = PrivacyScrubber.IsSensitiveConfigKey(entry.Definition.Section, entry.Definition.Key);
-            emittedVal = ScrubJsonSafeConfigValue(entry.Definition.Section, entry.Definition.Key, sens, emittedVal);
+            oldDisplay = ScrubJsonSafeConfigValue(entry.Definition.Section, entry.Definition.Key, sens, oldDisplay);
+            newDisplay = ScrubJsonSafeConfigValue(entry.Definition.Section, entry.Definition.Key, sens, newDisplay);
         }
         EventBus.Emit("config_set", "core", new
         {
             guid,
             section = entry.Definition.Section,
             key = entry.Definition.Key,
-            value = emittedVal,
+            value = newDisplay,
             persist
         });
 
@@ -1319,8 +1333,8 @@ internal sealed class CoreDomain : ITelemetryDomain
             guid,
             section = entry.Definition.Section,
             key = entry.Definition.Key,
-            old_value = ToJsonSafeValue(oldValue, entry.SettingType),
-            new_value = ToJsonSafeValue(actualNew, entry.SettingType),
+            old_value = oldDisplay,
+            new_value = newDisplay,
             persisted = persist
         };
     }
@@ -1343,8 +1357,8 @@ internal sealed class CoreDomain : ITelemetryDomain
 
         if (op == "get")
         {
-            object rawVal = handler.Get(target);
-            object displayVal = UnwrapMutatorDisplayValue(rawVal, scrub);
+            object rawVal = handler.GetDisplayValue(target);
+            object displayVal = UnwrapMutatorDisplayValue(target, rawVal, scrub);
             return new
             {
                 target,
@@ -1361,13 +1375,13 @@ internal sealed class CoreDomain : ITelemetryDomain
                 throw new ArgumentException("core/mutator with op='set' requires 'value'.");
             }
 
-            object oldRaw = handler.Get(target);
+            object oldRaw = handler.GetDisplayValue(target);
             handler.Set(target, valueToken);
             object newRaw = null;
-            try { newRaw = handler.Get(target); } catch { }
+            try { newRaw = handler.GetDisplayValue(target); } catch { }
 
-            object oldDisplay = UnwrapMutatorDisplayValue(oldRaw, scrub);
-            object newDisplay = UnwrapMutatorDisplayValue(newRaw, scrub);
+            object oldDisplay = UnwrapMutatorDisplayValue(target, oldRaw, scrub);
+            object newDisplay = UnwrapMutatorDisplayValue(target, newRaw, scrub);
 
             EventBus.Emit("mutator_set", "core", new
             {
@@ -1390,7 +1404,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         throw new ArgumentException($"Unsupported core/mutator op '{opRaw}'. Expected 'get' or 'set'.");
     }
 
-    private static object UnwrapMutatorDisplayValue(object raw, bool scrub)
+    private static object UnwrapMutatorDisplayValue(string target, object raw, bool scrub)
     {
         if (raw is SavedConfigState scs)
         {
@@ -1402,7 +1416,13 @@ internal sealed class CoreDomain : ITelemetryDomain
             }
             return safe;
         }
-        return raw == null ? null : ToJsonSafeValue(raw, raw.GetType());
+        object display = raw == null ? null : ToJsonSafeValue(raw, raw.GetType());
+        if (scrub && display != null)
+        {
+            bool sens = !string.IsNullOrEmpty(target) && PrivacyScrubber.IsSensitiveConfigKey(null, target);
+            display = ScrubJsonSafeConfigValue(null, target, sens, display);
+        }
+        return display;
     }
 
     private object ActionInspect(JsonObject body) => LiveInspector.Execute(body);
@@ -1587,6 +1607,13 @@ internal sealed class CoreDomain : ITelemetryDomain
             return $"{t.Name}[count={coll.Count}]";
         }
 
-        return val.ToString();
+        try
+        {
+            return val.ToString();
+        }
+        catch
+        {
+            return t.Name;
+        }
     }
 }

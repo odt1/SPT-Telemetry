@@ -28,6 +28,7 @@ internal static class Wave1Wave2Tests
         run("Wave 1+2: CaptureStore install_hygiene Critical, session_delta, Player-prev tight regex, ListFiles traversal guard", () => TestCaptureStoreWave1Wave2(assert));
         run("Wave 1+2: LiveOrchestrator watch Host/port/[::1]/chunked hardening & CLI '--' sentinel", () => TestHostWatchAndCli(assert));
         run("Wave 1+2: Client/Preloader/Native hardening invariants (stale Newtonsoft guard, triple-gate, FIKA, lockless .pdata, nprobe)", () => TestClientNativeInvariants(modRoot, assert));
+        run("3.0.2 Code Review: SessionDelta round-trip, PrivacyScrubber JSON/FIKA/keys, CLI --port, Watch media-type, Shadow-DLL IDs, Native/Client invariants", () => TestCodeReview302Regressions(modRoot, assert));
     }
 
     private static void TestReportHtmlJsonKeyParity(string modRoot, Action<bool, string> assert)
@@ -417,8 +418,8 @@ internal static class Wave1Wave2Tests
             "hangwatch_crash.c must provide lockless .pdata binary search");
         assert(crashC.Contains("is_pid_currently_alive", StringComparison.Ordinal),
             "hangwatch_crash.c must check live PID before clobbering sibling blackbox");
-        assert(crashC.Contains("TlsAlloc", StringComparison.Ordinal),
-            "hangwatch_crash.c must use per-thread TLS for UEF reentrancy guard");
+        assert(crashC.Contains("g_uef_depth_slots", StringComparison.Ordinal) && crashC.Contains("uef_depth_enter", StringComparison.Ordinal) && !crashC.Contains("TlsAlloc", StringComparison.Ordinal),
+            "hangwatch_crash.c must use zero-heap static lock-free UEF depth slots instead of TlsAlloc");
 
         string nprobeC = File.ReadAllText(Path.Combine(modRoot, "Native", "hangwatch_nprobe.c"));
         assert(nprobeC.Contains("ReadProcessMemory(self, (LPCVOID)(uintptr_t)addr, &raw", StringComparison.Ordinal),
@@ -445,5 +446,221 @@ internal static class Wave1Wave2Tests
         string hostProgramCs = File.ReadAllText(Path.Combine(modRoot, "Host", "Program.cs"));
         assert(hostProgramCs.Contains("client.BaseUrl", StringComparison.Ordinal),
             "Host CmdDoctor must report the resolved control plane URL/port");
+    }
+
+    private sealed class IntPtrRoundTripDto
+    {
+        public IntPtr Ptr { get; set; }
+        public UIntPtr UPtr { get; set; }
+        public System.Reflection.MemberInfo Member { get; set; }
+    }
+
+    private static void TestCodeReview302Regressions(string modRoot, Action<bool, string> assert)
+    {
+        // H1: ReplaySnapshotBundler writes session_delta via TelemetryJson.FromObject(..., SnakeCaseOptions)
+        // and CaptureStore must round-trip every field cleanly.
+        string tmpDir = Path.Combine(Path.GetTempPath(), "odt_telem_cr302_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(tmpDir, "snapshots"));
+            var delta = new SessionDeltaSummary
+            {
+                BaselineSessionId = "20261224-112233_p42",
+                BaselineUtc = "2026-12-24T11:22:33Z",
+                BaselineWasClean = true,
+                AddedMods = new List<string> { "com.fika.core 3.0.0" },
+                RemovedMods = new List<string> { "com.old.mod 1.0.0" },
+                UpdatedMods = new List<string> { "com.odt.telemetry 3.0.1 -> 3.0.2" },
+                ChangedConfigFiles = new List<string> { "com.fika.core.cfg" }
+            };
+            string statusJson = TelemetryJson.SerializeIndented(new
+            {
+                captured_at_utc = "2026-12-25T10:00:00Z",
+                status = new { version = "3.0.2", map = "tarkovstreets", in_raid = true },
+                session_delta = TelemetryJson.FromObject(delta, TelemetryJson.SnakeCaseOptions)
+            });
+            File.WriteAllText(Path.Combine(tmpDir, "status.json"), statusJson, new UTF8Encoding(false));
+
+            // L8: Two INTEROP_SHADOW_DLL warnings sharing a long prefix must yield 2 distinct Finding.Ids
+            File.WriteAllText(Path.Combine(tmpDir, "snapshots", "mods.json"), """
+            {
+              "mods": [ { "guid": "com.odt.telemetry", "name": "Telemetry", "version": "3.0.2" } ],
+              "install_hygiene": {
+                "warnings": [
+                  "INTEROP_SHADOW_DLL:Newtonsoft.Json.dll(com.author.ModA)",
+                  "INTEROP_SHADOW_DLL:Newtonsoft.Json.dll(com.author.ModB)"
+                ]
+              }
+            }
+            """, new UTF8Encoding(false));
+
+            using var cap = CaptureHandle.Open(tmpDir);
+            var sum = cap.BuildSummary();
+            assert(sum.SessionDelta != null
+                && sum.SessionDelta.BaselineSessionId == "20261224-112233_p42"
+                && sum.SessionDelta.BaselineWasClean
+                && sum.SessionDelta.AddedMods.Contains("com.fika.core 3.0.0")
+                && sum.SessionDelta.RemovedMods.Contains("com.old.mod 1.0.0")
+                && sum.SessionDelta.UpdatedMods.Contains("com.odt.telemetry 3.0.1 -> 3.0.2")
+                && sum.SessionDelta.ChangedConfigFiles.Contains("com.fika.core.cfg"),
+                "H1: SessionDeltaSummary serialized with TelemetryJson.FromObject(SnakeCaseOptions) must round-trip through CaptureStore");
+
+            var shadowIds = sum.Findings
+                .Where(f => f.Id.StartsWith("INSTALL_HYGIENE_INTEROP_SHADOW_DLL", StringComparison.Ordinal))
+                .Select(f => f.Id)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            assert(shadowIds.Count == 2, $"L8: Shared-prefix INTEROP_SHADOW_DLL warnings must yield 2 distinct Finding.Ids, got {shadowIds.Count}");
+        }
+        finally
+        {
+            try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { }
+        }
+
+        // H2 + M1: PrivacyScrubber JSON structural regressions & key scrubbing
+        foreach (string k in new[] { "session_id", "force_ip", "bind_ip", "host_ip", "server_ip", "remote_ip", "public_ip", "external_ip", "auth_key", "backend_url", "server_url", "authorization", "raid_code" })
+            assert(PrivacyScrubber.IsSensitiveConfigKey("Net", k), $"H2: IsSensitiveConfigKey must match snake_case/sensitive key '{k}'");
+
+        var ctx = new ScrubContext
+        {
+            UserProfileDir = @"C:\Users\Alice",
+            GameRootDir = @"D:\Games\SPT5",
+            ProfileId = "6b2aad57d2767585fc94978b",
+            ProfileNickname = "AlicePMC",
+            MachineName = "ALICE-RIG-01"
+        };
+        string jsonSecrets = """
+        {
+          "Authorization": "Bearer secretJwt999",
+          "session_id": "deadbeef12345678",
+          "force_ip": "203.0.113.55",
+          "ip": "198.51.100.7",
+          "host": "2001:db8::42",
+          "ips": ["192.168.1.42", "127.0.0.1"],
+          "WebhookUrl": "https://hooks.slack.com/services/T000/B000/SUPERSECRET",
+          "RaidCode": "XYZZY99",
+          "C:\\Users\\Alice\\secret.txt": "ok",
+          "6b2aad57d2767585fc94978b": "ok"
+        }
+        """;
+        string scrubbedJson = PrivacyScrubber.ScrubText(jsonSecrets, ctx, isJson: true);
+        using (var doc = JsonDocument.Parse(scrubbedJson))
+        {
+            var r = doc.RootElement;
+            assert(!scrubbedJson.Contains("secretJwt999", StringComparison.Ordinal), "H2: JSON Authorization leaked");
+            assert(!scrubbedJson.Contains("deadbeef12345678", StringComparison.Ordinal), "H2: JSON session_id leaked");
+            assert(!scrubbedJson.Contains("203.0.113.55", StringComparison.Ordinal), "H2: JSON force_ip leaked");
+            assert(!scrubbedJson.Contains("198.51.100.7", StringComparison.Ordinal), "H2: JSON bare ip leaked");
+            assert(!scrubbedJson.Contains("2001:db8::42", StringComparison.OrdinalIgnoreCase), "H2: JSON bare IPv6 host leaked");
+            assert(!scrubbedJson.Contains("192.168.1.42", StringComparison.Ordinal), "H2: JSON ips[] element leaked");
+            assert(r.GetProperty("ips")[1].GetString() == "127.0.0.1", "H2: Loopback IP in ips[] should be preserved");
+            assert(r.GetProperty("WebhookUrl").GetString() == "<REDACTED>", $"H2: WebhookUrl must fully redact, got '{r.GetProperty("WebhookUrl").GetString()}'");
+            assert(!scrubbedJson.Contains("XYZZY99", StringComparison.Ordinal), "H2: JSON RaidCode leaked");
+            assert(!scrubbedJson.Contains("Alice", StringComparison.Ordinal), "M1: JSON object key with user path leaked");
+            assert(!scrubbedJson.Contains("6b2aad57d2767585fc94978b", StringComparison.OrdinalIgnoreCase), "M1: JSON object key with ProfileId leaked");
+        }
+
+        // H3: Plain-text escaped quotes, FIKA 5.0 logs, IPv4-mapped IPv6, file:/// sibling paths
+        string h3Logs = string.Join("\n", new[]
+        {
+            "Authorization=\\\"Bearer escapedTok123\\\", note=\\\"keepMeVisible\\\"",
+            "[Info : Fika.PingingClient] Checking 192.168.1.42 which is IPv4",
+            "[Info : Fika.PingingClient] Checking 2001:db8::9 which is IPv6",
+            "[Info : Fika.PingingClient] Picked candidate 2001:db8::1:25565",
+            "[Info : Fika.PingingClient] HostResponse Data: IPs: myhome.duckdns.org; 192.168.1.50; 127.0.0.1, Guid: c23c134f-261b-4cb2-8f3a-09c47656e630, Port: 25565",
+            "[Info : Fika] PeerNick (ffeeddccbbaa998877665544) connected with NAT",
+            "[Info : FikaServer] Created script for headless profile 6b2dd957fe50cc5e8c5b57ed",
+            "[Info : FikaServer] Saved launch settings for 6b2dd957fe50cc5e8c5b57ed",
+            "[Info : Fika] 6b2dd957fe50cc5e8c5b57ed has downloaded their profile",
+            "[Info : Net] Listening on [::ffff:192.168.1.42]:6969 host=::ffff:192.168.1.42",
+            "at Mod.Init() in file:///C:/Games/OtherSPT/BepInEx/plugins/Mod.dll"
+        });
+        string scrubbedH3 = PrivacyScrubber.ScrubText(h3Logs, ctx, isJson: false);
+        assert(!scrubbedH3.Contains("escapedTok123", StringComparison.Ordinal) && scrubbedH3.Contains("keepMeVisible", StringComparison.Ordinal), $"H3: Escaped-quote auth header leaked or over-matched:\n{scrubbedH3}");
+        assert(!scrubbedH3.Contains("192.168.1.42", StringComparison.Ordinal), $"H3: Checking IPv4 or IPv4-mapped IPv6 leaked:\n{scrubbedH3}");
+        assert(!scrubbedH3.Contains("2001:db8", StringComparison.OrdinalIgnoreCase), $"H3: Checking/Picked IPv6 leaked:\n{scrubbedH3}");
+        assert(!scrubbedH3.Contains("myhome.duckdns.org", StringComparison.OrdinalIgnoreCase) && !scrubbedH3.Contains("192.168.1.50", StringComparison.Ordinal), $"H3: HostResponse DDNS/IP leaked:\n{scrubbedH3}");
+        assert(scrubbedH3.Contains("127.0.0.1", StringComparison.Ordinal), "H3: Loopback IP in HostResponse should remain");
+        assert(!scrubbedH3.Contains("PeerNick", StringComparison.Ordinal) && !scrubbedH3.Contains("ffeeddccbbaa998877665544", StringComparison.OrdinalIgnoreCase), $"H3: FIKA peer username/id leaked:\n{scrubbedH3}");
+        assert(!scrubbedH3.Contains("6b2dd957fe50cc5e8c5b57ed", StringComparison.OrdinalIgnoreCase), $"H3: FIKA headless/downloaded profile id leaked:\n{scrubbedH3}");
+        assert(!scrubbedH3.Contains("C:/Games/OtherSPT/", StringComparison.OrdinalIgnoreCase) && scrubbedH3.Contains("<SPT_ROOT>/BepInEx/plugins/Mod.dll", StringComparison.Ordinal), $"H3: file:/// sibling SPT path leaked:\n{scrubbedH3}");
+
+        // L7: IntPtr / UIntPtr "0x..." hex read round-trip + object/array Skip()
+        var ptrDto = TelemetryJson.Deserialize<IntPtrRoundTripDto>("{\"Ptr\":\"0x1234ABCD\",\"UPtr\":\"0xCAFEBABE\",\"Member\":{\"nested\":[1,2]}}");
+        assert(ptrDto != null && ptrDto.Ptr == new IntPtr(0x1234ABCD) && ptrDto.UPtr == new UIntPtr(0xCAFEBABEu) && ptrDto.Member == null,
+            "L7: IntPtr/UIntPtr converters must parse 0x hex strings and MemberInfo must skip nested objects cleanly");
+        var skipDto = TelemetryJson.Deserialize<IntPtrRoundTripDto>("{\"Ptr\":{\"bad\":1},\"UPtr\":[1,2]}");
+        assert(skipDto != null && skipDto.Ptr == IntPtr.Zero && skipDto.UPtr == UIntPtr.Zero,
+            "L7: IntPtr/UIntPtr converters must skip unexpected StartObject/StartArray without throwing");
+
+        // M10: Leading global --port & fail-fast invalid --port validation
+        string[] norm1 = OdtTelemetry.Host.Program.ParseLeadingGlobalPort(new[] { "--port", "7779", "doctor", "--json" }, out int? lp1);
+        assert(lp1 == 7779 && norm1.Length == 2 && norm1[0] == "doctor", "M10: Leading --port 7779 must strip flag and expose port");
+        string[] norm2 = OdtTelemetry.Host.Program.ParseLeadingGlobalPort(new[] { "--port=7780", "status" }, out int? lp2);
+        assert(lp2 == 7780 && norm2.Length == 1 && norm2[0] == "status", "M10: Leading --port=7780 must strip flag and expose port");
+        bool threwOutOfRange = false;
+        try { OdtTelemetry.Host.Program.ParseLeadingGlobalPort(new[] { "--port", "77799", "doctor" }, out _); } catch (ArgumentException) { threwOutOfRange = true; }
+        assert(threwOutOfRange, "M10: Out-of-range --port 77799 must fail fast with ArgumentException");
+        bool threwTrailingBad = false;
+        try { OdtTelemetry.Host.Program.ParseExplicitPortOrThrow(new[] { "--port", "abc" }); } catch (ArgumentException) { threwTrailingBad = true; }
+        assert(threwTrailingBad, "M10: Non-numeric trailing --port must fail fast with ArgumentException");
+        assert(OdtTelemetry.Host.Program.ParseExplicitPortOrThrow(new[] { "logs", "--", "--port", "notaport" }) == null,
+            "M10: ParseExplicitPortOrThrow must stop at '--' sentinel");
+
+        // L11: Watch media-type prefix check
+        assert(LiveOrchestrator.ValidateWatchRequest(true, "POST", "/trigger", "127.0.0.1:7778", null, null, null, "application/json-evil", 10, expectedPort: 7778, hasEntityBody: true).StatusCode == 415,
+            "L11: application/json-evil must be rejected with 415");
+        assert(LiveOrchestrator.ValidateWatchRequest(true, "POST", "/trigger", "127.0.0.1:7778", null, null, null, "application/json; charset=utf-8", 10, expectedPort: 7778, hasEntityBody: true).StatusCode == 200,
+            "L11: application/json; charset=utf-8 must be accepted with 200");
+
+        // C1, H4, H5, H6, H7, H8, H9, H10, M2-M9, L1-L12 source invariants
+        string gpuC = File.ReadAllText(Path.Combine(modRoot, "Native", "hangwatch_gpu.c"));
+        assert(gpuC.Contains("ring_open", StringComparison.Ordinal) && gpuC.Contains("gpu_close_and_release_ring_locked", StringComparison.Ordinal) && gpuC.Contains("gpu_advance_probe_gen_locked", StringComparison.Ordinal),
+            "C1: hangwatch_gpu.c must fence ring_open and advance probe_gen before draining/releasing queries");
+
+        string crashC = File.ReadAllText(Path.Combine(modRoot, "Native", "hangwatch_crash.c"));
+        assert(crashC.Contains("hdr[2] == (uint32_t)GetCurrentProcessId()", StringComparison.Ordinal),
+            "H7: OdtCrash_Init must preserve dirty blackbox when PID is recycled by self");
+
+        string nprobeC = File.ReadAllText(Path.Combine(modRoot, "Native", "hangwatch_nprobe.c"));
+        assert(nprobeC.Contains("converged", StringComparison.Ordinal) && nprobeC.Contains("SetLastError(saved_err)", StringComparison.Ordinal) && nprobeC.Contains("if (!chain_offsets) chain_len = 0u;", StringComparison.Ordinal),
+            "H4/H5/L12: hangwatch_nprobe.c must require STW fixpoint convergence, preserve LastError, and guard NULL chain_offsets");
+
+        string nprobeCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "NativeProbeRunner.cs"));
+        assert(nprobeCs.Contains("_revertPending", StringComparison.Ordinal) && nprobeCs.Contains("OdtNProbe_IsActive()", StringComparison.Ordinal),
+            "H6: NativeProbeRunner must track sticky revert-pending state via _revertPending and OdtNProbe_IsActive()");
+
+        string leakCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "LeakWatchdogDomain.cs"));
+        assert(leakCs.Contains("InspectIl2CppCollection", StringComparison.Ordinal) && leakCs.Contains("GetEnumerator", StringComparison.Ordinal),
+            "H9: LeakWatchdogDomain must enumerate Il2CppSystem.Collections.* via InspectIl2CppCollection");
+
+        string pluginCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"));
+        assert(pluginCs.Contains("public override bool Unload()", StringComparison.Ordinal) && pluginCs.Contains("com.fika.headless", StringComparison.Ordinal) && pluginCs.Contains("_shutdownDone", StringComparison.Ordinal),
+            "M5/L2: Plugin must declare Fika.Headless soft dependency and idempotent ShutdownFromHost / BasePlugin.Unload()");
+
+        string pkgPs1 = File.ReadAllText(Path.Combine(modRoot, "tools", "package.ps1"));
+        assert(!pkgPs1.Contains("-Include '*.md'", StringComparison.Ordinal) && !pkgPs1.Contains("-Include '*.xml'", StringComparison.Ordinal),
+            "H8: tools/package.ps1 must not pair -LiteralPath with -Include (broken in Windows PowerShell 5.1)");
+
+        string targets = File.ReadAllText(Path.Combine(modRoot, "build", "Spt.Common.targets"));
+        assert(targets.Contains("_SptDeletedObsoleteFiles", StringComparison.Ordinal) && targets.Contains("_SptRemainingObsoleteRel", StringComparison.Ordinal),
+            "L12: Spt.Common.targets must preserve undeleted obsolete files in .spt-toolchain");
+
+        string ringCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "RingRecorder.cs"));
+        assert(ringCs.Contains("if (cam is null || cam.Pointer == IntPtr.Zero) return 3;", StringComparison.Ordinal),
+            "L6: RingRecorder.ClassifyCamera must avoid UnityEngine.Object == null boxing");
+
+        string loopbackCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "LoopbackServer.cs"));
+        assert(loopbackCs.Contains("KeyNotFoundException", StringComparison.Ordinal) && loopbackCs.Contains("TimeoutException", StringComparison.Ordinal) && loopbackCs.Contains("_bench.IsRunning", StringComparison.Ordinal),
+            "H10: LoopbackServer must map 404/504 and guard /bench/run with 409 conflict checks");
+
+        string eventBusCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "EventBus.cs"));
+        assert(eventBusCs.Contains("serialize_error", StringComparison.Ordinal),
+            "M2: EventBus.SafeSerialize must emit metadata-preserving fallback with serialize_error");
+
+        string coreCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "CoreDomain.cs"));
+        string rsCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderStackDomain.cs"));
+        assert(coreCs.Contains("handler.GetDisplayValue(target)", StringComparison.Ordinal) && rsCs.Contains("public object GetDisplayValue(string target)", StringComparison.Ordinal),
+            "M3: CoreDomain and RenderStackDomain must use IMutatorHandler.GetDisplayValue for human-readable mutator output");
     }
 }

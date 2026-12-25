@@ -217,15 +217,35 @@ internal static class EventBus
         return jsonLine.Length > 220 ? jsonLine.Substring(0, 220) : jsonLine;
     }
 
-    private static string SafeSerialize(object obj)
+    private static string SafeSerialize(TelemetryEvent ev)
     {
         try
         {
-            return TelemetryJson.Serialize(obj);
+            return TelemetryJson.Serialize(ev);
         }
-        catch
+        catch (Exception ex)
         {
-            return "{}";
+            try
+            {
+                string fallbackData = null;
+                if (ev?.Data != null)
+                {
+                    try { fallbackData = ev.Data.ToString(); } catch { fallbackData = ev.Data.GetType().FullName; }
+                }
+                return TelemetryJson.Serialize(new TelemetryEvent
+                {
+                    QpcTicks = ev?.QpcTicks ?? 0L,
+                    TimeSec = ev?.TimeSec ?? 0.0,
+                    Frame = ev?.Frame ?? 0,
+                    Kind = ev?.Kind ?? "unknown",
+                    Domain = ev?.Domain ?? "unknown",
+                    Data = new { fallback = fallbackData, serialize_error = ex.Message }
+                });
+            }
+            catch
+            {
+                return "{}";
+            }
         }
     }
 }

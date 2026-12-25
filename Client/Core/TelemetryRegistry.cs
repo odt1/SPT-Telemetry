@@ -96,6 +96,7 @@ internal interface IMutatorHandler
     string Description { get; }
     bool CanHandle(string target);
     object Get(string target);
+    object GetDisplayValue(string target) => Get(target);
     void Set(string target, JsonNode value);
     void Restore(string target, object savedState);
 }

@@ -785,7 +785,7 @@ internal sealed class CaptureHandle : IDisposable
                 bool isInteropShadow = ws.StartsWith("INTEROP_SHADOW_DLL", StringComparison.OrdinalIgnoreCase);
                 string kind = ws.Split(':')[0];
                 string detailToken = ws.Length > kind.Length + 1 ? ws.Substring(kind.Length + 1) : string.Empty;
-                string suffix = new string(detailToken.Where(c => char.IsLetterOrDigit(c) || c == '_').Take(24).ToArray()).ToUpperInvariant();
+                string suffix = new string(detailToken.Where(c => char.IsLetterOrDigit(c) || c == '_').Take(48).ToArray()).ToUpperInvariant();
                 string id = string.IsNullOrEmpty(suffix)
                     ? $"INSTALL_HYGIENE_{kind}_{warnIdx}"
                     : $"INSTALL_HYGIENE_{kind}_{suffix}";

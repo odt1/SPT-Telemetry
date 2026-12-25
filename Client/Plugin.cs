@@ -24,6 +24,7 @@ namespace OdtTelemetry;
 
 [BepInPlugin(ModInfo.Guid, ModInfo.Name, ModInfo.Version)]
 [BepInDependency("com.sptushonka.core")]
+[BepInDependency("com.fika.headless", BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BasePlugin
 {
     internal static Plugin Instance { get; private set; }
@@ -106,6 +107,7 @@ public sealed class Plugin : BasePlugin
     private HangWatchdog _hangWatchdog;
     private bool _sessionHistoryInitialized;
     private bool _cleanExitMarked;
+    private bool _shutdownDone;
     private string _previousSessionNote;
     private LoopbackServer _server;
     private TelemetryHostBehaviour _hostBehaviour;
@@ -113,9 +115,11 @@ public sealed class Plugin : BasePlugin
     private volatile bool _remoteControlEnabled;
     private volatile bool _controlPlaneConfigDirty;
     private volatile bool _remoteControlDisabledPending;
+    private volatile bool _liveEvalDisabledPending;
     private volatile bool _hangConfigDirty;
     private volatile bool _recorderConfigDirty;
     private long _nextLedgerTickQpc;
+    private long _nextFastCacheTickQpc;
     private bool _cachedIsFocused = true;
     private int _cachedTargetFrameRate = -1;
     private byte _cachedGcModeEnabled = 1;
@@ -183,7 +187,6 @@ public sealed class Plugin : BasePlugin
         _registry.RegisterDomain(_botsDomain);
         _registry.RegisterDomain(new LeakWatchdogDomain());
         _registry.RegisterDomain(new UiDiagDomain());
-        TelemetryBus.Attach(_registry);
 
         _probes = new SurgicalProbeRunner();
         _alloc = new AllocProfilerRunner();
@@ -209,6 +212,10 @@ public sealed class Plugin : BasePlugin
         _registry.RegisterAction("debug", "hang", _hangWatchdog.ActionDebugHang);
         _registry.RegisterAction("debug", "burst", _hangWatchdog.ActionDebugBurst);
 
+        // Attach TelemetryBus AFTER all built-in snapshots and actions are registered so
+        // deferred external registrations cannot collide with built-in names.
+        TelemetryBus.Attach(_registry);
+
         _remoteControlEnabled = EffectiveRemoteControlEnabled;
         _server = new LoopbackServer(
             ResolveConfiguredListenPort(),
@@ -231,6 +238,7 @@ public sealed class Plugin : BasePlugin
         TelemetryConfig.EnableHttpControlPlane.SettingChanged += OnControlPlaneSettingChanged;
         TelemetryConfig.ListenPort.SettingChanged += OnControlPlaneSettingChanged;
         TelemetryConfig.EnableRemoteControl.SettingChanged += OnRemoteControlSettingChanged;
+        TelemetryConfig.EnableLiveCSharpEval.SettingChanged += OnLiveEvalSettingChanged;
         TelemetryConfig.EnableHangWatchdog.SettingChanged += OnHangConfigSettingChanged;
         TelemetryConfig.AutoSaveFreezeDumps.SettingChanged += OnHangConfigSettingChanged;
         TelemetryConfig.HitchSampleThresholdMs.SettingChanged += OnHangConfigSettingChanged;
@@ -293,6 +301,14 @@ public sealed class Plugin : BasePlugin
         else
         {
             Log?.LogInfo("[ODT-Telemetry] Remote control enabled via config.");
+        }
+    }
+
+    private void OnLiveEvalSettingChanged(object sender, EventArgs e)
+    {
+        if (!EffectiveLiveCSharpEvalEnabled)
+        {
+            _liveEvalDisabledPending = true;
         }
     }
 
@@ -391,6 +407,16 @@ public sealed class Plugin : BasePlugin
                 Log?.LogInfo("[ODT-Telemetry] Remote control disabled; stopped active remote sessions.");
             }
         }
+
+        if (_liveEvalDisabledPending)
+        {
+            _liveEvalDisabledPending = false;
+            if (!EffectiveLiveCSharpEvalEnabled && _nativeProbe != null && _nativeProbe.IsRunning)
+            {
+                try { _nativeProbe.StopEarly(); } catch { }
+                Log?.LogInfo("[ODT-Telemetry] Live C# Eval disabled; stopped active native probe.");
+            }
+        }
     }
 
     internal void TickFromHost()
@@ -398,6 +424,16 @@ public sealed class Plugin : BasePlugin
         int frame = Time.frameCount;
         long nowQpc = QpcClock.Now();
         EtwEmitter.SetFrame(frame);
+
+        // Refresh focus, targetFrameRate, and GCMode BEFORE HangWatchdog.TickHeartbeat so startup
+        // and headless 1 FPS idle transitions never sample a stale -1 / 20 targetFrameRate.
+        if (nowQpc >= _nextFastCacheTickQpc)
+        {
+            _nextFastCacheTickQpc = nowQpc + (QpcClock.Frequency / 2L);
+            try { _cachedIsFocused = Application.isFocused; } catch { }
+            try { _cachedTargetFrameRate = Application.targetFrameRate; } catch { }
+            try { _cachedGcModeEnabled = GarbageCollector.GCMode == GarbageCollector.Mode.Enabled ? (byte)1 : (byte)0; } catch { }
+        }
 
         try { _hangWatchdog?.TickHeartbeat(frame, nowQpc, _cachedIsFocused, _cachedTargetFrameRate); }
         catch (Exception ex) { LogUpdateError("HangWatchdog", ex); }
@@ -436,9 +472,6 @@ public sealed class Plugin : BasePlugin
         {
             _nextLedgerTickQpc = nowQpc + (QpcClock.Frequency / 2L);
 
-            try { _cachedIsFocused = Application.isFocused; } catch { }
-            try { _cachedTargetFrameRate = Application.targetFrameRate; } catch { }
-            try { _cachedGcModeEnabled = GarbageCollector.GCMode == GarbageCollector.Mode.Enabled ? (byte)1 : (byte)0; } catch { }
             try { PollScreenBreadcrumb(frame); } catch { }
 
             if (!_sessionHistoryInitialized)
@@ -547,6 +580,7 @@ public sealed class Plugin : BasePlugin
         try
         {
             string claimedBbPath = null;
+            string claimedBbOrigPath = null;
             string priorBbJson = null;
 
             // Scan both legacy blackbox.bin(.prev) and per-PID blackbox_<pid>.bin(.prev) files
@@ -565,9 +599,10 @@ public sealed class Plugin : BasePlugin
 
                     if (TryParseBlackboxPid(name, out int filePid))
                     {
-                        if (filePid == CurrentPid && name.EndsWith(".bin", StringComparison.OrdinalIgnoreCase))
+                        bool isPrev = name.EndsWith(".prev", StringComparison.OrdinalIgnoreCase);
+                        if (filePid == CurrentPid && !isPrev)
                             continue;
-                        if (IsProcessAliveByPid(filePid))
+                        if (!isPrev && IsProcessAliveByPid(filePid))
                             continue;
                     }
                     candidates.Add(f);
@@ -611,6 +646,7 @@ public sealed class Plugin : BasePlugin
                 if (claimedBbPath == null)
                 {
                     claimedBbPath = claimPath;
+                    claimedBbOrigPath = cand;
                     priorBbJson = json;
                 }
                 else
@@ -654,11 +690,14 @@ public sealed class Plugin : BasePlugin
             {
                 try
                 {
-                    string handled = Path.Combine(PluginDir, "blackbox.bin.prev.handled");
+                    string handled = (claimedBbOrigPath ?? claimedBbPath) + ".handled";
                     if (File.Exists(handled)) File.Delete(handled);
                     File.Move(claimedBbPath, handled);
                 }
-                catch { }
+                catch
+                {
+                    try { if (File.Exists(claimedBbPath)) File.Delete(claimedBbPath); } catch { }
+                }
             }
 
             _previousSessionNote = !string.IsNullOrEmpty(latestCrashRaw)
@@ -707,6 +746,13 @@ public sealed class Plugin : BasePlugin
     internal void OnQuitFromHost()
     {
         MarkCleanExitOnce();
+        ShutdownFromHost();
+    }
+
+    public override bool Unload()
+    {
+        ShutdownFromHost();
+        return base.Unload();
     }
 
     private void MarkCleanExitOnce()
@@ -726,6 +772,8 @@ public sealed class Plugin : BasePlugin
 
     internal void ShutdownFromHost()
     {
+        if (_shutdownDone) return;
+        _shutdownDone = true;
         MarkCleanExitOnce();
         if (TelemetryConfig.EnableHttpControlPlane != null)
             TelemetryConfig.EnableHttpControlPlane.SettingChanged -= OnControlPlaneSettingChanged;
@@ -733,6 +781,8 @@ public sealed class Plugin : BasePlugin
             TelemetryConfig.ListenPort.SettingChanged -= OnControlPlaneSettingChanged;
         if (TelemetryConfig.EnableRemoteControl != null)
             TelemetryConfig.EnableRemoteControl.SettingChanged -= OnRemoteControlSettingChanged;
+        if (TelemetryConfig.EnableLiveCSharpEval != null)
+            TelemetryConfig.EnableLiveCSharpEval.SettingChanged -= OnLiveEvalSettingChanged;
         if (TelemetryConfig.EnableHangWatchdog != null)
             TelemetryConfig.EnableHangWatchdog.SettingChanged -= OnHangConfigSettingChanged;
         if (TelemetryConfig.AutoSaveFreezeDumps != null)
@@ -835,9 +885,8 @@ public sealed class Plugin : BasePlugin
                 else if (_remoteControlEnabled)
                 {
                     string presetFile = TelemetryConfig.DefaultBenchPreset.Value;
-                    string presetPath = Path.IsPathRooted(presetFile)
-                        ? presetFile
-                        : Path.Combine(PluginDir, "presets", presetFile);
+                    string presetsRoot = Path.GetFullPath(Path.Combine(PluginDir, "presets"));
+                    string presetPath = LoopbackServer.ResolveConfinedPresetPath(presetFile, presetsRoot);
                     _bench.StartFromPresetFile(presetPath, CapturesDir);
                 }
                 return;
@@ -906,6 +955,7 @@ public sealed class Plugin : BasePlugin
         DevSessionOverride = enable;
         _remoteControlEnabled = EffectiveRemoteControlEnabled;
         if (!_remoteControlEnabled) _remoteControlDisabledPending = true;
+        if (!EffectiveLiveCSharpEvalEnabled) _liveEvalDisabledPending = true;
         SyncHttpServerState();
         return enable
             ? "ODT-Telemetry DEV session -> ON (HTTP + Remote + Live Eval enabled in memory ONLY; ConfigEntry values untouched and never saved to .cfg)."

@@ -28,14 +28,17 @@ internal static class Program
         Console.OutputEncoding = Encoding.UTF8;
         try
         {
-            if (args.Length == 0 || args[0].Equals("-h", StringComparison.OrdinalIgnoreCase) || args[0].Equals("--help", StringComparison.OrdinalIgnoreCase))
+            // Support leading global --port <N> / --port=<N> before the subcommand as well as trailing --port.
+            string[] normalizedArgs = ParseLeadingGlobalPort(args, out int? leadingPort);
+
+            if (normalizedArgs.Length == 0 || normalizedArgs[0].Equals("-h", StringComparison.OrdinalIgnoreCase) || normalizedArgs[0].Equals("--help", StringComparison.OrdinalIgnoreCase))
             {
                 CliHelp.PrintOverview();
                 return 0;
             }
 
-            string cmd = args[0].Trim().ToLowerInvariant();
-            string[] rest = args.Skip(1).ToArray();
+            string cmd = normalizedArgs[0].Trim().ToLowerInvariant();
+            string[] rest = normalizedArgs.Skip(1).ToArray();
 
             if (cmd == "help")
                 return rest.Length > 0 ? CliHelp.PrintTopicOrCommand(rest[0]) : CliHelp.PrintTopicOrCommand(null);
@@ -53,9 +56,10 @@ internal static class Program
             // Honor global --port <N> for all live HTTP commands (watch uses --port for its own listener).
             if (cmd != "watch")
             {
-                int? portOpt = GetOptIntNullable(rest, "--port");
-                if (portOpt.HasValue && portOpt.Value is >= 1 and <= 65535)
-                    LiveHttpClient.DefaultPortOverride = portOpt.Value;
+                int? trailingPort = ParseExplicitPortOrThrow(rest);
+                int? effPort = trailingPort ?? leadingPort;
+                if (effPort.HasValue)
+                    LiveHttpClient.DefaultPortOverride = effPort.Value;
             }
 
             // Dispatch known subcommands BEFORE drag-and-drop path check so running `telem logs latest`
@@ -101,8 +105,8 @@ internal static class Program
             }
 
             // Drag-and-drop UX: dropping a .zip, capture folder, or crash_raw.json directly onto telem.exe opens REPORT.html!
-            if (File.Exists(args[0]) || Directory.Exists(args[0]))
-                return RunDragDropOpen(args[0]);
+            if (File.Exists(normalizedArgs[0]) || Directory.Exists(normalizedArgs[0]))
+                return RunDragDropOpen(normalizedArgs[0]);
 
             return UnknownCommand(cmd);
         }
@@ -1961,6 +1965,64 @@ internal static class Program
     }
 
     private static bool HasFlag(string[] args, params string[] flags) => args.Any(a => flags.Any(f => a.Equals(f, StringComparison.OrdinalIgnoreCase)));
+
+    internal static string[] ParseLeadingGlobalPort(string[] args, out int? port)
+    {
+        port = null;
+        if (args == null || args.Length == 0) return Array.Empty<string>();
+        int idx = 0;
+        while (idx < args.Length)
+        {
+            string a = args[idx];
+            if (a.Equals("--port", StringComparison.OrdinalIgnoreCase))
+            {
+                if (idx + 1 >= args.Length)
+                    throw new ArgumentException("Missing value after --port (expected integer 1..65535).");
+                port = ParsePortValueOrThrow(args[idx + 1]);
+                idx += 2;
+                continue;
+            }
+            if (a.StartsWith("--port=", StringComparison.OrdinalIgnoreCase))
+            {
+                port = ParsePortValueOrThrow(a.Substring("--port=".Length));
+                idx++;
+                continue;
+            }
+            break;
+        }
+        return idx == 0 ? args : args.Skip(idx).ToArray();
+    }
+
+    internal static int? ParseExplicitPortOrThrow(string[] args)
+    {
+        if (args == null || args.Length == 0) return null;
+        int? port = null;
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a == "--") break;
+            if (a.Equals("--port", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length)
+                    throw new ArgumentException("Missing value after --port (expected integer 1..65535).");
+                port = ParsePortValueOrThrow(args[++i]);
+                continue;
+            }
+            if (a.StartsWith("--port=", StringComparison.OrdinalIgnoreCase))
+            {
+                port = ParsePortValueOrThrow(a.Substring("--port=".Length));
+            }
+        }
+        return port;
+    }
+
+    private static int ParsePortValueOrThrow(string raw)
+    {
+        string trimmed = (raw ?? string.Empty).Trim();
+        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int p) && p >= 1 && p <= 65535)
+            return p;
+        throw new ArgumentException($"Invalid --port value '{raw}' (expected integer 1..65535).");
+    }
 
     private static string GetOpt(string[] args, params string[] names)
     {

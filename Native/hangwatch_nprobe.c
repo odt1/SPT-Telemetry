@@ -491,14 +491,24 @@ static int nprobe_collect_threads_nt(
         for (size_t i = 0; i < *count; ++i) {
             if (tids[i] == tid) { seen = 1; break; }
         }
-        if (!seen && *count < cap) {
-            HANDLE dup = NULL;
-            if (DuplicateHandle(self_proc, next, self_proc, &dup, access, FALSE, 0) && dup) {
-                handles[*count] = dup;
-                tids[*count] = tid;
-                (*count)++;
-                if (added_new) *added_new = 1;
+        if (!seen) {
+            if (*count >= cap) {
+                cur = next;
+                if (*deferred_count < deferred_cap) deferred_close[(*deferred_count)++] = cur;
+                else CloseHandle(cur);
+                return 0; // Thread capacity exceeded; fail closed instead of leaving threads unsuspended
             }
+            HANDLE dup = NULL;
+            if (!DuplicateHandle(self_proc, next, self_proc, &dup, access, FALSE, 0) || !dup) {
+                cur = next;
+                if (*deferred_count < deferred_cap) deferred_close[(*deferred_count)++] = cur;
+                else CloseHandle(cur);
+                return 0;
+            }
+            handles[*count] = dup;
+            tids[*count] = tid;
+            (*count)++;
+            if (added_new) *added_new = 1;
         }
         cur = next;
     }
@@ -510,10 +520,11 @@ static int nprobe_collect_threads_snap(DWORD self_tid, HANDLE *handles, DWORD *t
     DWORD self_pid = GetCurrentProcessId();
     THREADENTRY32 te;
     te.dwSize = sizeof(te);
+    int ok = 1;
     if (Thread32First(snap, &te)) {
         do {
             if (te.th32OwnerProcessID != self_pid || te.th32ThreadID == self_tid) continue;
-            if (*count >= cap) break;
+            if (*count >= cap) { ok = 0; break; }
             HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
             if (h) {
                 handles[*count] = h;
@@ -523,7 +534,7 @@ static int nprobe_collect_threads_snap(DWORD self_tid, HANDLE *handles, DWORD *t
         } while (Thread32Next(snap, &te));
     }
     CloseHandle(snap);
-    return 1;
+    return ok;
 }
 
 // Suspends all sibling threads, verifies no thread RIP lies in [watch_ranges], and
@@ -584,36 +595,49 @@ static int nprobe_stw_execute(
         size_t defer_cnt = 0u;
         size_t suspended = 0u;
         int nt_ok = 0;
+        int snap_ok = 0;
 
         if (fn_next) {
             int added = 0;
             nt_ok = nprobe_collect_threads_nt(fn_next, self_tid, handles, tids, &count, NPROBE_INIT_THREADS, defer, &defer_cnt, NPROBE_INIT_THREADS, &added);
         }
         if (!nt_ok) {
+            for (size_t i = 0; i < count; ++i) {
+                if (handles[i]) { CloseHandle(handles[i]); handles[i] = NULL; }
+            }
             count = 0u;
-            nprobe_collect_threads_snap(self_tid, handles, tids, &count, NPROBE_INIT_THREADS);
+            snap_ok = nprobe_collect_threads_snap(self_tid, handles, tids, &count, NPROBE_INIT_THREADS);
         }
 
         // Suspend collected threads (and run fixpoint rounds if NtGetNextThread is available)
-        for (uint32_t pass = 0; pass < (nt_ok ? NPROBE_PATCH_FIXPOINT : 1u); ++pass) {
-            for (size_t i = suspended; i < count; ++i) {
-                if (SuspendThread(handles[i]) == (DWORD)-1) {
-                    // Thread already exited; close handle and clear slot
-                    CloseHandle(handles[i]);
-                    handles[i] = NULL;
+        int converged = nt_ok ? 0 : snap_ok;
+        if (nt_ok || snap_ok) {
+            for (uint32_t pass = 0; pass < (nt_ok ? NPROBE_PATCH_FIXPOINT : 1u); ++pass) {
+                for (size_t i = suspended; i < count; ++i) {
+                    if (SuspendThread(handles[i]) == (DWORD)-1) {
+                        // Thread already exited; close handle and clear slot
+                        CloseHandle(handles[i]);
+                        handles[i] = NULL;
+                    }
                 }
-            }
-            suspended = count;
-            if (!nt_ok) break;
-            int added = 0;
-            if (!nprobe_collect_threads_nt(fn_next, self_tid, handles, tids, &count, NPROBE_INIT_THREADS, defer, &defer_cnt, NPROBE_INIT_THREADS, &added) || !added) {
-                break;
+                suspended = count;
+                if (!nt_ok) break;
+                int added = 0;
+                if (!nprobe_collect_threads_nt(fn_next, self_tid, handles, tids, &count, NPROBE_INIT_THREADS, defer, &defer_cnt, NPROBE_INIT_THREADS, &added)) {
+                    converged = 0;
+                    break;
+                }
+                if (!added) {
+                    converged = 1;
+                    break;
+                }
             }
         }
 
-        // Check RIP of every suspended thread against all patch & watch ranges
-        int conflict = 0;
-        for (size_t i = 0; i < suspended; ++i) {
+        // Check RIP of every suspended thread against all patch & watch ranges.
+        // Fail closed if thread enumeration failed, fixpoint did not converge, or any thread remained unsuspended.
+        int conflict = (!converged || suspended < count) ? 1 : 0;
+        for (size_t i = 0; !conflict && i < suspended; ++i) {
             if (!handles[i]) continue;
             CONTEXT ctx;
             memset(&ctx, 0, sizeof(ctx));
@@ -848,6 +872,12 @@ static inline uint32_t nprobe_fast_tid(void) {
 static void nprobe_record_tid(NProbeSiteRuntime *s, uint32_t tid) {
     for (uint32_t i = 0; i < NPROBE_TID_SLOTS; ++i) {
         LONG st = InterlockedCompareExchange(&s->tids[i].state, 0, 0);
+        if (st == 1) {
+            for (int spin = 0; spin < 1024 && st == 1; ++spin) {
+                YieldProcessor();
+                st = InterlockedCompareExchange(&s->tids[i].state, 0, 0);
+            }
+        }
         if (st == 2 && s->tids[i].tid == tid) {
             InterlockedIncrement64(&s->tids[i].count);
             return;
@@ -859,8 +889,13 @@ static void nprobe_record_tid(NProbeSiteRuntime *s, uint32_t tid) {
                 InterlockedExchange(&s->tids[i].state, 2);
                 return;
             }
-            // Lost race; check if winner stored our tid
-            if (InterlockedCompareExchange(&s->tids[i].state, 0, 0) == 2 && s->tids[i].tid == tid) {
+            // Lost race; spin briefly until winner publishes state == 2
+            st = InterlockedCompareExchange(&s->tids[i].state, 0, 0);
+            for (int spin = 0; spin < 1024 && st == 1; ++spin) {
+                YieldProcessor();
+                st = InterlockedCompareExchange(&s->tids[i].state, 0, 0);
+            }
+            if (st == 2 && s->tids[i].tid == tid) {
                 InterlockedIncrement64(&s->tids[i].count);
                 return;
             }
@@ -871,6 +906,12 @@ static void nprobe_record_tid(NProbeSiteRuntime *s, uint32_t tid) {
 static void nprobe_record_top_val(NProbeSiteRuntime *s, uint64_t val) {
     for (uint32_t i = 0; i < NPROBE_TOP_SLOTS; ++i) {
         LONG st = InterlockedCompareExchange(&s->top[i].state, 0, 0);
+        if (st == 1) {
+            for (int spin = 0; spin < 1024 && st == 1; ++spin) {
+                YieldProcessor();
+                st = InterlockedCompareExchange(&s->top[i].state, 0, 0);
+            }
+        }
         if (st == 2 && s->top[i].value == val) {
             InterlockedIncrement64(&s->top[i].count);
             return;
@@ -882,7 +923,12 @@ static void nprobe_record_top_val(NProbeSiteRuntime *s, uint64_t val) {
                 InterlockedExchange(&s->top[i].state, 2);
                 return;
             }
-            if (InterlockedCompareExchange(&s->top[i].state, 0, 0) == 2 && s->top[i].value == val) {
+            st = InterlockedCompareExchange(&s->top[i].state, 0, 0);
+            for (int spin = 0; spin < 1024 && st == 1; ++spin) {
+                YieldProcessor();
+                st = InterlockedCompareExchange(&s->top[i].state, 0, 0);
+            }
+            if (st == 2 && s->top[i].value == val) {
                 InterlockedIncrement64(&s->top[i].count);
                 return;
             }
@@ -910,12 +956,14 @@ static __attribute__((noinline)) void nprobe_record_sample(const NProbeRegFrame 
     if (kind == NPROBE_SAMPLE_REG) {
         raw = base_val;
     } else {
+        DWORD saved_err = GetLastError();
         HANDLE self = GetCurrentProcess();
         SIZE_T got = 0;
         uint64_t addr = base_val + (uint64_t)(int64_t)s->cfg.offset1;
         if (!nprobe_is_plausible_user_ptr(addr)) {
             InterlockedIncrement64(&s->bad_ptr_count);
             InterlockedIncrement64(&s->hist[23]);
+            SetLastError(saved_err);
             return;
         }
         if (kind == NPROBE_SAMPLE_DEREF2) {
@@ -923,12 +971,14 @@ static __attribute__((noinline)) void nprobe_record_sample(const NProbeRegFrame 
             if (!ReadProcessMemory(self, (LPCVOID)(uintptr_t)addr, &mid, 8u, &got) || got != 8u) {
                 InterlockedIncrement64(&s->bad_ptr_count);
                 InterlockedIncrement64(&s->hist[23]);
+                SetLastError(saved_err);
                 return;
             }
             addr = mid + (uint64_t)(int64_t)s->cfg.offset2;
             if (!nprobe_is_plausible_user_ptr(addr)) {
                 InterlockedIncrement64(&s->bad_ptr_count);
                 InterlockedIncrement64(&s->hist[23]);
+                SetLastError(saved_err);
                 return;
             }
         }
@@ -946,8 +996,10 @@ static __attribute__((noinline)) void nprobe_record_sample(const NProbeRegFrame 
         if (!ReadProcessMemory(self, (LPCVOID)(uintptr_t)addr, &raw, want, &got) || got != want) {
             InterlockedIncrement64(&s->bad_ptr_count);
             InterlockedIncrement64(&s->hist[23]);
+            SetLastError(saved_err);
             return;
         }
+        SetLastError(saved_err);
     }
 
     int64_t sval = 0;
@@ -985,21 +1037,19 @@ static __attribute__((noinline)) void nprobe_record_sample(const NProbeRegFrame 
     InterlockedIncrement64(&s->hist[bkt]);
     InterlockedExchangeAdd64(&s->sum_signed, (LONGLONG)sval);
 
-    if (InterlockedCompareExchange(&s->has_minmax, 1, 0) == 0) {
-        InterlockedExchange64(&s->min_signed, (LONGLONG)sval);
-        InterlockedExchange64(&s->max_signed, (LONGLONG)sval);
-    } else {
-        for (;;) {
-            LONGLONG cur = InterlockedCompareExchange64(&s->min_signed, 0, 0);
-            if (sval >= (int64_t)cur) break;
-            if (InterlockedCompareExchange64(&s->min_signed, (LONGLONG)sval, cur) == cur) break;
-        }
-        for (;;) {
-            LONGLONG cur = InterlockedCompareExchange64(&s->max_signed, 0, 0);
-            if (sval <= (int64_t)cur) break;
-            if (InterlockedCompareExchange64(&s->max_signed, (LONGLONG)sval, cur) == cur) break;
-        }
+    // min_signed and max_signed are pre-initialized to INT64_MAX / INT64_MIN in OdtNProbe_Start,
+    // so concurrent first samples converge lock-freely without clobbering each other.
+    for (;;) {
+        LONGLONG cur = InterlockedCompareExchange64(&s->min_signed, 0, 0);
+        if (sval >= (int64_t)cur) break;
+        if (InterlockedCompareExchange64(&s->min_signed, (LONGLONG)sval, cur) == cur) break;
     }
+    for (;;) {
+        LONGLONG cur = InterlockedCompareExchange64(&s->max_signed, 0, 0);
+        if (sval <= (int64_t)cur) break;
+        if (InterlockedCompareExchange64(&s->max_signed, (LONGLONG)sval, cur) == cur) break;
+    }
+    InterlockedExchange(&s->has_minmax, 1);
 }
 
 // -----------------------------------------------------------------------------
@@ -1369,6 +1419,7 @@ ODT_EXPORT int32_t OdtNProbe_PeekMemory(
 
     if (read_bytes == 0u) read_bytes = 64u;
     if (read_bytes > 256u) read_bytes = 256u;
+    if (!chain_offsets) chain_len = 0u;
     if (chain_len > 16u) chain_len = 16u;
 
     uint64_t mod_base = 0ULL;
@@ -1541,6 +1592,10 @@ ODT_EXPORT int32_t OdtNProbe_Start(
     for (uint32_t i = 0; i < site_count; ++i) {
         NProbeSiteRuntime *rt = &g_nprobe.sites[i];
         rt->cfg = sites[i];
+        rt->cfg.label[sizeof(rt->cfg.label) - 1u] = '\0';
+        rt->cfg.module_name[sizeof(rt->cfg.module_name) - 1u] = '\0';
+        rt->min_signed = INT64_MAX;
+        rt->max_signed = INT64_MIN;
         if (!rt->cfg.label[0]) {
             snprintf(rt->cfg.label, sizeof(rt->cfg.label), "site_%u", i);
         }
@@ -1923,17 +1978,23 @@ ODT_EXPORT int32_t OdtNProbe_Stop(char **out_json) {
         caves_clear = nprobe_stw_execute(NULL, 0u, watch, g_nprobe.cave_alloc_count);
     }
 
-    if (caves_clear) {
+    if (g_nprobe.cave_alloc_count > 0u) {
+        if (!all_idle || !caves_clear) {
+            // Keep active = 2 and cave_allocs[] tracked so a subsequent OdtNProbe_Start cannot
+            // memset g_nprobe.sites[] under still-running trampolines (which would underflow
+            // in_flight to -1). Retry OdtNProbe_Stop will skip patching (reverted == 1u), drain
+            // in_flight, re-verify RIPs, and free caves cleanly.
+            InterlockedExchange(&g_nprobe.active, 2);
+            if (out_json) {
+                *out_json = nprobe_build_state_json(
+                    1,
+                    "Warning: probe sites reverted, but threads are still draining from cave pages; retry stop required");
+            }
+            ReleaseSRWLockExclusive(&g_nprobe.lock);
+            return -1;
+        }
         for (uint32_t a = 0; a < g_nprobe.cave_alloc_count; ++a) {
             if (g_nprobe.cave_allocs[a]) VirtualFree(g_nprobe.cave_allocs[a], 0, MEM_RELEASE);
-            g_nprobe.cave_allocs[a] = NULL;
-            g_nprobe.cave_alloc_sizes[a] = 0u;
-        }
-        g_nprobe.cave_alloc_count = 0u;
-    } else if (g_nprobe.cave_alloc_count > 0u) {
-        // Intentionally leak RX cave pages when a thread RIP could not be confirmed clear;
-        // detach them from tracking so a subsequent Start/cleanup can never write into or free them.
-        for (uint32_t a = 0; a < g_nprobe.cave_alloc_count; ++a) {
             g_nprobe.cave_allocs[a] = NULL;
             g_nprobe.cave_alloc_sizes[a] = 0u;
         }

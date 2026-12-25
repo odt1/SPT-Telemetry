@@ -119,6 +119,11 @@ internal static class PrivacyScrubber
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
+    private static readonly Regex FikaHostResponseIpsRegex = new(
+        @"(?<prefix>\bHostResponse\s+Data\s*:\s*IPs\s*:\s*)(?<list>[^,\r\n]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
     private static readonly Regex BareIpv4InListRegex = new(
         @"(?<![\d.])(?<ip>(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![\d.])",
         RegexOptions.Compiled,
@@ -169,8 +174,13 @@ internal static class PrivacyScrubber
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexTimeout);
 
+    private static readonly Regex FikaServerProfileIdRegex = new(
+        @"(?<prefix>(?:\bSent\s+WS\s+FikaHeadlessStartRaid\s+to\s+|\bCoop\s+session\s+|\bDeleted\s+match\s+\[|\bassets[\\/]+scripts[\\/]+|\[SPTarkov\.Server\.Core\.Services\.Profile\.ProfileMigrationService\]\s+))[0-9a-fA-F]{24}\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexTimeout);
+
     private static readonly Regex SiblingSptRootRegex = new(
-        @"(?<![A-Za-z0-9_\\/:])[A-Za-z]:(?:\\\\|\\|/)[^\r\n""'<>|*?:;,\t]{1,320}?(?<sep>\\\\|\\|/)(?=(?:EscapeFromTarkov(?:_Data|\.exe)|SPT_Runtime|BepInEx)(?:\\\\|\\|/|$|[\s""',;)\]}]))",
+        @"(?<![A-Za-z0-9_\\/])[A-Za-z]:(?:\\\\|\\|/)[^\r\n""'<>|*?:;,\t]{1,320}?(?<sep>\\\\|\\|/)(?=(?:EscapeFromTarkov(?:_Data|\.exe)|SPT_Runtime|BepInEx)(?:\\\\|\\|/|$|[\s""',;)\]}]))",
         RegexOptions.Compiled | RegexOptions.IgnoreCase,
         RegexTimeout);
 
@@ -617,8 +627,18 @@ internal static class PrivacyScrubber
         s = SafeReplace(s, UrlQuerySecretRegex, "${prefix}<REDACTED>");
         s = SafeReplace(s, DiscordWebhookPathRegex, "${prefix}<REDACTED>");
 
-        // 6. IPv4:port, IPv6, keyword-prefixed IPs, and FIKA Cached local IPs / peer logs
+        // 6. IPv4:port, IPv6, keyword-prefixed IPs, and FIKA Cached local IPs / HostResponse IPs / peer logs
         s = SafeReplace(s, CachedLocalIpsRegex, m =>
+        {
+            string list = m.Groups["list"].Value;
+            list = SafeReplace(list, BareIpv4InListRegex, im =>
+                IsLoopbackOrWildcardIp(im.Groups["ip"].Value) ? im.Value : "<REMOTE_IP>");
+            list = SafeReplace(list, BareIpv6InListRegex, im =>
+                IsNonLoopbackIpv6(im.Groups["ip"].Value) ? "<REMOTE_IP>" : im.Value);
+            return m.Groups["prefix"].Value + list;
+        });
+
+        s = SafeReplace(s, FikaHostResponseIpsRegex, m =>
         {
             string list = m.Groups["list"].Value;
             list = SafeReplace(list, BareIpv4InListRegex, im =>
@@ -664,6 +684,7 @@ internal static class PrivacyScrubber
         // 7. Structured JSON profile_id / nickname / last_aggressor fields and SPT profile/session paths
         s = SafeReplace(s, ProfilePathHexRegex, "${prefix}<PROFILE_ID>${suffix}");
         s = SafeReplace(s, WsSessionHexRegex, "${prefix}<PROFILE_ID>");
+        s = SafeReplace(s, FikaServerProfileIdRegex, "${prefix}<PROFILE_ID>");
         s = SafeReplace(s, JsonProfileIdRegex, m =>
         {
             string val = m.Groups["val"].Value;

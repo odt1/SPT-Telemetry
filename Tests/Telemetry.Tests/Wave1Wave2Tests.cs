@@ -169,19 +169,25 @@ internal static class Wave1Wave2Tests
         assert(!scrubbedLog.Contains("ffeeddccbbaa998877665544", StringComparison.OrdinalIgnoreCase), "FIKA connected peer ProfileId leaked");
         assert(!scrubbedLog.Contains("SECRET99", StringComparison.Ordinal), "FIKA Raid Code leaked");
 
-        // Cross-install sibling SPT roots (shared Player.log / server log) + /ws/session/<24hex>
+        // Cross-install sibling SPT roots (shared Player.log / server log), /ws/session/<24hex>, Fika.PingingClient IPs, & FikaServer IDs
         string crossInstallLog = string.Join("\n", new[]
         {
             "[Geometry] Loading Concrete_block_04 from C:/Games/SPT5/EscapeFromTarkov_Data/StreamingAssets\\Acoustics\\foo.xrageo",
-            "[Info] Created new launch settings in C:\\Games\\SPT5\\SPT_Runtime\\user\\mods\\fika-server\\assets\\settings.json",
+            "[Info] Created new launch settings in C:\\Games\\SPT5\\SPT_Runtime\\user\\mods\\fika-server\\assets\\scripts\\6b2dd957fe50cc5e8c5b57ed.bat",
+            "Skipped command line argument:C:\\Games\\SPT5\\EscapeFromTarkov.exe",
+            "[Info   :Fika.PingingClient] HostResponse Data: IPs: 192.168.1.1; 192.168.1.114; 172.17.16.1; 127.0.0.1, Guid: c23c134f-261b-4cb2-8f3a-09c47656e630, Port: 25565",
             "[Info] [WebSocket Request] /ws/session/6b2aad57d2767585fc94978b",
+            "[2026-12-25 03:15:20][Information][FikaServer.Controllers.RaidController] Sent WS FikaHeadlessStartRaid to 6b2dd957fe50cc5e8c5b57ed",
+            "[2026-12-25 03:29:23][Information][FikaServer.Services.MatchService] Coop session 6b2dd957fe50cc5e8c5b57ed has ended HostShutdown",
+            "[2026-12-25 03:29:23][Information][FikaServer.Services.MatchService] Deleted match [6b2dd957fe50cc5e8c5b57ed]",
+            "[2026-12-25 02:49:28][Warning][SPTarkov.Server.Core.Services.Profile.ProfileMigrationService] 6b2dd957fe50cc5e8c5b57ed has a pending profile migration",
             "[Info] Sibling mod path E:\\My Games\\SPT-Dev\\BepInEx\\plugins\\Mod.dll"
         });
         var headlessCtx = new ScrubContext
         {
             UserProfileDir = @"C:\Users\Alice",
             GameRootDir = @"C:\Games\SPT5FIKA",
-            ProfileId = "6b2dd957fe50cc5e8c5b57ed",
+            ProfileId = "aaaaaaaaaaaaaaaaaaaaaaaa",
             ProfileNickname = "headless_bot",
             MachineName = "ALICE-RIG-01"
         };
@@ -190,6 +196,10 @@ internal static class Wave1Wave2Tests
         assert(!scrubbedCross.Contains(@"C:\Games\SPT5\", StringComparison.OrdinalIgnoreCase), $"Sibling backslash SPT path leaked: {scrubbedCross}");
         assert(!scrubbedCross.Contains(@"E:\My Games\SPT-Dev\", StringComparison.OrdinalIgnoreCase), $"Sibling spaced SPT path leaked: {scrubbedCross}");
         assert(!scrubbedCross.Contains("6b2aad57d2767585fc94978b", StringComparison.OrdinalIgnoreCase), $"Peer /ws/session/ ProfileId leaked: {scrubbedCross}");
+        assert(!scrubbedCross.Contains("6b2dd957fe50cc5e8c5b57ed", StringComparison.OrdinalIgnoreCase), $"FikaServer/migration headless ProfileId leaked: {scrubbedCross}");
+        assert(!scrubbedCross.Contains("192.168.1.114", StringComparison.Ordinal) && !scrubbedCross.Contains("172.17.16.1", StringComparison.Ordinal), $"Fika.PingingClient semicolon IP list leaked: {scrubbedCross}");
+        assert(scrubbedCross.Contains("127.0.0.1", StringComparison.Ordinal), "Loopback IP in HostResponse Data IPs should be preserved");
+        assert(scrubbedCross.Contains("argument:<SPT_ROOT>\\EscapeFromTarkov.exe", StringComparison.Ordinal), "Colon-prefixed sibling exe path must normalize to <SPT_ROOT>\\");
         assert(scrubbedCross.Contains("<SPT_ROOT>/EscapeFromTarkov_Data", StringComparison.Ordinal), "Sibling forward-slash path must normalize to <SPT_ROOT>/");
         assert(scrubbedCross.Contains(@"<SPT_ROOT>\SPT_Runtime", StringComparison.Ordinal), "Sibling backslash path must normalize to <SPT_ROOT>\\");
         assert(scrubbedCross.Contains("/ws/session/<PROFILE_ID>", StringComparison.Ordinal), "/ws/session/<24hex> must redact to /ws/session/<PROFILE_ID>");

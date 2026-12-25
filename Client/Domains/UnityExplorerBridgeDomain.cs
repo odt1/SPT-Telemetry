@@ -5,9 +5,9 @@ using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json.Nodes;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Config;
 using OdtTelemetry.Core;
 
@@ -406,7 +406,7 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
     }
 
     // Triple-gated live C# REPL evaluation via UnityExplorerXDX's Mono.CSharp ConsoleScriptEvaluator.
-    private object ActionEval(JObject body)
+    private object ActionEval(JsonObject body)
     {
         bool httpGate = Plugin.EffectiveHttpEnabled;
         bool remoteGate = Plugin.EffectiveRemoteControlEnabled;
@@ -420,10 +420,10 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
         }
 
         var c = RequireBridge();
-        string code = body?.Value<string>("code");
-        bool reset = body?.Value<bool?>("reset") ?? false;
-        bool inspectResult = body?.Value<bool?>("inspect") ?? false;
-        int maxItems = Math.Clamp(body?.Value<int?>("max_items") ?? 20, 0, 128);
+        string code = body.GetString("code");
+        bool reset = body.GetBool("reset") ?? false;
+        bool inspectResult = body.GetBool("inspect") ?? false;
+        int maxItems = Math.Clamp(body.GetInt("max_items") ?? 20, 0, 128);
 
         if (string.IsNullOrWhiteSpace(code) && !reset)
         {
@@ -448,11 +448,11 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
             c.ResetConsoleBoolMethod.Invoke(consoleInst, new object[] { false });
         }
 
-        if (body?["add_usings"] is JArray usingsArr && c.AddUsingMethod != null)
+        if (body.GetArray("add_usings") is JsonArray usingsArr && c.AddUsingMethod != null)
         {
             for (int i = 0; i < usingsArr.Count; i++)
             {
-                string ns = usingsArr[i]?.ToString()?.Trim();
+                string ns = usingsArr[i].AsString()?.Trim();
                 if (!string.IsNullOrEmpty(ns))
                 {
                     try { c.AddUsingMethod.Invoke(consoleInst, new object[] { ns }); } catch { }
@@ -626,17 +626,17 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
         };
     }
 
-    private object ActionInspectInUe(JObject body)
+    private object ActionInspectInUe(JsonObject body)
     {
         var c = RequireBridge();
 
-        if (body?.Value<bool?>("close_all") == true)
+        if (body.GetBool("close_all") == true)
         {
             c.CloseAllTabsMethod?.Invoke(null, null);
             return new { closed_all = true };
         }
 
-        bool showUi = body?.Value<bool?>("show_ui") ?? true;
+        bool showUi = body.GetBool("show_ui") ?? true;
         if (!LiveInspector.TryResolveTargetObject(body, out object target, out Type targetType, out string label))
         {
             throw new ArgumentException("ue/inspect requires 'type', 'path', 'instance_id', or a shorthand (@camera, @optic, @player, @gameworld, @host).");
@@ -671,10 +671,10 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
         };
     }
 
-    private object ActionHooks(JObject body)
+    private object ActionHooks(JsonObject body)
     {
         var c = RequireBridge();
-        string op = (body?.Value<string>("op") ?? "list").Trim().ToLowerInvariant();
+        string op = (body.GetString("op") ?? "list").Trim().ToLowerInvariant();
 
         if (op == "list")
         {
@@ -682,7 +682,7 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
             return new { count = hooks.Count, hooks };
         }
 
-        int? idx = body?.Value<int?>("index");
+        int? idx = body.GetInt("index");
         if (!idx.HasValue || idx.Value < 0)
             throw new ArgumentException($"ue/hooks op '{op}' requires non-negative 'index'.");
 
@@ -736,11 +736,11 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
         return new { op, index = idx.Value, count = after.Count, hooks = after };
     }
 
-    private object ActionUi(JObject body)
+    private object ActionUi(JsonObject body)
     {
         var c = RequireBridge();
-        bool? show = body?.Value<bool?>("show");
-        string mouseMode = body?.Value<string>("mouse_inspect")?.Trim().ToLowerInvariant();
+        bool? show = body.GetBool("show");
+        string mouseMode = body.GetString("mouse_inspect")?.Trim().ToLowerInvariant();
 
         if (show.HasValue && c.ShowMenuProp != null && c.ShowMenuProp.CanWrite)
         {

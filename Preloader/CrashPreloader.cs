@@ -15,7 +15,7 @@ namespace OdtTelemetry.Preloader;
 /// crash handler (strictly never VEH/VCH so IL2CPP and CoreCLR exception handling remain untouched),
 /// detects Wine/Proton, and records startup plugin breadcrumbs via public BepInEx ILogListener.
 /// </summary>
-[PatcherPluginInfo("com.odt.telemetry.preloader", "ODT-Telemetry Preloader", "3.0.1")]
+[PatcherPluginInfo("com.odt.telemetry.preloader", "ODT-Telemetry Preloader", "3.0.2")]
 public sealed class CrashPreloader : BasePatcher
 {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json.Nodes;
 using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
@@ -11,7 +12,6 @@ using HarmonyLib;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
 using Il2CppInterop.Runtime.Runtime;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -41,27 +41,27 @@ internal static class LiveInspector
         public object Value;
     }
 
-    internal static object Execute(JObject body)
+    internal static object Execute(JsonObject body)
     {
-        if (body?["queries"] is JArray batch && batch.Count > 0)
+        if (body.GetArray("queries") is JsonArray batch && batch.Count > 0)
         {
             return ExecuteBatch(batch);
         }
         return ExecuteSingle(body);
     }
 
-    private static object ExecuteBatch(JArray batch)
+    private static object ExecuteBatch(JsonArray batch)
     {
         int count = Math.Min(batch.Count, MaxBatchQueries);
         var results = new List<object>(count);
         for (int i = 0; i < count; i++)
         {
-            if (batch[i] is not JObject q)
+            if (batch[i] is not JsonObject q)
             {
                 results.Add(new { index = i, ok = false, error = "Query entry must be a JSON object." });
                 continue;
             }
-            string id = q.Value<string>("id");
+            string id = q.GetString("id");
             try
             {
                 object val = ExecuteSingle(q);
@@ -85,17 +85,17 @@ internal static class LiveInspector
         };
     }
 
-    private static object ExecuteSingle(JObject body)
+    private static object ExecuteSingle(JsonObject body)
     {
-        string rawOp = body?.Value<string>("op");
+        string rawOp = body.GetString("op");
         string op;
         if (string.IsNullOrWhiteSpace(rawOp))
         {
-            if (!string.IsNullOrWhiteSpace(body?.Value<string>("member")) || !string.IsNullOrWhiteSpace(body?.Value<string>("path")))
+            if (!string.IsNullOrWhiteSpace(body.GetString("member")) || !string.IsNullOrWhiteSpace(body.GetString("path")))
                 op = "get_member";
-            else if (!string.IsNullOrWhiteSpace(body?.Value<string>("type"))
-                || !string.IsNullOrWhiteSpace(body?.Value<string>("name_contains"))
-                || !string.IsNullOrWhiteSpace(body?.Value<string>("scene")))
+            else if (!string.IsNullOrWhiteSpace(body.GetString("type"))
+                || !string.IsNullOrWhiteSpace(body.GetString("name_contains"))
+                || !string.IsNullOrWhiteSpace(body.GetString("scene")))
                 op = "find_objects";
             else
                 throw new ArgumentException("Missing core/inspect 'op'. Expected 'find_objects', 'get_member', 'set_member', or a 'queries' batch array.");
@@ -122,13 +122,13 @@ internal static class LiveInspector
         }
     }
 
-    private static object InspectFindObjects(JObject body)
+    private static object InspectFindObjects(JsonObject body)
     {
-        string typeName = body?.Value<string>("type");
-        string nameContains = body?.Value<string>("name_contains");
-        string sceneFilter = body?.Value<string>("scene");
-        bool includeInactive = body?.Value<bool?>("include_inactive") ?? false;
-        int maxResults = Math.Clamp(body?.Value<int?>("max_results") ?? 100, 1, 500);
+        string typeName = body.GetString("type");
+        string nameContains = body.GetString("name_contains");
+        string sceneFilter = body.GetString("scene");
+        bool includeInactive = body.GetBool("include_inactive") ?? false;
+        int maxResults = Math.Clamp(body.GetInt("max_results") ?? 100, 1, 500);
 
         Type targetType = string.IsNullOrWhiteSpace(typeName)
             ? typeof(GameObject)
@@ -139,7 +139,7 @@ internal static class LiveInspector
             throw new ArgumentException($"Type '{targetType.FullName}' is not a UnityEngine.Object.");
         }
 
-        bool allowUnfiltered = body?.Value<bool?>("allow_unfiltered") ?? false;
+        bool allowUnfiltered = body.GetBool("allow_unfiltered") ?? false;
         if (targetType == typeof(GameObject)
             && string.IsNullOrWhiteSpace(nameContains)
             && string.IsNullOrWhiteSpace(sceneFilter)
@@ -208,18 +208,18 @@ internal static class LiveInspector
         };
     }
 
-    private static object InspectGetMember(JObject body)
+    private static object InspectGetMember(JsonObject body)
     {
-        string typeName = body?.Value<string>("type");
-        string path = body?.Value<string>("path");
-        string sceneFilter = body?.Value<string>("scene");
-        int? instanceId = body?.Value<int?>("instance_id");
-        bool scanAll = body?.Value<bool?>("scan_all") ?? false;
-        string memberPath = body?.Value<string>("member");
-        bool includeNonPublic = body?.Value<bool?>("include_non_public") ?? false;
-        bool summaryMode = body?.Value<bool?>("summary") ?? false;
-        string filterPattern = body?.Value<string>("filter")?.Trim();
-        int maxItems = Math.Clamp(body?.Value<int?>("max_items") ?? 16, 0, 128);
+        string typeName = body.GetString("type");
+        string path = body.GetString("path");
+        string sceneFilter = body.GetString("scene");
+        int? instanceId = body.GetInt("instance_id");
+        bool scanAll = body.GetBool("scan_all") ?? false;
+        string memberPath = body.GetString("member");
+        bool includeNonPublic = body.GetBool("include_non_public") ?? false;
+        bool summaryMode = body.GetBool("summary") ?? false;
+        string filterPattern = body.GetString("filter")?.Trim();
+        int maxItems = Math.Clamp(body.GetInt("max_items") ?? 16, 0, 128);
 
         SplitImplicitMemberChain(ref typeName, ref memberPath);
         ResolveInspectRoot(typeName, path, sceneFilter, instanceId, scanAll, out object rootInstance, out Type rootType, out string targetLabel);
@@ -309,21 +309,21 @@ internal static class LiveInspector
         };
     }
 
-    private static object InspectSetMember(JObject body)
+    private static object InspectSetMember(JsonObject body)
     {
-        string typeName = body?.Value<string>("type");
-        string path = body?.Value<string>("path");
-        string sceneFilter = body?.Value<string>("scene");
-        int? instanceId = body?.Value<int?>("instance_id");
-        string memberPath = body?.Value<string>("member");
-        JToken valueToken = body?["value"];
+        string typeName = body.GetString("type");
+        string path = body.GetString("path");
+        string sceneFilter = body.GetString("scene");
+        int? instanceId = body.GetInt("instance_id");
+        string memberPath = body.GetString("member");
+        JsonNode valueToken = body.GetNode("value");
 
         if (string.IsNullOrWhiteSpace(memberPath))
             throw new ArgumentException("core/inspect set_member requires 'member'.");
         if (valueToken == null)
             throw new ArgumentException("core/inspect set_member requires 'value'.");
 
-        bool scanAll = body?.Value<bool?>("scan_all") ?? false;
+        bool scanAll = body.GetBool("scan_all") ?? false;
         SplitImplicitMemberChain(ref typeName, ref memberPath);
         ResolveInspectRoot(typeName, path, sceneFilter, instanceId, scanAll, out object rootInstance, out Type rootType, out string targetLabel);
 
@@ -1297,19 +1297,19 @@ internal static class LiveInspector
         return dict;
     }
 
-    internal static bool TryResolveTargetObject(JObject body, out object target, out Type targetType, out string label)
+    internal static bool TryResolveTargetObject(JsonObject body, out object target, out Type targetType, out string label)
     {
         target = null;
         targetType = null;
         label = null;
         if (body == null) return false;
 
-        string typeName = body.Value<string>("type");
-        string path = body.Value<string>("path");
-        string sceneFilter = body.Value<string>("scene");
-        int? instanceId = body.Value<int?>("instance_id");
-        bool scanAll = body.Value<bool?>("scan_all") ?? false;
-        string memberPath = body.Value<string>("member");
+        string typeName = body.GetString("type");
+        string path = body.GetString("path");
+        string sceneFilter = body.GetString("scene");
+        int? instanceId = body.GetInt("instance_id");
+        bool scanAll = body.GetBool("scan_all") ?? false;
+        string memberPath = body.GetString("member");
 
         if (string.IsNullOrWhiteSpace(typeName) && string.IsNullOrWhiteSpace(path) && !instanceId.HasValue)
             return false;

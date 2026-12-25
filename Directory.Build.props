@@ -20,7 +20,7 @@
     <ModName>Telemetry</ModName>
     <ModAuthor>ODT</ModAuthor>
     <ModGuid>com.odt.telemetry</ModGuid>
-    <Version>3.0.1</Version>
+    <Version>3.0.2</Version>
     <ModLicense>MIT</ModLicense>
   </PropertyGroup>
 

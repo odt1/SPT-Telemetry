@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Comfort.Common;
 using EFT;
@@ -8,7 +9,6 @@ using EFT.Bots;
 using EFT.UI;
 using EFT.UI.Screens;
 using JsonType;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 using SPTushonka.Reflection.Il2Cpp;
 
@@ -41,7 +41,7 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
         registry.RegisterAction("menu", "select_character", ActionSelectCharacter, "mode");
     }
 
-    private object ActionSelectCharacter(JObject body)
+    private object ActionSelectCharacter(JsonObject body)
     {
         var screenCtrl = EftScreenManager.Instance?.CurrentScreenController;
         var charCtrl = screenCtrl?.TryCast<CharacterSelectionScreen.CharacterSelectionScreenController>();
@@ -55,7 +55,7 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             throw new InvalidOperationException("CharacterSelectionScreenController.Data has no slots.");
         }
 
-        string modeArg = body?.Value<string>("mode")?.Trim();
+        string modeArg = body.GetString("mode")?.Trim();
         EGameMode? requestedMode = null;
         if (!string.IsNullOrWhiteSpace(modeArg))
         {
@@ -135,7 +135,7 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
     {
     }
 
-    private object ActionStartRaid(JObject body)
+    private object ActionStartRaid(JsonObject body)
     {
         if (Singleton<GameWorld>.Instantiated)
         {
@@ -203,13 +203,13 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             throw new InvalidOperationException("Cannot start raid: matchmaker is already searching for a game.");
         }
 
-        string locationQuery = body?.Value<string>("location");
+        string locationQuery = body.GetString("location");
         if (string.IsNullOrWhiteSpace(locationQuery))
         {
             throw new ArgumentException("menu/start_raid requires 'location' (e.g. 'tarkovstreets', 'bigmap', 'factory4_day', 'woods', 'shoreline', 'interchange', 'rezervbase', 'lighthouse', 'laboratory', 'sandbox').");
         }
 
-        bool allowLocked = body?.Value<bool?>("allow_locked") ?? false;
+        bool allowLocked = body.GetBool("allow_locked") ?? false;
         var location = ResolveLocation(session.LocationSettings, locationQuery, allowLocked, out var blockedMatch);
         if (location == null)
         {
@@ -232,14 +232,14 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             throw new ArgumentException($"Unknown location '{locationQuery}'. Available: {string.Join(", ", available)}");
         }
 
-        EBotAmount botAmount = ParseBotAmount(body?.Value<string>("bot_amount"), EBotAmount.AsOnline);
-        EBotDifficulty difficulty = ParseBotDifficulty(body?.Value<string>("difficulty"), EBotDifficulty.AsOnline);
-        ESideType side = ParseSide(body?.Value<string>("side"), ESideType.Pmc);
-        EDateTime selectedTime = ParseDateTime(body?.Value<string>("time"), EDateTime.CURR);
-        bool bosses = body?.Value<bool?>("bosses") ?? (botAmount != EBotAmount.NoBots);
-        bool? randomWeather = body?.Value<bool?>("random_weather");
-        bool? randomTime = body?.Value<bool?>("random_time");
-        int? hourOfDay = body?.Value<int?>("hour_of_day");
+        EBotAmount botAmount = ParseBotAmount(body.GetString("bot_amount"), EBotAmount.AsOnline);
+        EBotDifficulty difficulty = ParseBotDifficulty(body.GetString("difficulty"), EBotDifficulty.AsOnline);
+        ESideType side = ParseSide(body.GetString("side"), ESideType.Pmc);
+        EDateTime selectedTime = ParseDateTime(body.GetString("time"), EDateTime.CURR);
+        bool bosses = body.GetBool("bosses") ?? (botAmount != EBotAmount.NoBots);
+        bool? randomWeather = body.GetBool("random_weather");
+        bool? randomTime = body.GetBool("random_time");
+        int? hourOfDay = body.GetInt("hour_of_day");
         if (hourOfDay.HasValue && (hourOfDay.Value < -1 || hourOfDay.Value > 23))
         {
             throw new ArgumentOutOfRangeException("hour_of_day", hourOfDay.Value, "hour_of_day must be in range -1..23 (-1 uses default).");

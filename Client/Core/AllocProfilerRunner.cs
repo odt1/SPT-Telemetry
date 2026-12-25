@@ -6,11 +6,10 @@ using System.Diagnostics.Tracing;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using Comfort.Common;
 using EFT;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using UnityEngine;
 using UnityEngine.Scripting;
 
@@ -187,7 +186,7 @@ internal sealed class AllocProfilerRunner
     private uint _topTypes = 40;
     private bool _gcAfter;
     private string _saveDir;
-    private JObject _lastResult;
+    private JsonObject _lastResult;
 
     internal bool IsRunning => _running;
 
@@ -361,13 +360,13 @@ internal sealed class AllocProfilerRunner
         }
         catch { }
 
-        var topTypesArr = new JArray();
+        var topTypesArr = new JsonArray();
         int take = Math.Min((int)_topTypes, typeRows.Count);
         for (int i = 0; i < take; i++)
         {
             var r = typeRows[i];
             double rMb = r.Bytes / BytesPerMb;
-            topTypesArr.Add(new JObject
+            topTypesArr.Add(new JsonObject
             {
                 ["type"] = r.TypeName,
                 ["bytes"] = r.Bytes,
@@ -379,7 +378,7 @@ internal sealed class AllocProfilerRunner
             });
         }
 
-        var report = new JObject
+        var report = new JsonObject
         {
             ["backend"] = "coreclr_eventlistener",
             ["elapsed_sec"] = Math.Round(elapsed, 3),
@@ -392,7 +391,7 @@ internal sealed class AllocProfilerRunner
             ["coreclr_gc_ends"] = gcEnds,
             ["coreclr_exceptions_thrown"] = excCount,
             ["top_types"] = topTypesArr,
-            ["top_stacks"] = new JArray(),
+            ["top_stacks"] = new JsonArray(),
             ["stop_rc"] = 0,
             ["frames"] = frames,
             ["fps"] = Math.Round(frames / safeElapsed, 1),
@@ -444,7 +443,7 @@ internal sealed class AllocProfilerRunner
                 Directory.CreateDirectory(_saveDir);
                 File.WriteAllText(
                     Path.Combine(_saveDir, "alloc_profile.json"),
-                    report.ToString(Formatting.Indented),
+                    report.ToJsonString(TelemetryJson.IndentedOptions),
                     new UTF8Encoding(false));
             }
             catch (Exception ex)

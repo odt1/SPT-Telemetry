@@ -5,9 +5,9 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using System.Threading.Tasks;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Domains;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -16,41 +16,41 @@ namespace OdtTelemetry.Core;
 
 internal sealed class MutationSpec
 {
-    [JsonProperty("target")] public string Target { get; set; }
-    [JsonProperty("value")] public JToken Value { get; set; }
+    [JsonPropertyName("target")] public string Target { get; set; }
+    [JsonPropertyName("value")] public JsonNode Value { get; set; }
 }
 
 internal sealed class BenchPhaseSpec
 {
-    [JsonProperty("name")] public string Name { get; set; }
-    [JsonProperty("baseline")] public bool Baseline { get; set; }
-    [JsonProperty("settle_sec")] public float? SettleSec { get; set; }
-    [JsonProperty("measure_sec")] public float? MeasureSec { get; set; }
-    [JsonProperty("mutations")] public List<MutationSpec> Mutations { get; set; } = new();
+    [JsonPropertyName("name")] public string Name { get; set; }
+    [JsonPropertyName("baseline")] public bool Baseline { get; set; }
+    [JsonPropertyName("settle_sec")] public float? SettleSec { get; set; }
+    [JsonPropertyName("measure_sec")] public float? MeasureSec { get; set; }
+    [JsonPropertyName("mutations")] public List<MutationSpec> Mutations { get; set; } = new();
 }
 
 internal sealed class CameraPanSpec
 {
-    [JsonProperty("enabled")] public bool Enabled { get; set; }
-    [JsonProperty("yaw_deg")] public float YawDeg { get; set; } = 30.0f;
-    [JsonProperty("pitch_deg")] public float PitchDeg { get; set; }
-    [JsonProperty("ping_pong")] public bool PingPong { get; set; } = true;
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; }
+    [JsonPropertyName("yaw_deg")] public float YawDeg { get; set; } = 30.0f;
+    [JsonPropertyName("pitch_deg")] public float PitchDeg { get; set; }
+    [JsonPropertyName("ping_pong")] public bool PingPong { get; set; } = true;
 }
 
 internal sealed class ExperimentSpec
 {
-    [JsonProperty("name")] public string Name { get; set; } = "bench";
-    [JsonProperty("settle_sec")] public float SettleSec { get; set; } = 0.6f;
-    [JsonProperty("measure_sec")] public float MeasureSec { get; set; } = 2.0f;
-    [JsonProperty("interleave_baselines")] public bool InterleaveBaselines { get; set; } = true;
-    [JsonProperty("freeze_cam")] public bool FreezeCam { get; set; } = true;
-    [JsonProperty("camera_pan")] public CameraPanSpec CameraPan { get; set; }
-    [JsonProperty("capture_screenshots")] public bool CaptureScreenshots { get; set; }
-    [JsonProperty("lock_weather")] public bool LockWeather { get; set; }
-    [JsonProperty("weather")] public JObject Weather { get; set; }
-    [JsonProperty("enable_player_loop")] public bool EnablePlayerLoop { get; set; } = true;
-    [JsonProperty("wait_distant_shadow_idle")] public bool WaitDistantShadowIdle { get; set; }
-    [JsonProperty("phases")] public List<BenchPhaseSpec> Phases { get; set; } = new();
+    [JsonPropertyName("name")] public string Name { get; set; } = "bench";
+    [JsonPropertyName("settle_sec")] public float SettleSec { get; set; } = 0.6f;
+    [JsonPropertyName("measure_sec")] public float MeasureSec { get; set; } = 2.0f;
+    [JsonPropertyName("interleave_baselines")] public bool InterleaveBaselines { get; set; } = true;
+    [JsonPropertyName("freeze_cam")] public bool FreezeCam { get; set; } = true;
+    [JsonPropertyName("camera_pan")] public CameraPanSpec CameraPan { get; set; }
+    [JsonPropertyName("capture_screenshots")] public bool CaptureScreenshots { get; set; }
+    [JsonPropertyName("lock_weather")] public bool LockWeather { get; set; }
+    [JsonPropertyName("weather")] public JsonObject Weather { get; set; }
+    [JsonPropertyName("enable_player_loop")] public bool EnablePlayerLoop { get; set; } = true;
+    [JsonPropertyName("wait_distant_shadow_idle")] public bool WaitDistantShadowIdle { get; set; }
+    [JsonPropertyName("phases")] public List<BenchPhaseSpec> Phases { get; set; } = new();
 }
 
 internal sealed class ExecutedPhaseRecord
@@ -105,7 +105,7 @@ internal sealed class BenchRunner
     private float _phaseMeasureStartTime;
     private bool _phaseScreenshotTaken;
     private bool _weLockedWeather;
-    private JObject _savedLockedWeatherValues;
+    private JsonObject _savedLockedWeatherValues;
     private bool _appliedInitialWeather;
     private bool _unityExplorerUiOpenObserved;
     private volatile object _lastResult;
@@ -273,7 +273,7 @@ internal sealed class BenchRunner
             {
                 try
                 {
-                    object res = freezeAct(new JObject { ["enabled"] = true });
+                    object res = freezeAct(new JsonObject { ["enabled"] = true });
                     bool? wasEnabled = ReadReturnedBool(res, "was_enabled");
                     bool? isEnabled = ReadReturnedBool(res, "enabled");
                     _weFrozeCam = (isEnabled ?? true) && !(wasEnabled ?? false);
@@ -287,14 +287,14 @@ internal sealed class BenchRunner
             _weLockedWeather = false;
             _savedLockedWeatherValues = null;
             _appliedInitialWeather = false;
-            bool hasExplicitWeather = spec.Weather != null && spec.Weather.HasValues;
+            bool hasExplicitWeather = spec.Weather.HasValues();
             bool wantWeatherControl = spec.LockWeather || hasExplicitWeather;
             if (wantWeatherControl && _registry.TryGetAction("weather", "lock", out var lockWeatherAct))
             {
                 object lockRes = null;
                 try
                 {
-                    lockRes = lockWeatherAct(new JObject { ["locked"] = true });
+                    lockRes = lockWeatherAct(new JsonObject { ["locked"] = true });
                     bool? wasLocked = ReadReturnedBool(lockRes, "was_locked");
                     bool? isLocked = ReadReturnedBool(lockRes, "locked");
                     _weLockedWeather = (isLocked ?? true) && !(wasLocked ?? false);
@@ -381,7 +381,7 @@ internal sealed class BenchRunner
             throw new FileNotFoundException($"Benchmark preset not found: {presetPath}");
         }
         string json = File.ReadAllText(presetPath, Encoding.UTF8);
-        var spec = JsonConvert.DeserializeObject<ExperimentSpec>(json)
+        var spec = TelemetryJson.Deserialize<ExperimentSpec>(json)
             ?? throw new InvalidOperationException($"Failed to parse preset JSON: {presetPath}");
         return Start(spec, capturesRoot, tagOverride);
     }
@@ -713,7 +713,7 @@ internal sealed class BenchRunner
 
         if (_weLockedWeather && _registry.TryGetAction("weather", "lock", out var lockWeatherAct))
         {
-            try { lockWeatherAct(new JObject { ["locked"] = false }); } catch { }
+            try { lockWeatherAct(new JsonObject { ["locked"] = false }); } catch { }
             _weLockedWeather = false;
         }
         else if (_savedLockedWeatherValues != null && _registry.TryGetAction("weather", "set", out var restoreWeatherAct))
@@ -728,7 +728,7 @@ internal sealed class BenchRunner
 
         if (_weFrozeCam && _registry.TryGetAction("raid", "freeze_cam", out var freezeAct))
         {
-            try { freezeAct(new JObject { ["enabled"] = false }); } catch { }
+            try { freezeAct(new JsonObject { ["enabled"] = false }); } catch { }
             _weFrozeCam = false;
         }
 
@@ -785,14 +785,14 @@ internal sealed class BenchRunner
             {
                 string phasesPath = Path.Combine(cap.Directory, "phases.json");
                 tmpPath = phasesPath + ".tmp";
-                string json = JsonConvert.SerializeObject(new
+                string json = TelemetryJson.SerializeIndented(new
                 {
                     experiment = specSnap,
                     aborted,
                     abort_reason = reason,
                     unity_explorer_ui_open = ueUiOpenSnap,
                     phases = executedSnap
-                }, Formatting.Indented);
+                });
                 File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
                 RingRecorder.ReplaceFileAtomic(tmpPath, phasesPath);
             }
@@ -865,10 +865,10 @@ internal sealed class BenchRunner
             : Math.Clamp(raw, 0.1f, 300f);
     }
 
-    private static JObject SnapshotReturnedWeather(object lockResult, JObject requestedWeather)
+    private static JsonObject SnapshotReturnedWeather(object lockResult, JsonObject requestedWeather)
     {
         if (lockResult == null || requestedWeather == null) return null;
-        var restore = new JObject();
+        var restore = new JsonObject(TelemetryJson.NodeOptions);
         foreach (string key in new[] { "cloud_density", "fog", "rain", "wind_magnitude", "hour" })
         {
             if (requestedWeather[key] == null) continue;
@@ -878,13 +878,13 @@ internal sealed class BenchRunner
                 restore[key] = prev.Value;
             }
         }
-        return restore.HasValues ? restore : null;
+        return restore.HasValues() ? restore : null;
     }
 
     private static float? ReadReturnedFloat(object obj, string propName)
     {
         if (obj == null) return null;
-        if (obj is JObject jo) return jo.Value<float?>(propName);
+        if (obj is JsonObject jo) return jo.GetFloat(propName);
         var prop = obj.GetType().GetProperty(propName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.IgnoreCase);
         if (prop != null && prop.GetIndexParameters().Length == 0)
         {
@@ -899,7 +899,7 @@ internal sealed class BenchRunner
     private static bool? ReadReturnedBool(object obj, string propName)
     {
         if (obj == null) return null;
-        if (obj is JObject jo) return jo.Value<bool?>(propName);
+        if (obj is JsonObject jo) return jo.GetBool(propName);
         var prop = obj.GetType().GetProperty(propName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.IgnoreCase);
         if (prop != null && prop.GetIndexParameters().Length == 0 && prop.GetValue(obj) is bool b)
         {

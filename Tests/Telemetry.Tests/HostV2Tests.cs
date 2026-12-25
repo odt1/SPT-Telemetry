@@ -858,7 +858,9 @@ internal static class HostV2Tests
             "ReplaySnapshotBundler.cs must use Plugin.GetAppVersion() for app_version");
 
         string symCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "Il2CppSymbolResolver.cs"), Encoding.UTF8);
-        assert(symCs.Contains("public Dictionary<string, string> Assemblies", StringComparison.Ordinal) && !symCs.Contains("[Newtonsoft.Json.JsonIgnore]", StringComparison.Ordinal),
+        assert(symCs.Contains("public Dictionary<string, string> Assemblies", StringComparison.Ordinal)
+            && !symCs.Contains("[JsonIgnore]", StringComparison.Ordinal)
+            && !symCs.Contains("[Newtonsoft.Json.JsonIgnore]", StringComparison.Ordinal),
             "Il2CppSymbolResolver.ResolveResult.Assemblies must be serialized over /jit/resolve");
 
         string errCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "ErrorWatchdogDomain.cs"), Encoding.UTF8);
@@ -1148,7 +1150,7 @@ internal static class HostV2Tests
         assert(busCs.Contains("UnwrapTokenToBcl", StringComparison.Ordinal)
             && busCs.Contains("RegisterExternalSnapshot", StringComparison.Ordinal)
             && busCs.Contains("Records.Clear()", StringComparison.Ordinal),
-            "TelemetryBus must unwrap Newtonsoft tokens to BCL, protect built-in keys, and clear Records on Detach");
+            "TelemetryBus must unwrap JSON tokens to BCL, protect built-in keys, and clear Records on Detach");
 
         assert(ueCs.Contains("incompleteRemainder", StringComparison.Ordinal)
             && ueCs.Contains("HooksScrollPool", StringComparison.Ordinal)

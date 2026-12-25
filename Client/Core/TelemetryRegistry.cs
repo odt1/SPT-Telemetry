@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace OdtTelemetry.Core;
 
@@ -96,26 +96,26 @@ internal interface IMutatorHandler
     string Description { get; }
     bool CanHandle(string target);
     object Get(string target);
-    void Set(string target, JToken value);
+    void Set(string target, JsonNode value);
     void Restore(string target, object savedState);
 }
 
 internal sealed class ProbeTargetSpec
 {
-    [JsonProperty("assembly")] public string Assembly { get; set; }
-    [JsonProperty("type")] public string Type { get; set; }
-    [JsonProperty("method")] public string Method { get; set; }
-    [JsonProperty("label")] public string Label { get; set; }
-    [JsonProperty("parameter_types")] public string[] ParameterTypes { get; set; }
+    [JsonPropertyName("assembly")] public string Assembly { get; set; }
+    [JsonPropertyName("type")] public string Type { get; set; }
+    [JsonPropertyName("method")] public string Method { get; set; }
+    [JsonPropertyName("label")] public string Label { get; set; }
+    [JsonPropertyName("parameter_types")] public string[] ParameterTypes { get; set; }
 }
 
 internal sealed class ProbeSpec
 {
-    [JsonProperty("name")] public string Name { get; set; } = "custom";
-    [JsonProperty("duration_sec")] public float DurationSec { get; set; } = 5.0f;
-    [JsonProperty("capture_callers")] public bool CaptureCallers { get; set; }
-    [JsonProperty("max_stack_walks")] public int MaxStackWalks { get; set; } = 4000;
-    [JsonProperty("targets")] public List<ProbeTargetSpec> Targets { get; set; } = new();
+    [JsonPropertyName("name")] public string Name { get; set; } = "custom";
+    [JsonPropertyName("duration_sec")] public float DurationSec { get; set; } = 5.0f;
+    [JsonPropertyName("capture_callers")] public bool CaptureCallers { get; set; }
+    [JsonPropertyName("max_stack_walks")] public int MaxStackWalks { get; set; } = 4000;
+    [JsonPropertyName("targets")] public List<ProbeTargetSpec> Targets { get; set; } = new();
 }
 
 internal sealed class TelemetryRegistry
@@ -127,7 +127,7 @@ internal sealed class TelemetryRegistry
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string[]> _snapshotParams =
         new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, Func<JObject, object>> _actions =
+    private readonly Dictionary<string, Func<JsonObject, object>> _actions =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _builtInActions =
         new(StringComparer.OrdinalIgnoreCase);
@@ -163,7 +163,7 @@ internal sealed class TelemetryRegistry
             _snapshotParams[name] = paramNames;
     }
 
-    internal void RegisterAction(string domain, string verb, Func<JObject, object> handler, params string[] paramNames)
+    internal void RegisterAction(string domain, string verb, Func<JsonObject, object> handler, params string[] paramNames)
     {
         string key = $"{domain}/{verb}";
         _actions[key] = handler ?? throw new ArgumentNullException(nameof(handler));
@@ -172,7 +172,7 @@ internal sealed class TelemetryRegistry
             _actionParams[key] = paramNames;
     }
 
-    internal void RegisterExternalAction(string domain, string verb, Func<JObject, object> handler, params string[] paramNames)
+    internal void RegisterExternalAction(string domain, string verb, Func<JsonObject, object> handler, params string[] paramNames)
     {
         string key = $"{domain}/{verb}";
         if (_builtInActions.Contains(key))
@@ -222,7 +222,7 @@ internal sealed class TelemetryRegistry
     internal bool TryGetSnapshot(string name, out Func<Dictionary<string, string>, object> handler)
         => _snapshots.TryGetValue(name, out handler);
 
-    internal bool TryGetAction(string domain, string verb, out Func<JObject, object> handler)
+    internal bool TryGetAction(string domain, string verb, out Func<JsonObject, object> handler)
         => _actions.TryGetValue($"{domain}/{verb}", out handler);
 
     internal IMutatorHandler FindMutator(string target)

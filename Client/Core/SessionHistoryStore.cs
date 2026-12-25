@@ -7,8 +7,6 @@ using System.Text;
 using System.Threading.Tasks;
 using BepInEx;
 using BepInEx.Unity.IL2CPP;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Serialization;
 using OdtTelemetry.Shared.Contracts;
 
 namespace OdtTelemetry.Core;
@@ -22,11 +20,6 @@ internal sealed class SessionHistoryStore
 {
     private const int MaxEntries = 20;
     private static readonly UTF8Encoding Utf8NoBom = new(false);
-    private static readonly JsonSerializerSettings SnakeSettings = new()
-    {
-        ContractResolver = new DefaultContractResolver { NamingStrategy = new SnakeCaseNamingStrategy() },
-        NullValueHandling = NullValueHandling.Ignore
-    };
 
     private readonly string _historyPath;
     private readonly object _fileLock = new();
@@ -114,7 +107,7 @@ internal sealed class SessionHistoryStore
             if (string.IsNullOrWhiteSpace(line)) continue;
             try
             {
-                var item = JsonConvert.DeserializeObject<SessionHistoryEntry>(line, SnakeSettings);
+                var item = TelemetryJson.DeserializeSnake<SessionHistoryEntry>(line);
                 if (item != null) list.Add(item);
             }
             catch { }
@@ -126,7 +119,7 @@ internal sealed class SessionHistoryStore
     {
         var sb = new StringBuilder();
         foreach (var e in entries)
-            sb.AppendLine(JsonConvert.SerializeObject(e, Formatting.None, SnakeSettings));
+            sb.AppendLine(TelemetryJson.SerializeSnake(e));
         string tmp = _historyPath + ".tmp";
         try
         {

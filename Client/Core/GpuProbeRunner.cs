@@ -5,13 +5,13 @@ using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using HarmonyLib;
 using Il2CppInterop.Common.Attributes;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
-using Newtonsoft.Json.Serialization;
 using OdtTelemetry.Shared.Contracts;
+using OdtTelemetry.Shared.Serialization;
 using SPTushonka.Reflection.Patching;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -61,12 +61,6 @@ internal sealed class GpuProbeRunner
 
     private static readonly CameraEvent[] AllCameraEvents =
         (CameraEvent[])Enum.GetValues(typeof(CameraEvent));
-
-    private static readonly JsonSerializerSettings SnakeSettings = new()
-    {
-        ContractResolver = new DefaultContractResolver { NamingStrategy = new SnakeCaseNamingStrategy() },
-        NullValueHandling = NullValueHandling.Ignore
-    };
 
     private sealed class PassMeta
     {
@@ -373,7 +367,7 @@ internal sealed class GpuProbeRunner
             remaining_sec = _running ? Math.Round(Math.Max(0f, _endsAt - Time.realtimeSinceStartup), 2) : 0.0,
             last_error = _lastError,
             last_result = _lastResult != null
-                ? JObject.Parse(JsonConvert.SerializeObject(_lastResult, SnakeSettings))
+                ? TelemetryJson.ParseObject(JsonSerializer.Serialize(_lastResult, TelemetryJsonContext.Default.GpuProbeResultDto))
                 : null
         };
     }
@@ -499,20 +493,20 @@ internal sealed class GpuProbeRunner
         {
             try
             {
-                var root = JObject.Parse(rawJson);
-                result.FramesSampled = root.Value<int?>("frames_sampled") ?? 0;
-                result.DisjointDrops = root.Value<int?>("disjoint_drops") ?? 0;
-                result.TotalGpuP50Ms = root.Value<double?>("total_gpu_p50_ms") ?? 0.0;
+                var root = TelemetryJson.ParseObject(rawJson);
+                result.FramesSampled = root.GetInt("frames_sampled") ?? 0;
+                result.DisjointDrops = root.GetInt("disjoint_drops") ?? 0;
+                result.TotalGpuP50Ms = root.GetDouble("total_gpu_p50_ms") ?? 0.0;
 
-                if (root["passes"] is JArray passArr)
+                if (root["passes"] is JsonArray passArr)
                 {
                     double sumPassGpuP50 = 0.0;
-                    foreach (var p in passArr.OfType<JObject>())
+                    foreach (var p in passArr.OfType<JsonObject>())
                     {
-                        int idx = p.Value<int?>("pass_index") ?? -1;
+                        int idx = p.GetInt("pass_index") ?? -1;
                         if (idx < 0 || idx >= _passes.Count) continue;
                         var meta = _passes[idx];
-                        double gpuP50 = p.Value<double?>("gpu_p50_ms") ?? 0.0;
+                        double gpuP50 = p.GetDouble("gpu_p50_ms") ?? 0.0;
                         sumPassGpuP50 += gpuP50;
                         double share = result.TotalGpuP50Ms > 0.01 ? Math.Round(100.0 * gpuP50 / result.TotalGpuP50Ms, 1) : 0.0;
                         var dto = new GpuPassTimingDto
@@ -520,17 +514,17 @@ internal sealed class GpuProbeRunner
                             Camera = meta.CameraName,
                             Stage = meta.StageName,
                             PassName = meta.PassName,
-                            RtCpuP50Ms = p.Value<double?>("rt_cpu_p50_ms") ?? 0.0,
+                            RtCpuP50Ms = p.GetDouble("rt_cpu_p50_ms") ?? 0.0,
                             GpuP50Ms = gpuP50,
-                            GpuP95Ms = p.Value<double?>("gpu_p95_ms") ?? 0.0,
+                            GpuP95Ms = p.GetDouble("gpu_p95_ms") ?? 0.0,
                             GpuSharePct = share,
-                            Dispatches = p.Value<int?>("dispatches") ?? 0,
-                            Draws = p.Value<int?>("draws") ?? 0,
-                            BufferUploadKb = p.Value<double?>("buffer_upload_kb") ?? 0.0,
-                            BufferReadbackKb = p.Value<double?>("buffer_readback_kb") ?? 0.0,
-                            BufferCpuMs = p.Value<double?>("buffer_cpu_ms") ?? 0.0,
-                            UavHazards = p.Value<int?>("uav_hazards") ?? 0,
-                            DispatchDims = p.Value<string>("dispatch_dims") ?? string.Empty
+                            Dispatches = p.GetInt("dispatches") ?? 0,
+                            Draws = p.GetInt("draws") ?? 0,
+                            BufferUploadKb = p.GetDouble("buffer_upload_kb") ?? 0.0,
+                            BufferReadbackKb = p.GetDouble("buffer_readback_kb") ?? 0.0,
+                            BufferCpuMs = p.GetDouble("buffer_cpu_ms") ?? 0.0,
+                            UavHazards = p.GetInt("uav_hazards") ?? 0,
+                            DispatchDims = p.GetString("dispatch_dims") ?? string.Empty
                         };
                         result.Passes.Add(dto);
 

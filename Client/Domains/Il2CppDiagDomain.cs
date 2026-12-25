@@ -3,12 +3,12 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json.Nodes;
 using BepInEx.Unity.IL2CPP;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.Injection;
 using Il2CppInterop.Runtime.InteropTypes;
 using Il2CppInterop.Runtime.Runtime;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 
 namespace OdtTelemetry.Domains;
@@ -213,17 +213,17 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
         return (-1, Array.Empty<string>());
     }
 
-    private static unsafe object ActionDumpType(JObject body)
+    private static unsafe object ActionDumpType(JsonObject body)
     {
-        string typeQuery = body?.Value<string>("type")?.Trim();
+        string typeQuery = body.GetString("type")?.Trim();
         if (string.IsNullOrWhiteSpace(typeQuery))
             throw new ArgumentException("il2cpp/dump_type requires 'type' (type full name or live shorthand like '@camera', '@ue', '@player').");
 
-        bool includeInherited = body?.Value<bool?>("include_inherited") ?? true;
-        bool includeMethods = body?.Value<bool?>("include_methods") ?? true;
-        bool includeInheritedMethods = body?.Value<bool?>("include_inherited_methods") ?? false;
-        string methodFilter = body?.Value<string>("method_filter")?.Trim();
-        int maxMethods = Math.Clamp(body?.Value<int?>("max_methods") ?? 200, 1, 1000);
+        bool includeInherited = body.GetBool("include_inherited") ?? true;
+        bool includeMethods = body.GetBool("include_methods") ?? true;
+        bool includeInheritedMethods = body.GetBool("include_inherited_methods") ?? false;
+        string methodFilter = body.GetString("method_filter")?.Trim();
+        int maxMethods = Math.Clamp(body.GetInt("max_methods") ?? 200, 1, 1000);
 
         IntPtr klass = ResolveIl2CppClassPointer(typeQuery, out string resolvedFrom);
         if (klass == IntPtr.Zero && !typeQuery.StartsWith("@", StringComparison.Ordinal))
@@ -479,7 +479,7 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
         resolvedFrom = null;
         if (query.StartsWith("@", StringComparison.Ordinal))
         {
-            if (LiveInspector.TryResolveTargetObject(new JObject { ["type"] = query }, out object target, out Type targetType, out string label))
+            if (LiveInspector.TryResolveTargetObject(new JsonObject { ["type"] = query }, out object target, out Type targetType, out string label))
             {
                 resolvedFrom = label;
                 if (target is Il2CppObjectBase ilObj && ilObj.Pointer != IntPtr.Zero)
@@ -645,14 +645,14 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
         }
     }
 
-    private static object ActionListTypes(JObject body)
+    private static object ActionListTypes(JsonObject body)
     {
-        bool assembliesOnly = body?.Value<bool?>("assemblies_only") ?? false;
-        bool refresh = body?.Value<bool?>("refresh") ?? false;
-        string query = body?.Value<string>("query")?.Trim() ?? string.Empty;
-        string asmFilter = body?.Value<string>("assembly")?.Trim() ?? string.Empty;
-        string nsFilter = body?.Value<string>("namespace")?.Trim() ?? string.Empty;
-        int limit = Math.Clamp(body?.Value<int?>("limit") ?? 80, 1, 5000);
+        bool assembliesOnly = body.GetBool("assemblies_only") ?? false;
+        bool refresh = body.GetBool("refresh") ?? false;
+        string query = body.GetString("query")?.Trim() ?? string.Empty;
+        string asmFilter = body.GetString("assembly")?.Trim() ?? string.Empty;
+        string nsFilter = body.GetString("namespace")?.Trim() ?? string.Empty;
+        int limit = Math.Clamp(body.GetInt("limit") ?? 80, 1, 5000);
 
         if (asmFilter.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
             asmFilter = asmFilter.Substring(0, asmFilter.Length - 4);
@@ -843,17 +843,17 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
         catch { return null; }
     }
 
-    private static object ActionResolveRva(JObject body)
+    private static object ActionResolveRva(JsonObject body)
     {
         var list = new List<string>();
-        string single = body?.Value<string>("rva") ?? body?.Value<string>("address");
+        string single = body.GetString("rva") ?? body.GetString("address");
         if (!string.IsNullOrWhiteSpace(single)) list.Add(single.Trim());
 
-        if (body?["addresses"] is JArray arr)
+        if (body.GetArray("addresses") is JsonArray arr)
         {
             for (int i = 0; i < arr.Count && list.Count < 1024; i++)
             {
-                string s = arr[i]?.ToString();
+                string s = arr[i].AsString();
                 if (!string.IsNullOrWhiteSpace(s)) list.Add(s.Trim());
             }
         }
@@ -863,7 +863,7 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
             throw new ArgumentException("il2cpp/resolve_rva requires 'rva', 'address', or 'addresses' array.");
         }
 
-        bool sig = body?.Value<bool?>("signature") ?? true;
+        bool sig = body.GetBool("signature") ?? true;
         return Il2CppSymbolResolver.ResolveBatch(list, sig, allowRawRva: true);
     }
 

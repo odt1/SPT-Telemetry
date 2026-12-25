@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Threading;
-using Newtonsoft.Json;
 
 namespace OdtTelemetry.Core;
 
@@ -24,10 +23,6 @@ internal static class EventBus
     private const int CaptureFlushIntervalLines = 50;
     private static readonly object Sync = new();
     private static readonly (long QpcTicks, string JsonLine)[] Ring = new (long, string)[RingSize];
-    private static readonly JsonSerializerSettings SafeJsonSettings = new()
-    {
-        ReferenceLoopHandling = ReferenceLoopHandling.Ignore
-    };
 
     private static int _head;
     private static int _count;
@@ -226,7 +221,7 @@ internal static class EventBus
     {
         try
         {
-            return JsonConvert.SerializeObject(obj, Formatting.None, SafeJsonSettings);
+            return TelemetryJson.Serialize(obj);
         }
         catch
         {

@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 using EFT.CameraControl;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
-using Newtonsoft.Json;
+using System.Text.Json.Serialization;
 using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.LowLevel;

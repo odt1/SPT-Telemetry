@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
 using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
@@ -14,7 +15,6 @@ using EFT.Weather;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
 using Koenigz.PerfectCulling.EFT;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 using RenderStackStructure.Core;
 using RenderStackStructure.DistantShadowsStructure;
@@ -483,7 +483,7 @@ internal sealed class RenderStackDomain : ITelemetryDomain
             }
         }
 
-        public void Set(string target, JToken value)
+        public void Set(string target, JsonNode value)
         {
             switch (target.ToLowerInvariant())
             {
@@ -1720,18 +1720,18 @@ internal sealed class RenderStackDomain : ITelemetryDomain
     // Actions: weather/set, weather/lock
     // -------------------------------------------------------------------------
 
-    private object ActionWeatherSet(JObject body)
+    private object ActionWeatherSet(JsonObject body)
     {
         var wc = RequireWeatherController();
         EnsureWeatherDebugActive(wc);
         var wd = wc.WeatherDebug;
         bool isEmptyDebug = wd.TryCast<EmptyWeatherDebugController>() != null;
 
-        float? cloudDensity = body?.Value<float?>("cloud_density");
-        float? fog = body?.Value<float?>("fog");
-        float? rain = body?.Value<float?>("rain");
-        float? windMag = body?.Value<float?>("wind_magnitude");
-        float? hour = body?.Value<float?>("hour");
+        float? cloudDensity = body.GetFloat("cloud_density");
+        float? fog = body.GetFloat("fog");
+        float? rain = body.GetFloat("rain");
+        float? windMag = body.GetFloat("wind_magnitude");
+        float? hour = body.GetFloat("hour");
 
         if (cloudDensity.HasValue)
         {
@@ -1782,9 +1782,9 @@ internal sealed class RenderStackDomain : ITelemetryDomain
         };
     }
 
-    private object ActionWeatherLock(JObject body)
+    private object ActionWeatherLock(JsonObject body)
     {
-        bool locked = body?.Value<bool?>("locked") ?? true;
+        bool locked = body.GetBool("locked") ?? true;
         if (locked)
         {
             var wc = RequireWeatherController();

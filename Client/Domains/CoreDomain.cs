@@ -8,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text.Json.Nodes;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Unity.IL2CPP;
@@ -15,8 +16,6 @@ using Comfort.Common;
 using EFT;
 using HarmonyLib;
 using Il2CppInterop.Runtime;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Config;
 using OdtTelemetry.Core;
 using UnityEngine;
@@ -314,7 +313,7 @@ internal sealed class CoreDomain : ITelemetryDomain
             };
         }
 
-        public void Set(string target, JToken value)
+        public void Set(string target, JsonNode value)
         {
             string prop = target.Substring(Prefix.Length).Trim();
             switch (prop.ToLowerInvariant())
@@ -381,7 +380,7 @@ internal sealed class CoreDomain : ITelemetryDomain
             };
         }
 
-        public void Set(string target, JToken value)
+        public void Set(string target, JsonNode value)
         {
             ResolveConfigTarget(target, out var config, out var entry);
             object converted = ConvertTokenToType(value, entry.SettingType);
@@ -523,12 +522,12 @@ internal sealed class CoreDomain : ITelemetryDomain
         return false;
     }
 
-    internal static object ConvertTokenToType(JToken token, Type targetType)
+    internal static object ConvertTokenToType(JsonNode token, Type targetType)
     {
         if (targetType == null) throw new ArgumentNullException(nameof(targetType));
 
         Type underlying = Nullable.GetUnderlyingType(targetType);
-        if (token == null || token.Type == JTokenType.Null)
+        if (token == null)
         {
             if (underlying != null || !targetType.IsValueType) return null;
             return Activator.CreateInstance(targetType);
@@ -538,14 +537,14 @@ internal sealed class CoreDomain : ITelemetryDomain
 
         if (t == typeof(string))
         {
-            return token.Type == JTokenType.String ? token.Value<string>() : token.ToString(Formatting.None);
+            return token.IsStringNode(out string strVal) ? strVal : token.ToJsonString(TelemetryJson.DefaultOptions);
         }
 
         if (t == typeof(bool))
         {
-            if (token.Type == JTokenType.Boolean) return token.Value<bool>();
-            if (token.Type == JTokenType.Integer) return token.Value<long>() != 0;
-            string s = token.ToString().Trim();
+            if (token.IsBooleanNode(out bool bVal)) return bVal;
+            if (token.IsIntegerNode(out long iVal)) return iVal != 0;
+            string s = (token.AsString() ?? string.Empty).Trim();
             if (bool.TryParse(s, out bool b)) return b;
             if (s == "1") return true;
             if (s == "0") return false;
@@ -554,51 +553,51 @@ internal sealed class CoreDomain : ITelemetryDomain
 
         if (t.IsEnum)
         {
-            if (token.Type == JTokenType.Integer)
+            if (token.IsIntegerNode(out long enumNum))
             {
-                return Enum.ToObject(t, token.Value<long>());
+                return Enum.ToObject(t, enumNum);
             }
-            return Enum.Parse(t, token.ToString().Trim(), ignoreCase: true);
+            return Enum.Parse(t, (token.AsString() ?? string.Empty).Trim(), ignoreCase: true);
         }
 
         if (t == typeof(Vector2))
         {
-            if (token is JObject o)
-                return new Vector2(o.Value<float?>("x") ?? 0f, o.Value<float?>("y") ?? 0f);
-            if (token is JArray a && a.Count >= 2)
-                return new Vector2(a[0].Value<float>(), a[1].Value<float>());
+            if (token is JsonObject o)
+                return new Vector2(o.GetFloat("x") ?? 0f, o.GetFloat("y") ?? 0f);
+            if (token is JsonArray a && a.Count >= 2)
+                return new Vector2(a[0].AsFloat() ?? 0f, a[1].AsFloat() ?? 0f);
         }
         else if (t == typeof(Vector3))
         {
-            if (token is JObject o)
-                return new Vector3(o.Value<float?>("x") ?? 0f, o.Value<float?>("y") ?? 0f, o.Value<float?>("z") ?? 0f);
-            if (token is JArray a && a.Count >= 3)
-                return new Vector3(a[0].Value<float>(), a[1].Value<float>(), a[2].Value<float>());
+            if (token is JsonObject o)
+                return new Vector3(o.GetFloat("x") ?? 0f, o.GetFloat("y") ?? 0f, o.GetFloat("z") ?? 0f);
+            if (token is JsonArray a && a.Count >= 3)
+                return new Vector3(a[0].AsFloat() ?? 0f, a[1].AsFloat() ?? 0f, a[2].AsFloat() ?? 0f);
         }
         else if (t == typeof(Vector4))
         {
-            if (token is JObject o)
-                return new Vector4(o.Value<float?>("x") ?? 0f, o.Value<float?>("y") ?? 0f, o.Value<float?>("z") ?? 0f, o.Value<float?>("w") ?? 0f);
-            if (token is JArray a && a.Count >= 4)
-                return new Vector4(a[0].Value<float>(), a[1].Value<float>(), a[2].Value<float>(), a[3].Value<float>());
+            if (token is JsonObject o)
+                return new Vector4(o.GetFloat("x") ?? 0f, o.GetFloat("y") ?? 0f, o.GetFloat("z") ?? 0f, o.GetFloat("w") ?? 0f);
+            if (token is JsonArray a && a.Count >= 4)
+                return new Vector4(a[0].AsFloat() ?? 0f, a[1].AsFloat() ?? 0f, a[2].AsFloat() ?? 0f, a[3].AsFloat() ?? 0f);
         }
         else if (t == typeof(Color))
         {
-            if (token is JObject o)
-                return new Color(o.Value<float?>("r") ?? 0f, o.Value<float?>("g") ?? 0f, o.Value<float?>("b") ?? 0f, o.Value<float?>("a") ?? 1f);
-            if (token is JArray a && a.Count >= 3)
-                return new Color(a[0].Value<float>(), a[1].Value<float>(), a[2].Value<float>(), a.Count >= 4 ? a[3].Value<float>() : 1f);
+            if (token is JsonObject o)
+                return new Color(o.GetFloat("r") ?? 0f, o.GetFloat("g") ?? 0f, o.GetFloat("b") ?? 0f, o.GetFloat("a") ?? 1f);
+            if (token is JsonArray a && a.Count >= 3)
+                return new Color(a[0].AsFloat() ?? 0f, a[1].AsFloat() ?? 0f, a[2].AsFloat() ?? 0f, a.Count >= 4 ? (a[3].AsFloat() ?? 1f) : 1f);
         }
 
         if (t.IsPrimitive || t == typeof(decimal))
         {
-            object raw = token.Type == JTokenType.String ? token.Value<string>() : token.ToObject<object>();
+            object raw = token.IsStringNode(out string strRaw) ? strRaw : token.GetRawPrimitive();
             return Convert.ChangeType(raw, t, CultureInfo.InvariantCulture);
         }
 
         if (TomlTypeConverter.CanConvert(t))
         {
-            string str = token.Type == JTokenType.String ? token.Value<string>() : token.ToString(Formatting.None);
+            string str = token.IsStringNode(out string strVal) ? strVal : token.ToJsonString(TelemetryJson.DefaultOptions);
             return TomlTypeConverter.ConvertToValue(str, t);
         }
 
@@ -608,7 +607,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         }
         catch
         {
-            object raw = token.Type == JTokenType.String ? token.Value<string>() : token.ToObject<object>();
+            object raw = token.IsStringNode(out string strRaw) ? strRaw : token.GetRawPrimitive();
             return Convert.ChangeType(raw, t, CultureInfo.InvariantCulture);
         }
     }
@@ -799,14 +798,25 @@ internal sealed class CoreDomain : ITelemetryDomain
         {
             if (!string.IsNullOrWhiteSpace(pluginPath) && Directory.Exists(pluginPath))
             {
+                string interopNewtonsoft = !string.IsNullOrWhiteSpace(BepInEx.Paths.BepInExRootPath)
+                    ? Path.Combine(BepInEx.Paths.BepInExRootPath, "interop", "Newtonsoft.Json.dll")
+                    : null;
+                bool hasInteropNewtonsoft = !string.IsNullOrEmpty(interopNewtonsoft) && File.Exists(interopNewtonsoft);
                 var byName = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
                 foreach (string file in Directory.EnumerateFiles(pluginPath, "*.dll", SearchOption.AllDirectories))
                 {
                     string fn = Path.GetFileName(file);
                     if (string.IsNullOrEmpty(fn)) continue;
+                    // On SPT 5.0 IL2CPP, a managed Newtonsoft.Json.dll inside plugins/ shadows BepInEx\interop\Newtonsoft.Json.dll
+                    // and breaks Fika.Core and Harmony patches touching EFT's interop Newtonsoft types.
+                    if (hasInteropNewtonsoft && fn.Equals("Newtonsoft.Json.dll", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string folder = Path.GetFileName(Path.GetDirectoryName(file)) ?? "plugins";
+                        warnings.Add($"INTEROP_SHADOW_DLL:Newtonsoft.Json.dll({folder})");
+                        continue;
+                    }
                     // Ignore well-known shared runtime helper DLLs bundled by multiple mods
-                    if (fn.Equals("Newtonsoft.Json.dll", StringComparison.OrdinalIgnoreCase) ||
-                        fn.Equals("0Harmony.dll", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (fn.Equals("0Harmony.dll", StringComparison.OrdinalIgnoreCase)) continue;
                     if (!byName.TryGetValue(fn, out var list))
                     {
                         list = new List<string>();
@@ -1225,13 +1235,13 @@ internal sealed class CoreDomain : ITelemetryDomain
     // Actions: core/set_config, core/inspect, core/screenshot, core/modprofiler
     // -------------------------------------------------------------------------
 
-    private object ActionSetConfig(JObject body)
+    private object ActionSetConfig(JsonObject body)
     {
-        string guid = body?.Value<string>("guid");
-        string section = body?.Value<string>("section");
-        string key = body?.Value<string>("key");
-        JToken valueToken = body?["value"];
-        bool persist = body?.Value<bool?>("persist") ?? false;
+        string guid = body.GetString("guid");
+        string section = body.GetString("section");
+        string key = body.GetString("key");
+        JsonNode valueToken = body.GetNode("value");
+        bool persist = body.GetBool("persist") ?? false;
 
         if (string.IsNullOrWhiteSpace(guid) || string.IsNullOrWhiteSpace(section) || string.IsNullOrWhiteSpace(key))
         {
@@ -1305,12 +1315,12 @@ internal sealed class CoreDomain : ITelemetryDomain
         };
     }
 
-    private object ActionInspect(JObject body) => LiveInspector.Execute(body);
+    private object ActionInspect(JsonObject body) => LiveInspector.Execute(body);
 
-    private object ActionScreenshot(JObject body)
+    private object ActionScreenshot(JsonObject body)
     {
-        string requestedPath = body?.Value<string>("path");
-        int superSize = Math.Clamp(body?.Value<int?>("super_size") ?? 1, 1, 4);
+        string requestedPath = body.GetString("path");
+        int superSize = Math.Clamp(body.GetInt("super_size") ?? 1, 1, 4);
 
         string capturesRoot = Path.GetFullPath(Plugin.CapturesDir)
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -1360,9 +1370,9 @@ internal sealed class CoreDomain : ITelemetryDomain
         };
     }
 
-    private object ActionModProfiler(JObject body)
+    private object ActionModProfiler(JsonObject body)
     {
-        bool? headless = body?.Value<bool?>("headless");
+        bool? headless = body.GetBool("headless");
         var pluginInfo = FindPluginInfo(ModProfilerGuid);
         var config = GetPluginConfig(pluginInfo);
         if (config == null)

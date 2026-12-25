@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using BepInEx;
@@ -14,8 +15,6 @@ using EFT;
 using EFT.HealthSystem;
 using EFT.Settings;
 using EFT.Settings.Graphics;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Domains;
 using SPTushonka.Reflection.Il2Cpp;
 using UnityEngine;
@@ -135,10 +134,6 @@ internal static class ReplaySnapshotBundler
     private static readonly SemaphoreSlim WriteGate = new(2, 2);
     private static readonly object PendingWritesSync = new();
     private static readonly List<Task> PendingWrites = new();
-    private static readonly JsonSerializerSettings SafeJsonSettings = new()
-    {
-        ReferenceLoopHandling = ReferenceLoopHandling.Ignore
-    };
 
     internal static RenderTexture[] SharedRenderTexturesForBundle;
 
@@ -427,17 +422,22 @@ internal static class ReplaySnapshotBundler
                     {
                         try
                         {
-                            var fullCfg = JObject.Parse(json);
-                            if (fullCfg["entries"] is JArray allEnt)
+                            var fullCfg = TelemetryJson.ParseObject(json);
+                            if (fullCfg.GetArray("entries") is JsonArray allEnt)
                             {
-                                var changedOnly = new JArray(allEnt.Where(e => e is JObject eo && eo.Value<bool?>("changed") == true));
-                                var sidecar = new JObject
+                                var changedOnly = new JsonArray();
+                                foreach (var e in allEnt)
+                                {
+                                    if (e is JsonObject eo && eo.GetBool("changed") == true)
+                                        changedOnly.Add(eo.DeepClone());
+                                }
+                                var sidecar = new JsonObject
                                 {
                                     ["count"] = changedOnly.Count,
-                                    ["filters"] = new JObject { ["changed_only"] = true },
+                                    ["filters"] = new JsonObject { ["changed_only"] = true },
                                     ["entries"] = changedOnly
                                 };
-                                WriteTextAtomic(Path.Combine(snapsDir, "configs_changed.json"), sidecar.ToString(Formatting.Indented));
+                                WriteTextAtomic(Path.Combine(snapsDir, "configs_changed.json"), sidecar.ToJsonString(TelemetryJson.IndentedOptions));
                             }
                         }
                         catch { }
@@ -879,20 +879,20 @@ internal static class ReplaySnapshotBundler
         if (string.IsNullOrWhiteSpace(rawJson)) return rawJson;
         try
         {
-            var root = JObject.Parse(rawJson);
-            var entries = root["entries"] as JArray;
+            var root = TelemetryJson.ParseObject(rawJson);
+            var entries = root.GetArray("entries");
             if (entries == null) return rawJson;
             bool changed = false;
             for (int i = 0; i < entries.Count; i++)
             {
-                if (entries[i] is not JObject e) continue;
-                string section = e.Value<string>("section");
-                string key = e.Value<string>("key");
+                if (entries[i] is not JsonObject e) continue;
+                string section = e.GetString("section");
+                string key = e.GetString("key");
                 if (!PrivacyScrubber.IsSensitiveConfigKey(section, key)) continue;
 
-                if (e["value"] != null && e["value"].Type != JTokenType.Null)
+                if (e["value"] != null)
                 {
-                    string val = e["value"].ToString();
+                    string val = e.GetString("value");
                     string scrubbed = PrivacyScrubber.ScrubConfigValue(section, key, val);
                     if (!string.Equals(val, scrubbed, StringComparison.Ordinal))
                     {
@@ -901,9 +901,9 @@ internal static class ReplaySnapshotBundler
                     }
                 }
 
-                if (e["default_value"] != null && e["default_value"].Type != JTokenType.Null)
+                if (e["default_value"] != null)
                 {
-                    string defVal = e["default_value"].ToString();
+                    string defVal = e.GetString("default_value");
                     string scrubbedDef = PrivacyScrubber.ScrubConfigValue(section, key, defVal);
                     if (!string.Equals(defVal, scrubbedDef, StringComparison.Ordinal))
                     {
@@ -912,7 +912,7 @@ internal static class ReplaySnapshotBundler
                     }
                 }
             }
-            return changed ? root.ToString(Formatting.Indented) : rawJson;
+            return changed ? root.ToJsonString(TelemetryJson.IndentedOptions) : rawJson;
         }
         catch
         {
@@ -1783,9 +1783,9 @@ internal static class ReplaySnapshotBundler
                 {
                     try
                     {
-                        var pkg = JObject.Parse(File.ReadAllText(pkgPath, Encoding.UTF8));
-                        version = pkg.Value<string>("version");
-                        author = pkg.Value<string>("author");
+                        var pkg = TelemetryJson.ParseObject(File.ReadAllText(pkgPath, Encoding.UTF8));
+                        version = pkg.GetString("version");
+                        author = pkg.GetString("author");
                     }
                     catch { }
                 }
@@ -1897,16 +1897,16 @@ internal static class ReplaySnapshotBundler
         {
             try
             {
-                var stRoot = JObject.Parse(statusJsonText);
-                var sys = stRoot["system"] as JObject;
-                var mem = sys?["memory"] as JObject;
-                isHeadless = sys?.Value<bool?>("is_headless") ?? false;
-                double sysRamMb = sys?.Value<double?>("system_ram_mb") ?? 0.0;
-                double privMb = mem?.Value<double?>("process_private_mb") ?? 0.0;
-                double wsMb = mem?.Value<double?>("process_working_set_mb") ?? 0.0;
-                double commitChargeMb = mem?.Value<double?>("commit_charge_mb") ?? 0.0;
-                double sysAvailMb = mem?.Value<double?>("system_ram_avail_mb") ?? -1.0;
-                double memLoadPct = mem?.Value<double?>("system_memory_load_pct") ?? -1.0;
+                var stRoot = TelemetryJson.ParseObject(statusJsonText);
+                var sys = stRoot.GetObject("system");
+                var mem = sys.GetObject("memory");
+                isHeadless = sys.GetBool("is_headless") ?? false;
+                double sysRamMb = sys.GetDouble("system_ram_mb") ?? 0.0;
+                double privMb = mem.GetDouble("process_private_mb") ?? 0.0;
+                double wsMb = mem.GetDouble("process_working_set_mb") ?? 0.0;
+                double commitChargeMb = mem.GetDouble("commit_charge_mb") ?? 0.0;
+                double sysAvailMb = mem.GetDouble("system_ram_avail_mb") ?? -1.0;
+                double memLoadPct = mem.GetDouble("system_memory_load_pct") ?? -1.0;
 
                 bool hasPhysPressure = (sysAvailMb >= 0.0 && sysAvailMb < 6144.0)
                     || (memLoadPct >= 0.0 && memLoadPct >= 88.0);
@@ -1930,53 +1930,53 @@ internal static class ReplaySnapshotBundler
 
         if (TryParseObj(serializedByKey, "errors", out var errObj))
         {
-            totalErrors = errObj.Value<long?>("total_errors");
-            distinctErrorKeys = errObj.Value<int?>("distinct_error_keys");
-            gcModeFlips = errObj.Value<int?>("gc_mode_flip_count");
-            playerLoopReplacements = errObj.Value<int?>("player_loop_replacement_count");
+            totalErrors = errObj.GetLong("total_errors");
+            distinctErrorKeys = errObj.GetInt("distinct_error_keys");
+            gcModeFlips = errObj.GetInt("gc_mode_flip_count");
+            playerLoopReplacements = errObj.GetInt("player_loop_replacement_count");
         }
 
         if (TryParseObj(serializedByKey, "hangs", out var hangsObj))
         {
-            hangsCount = hangsObj.Value<long?>("total_freezes");
-            hitchesSampled = hangsObj.Value<long?>("total_hitches");
-            lowFpsBursts = hangsObj.Value<long?>("total_bursts");
+            hangsCount = hangsObj.GetLong("total_freezes");
+            hitchesSampled = hangsObj.GetLong("total_hitches");
+            lowFpsBursts = hangsObj.GetLong("total_bursts");
         }
 
         if (TryParseObj(serializedByKey, "culling", out var cullObj))
         {
-            cullingAnomalies = cullObj.Value<int?>("anomaly_count");
+            cullingAnomalies = cullObj.GetInt("anomaly_count");
         }
 
         if (TryParseObj(serializedByKey, "memory", out var memSnapObj))
         {
-            memoryAnomalies = memSnapObj.Value<int?>("anomaly_count");
+            memoryAnomalies = memSnapObj.GetInt("anomaly_count");
         }
 
         if (TryParseObj(serializedByKey, "bots", out var botsObj))
         {
-            var counts = botsObj["counts"] as JObject;
-            botsAlive = counts?.Value<int?>("alive");
-            botsStuckDead = counts?.Value<int?>("stuck_dead");
-            deadWithoutCorpse = counts?.Value<int?>("dead_without_corpse");
+            var counts = botsObj.GetObject("counts");
+            botsAlive = counts.GetInt("alive");
+            botsStuckDead = counts.GetInt("stuck_dead");
+            deadWithoutCorpse = counts.GetInt("dead_without_corpse");
         }
 
         if (TryParseObj(serializedByKey, "harmony", out var harmObj))
         {
-            harmonyCollisions = harmObj.Value<int?>("total_collisions");
-            harmonyGshared = harmObj.Value<int?>("gshared_hazards_count");
-            harmonyAsyncTranspilers = harmObj.Value<int?>("async_transpiler_hazards_count");
+            harmonyCollisions = harmObj.GetInt("total_collisions");
+            harmonyGshared = harmObj.GetInt("gshared_hazards_count");
+            harmonyAsyncTranspilers = harmObj.GetInt("async_transpiler_hazards_count");
         }
 
         if (TryParseObj(serializedByKey, "mipstreaming", out var mipObj))
         {
-            mipAnomalies = mipObj.Value<int?>("anomaly_count");
-            var anomArr = mipObj["anomalies"] as JArray;
+            mipAnomalies = mipObj.GetInt("anomaly_count");
+            var anomArr = mipObj.GetArray("anomalies");
             if (anomArr != null)
             {
                 for (int i = 0; i < anomArr.Count; i++)
                 {
-                    string a = anomArr[i]?.ToString() ?? string.Empty;
+                    string a = anomArr[i].AsString() ?? string.Empty;
                     if (a.StartsWith("VRAM_OVERSUBSCRIBED", StringComparison.Ordinal))
                     {
                         vramOversubscribed = true;
@@ -1988,7 +1988,7 @@ internal static class ReplaySnapshotBundler
 
         if (TryParseObj(serializedByKey, "mods", out var modsObj))
         {
-            loadedMods = modsObj.Value<int?>("count");
+            loadedMods = modsObj.GetInt("count");
         }
 
         return new
@@ -2017,24 +2017,16 @@ internal static class ReplaySnapshotBundler
         };
     }
 
-    private static bool TryParseObj(Dictionary<string, string> map, string key, out JObject obj)
+    private static bool TryParseObj(Dictionary<string, string> map, string key, out JsonObject obj)
     {
         obj = null;
         if (!map.TryGetValue(key, out string raw) || string.IsNullOrEmpty(raw)) return false;
-        try
-        {
-            obj = JObject.Parse(raw);
-            return obj != null;
-        }
-        catch
-        {
-            return false;
-        }
+        return TelemetryJson.TryParseObject(raw, out obj);
     }
 
     private static string SerializeIndented(object obj)
     {
-        return JsonConvert.SerializeObject(obj, Formatting.Indented, SafeJsonSettings);
+        return TelemetryJson.SerializeIndented(obj);
     }
 
     private static void WriteTextAtomic(string destPath, string content)

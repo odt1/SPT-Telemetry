@@ -2,13 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json.Nodes;
 using Comfort.Common;
 using EFT;
 using EFT.Ballistics;
 using EFT.CameraControl;
 using Il2CppInterop.Runtime.InteropTypes;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 using SPTushonka.Reflection.Il2Cpp;
 using SPTushonka.Reflection.Patching;
@@ -357,10 +357,10 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         return _aiPaused;
     }
 
-    public void Set(string target, JToken value)
+    public void Set(string target, JsonNode value)
     {
         if (!CanHandle(target)) throw new ArgumentException($"Unsupported bot mutator '{target}'.");
-        SetAiPaused(value != null && value.Value<bool>());
+        SetAiPaused(value.AsBool() == true);
     }
 
     public void Restore(string target, object savedState)
@@ -371,16 +371,16 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
 
     // --- Actions ---
 
-    private object ActionPauseAi(JObject body)
+    private object ActionPauseAi(JsonObject body)
     {
-        bool paused = body?.Value<bool?>("paused")
-            ?? body?.Value<bool?>("enabled")
+        bool paused = body.GetBool("paused")
+            ?? body.GetBool("enabled")
             ?? !_aiPaused;
         SetAiPaused(paused);
         return new { ai_paused = _aiPaused, paused_targets = _pausedTargets };
     }
 
-    private object ActionClearBots(JObject body)
+    private object ActionClearBots(JsonObject body)
     {
         BotsController botsController = GetBotsController();
         if (botsController == null || botsController.Bots == null)
@@ -481,7 +481,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         return new { cleared, queued_cleared = queuedCleared, failed, active_remaining = remaining };
     }
 
-    private object ActionSpawnBots(JObject body)
+    private object ActionSpawnBots(JsonObject body)
     {
         BotsController botsController = GetBotsController();
         BotSpawner spawner = botsController?.BotSpawner;
@@ -499,9 +499,9 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             throw new InvalidOperationException("BotSpawner has no open spawn zones available.");
         }
 
-        int count = Math.Clamp(body?.Value<int?>("count") ?? 5, 1, 30);
-        string roleText = body?.Value<string>("role") ?? "assault";
-        string diffText = body?.Value<string>("difficulty") ?? "normal";
+        int count = Math.Clamp(body.GetInt("count") ?? 5, 1, 30);
+        string roleText = body.GetString("role") ?? "assault";
+        string diffText = body.GetString("difficulty") ?? "normal";
 
         if (!Enum.TryParse<WildSpawnType>(roleText, ignoreCase: true, out var role))
             throw new ArgumentException($"Unknown WildSpawnType '{roleText}'.");

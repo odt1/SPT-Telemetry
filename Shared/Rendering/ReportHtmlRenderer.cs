@@ -5,8 +5,8 @@ namespace OdtTelemetry.Shared.Rendering;
 
 /// <summary>
 /// Produces a self-contained single-file interactive REPORT.html with zero external dependencies.
-/// Accepts pre-serialized snake_case JSON of BundleSummary so both netstandard2.1 (Newtonsoft.Json)
-/// and net10.0 NativeAOT (System.Text.Json) share the exact same HTML renderer.
+/// Accepts pre-serialized snake_case JSON of BundleSummary so both the Client plugin and NativeAOT Host CLI
+/// share the exact same HTML renderer.
 /// </summary>
 public static class ReportHtmlRenderer
 {

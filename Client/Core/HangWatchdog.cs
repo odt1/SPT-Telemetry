@@ -5,10 +5,9 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Config;
 using UnityEngine;
 
@@ -244,7 +243,7 @@ internal sealed class HangWatchdog
 
     private static readonly object _nativeLoadLock = new();
     private readonly object _sync = new();
-    private readonly List<JObject> _recentEvents = new();
+    private readonly List<JsonObject> _recentEvents = new();
     private RingRecorder _recorder;
     private string _capturesDir;
     private static volatile bool _nativeLoaded;
@@ -521,7 +520,7 @@ internal sealed class HangWatchdog
             catch { }
         }
 
-        JObject nativeStats = null;
+        JsonObject nativeStats = null;
         if (_nativeLoaded)
         {
             try
@@ -533,7 +532,7 @@ internal sealed class HangWatchdog
                         string raw = ReadUtf8Z(ptr);
                         if (!string.IsNullOrEmpty(raw))
                         {
-                            nativeStats = JObject.Parse(raw);
+                            nativeStats = TelemetryJson.ParseObject(raw);
                         }
                     }
                     finally
@@ -545,14 +544,14 @@ internal sealed class HangWatchdog
             catch { }
         }
 
-        List<JObject> eventsCopy;
+        List<JsonObject> eventsCopy;
         long totalHitches;
         long totalFreezes;
         long totalBursts;
         int dumpsWritten;
         lock (_sync)
         {
-            eventsCopy = _recentEvents.Select(e => (JObject)e.DeepClone()).ToList();
+            eventsCopy = _recentEvents.Select(e => (JsonObject)e.DeepClone()).ToList();
             totalHitches = _totalHitches;
             totalFreezes = _totalFreezes;
             totalBursts = _totalBursts;
@@ -585,14 +584,14 @@ internal sealed class HangWatchdog
     }
 
     // Opt-in on-demand multi-thread stack burst (/action/debug/burst) for zero-detour per-mod CPU attribution at any FPS.
-    internal object ActionDebugBurst(JObject body)
+    internal object ActionDebugBurst(JsonObject body)
     {
         if (!_running)
         {
             throw new InvalidOperationException("HangWatchdog is not running.");
         }
-        uint samples = (uint)Math.Clamp(body?.Value<int?>("samples") ?? 20, 4, 48);
-        uint intervalMs = (uint)Math.Clamp(body?.Value<int?>("interval_ms") ?? 30, 20, 200);
+        uint samples = (uint)Math.Clamp(body.GetInt("samples") ?? 20, 4, 48);
+        uint intervalMs = (uint)Math.Clamp(body.GetInt("interval_ms") ?? 30, 20, 200);
         int rc = OdtHang_TriggerBurst(samples, intervalMs);
         return new
         {
@@ -606,11 +605,11 @@ internal sealed class HangWatchdog
 
     // Opt-in test action (gated behind EnableRemoteControl via LoopbackServer /action/debug/hang).
     // Intentionally stalls the Unity main thread for `ms` milliseconds so M6 can be validated end-to-end on DEV1.
-    internal object ActionDebugHang(JObject body)
+    internal object ActionDebugHang(JsonObject body)
     {
-        int ms = body?.Value<int?>("ms") ?? 2500;
+        int ms = body.GetInt("ms") ?? 2500;
         ms = Math.Clamp(ms, 50, 10000);
-        string mode = (body?.Value<string>("mode") ?? "managed").Trim().ToLowerInvariant();
+        string mode = (body.GetString("mode") ?? "managed").Trim().ToLowerInvariant();
 
         // Ensure watchdog is NOT suppressed while testing.
         if (_running)
@@ -641,10 +640,10 @@ internal sealed class HangWatchdog
             DrainPendingEvents();
         }
 
-        JObject latest;
+        JsonObject latest;
         lock (_sync)
         {
-            latest = _recentEvents.Count > 0 ? (JObject)_recentEvents[_recentEvents.Count - 1].DeepClone() : null;
+            latest = _recentEvents.Count > 0 ? (JsonObject)_recentEvents[_recentEvents.Count - 1].DeepClone() : null;
         }
 
         return new
@@ -688,34 +687,34 @@ internal sealed class HangWatchdog
         }
         if (string.IsNullOrWhiteSpace(raw)) return;
 
-        JObject envelope;
-        try { envelope = JObject.Parse(raw); }
+        JsonObject envelope;
+        try { envelope = TelemetryJson.ParseObject(raw); }
         catch { return; }
 
-        var events = envelope["events"] as JArray;
+        var events = envelope.GetArray("events");
         if (events == null || events.Count == 0) return;
 
         // Collect all GameAssembly.dll / JIT / unnamed IPs across drained events and resolve in one fast batch.
         var jitAddrs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var tok in events)
         {
-            if (tok is not JObject ev) continue;
-            var threads = ev["threads"] as JArray;
+            if (tok is not JsonObject ev) continue;
+            var threads = ev.GetArray("threads");
             if (threads == null) continue;
             foreach (var tTok in threads)
             {
-                var stacks = (tTok as JObject)?["unique_stacks"] as JArray;
+                var stacks = (tTok as JsonObject).GetArray("unique_stacks");
                 if (stacks == null) continue;
                 foreach (var sTok in stacks)
                 {
-                    var frames = (sTok as JObject)?["frames"] as JArray;
+                    var frames = (sTok as JsonObject).GetArray("frames");
                     if (frames == null) continue;
                     foreach (var fTok in frames)
                     {
-                        if (fTok is not JObject fObj) continue;
-                        bool isJit = fObj.Value<bool?>("is_jit") ?? false;
-                        string mod = fObj.Value<string>("module");
-                        string ip = fObj.Value<string>("ip");
+                        if (fTok is not JsonObject fObj) continue;
+                        bool isJit = fObj.GetBool("is_jit") ?? false;
+                        string mod = fObj.GetString("module");
+                        string ip = fObj.GetString("ip");
                         bool isGameAsm = !string.IsNullOrEmpty(mod) &&
                             string.Equals(mod, "GameAssembly.dll", StringComparison.OrdinalIgnoreCase);
                         if (!string.IsNullOrEmpty(ip) && (isJit || isGameAsm || string.IsNullOrEmpty(mod)))
@@ -744,14 +743,14 @@ internal sealed class HangWatchdog
         string nowUtc = DateTime.UtcNow.ToString("O");
         foreach (var tok in events)
         {
-            if (tok is not JObject ev) continue;
+            if (tok is not JsonObject ev) continue;
             ev["captured_at_utc"] = nowUtc;
             AttachResolvedSymbols(ev, resolvedMap, assemblyMap);
-            ev["mod_cpu_attribution"] = JObject.FromObject(BuildCpuAttribution(new[] { ev }));
+            ev["mod_cpu_attribution"] = TelemetryJson.FromObject(BuildCpuAttribution(new[] { ev }));
 
-            string kind = ev.Value<string>("kind") ?? "hitch";
-            double durationMs = ev.Value<double?>("duration_ms") ?? 0.0;
-            int frame = ev.Value<int?>("frame") ?? Time.frameCount;
+            string kind = ev.GetString("kind") ?? "hitch";
+            double durationMs = ev.GetDouble("duration_ms") ?? 0.0;
+            int frame = ev.GetInt("frame") ?? Time.frameCount;
             string topSym = ExtractTopSymbol(ev);
             bool isFreeze = string.Equals(kind, "freeze", StringComparison.OrdinalIgnoreCase);
             bool isBurst = string.Equals(kind, "low_fps_burst", StringComparison.OrdinalIgnoreCase);
@@ -778,7 +777,7 @@ internal sealed class HangWatchdog
                     kind,
                     duration_ms = Math.Round(durationMs, 1),
                     frame,
-                    sample_count = ev.Value<int?>("sample_count") ?? 0,
+                    sample_count = ev.GetInt("sample_count") ?? 0,
                     top_symbol = topSym
                 },
                 frame,
@@ -803,27 +802,27 @@ internal sealed class HangWatchdog
     }
 
     private static void AttachResolvedSymbols(
-        JObject ev,
+        JsonObject ev,
         Dictionary<string, string> resolvedMap,
         Dictionary<string, string> assemblyMap)
     {
-        var threads = ev["threads"] as JArray;
+        var threads = ev.GetArray("threads");
         if (threads == null) return;
 
         foreach (var tTok in threads)
         {
-            var stacks = (tTok as JObject)?["unique_stacks"] as JArray;
+            var stacks = (tTok as JsonObject).GetArray("unique_stacks");
             if (stacks == null) continue;
             foreach (var sTok in stacks)
             {
-                var frames = (sTok as JObject)?["frames"] as JArray;
+                var frames = (sTok as JsonObject).GetArray("frames");
                 if (frames == null) continue;
                 foreach (var fTok in frames)
                 {
-                    if (fTok is not JObject fObj) continue;
-                    string ip = fObj.Value<string>("ip");
-                    string mod = fObj.Value<string>("module");
-                    string rva = fObj.Value<string>("rva");
+                    if (fTok is not JsonObject fObj) continue;
+                    string ip = fObj.GetString("ip");
+                    string mod = fObj.GetString("module");
+                    string rva = fObj.GetString("rva");
 
                     string asmName = null;
                     if (assemblyMap != null && !string.IsNullOrEmpty(ip) &&
@@ -886,7 +885,7 @@ internal sealed class HangWatchdog
         public readonly Dictionary<string, long> Methods = new(StringComparer.Ordinal);
     }
 
-    private static object BuildCpuAttribution(IEnumerable<JObject> events)
+    private static object BuildCpuAttribution(IEnumerable<JsonObject> events)
     {
         long totalMainSamples = 0;
         long totalWorkerSamples = 0;
@@ -895,26 +894,26 @@ internal sealed class HangWatchdog
 
         foreach (var ev in events)
         {
-            var threads = ev?["threads"] as JArray;
+            var threads = ev.GetArray("threads");
             if (threads == null) continue;
             foreach (var tTok in threads)
             {
-                if (tTok is not JObject tObj) continue;
-                string role = tObj.Value<string>("role") ?? "worker";
+                if (tTok is not JsonObject tObj) continue;
+                string role = tObj.GetString("role") ?? "worker";
                 bool isMain = string.Equals(role, "main", StringComparison.OrdinalIgnoreCase);
-                var stacks = tObj["unique_stacks"] as JArray;
+                var stacks = tObj.GetArray("unique_stacks");
                 if (stacks == null) continue;
 
                 foreach (var sTok in stacks)
                 {
-                    if (sTok is not JObject sObj) continue;
-                    long cnt = sObj.Value<long?>("count") ?? 0;
+                    if (sTok is not JsonObject sObj) continue;
+                    long cnt = sObj.GetLong("count") ?? 0;
                     if (cnt <= 0) continue;
 
                     if (isMain) totalMainSamples += cnt;
                     else totalWorkerSamples += cnt;
 
-                    var frames = sObj["frames"] as JArray;
+                    var frames = sObj.GetArray("frames");
                     if (frames == null || frames.Count == 0) continue;
 
                     var seenPlugins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -925,15 +924,15 @@ internal sealed class HangWatchdog
 
                     for (int i = 0; i < frames.Count; i++)
                     {
-                        if (frames[i] is not JObject f) continue;
-                        string sym = f.Value<string>("symbol") ?? "?";
-                        string mod = f.Value<string>("module");
+                        if (frames[i] is not JsonObject f) continue;
+                        string sym = f.GetString("symbol") ?? "?";
+                        string mod = f.GetString("module");
                         if (string.IsNullOrWhiteSpace(mod)) mod = null;
-                        string asm = f.Value<string>("assembly");
+                        string asm = f.GetString("assembly");
                         if (string.IsNullOrWhiteSpace(asm)) asm = null;
-                        string guid = f.Value<string>("mod_guid");
-                        string modName = f.Value<string>("mod_name");
-                        string cat = f.Value<string>("category") ?? "other";
+                        string guid = f.GetString("mod_guid");
+                        string modName = f.GetString("mod_name");
+                        string cat = f.GetString("category") ?? "other";
 
                         bool isNoise = cat == "os" || cat == "runtime" ||
                             sym.StartsWith("(wrapper ", StringComparison.Ordinal) ||
@@ -1110,13 +1109,13 @@ internal sealed class HangWatchdog
             || sym.StartsWith("System.Threading.Monitor:ReliableEnter", StringComparison.Ordinal);
     }
 
-    private static string ExtractTopSymbol(JObject ev)
+    private static string ExtractTopSymbol(JsonObject ev)
     {
-        var threads = ev["threads"] as JArray;
+        var threads = ev.GetArray("threads");
         if (threads == null || threads.Count == 0) return "(no-stack)";
-        var firstStacks = (threads[0] as JObject)?["unique_stacks"] as JArray;
+        var firstStacks = (threads[0] as JsonObject).GetArray("unique_stacks");
         if (firstStacks == null || firstStacks.Count == 0) return "(no-stack)";
-        var frames = (firstStacks[0] as JObject)?["frames"] as JArray;
+        var frames = (firstStacks[0] as JsonObject).GetArray("frames");
         if (frames == null || frames.Count == 0) return "(no-stack)";
 
         // Tiered preference:
@@ -1124,15 +1123,15 @@ internal sealed class HangWatchdog
         // 2. First non-OS, non-Mono-runtime, non-wrapper frame (e.g., UnityPlayer.dll native hang or Thread.Sleep if top)
         // 3. First non-OS frame (e.g., mono-2.0-bdwgc.dll GC pause with no managed frames)
         // 4. Leaf frame 0
-        string fallback = (frames[0] as JObject)?.Value<string>("symbol") ?? "(no-stack)";
+        string fallback = (frames[0] as JsonObject).GetString("symbol") ?? "(no-stack)";
         string bestNonRuntime = null;
         string bestNonOs = null;
 
         for (int i = 0; i < frames.Count; i++)
         {
-            if (frames[i] is not JObject f) continue;
-            string mod = f.Value<string>("module") ?? string.Empty;
-            string sym = f.Value<string>("symbol");
+            if (frames[i] is not JsonObject f) continue;
+            string mod = f.GetString("module") ?? string.Empty;
+            string sym = f.GetString("symbol");
             if (string.IsNullOrEmpty(sym)) continue;
             if (IsOsWaitModule(mod)) continue;
 
@@ -1156,7 +1155,7 @@ internal sealed class HangWatchdog
         return bestNonRuntime ?? bestNonOs ?? fallback;
     }
 
-    private void WriteFreezeCaptureAsync(JObject ev)
+    private void WriteFreezeCaptureAsync(JsonObject ev)
     {
         if (string.IsNullOrEmpty(_capturesDir) || _recorder == null) return;
         // Skip spawning standalone *_hang folders during initial game bootstrap while plugins/scenes initialize
@@ -1169,7 +1168,7 @@ internal sealed class HangWatchdog
         try
         {
             var handle = _recorder.FlushReplaySnapshot(_capturesDir, 15f, "hang", out var frames, flashHud: false);
-            var evClone = (JObject)ev.DeepClone();
+            var evClone = (JsonObject)ev.DeepClone();
             lock (_sync) { _freezeDumpsWritten++; }
 
             Task.Run(() =>
@@ -1179,7 +1178,7 @@ internal sealed class HangWatchdog
                     RingRecorder.WriteFramesCsv(handle.FramesCsvPath, frames);
                     string hangJsonPath = Path.Combine(handle.Directory, "hang.json");
                     string tmpPath = hangJsonPath + ".tmp";
-                    File.WriteAllText(tmpPath, evClone.ToString(Formatting.Indented), Utf8NoBom);
+                    File.WriteAllText(tmpPath, evClone.ToJsonString(TelemetryJson.IndentedOptions), Utf8NoBom);
                     RingRecorder.ReplaceFileAtomic(tmpPath, hangJsonPath);
                 }
                 catch (Exception ex)

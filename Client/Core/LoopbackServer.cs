@@ -6,10 +6,10 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 
 namespace OdtTelemetry.Core;
 
@@ -23,10 +23,6 @@ internal sealed class LoopbackServer
     private const int BodyReadTimeoutMs = 5000;
     private const int MaxJitResolveAddresses = 8192;
     private const int MaxEtwDetailLength = 1024;
-    private static readonly JsonSerializerSettings ResponseJsonSettings = new()
-    {
-        ReferenceLoopHandling = ReferenceLoopHandling.Ignore
-    };
 
     private sealed class UnsupportedMediaTypeException : Exception
     {
@@ -222,7 +218,7 @@ internal sealed class LoopbackServer
         {
             try
             {
-                string payload = JsonConvert.SerializeObject(new
+                string payload = TelemetryJson.Serialize(new
                 {
                     map = mapId ?? "unknown",
                     tag,
@@ -341,7 +337,7 @@ internal sealed class LoopbackServer
                                 }
                                 else
                                 {
-                                    JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                                    JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
                                     payload = await _mainThread.RunAsync(() =>
                                     {
                                         EnsureRemoteControlEnabled(method, path);
@@ -353,9 +349,9 @@ internal sealed class LoopbackServer
                     }
                     else if (method == "POST" && path == "/capture/start")
                     {
-                        JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                        string tag = body.Value<string>("tag") ?? "capture";
-                        bool playerLoop = body.Value<bool?>("enable_player_loop") ?? true;
+                        JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                        string tag = body.GetString("tag") ?? "capture";
+                        bool playerLoop = body.GetBool("enable_player_loop") ?? true;
                         payload = await _mainThread.RunAsync(() => _recorder.StartCapture(_capturesRoot, tag, playerLoop)).ConfigureAwait(false);
                     }
                     else if (method == "POST" && path == "/capture/stop")
@@ -383,13 +379,13 @@ internal sealed class LoopbackServer
                     }
                     else if (method == "POST" && path == "/capture/flush")
                     {
-                        JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                        float seconds = body.Value<float?>("seconds") ?? 60f;
-                        string tag = body.Value<string>("tag") ?? "replay";
-                        bool includeDiag = body.Value<bool?>("include_diagnostics") ?? Config.TelemetryConfig.ReplayIncludeDiagnostics.Value;
-                        bool includeLogs = body.Value<bool?>("include_logs") ?? Config.TelemetryConfig.ReplayIncludeDebugLogs.Value;
-                        bool archiveZip = body.Value<bool?>("archive_zip") ?? Config.TelemetryConfig.ReplayArchiveZip.Value;
-                        bool scrubZip = body.Value<bool?>("scrub_zip") ?? Config.TelemetryConfig.ScrubPersonalInfo.Value;
+                        JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                        float seconds = body.GetFloat("seconds") ?? 60f;
+                        string tag = body.GetString("tag") ?? "replay";
+                        bool includeDiag = body.GetBool("include_diagnostics") ?? Config.TelemetryConfig.ReplayIncludeDiagnostics.Value;
+                        bool includeLogs = body.GetBool("include_logs") ?? Config.TelemetryConfig.ReplayIncludeDebugLogs.Value;
+                        bool archiveZip = body.GetBool("archive_zip") ?? Config.TelemetryConfig.ReplayArchiveZip.Value;
+                        bool scrubZip = body.GetBool("scrub_zip") ?? Config.TelemetryConfig.ScrubPersonalInfo.Value;
                         var flushResult = await _mainThread.RunAsync(() =>
                         {
                             _hangWatchdog?.BeginSuppress();
@@ -427,9 +423,9 @@ internal sealed class LoopbackServer
                         }
                         else
                         {
-                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                            string preset = body.Value<string>("preset");
-                            string tagOverride = body.Value<string>("tag");
+                            JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            string preset = body.GetString("preset");
+                            string tagOverride = body.GetString("tag");
                             if (!string.IsNullOrEmpty(preset))
                             {
                                 string presetsRoot = Path.GetFullPath(Path.Combine(Plugin.PluginDir, "presets"));
@@ -481,8 +477,8 @@ internal sealed class LoopbackServer
                     }
                     else if (method == "POST" && path == "/bench/abort")
                     {
-                        JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                        string reason = body.Value<string>("reason") ?? "http_abort";
+                        JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                        string reason = body.GetString("reason") ?? "http_abort";
                         var abortResult = await _mainThread.RunAsync(() =>
                         {
                             object res = _bench.Abort(reason);
@@ -508,9 +504,9 @@ internal sealed class LoopbackServer
                         }
                         else
                         {
-                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                            string preset = body.Value<string>("preset");
-                            string explicitSaveDir = ResolveConfinedSaveDir(body.Value<string>("save_dir"), _capturesRoot);
+                            JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            string preset = body.GetString("preset");
+                            string explicitSaveDir = ResolveConfinedSaveDir(body.GetString("save_dir"), _capturesRoot);
                             var probeResult = await _mainThread.RunAsync(() =>
                             {
                                 EnsureRemoteControlEnabled(method, path);
@@ -530,11 +526,11 @@ internal sealed class LoopbackServer
                                 {
                                     if (!_registry.TryCreateProbePreset(preset, out spec))
                                         throw new ArgumentException($"Unknown probe preset '{preset}'");
-                                    float? dur = body.Value<float?>("duration_sec");
+                                    float? dur = body.GetFloat("duration_sec");
                                     if (dur.HasValue) spec.DurationSec = dur.Value;
-                                    bool? callers = body.Value<bool?>("capture_callers");
+                                    bool? callers = body.GetBool("capture_callers");
                                     if (callers.HasValue) spec.CaptureCallers = callers.Value;
-                                    int? maxWalks = body.Value<int?>("max_stack_walks");
+                                    int? maxWalks = body.GetInt("max_stack_walks");
                                     if (maxWalks.HasValue) spec.MaxStackWalks = maxWalks.Value;
                                 }
                                 else
@@ -580,11 +576,11 @@ internal sealed class LoopbackServer
                         }
                         else
                         {
-                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                            float dur = body?.Value<float?>("duration_sec") ?? 3.0f;
-                            bool trackBuffers = body?.Value<bool?>("track_compute_buffers") ?? true;
-                            bool hookD3d = body?.Value<bool?>("hook_d3d_context") ?? true;
-                            string camFilter = body?.Value<string>("camera");
+                            JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            float dur = body.GetFloat("duration_sec") ?? 3.0f;
+                            bool trackBuffers = body.GetBool("track_compute_buffers") ?? true;
+                            bool hookD3d = body.GetBool("hook_d3d_context") ?? true;
+                            string camFilter = body.GetString("camera");
                             var gpuRes = await _mainThread.RunAsync(() =>
                             {
                                 EnsureRemoteControlEnabled(method, path);
@@ -647,26 +643,26 @@ internal sealed class LoopbackServer
                         }
                         else
                         {
-                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                            string target = body?.Value<string>("target");
-                            string mod = body?.Value<string>("module");
-                            string rva = body?.Value<string>("rva");
-                            uint readBytes = body?.Value<uint?>("bytes") ?? 64u;
+                            JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            string target = body.GetString("target");
+                            string mod = body.GetString("module");
+                            string rva = body.GetString("rva");
+                            uint readBytes = body.GetUInt("bytes") ?? 64u;
                             long[] chain = null;
-                            if (body?["chain"] is JArray chArr && chArr.Count > 0)
+                            if (body["chain"] is JsonArray chArr && chArr.Count > 0)
                             {
                                 chain = new long[chArr.Count];
                                 for (int ci = 0; ci < chArr.Count; ci++)
                                 {
-                                    JToken ct = chArr[ci];
-                                    chain[ci] = ct.Type == JTokenType.Integer
-                                        ? ct.Value<long>()
-                                        : OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseInt64HexOrDec(ct.ToString(), $"chain[{ci}]");
+                                    JsonNode ct = chArr[ci];
+                                    chain[ci] = ct.IsIntegerNode(out long intVal)
+                                        ? intVal
+                                        : OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseInt64HexOrDec(ct.AsString(), $"chain[{ci}]");
                                 }
                             }
-                            else if (!string.IsNullOrWhiteSpace(body?.Value<string>("chain")))
+                            else if (!string.IsNullOrWhiteSpace(body.GetString("chain")))
                             {
-                                chain = OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseChainOffsets(body.Value<string>("chain"));
+                                chain = OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseChainOffsets(body.GetString("chain"));
                             }
 
                             payload = await _mainThread.RunAsync(() =>
@@ -699,7 +695,7 @@ internal sealed class LoopbackServer
                         }
                         else
                         {
-                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
                             var npRes = await _mainThread.RunAsync(() =>
                             {
                                 EnsureRemoteControlEnabled(method, path);
@@ -756,15 +752,15 @@ internal sealed class LoopbackServer
                         }
                         else
                         {
-                            JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                            float dur = body.Value<float?>("duration_sec") ?? 5.0f;
-                            uint stride = body.Value<uint?>("sample_stride_bytes") ?? 4096u;
-                            uint large = body.Value<uint?>("large_alloc_bytes") ?? 1024u;
-                            bool stacks = body.Value<bool?>("capture_stacks") ?? true;
-                            uint topTypes = body.Value<uint?>("top_types") ?? 40u;
-                            uint topStacks = body.Value<uint?>("top_stacks") ?? 50u;
-                            bool gcAfter = body.Value<bool?>("gc_after") ?? false;
-                            string explicitSaveDir = ResolveConfinedSaveDir(body.Value<string>("save_dir"), _capturesRoot);
+                            JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                            float dur = body.GetFloat("duration_sec") ?? 5.0f;
+                            uint stride = body.GetUInt("sample_stride_bytes") ?? 4096u;
+                            uint large = body.GetUInt("large_alloc_bytes") ?? 1024u;
+                            bool stacks = body.GetBool("capture_stacks") ?? true;
+                            uint topTypes = body.GetUInt("top_types") ?? 40u;
+                            uint topStacks = body.GetUInt("top_stacks") ?? 50u;
+                            bool gcAfter = body.GetBool("gc_after") ?? false;
+                            string explicitSaveDir = ResolveConfinedSaveDir(body.GetString("save_dir"), _capturesRoot);
 
                             var allocResult = await _mainThread.RunAsync(() =>
                             {
@@ -806,26 +802,26 @@ internal sealed class LoopbackServer
                     }
                     else if (method == "POST" && (path == "/jit/resolve" || path == "/il2cpp/resolve"))
                     {
-                        JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                        JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
                         var addrs = body["addresses"]?.ToObject<List<string>>() ?? new List<string>();
                         if (addrs.Count > MaxJitResolveAddresses)
                         {
                             throw new ArgumentException($"Too many addresses in {path} request ({addrs.Count} > {MaxJitResolveAddresses}).");
                         }
-                        bool sig = body.Value<bool?>("signature") ?? false;
+                        bool sig = body.GetBool("signature") ?? false;
                         payload = await _mainThread.RunAsync(() => Il2CppSymbolResolver.ResolveBatch(addrs, sig), timeoutMs: 30000).ConfigureAwait(false);
                     }
                     else if (method == "POST" && path == "/etw/marker")
                     {
-                        JObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                        string kind = body.Value<string>("kind") ?? "CustomMarker";
-                        string detail = body.Value<string>("detail") ?? string.Empty;
+                        JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
+                        string kind = body.GetString("kind") ?? "CustomMarker";
+                        string detail = body.GetString("detail") ?? string.Empty;
                         if (detail.Length > MaxEtwDetailLength)
                         {
                             detail = detail.Substring(0, MaxEtwDetailLength);
                         }
-                        int phaseIdx = body.Value<int?>("phase_idx") ?? _recorder.ActivePhaseIdx;
-                        bool isSettle = body.Value<bool?>("is_settle") ?? _recorder.ActiveIsSettle;
+                        int phaseIdx = body.GetInt("phase_idx") ?? _recorder.ActivePhaseIdx;
+                        bool isSettle = body.GetBool("is_settle") ?? _recorder.ActiveIsSettle;
                         EtwEmitter.Emit(kind, detail, phaseIdx, isSettle);
                         EventBus.Emit(kind, "etw", new { detail, phase_idx = phaseIdx, is_settle = isSettle });
                         payload = new { emitted = true, etw_registered = EtwEmitter.IsRegistered };
@@ -896,7 +892,7 @@ internal sealed class LoopbackServer
         bool writeOk = false;
         try
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(envelope, Formatting.None, ResponseJsonSettings));
+            byte[] bytes = Encoding.UTF8.GetBytes(TelemetryJson.Serialize(envelope));
             ctx.Response.StatusCode = statusCode;
             if (statusCode >= 400)
             {
@@ -1181,9 +1177,9 @@ internal sealed class LoopbackServer
         return Encoding.UTF8;
     }
 
-    private static async Task<JObject> ReadBodyJsonAsync(HttpListenerRequest req)
+    private static async Task<JsonObject> ReadBodyJsonAsync(HttpListenerRequest req)
     {
-        if (!req.HasEntityBody) return new JObject();
+        if (!req.HasEntityBody) return new JsonObject(TelemetryJson.NodeOptions);
         if (req.ContentLength64 > MaxRequestBodyBytes)
         {
             throw new ArgumentException($"Request body exceeds maximum allowed size of {MaxRequestBodyBytes} bytes.");
@@ -1230,11 +1226,11 @@ internal sealed class LoopbackServer
             delayCts.Cancel();
         }
 
-        if (total == 0) return new JObject();
+        if (total == 0) return new JsonObject(TelemetryJson.NodeOptions);
         Encoding encoding = ResolveRequestEncoding(req);
         string text = encoding.GetString(ms.GetBuffer(), 0, total);
-        if (string.IsNullOrWhiteSpace(text)) return new JObject();
-        return JObject.Parse(text);
+        if (string.IsNullOrWhiteSpace(text)) return new JsonObject(TelemetryJson.NodeOptions);
+        return TelemetryJson.ParseObject(text);
     }
 
     private static Dictionary<string, string> ParseQuery(System.Collections.Specialized.NameValueCollection qs)

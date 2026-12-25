@@ -4,12 +4,12 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
-using Newtonsoft.Json.Serialization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using OdtTelemetry.Shared.Analysis;
 using OdtTelemetry.Shared.Contracts;
 using OdtTelemetry.Shared.Rendering;
+using OdtTelemetry.Shared.Serialization;
 
 namespace OdtTelemetry.Core;
 
@@ -21,12 +21,6 @@ namespace OdtTelemetry.Core;
 internal static class BundleSummaryBuilder
 {
     private static readonly UTF8Encoding Utf8NoBom = new(false);
-    private static readonly JsonSerializerSettings SnakeCompactSettings = new()
-    {
-        ContractResolver = new DefaultContractResolver { NamingStrategy = new SnakeCaseNamingStrategy() },
-        NullValueHandling = NullValueHandling.Ignore,
-        ReferenceLoopHandling = ReferenceLoopHandling.Ignore
-    };
 
     private static KnownIssuesCatalog _cachedCatalog;
 
@@ -35,9 +29,7 @@ internal static class BundleSummaryBuilder
         if (_cachedCatalog != null) return _cachedCatalog;
         try
         {
-            string raw = KnownIssuesEngine.ReadEmbeddedCatalogJson();
-            if (!string.IsNullOrWhiteSpace(raw))
-                _cachedCatalog = JsonConvert.DeserializeObject<KnownIssuesCatalog>(raw, SnakeCompactSettings);
+            _cachedCatalog = KnownIssuesEngine.LoadEmbeddedCatalog();
         }
         catch { }
         _cachedCatalog ??= new KnownIssuesCatalog();
@@ -75,56 +67,56 @@ internal static class BundleSummaryBuilder
         {
             try
             {
-                var root = JObject.Parse(statusJsonText);
-                var st = root["status"] as JObject;
-                var sysObj = root["system"] as JObject;
-                var memObj = sysObj?["memory"] as JObject;
-                var affObj = sysObj?["cpu_affinity"] as JObject;
-                var dispObj = sysObj?["display"] as JObject;
-                var eftGfx = sysObj?["eft_graphics"] as JObject;
-                var eftGame = sysObj?["eft_game"] as JObject;
-                var srvMods = root["server_mods"] as JObject;
+                var root = TelemetryJson.ParseObject(statusJsonText);
+                var st = root.GetObject("status");
+                var sysObj = root.GetObject("system");
+                var memObj = sysObj.GetObject("memory");
+                var affObj = sysObj.GetObject("cpu_affinity");
+                var dispObj = sysObj.GetObject("display");
+                var eftGfx = sysObj.GetObject("eft_graphics");
+                var eftGame = sysObj.GetObject("eft_game");
+                var srvMods = root.GetObject("server_mods");
 
-                sys.Map = st?.Value<string>("map") ?? "unknown";
-                sys.InRaid = st?.Value<bool?>("in_raid") ?? false;
-                sys.IsHeadless = sysObj?.Value<bool?>("is_headless") ?? false;
-                sys.EftVersion = sysObj?.Value<string>("app_version") ?? string.Empty;
-                sys.UnityVersion = sysObj?.Value<string>("unity_version") ?? string.Empty;
-                sys.TelemetryVersion = st?.Value<string>("version") ?? string.Empty;
-                sys.OsVersion = sysObj?.Value<string>("os") ?? string.Empty;
-                sys.WineProton = sysObj?.Value<string>("wine_proton") ?? string.Empty;
-                sys.Cpu = sysObj?.Value<string>("cpu") ?? string.Empty;
-                sys.CpuLogicalCores = sysObj?.Value<int?>("cpu_cores") ?? 0;
-                sys.ActiveLogicalCores = affObj?.Value<int?>("active_logical_cores") ?? sys.CpuLogicalCores;
-                sys.ProcessAffinityMask = affObj?.Value<string>("process_mask_hex") ?? string.Empty;
-                sys.OnlyPhysicalCoresSetting = affObj?.Value<bool?>("eft_only_physical_cores_setting")
-                    ?? eftGame?.Value<bool?>("set_affinity_to_logical_cores");
-                sys.AutoEmptyWorkingSet = eftGame?.Value<bool?>("auto_empty_working_set");
-                sys.Gpu = sysObj?.Value<string>("gpu") ?? string.Empty;
-                sys.GpuVramMb = sysObj?.Value<int?>("gpu_vram_mb") ?? 0;
-                sys.GpuApi = sysObj?.Value<string>("gpu_api") ?? string.Empty;
-                sys.SystemRamMb = sysObj?.Value<int?>("system_ram_mb") ?? 0;
+                sys.Map = st.GetString("map") ?? "unknown";
+                sys.InRaid = st.GetBool("in_raid") ?? false;
+                sys.IsHeadless = sysObj.GetBool("is_headless") ?? false;
+                sys.EftVersion = sysObj.GetString("app_version") ?? string.Empty;
+                sys.UnityVersion = sysObj.GetString("unity_version") ?? string.Empty;
+                sys.TelemetryVersion = st.GetString("version") ?? string.Empty;
+                sys.OsVersion = sysObj.GetString("os") ?? string.Empty;
+                sys.WineProton = sysObj.GetString("wine_proton") ?? string.Empty;
+                sys.Cpu = sysObj.GetString("cpu") ?? string.Empty;
+                sys.CpuLogicalCores = sysObj.GetInt("cpu_cores") ?? 0;
+                sys.ActiveLogicalCores = affObj.GetInt("active_logical_cores") ?? sys.CpuLogicalCores;
+                sys.ProcessAffinityMask = affObj.GetString("process_mask_hex") ?? string.Empty;
+                sys.OnlyPhysicalCoresSetting = affObj.GetBool("eft_only_physical_cores_setting")
+                    ?? eftGame.GetBool("set_affinity_to_logical_cores");
+                sys.AutoEmptyWorkingSet = eftGame.GetBool("auto_empty_working_set");
+                sys.Gpu = sysObj.GetString("gpu") ?? string.Empty;
+                sys.GpuVramMb = sysObj.GetInt("gpu_vram_mb") ?? 0;
+                sys.GpuApi = sysObj.GetString("gpu_api") ?? string.Empty;
+                sys.SystemRamMb = sysObj.GetInt("system_ram_mb") ?? 0;
                 if (dispObj != null)
                 {
-                    int w = dispObj.Value<int?>("width") ?? 0;
-                    int h = dispObj.Value<int?>("height") ?? 0;
+                    int w = dispObj.GetInt("width") ?? 0;
+                    int h = dispObj.GetInt("height") ?? 0;
                     if (w > 0 && h > 0) sys.DisplayResolution = $"{w}x{h}";
                 }
-                if (eftGfx != null && eftGfx.Value<bool?>("disable_game_fps_limit") != true)
-                    sys.FpsLimit = eftGfx.Value<int?>("game_fps_limit");
+                if (eftGfx != null && eftGfx.GetBool("disable_game_fps_limit") != true)
+                    sys.FpsLimit = eftGfx.GetInt("game_fps_limit");
 
-                if (srvMods?.Value<bool?>("found") == true)
+                if (srvMods.GetBool("found") == true)
                 {
-                    sys.ServerModsCount = srvMods.Value<int?>("count");
-                    if (srvMods["mods"] is JArray smArr)
+                    sys.ServerModsCount = srvMods.GetInt("count");
+                    if (srvMods.GetArray("mods") is JsonArray smArr)
                     {
-                        foreach (var sm in smArr.OfType<JObject>())
+                        foreach (var sm in smArr.OfType<JsonObject>())
                         {
                             serverMods.Add(new ModEntryDto
                             {
-                                Guid = sm.Value<string>("name") ?? string.Empty,
-                                Name = sm.Value<string>("name") ?? string.Empty,
-                                Version = sm.Value<string>("version") ?? string.Empty
+                                Guid = sm.GetString("name") ?? string.Empty,
+                                Name = sm.GetString("name") ?? string.Empty,
+                                Version = sm.GetString("version") ?? string.Empty
                             });
                         }
                     }
@@ -132,15 +124,15 @@ internal static class BundleSummaryBuilder
 
                 if (memObj != null)
                 {
-                    summary.Memory.ProcessPrivateMb = memObj.Value<double?>("process_private_mb");
-                    summary.Memory.ProcessWorkingSetMb = memObj.Value<double?>("process_working_set_mb");
-                    summary.Memory.MonoUsedMb = memObj.Value<double?>("mono_used_mb");
-                    summary.Memory.CommitChargeMb = memObj.Value<double?>("commit_charge_mb");
-                    summary.Memory.CommitLimitMb = memObj.Value<double?>("commit_limit_mb");
-                    summary.Memory.DxgiLocalMb = memObj.Value<double?>("dxgi_vram_usage_mb");
-                    summary.Memory.DxgiBudgetMb = memObj.Value<double?>("dxgi_vram_budget_mb");
-                    summary.Memory.DxgiNonlocalMb = memObj.Value<double?>("dxgi_vram_nonlocal_usage_mb");
-                    summary.Memory.GcMode = memObj.Value<string>("gc_mode") ?? string.Empty;
+                    summary.Memory.ProcessPrivateMb = memObj.GetDouble("process_private_mb");
+                    summary.Memory.ProcessWorkingSetMb = memObj.GetDouble("process_working_set_mb");
+                    summary.Memory.MonoUsedMb = memObj.GetDouble("mono_used_mb");
+                    summary.Memory.CommitChargeMb = memObj.GetDouble("commit_charge_mb");
+                    summary.Memory.CommitLimitMb = memObj.GetDouble("commit_limit_mb");
+                    summary.Memory.DxgiLocalMb = memObj.GetDouble("dxgi_vram_usage_mb");
+                    summary.Memory.DxgiBudgetMb = memObj.GetDouble("dxgi_vram_budget_mb");
+                    summary.Memory.DxgiNonlocalMb = memObj.GetDouble("dxgi_vram_nonlocal_usage_mb");
+                    summary.Memory.GcMode = memObj.GetString("gc_mode") ?? string.Empty;
                 }
             }
             catch { }
@@ -232,21 +224,21 @@ internal static class BundleSummaryBuilder
                 File.WriteAllText(Path.Combine(reportDir, "blackbox.json"), priorBlackboxJson, Utf8NoBom);
                 try
                 {
-                    var bb = JObject.Parse(priorBlackboxJson);
-                    summary.System.WineProton = bb.Value<string>("wine_proton") ?? string.Empty;
-                    bbScreen = bb.Value<string>("screen_type") ?? string.Empty;
-                    bbInRaid = bb.Value<bool?>("in_raid") ?? false;
-                    bbIsLoading = bb.Value<bool?>("is_loading") ?? false;
-                    bbLastFrame = bb.Value<long?>("last_frame") ?? 0;
+                    var bb = TelemetryJson.ParseObject(priorBlackboxJson);
+                    summary.System.WineProton = bb.GetString("wine_proton") ?? string.Empty;
+                    bbScreen = bb.GetString("screen_type") ?? string.Empty;
+                    bbInRaid = bb.GetBool("in_raid") ?? false;
+                    bbIsLoading = bb.GetBool("is_loading") ?? false;
+                    bbLastFrame = bb.GetLong("last_frame") ?? 0;
                     if (summary.Crash == null)
                         summary.Crash = new CrashRawRecord();
-                    summary.Crash.Phase = bb.Value<string>("phase") ?? string.Empty;
-                    summary.Crash.ActivePlugin = bb.Value<string>("active_plugin") ?? string.Empty;
+                    summary.Crash.Phase = bb.GetString("phase") ?? string.Empty;
+                    summary.Crash.ActivePlugin = bb.GetString("active_plugin") ?? string.Empty;
                     summary.Crash.WineProton = summary.System.WineProton;
-                    if (bb["breadcrumbs"] is JArray bc)
+                    if (bb.GetArray("breadcrumbs") is JsonArray bc)
                     {
                         foreach (var item in bc)
-                            summary.Crash.BlackBoxBreadcrumbs.Add(item?.ToString() ?? string.Empty);
+                            summary.Crash.BlackBoxBreadcrumbs.Add(item.AsString() ?? string.Empty);
                     }
                 }
                 catch { }
@@ -258,7 +250,7 @@ internal static class BundleSummaryBuilder
                 File.WriteAllText(Path.Combine(reportDir, "crash_raw.json"), rawCrashText, Utf8NoBom);
                 try
                 {
-                    var parsed = JsonConvert.DeserializeObject<CrashRawRecord>(rawCrashText, SnakeCompactSettings);
+                    var parsed = JsonSerializer.Deserialize(rawCrashText, TelemetryJsonContext.Default.CrashRawRecord);
                     if (parsed != null)
                     {
                         if (summary.Crash != null && (parsed.BlackBoxBreadcrumbs == null || parsed.BlackBoxBreadcrumbs.Count == 0))
@@ -435,11 +427,11 @@ internal static class BundleSummaryBuilder
     {
         if (serializedByKey == null) return;
 
-        bool TryGet(string key, out JObject obj)
+        bool TryGet(string key, out JsonObject obj)
         {
             obj = null;
             if (!serializedByKey.TryGetValue(key, out string raw) || string.IsNullOrEmpty(raw)) return false;
-            try { obj = JObject.Parse(raw); return obj != null; } catch { return false; }
+            return TelemetryJson.TryParseObject(raw, out obj);
         }
 
         // mods.json
@@ -447,19 +439,19 @@ internal static class BundleSummaryBuilder
         {
             try
             {
-                if (modsObj["mods"] is JArray arr)
+                if (modsObj.GetArray("mods") is JsonArray arr)
                 {
                     summary.System.ClientModsCount = arr.Count;
-                    foreach (var m in arr.OfType<JObject>())
+                    foreach (var m in arr.OfType<JsonObject>())
                     {
                         summary.Mods.Add(new ModEntryDto
                         {
-                            Guid = m.Value<string>("guid") ?? string.Empty,
-                            Name = m.Value<string>("name") ?? string.Empty,
-                            Version = m.Value<string>("version") ?? string.Empty,
-                            ProductVersion = m.Value<string>("product_version") ?? string.Empty,
-                            AssemblyName = m.Value<string>("assembly_name") ?? string.Empty,
-                            Enabled = m.Value<bool?>("enabled") ?? true
+                            Guid = m.GetString("guid") ?? string.Empty,
+                            Name = m.GetString("name") ?? string.Empty,
+                            Version = m.GetString("version") ?? string.Empty,
+                            ProductVersion = m.GetString("product_version") ?? string.Empty,
+                            AssemblyName = m.GetString("assembly_name") ?? string.Empty,
+                            Enabled = m.GetBool("enabled") ?? true
                         });
                     }
                 }
@@ -469,31 +461,31 @@ internal static class BundleSummaryBuilder
                     if (string.IsNullOrWhiteSpace(dllName) || !seenHookNames.Add(dllName)) return;
                     summary.System.NativeHooks.Add(!string.IsNullOrWhiteSpace(ver) ? $"{dllName} ({ver})" : dllName);
                 }
-                if (modsObj["native_hooks"] is JObject nh)
+                if (modsObj.GetObject("native_hooks") is JsonObject nh)
                 {
-                    if (nh["root_proxy_dlls"] is JArray rpd)
+                    if (nh.GetArray("root_proxy_dlls") is JsonArray rpd)
                     {
-                        foreach (var x in rpd.OfType<JObject>())
-                            AddHook(x.Value<string>("name"), x.Value<string>("product_version") ?? x.Value<string>("file_version"));
+                        foreach (var x in rpd.OfType<JsonObject>())
+                            AddHook(x.GetString("name"), x.GetString("product_version") ?? x.GetString("file_version"));
                     }
-                    if (nh["injected_overlays"] is JArray ov)
+                    if (nh.GetArray("injected_overlays") is JsonArray ov)
                     {
-                        foreach (var x in ov) AddHook(x?.ToString(), null);
+                        foreach (var x in ov) AddHook(x.AsString(), null);
                     }
                 }
-                if (modsObj["root_graphics_dlls"] is JArray rgd)
+                if (modsObj.GetArray("root_graphics_dlls") is JsonArray rgd)
                 {
                     foreach (var x in rgd)
                     {
-                        if (x is JObject xo) AddHook(xo.Value<string>("name"), xo.Value<string>("product_version") ?? xo.Value<string>("file_version"));
-                        else AddHook(x?.ToString(), null);
+                        if (x is JsonObject xo) AddHook(xo.GetString("name"), xo.GetString("product_version") ?? xo.GetString("file_version"));
+                        else AddHook(x.AsString(), null);
                     }
                 }
-                if (modsObj["install_hygiene"] is JObject hyObj && hyObj["warnings"] is JArray hyw)
+                if (modsObj.GetObject("install_hygiene") is JsonObject hyObj && hyObj.GetArray("warnings") is JsonArray hyw)
                 {
                     foreach (var w in hyw)
                     {
-                        string ws = w?.ToString();
+                        string ws = w.AsString();
                         if (!string.IsNullOrEmpty(ws))
                             summary.Findings.Add(new Finding
                             {
@@ -513,14 +505,14 @@ internal static class BundleSummaryBuilder
         // configs.json (or configs_changed.json)
         if (TryGet("configs", out var cfgObj) || TryGet("configs_changed", out cfgObj))
         {
-            if (cfgObj["entries"] is JArray arr)
+            if (cfgObj.GetArray("entries") is JsonArray arr)
             {
-                foreach (var c in arr.OfType<JObject>())
+                foreach (var c in arr.OfType<JsonObject>())
                 {
-                    string sec = c.Value<string>("section") ?? string.Empty;
-                    string key = c.Value<string>("key") ?? string.Empty;
-                    string rawVal = c["value"]?.ToString() ?? string.Empty;
-                    string rawDef = c["default_value"]?.ToString() ?? string.Empty;
+                    string sec = c.GetString("section") ?? string.Empty;
+                    string key = c.GetString("key") ?? string.Empty;
+                    string rawVal = c.GetString("value") ?? string.Empty;
+                    string rawDef = c.GetString("default_value") ?? string.Empty;
                     if (PrivacyScrubber.IsSensitiveConfigKey(sec, key))
                     {
                         rawVal = PrivacyScrubber.ScrubConfigValue(sec, key, rawVal);
@@ -528,13 +520,13 @@ internal static class BundleSummaryBuilder
                     }
                     summary.Configs.Add(new ConfigEntryDto
                     {
-                        Guid = c.Value<string>("guid") ?? string.Empty,
-                        PluginName = c.Value<string>("plugin_name") ?? string.Empty,
+                        Guid = c.GetString("guid") ?? string.Empty,
+                        PluginName = c.GetString("plugin_name") ?? string.Empty,
                         Section = sec,
                         Key = key,
                         Value = rawVal,
                         DefaultValue = rawDef,
-                        IsDefault = c.Value<bool?>("is_default") ?? !(c.Value<bool?>("changed") ?? false)
+                        IsDefault = c.GetBool("is_default") ?? !(c.GetBool("changed") ?? false)
                     });
                 }
             }
@@ -545,46 +537,46 @@ internal static class BundleSummaryBuilder
         {
             try
             {
-                summary.TotalErrors = errObj.Value<long?>("total_errors") ?? 0;
+                summary.TotalErrors = errObj.GetLong("total_errors") ?? 0;
                 long realCnt = 0, noiseCnt = 0;
-                if (errObj["errors"] is JArray arr)
+                if (errObj.GetArray("errors") is JsonArray arr)
                 {
-                    foreach (var e in arr.OfType<JObject>())
+                    foreach (var e in arr.OfType<JsonObject>())
                     {
-                        long c = e.Value<long?>("count") ?? 1;
-                        bool isNoise = e.Value<bool?>("is_noise") ?? false;
+                        long c = e.GetLong("count") ?? 1;
+                        bool isNoise = e.GetBool("is_noise") ?? false;
                         if (isNoise) noiseCnt += c; else realCnt += c;
                         if (summary.TopErrors.Count < 200)
                         {
                             var dto = new ErrorSummaryItemDto
                             {
                                 Count = c,
-                                Source = e.Value<string>("source") ?? string.Empty,
-                                AttributedAssembly = e.Value<string>("attributed_assembly") ?? string.Empty,
-                                TopFrame = e.Value<string>("top_mod_frame") ?? string.Empty,
-                                KillsCoroutine = e.Value<bool?>("kills_coroutine") ?? false,
-                                CoroutineMethod = e.Value<string>("coroutine_method") ?? string.Empty,
+                                Source = e.GetString("source") ?? string.Empty,
+                                AttributedAssembly = e.GetString("attributed_assembly") ?? string.Empty,
+                                TopFrame = e.GetString("top_mod_frame") ?? string.Empty,
+                                KillsCoroutine = e.GetBool("kills_coroutine") ?? false,
+                                CoroutineMethod = e.GetString("coroutine_method") ?? string.Empty,
                                 IsNoise = isNoise,
-                                FirstFrame = e.Value<int?>("first_frame") ?? 0,
-                                LastFrame = e.Value<int?>("last_frame") ?? 0,
-                                Message = e.Value<string>("sample_message") ?? e.Value<string>("type_or_prefix") ?? string.Empty,
-                                SampleStack = e.Value<string>("sample_stack") ?? string.Empty
+                                FirstFrame = e.GetInt("first_frame") ?? 0,
+                                LastFrame = e.GetInt("last_frame") ?? 0,
+                                Message = e.GetString("sample_message") ?? e.GetString("type_or_prefix") ?? string.Empty,
+                                SampleStack = e.GetString("sample_stack") ?? string.Empty
                             };
-                            if (e["throwing_frame_patchers"] is JArray tp)
-                                foreach (var tpItem in tp) if (tpItem != null) dto.ThrowingPatchers.Add(tpItem.ToString());
-                            else if (e["harmony_patchers"] is JArray hp)
-                                foreach (var hpItem in hp) if (hpItem != null) dto.ThrowingPatchers.Add(hpItem.ToString());
-                            if (e["ancestor_dmd_patchers"] is JArray ap)
+                            if (e.GetArray("throwing_frame_patchers") is JsonArray tp)
+                                foreach (var tpItem in tp) if (tpItem != null) dto.ThrowingPatchers.Add(tpItem.AsString());
+                            else if (e.GetArray("harmony_patchers") is JsonArray hp)
+                                foreach (var hpItem in hp) if (hpItem != null) dto.ThrowingPatchers.Add(hpItem.AsString());
+                            if (e.GetArray("ancestor_dmd_patchers") is JsonArray ap)
                             {
-                                foreach (var a in ap.OfType<JObject>())
+                                foreach (var a in ap.OfType<JsonObject>())
                                 {
                                     var ad = new AncestorDmdDto
                                     {
-                                        Method = a.Value<string>("method") ?? string.Empty,
-                                        Depth = a.Value<int?>("depth") ?? 0
+                                        Method = a.GetString("method") ?? string.Empty,
+                                        Depth = a.GetInt("depth") ?? 0
                                     };
-                                    if (a["owners"] is JArray ao)
-                                        foreach (var o in ao) if (o != null) ad.Owners.Add(o.ToString());
+                                    if (a.GetArray("owners") is JsonArray ao)
+                                        foreach (var o in ao) if (o != null) ad.Owners.Add(o.AsString());
                                     dto.AncestorDmds.Add(ad);
                                 }
                             }
@@ -611,27 +603,27 @@ internal static class BundleSummaryBuilder
         {
             try
             {
-                if (memSnap["asset_bundles"] is JObject ab)
-                    summary.Memory.AssetBundlesLoaded = ab.Value<int?>("loaded_count");
-                if (memSnap["objects_factory"] is JObject ofObj)
+                if (memSnap.GetObject("asset_bundles") is JsonObject ab)
+                    summary.Memory.AssetBundlesLoaded = ab.GetInt("loaded_count");
+                if (memSnap.GetObject("objects_factory") is JsonObject ofObj)
                 {
-                    summary.Memory.ObjectsFactoryPoolsTotal = ofObj.Value<int?>("total_pools") ?? ofObj.Value<int?>("pools_total");
-                    summary.Memory.ObjectsFactoryStaleCrossRaid = ofObj.Value<int?>("stale_cross_raid_total") ?? ofObj.Value<int?>("stale_cross_raid_count");
-                    summary.Memory.ObjectsFactoryZombies = ofObj.Value<int?>("zombie_total");
+                    summary.Memory.ObjectsFactoryPoolsTotal = ofObj.GetInt("total_pools") ?? ofObj.GetInt("pools_total");
+                    summary.Memory.ObjectsFactoryStaleCrossRaid = ofObj.GetInt("stale_cross_raid_total") ?? ofObj.GetInt("stale_cross_raid_count");
+                    summary.Memory.ObjectsFactoryZombies = ofObj.GetInt("zombie_total");
                 }
-                if (memSnap["physics_simulation"] is JObject psObj)
-                    summary.Memory.ActiveClothCount = psObj.Value<int?>("active_cloth_count");
-                else if (memSnap["physics_and_cloth"] is JObject pc)
-                    summary.Memory.ActiveClothCount = pc.Value<int?>("active_cloth_count");
+                if (memSnap.GetObject("physics_simulation") is JsonObject psObj)
+                    summary.Memory.ActiveClothCount = psObj.GetInt("active_cloth_count");
+                else if (memSnap.GetObject("physics_and_cloth") is JsonObject pc)
+                    summary.Memory.ActiveClothCount = pc.GetInt("active_cloth_count");
 
-                if (memSnap["enginefixes_health"] is JObject ef && ef.Value<bool?>("loaded") == true)
+                if (memSnap.GetObject("enginefixes_health") is JsonObject ef && ef.GetBool("loaded") == true)
                 {
-                    string ver = ef.Value<string>("version") ?? "?";
-                    bool disAll = ef.Value<bool?>("disabled_all") ?? (ef.Value<bool?>("master_enabled") == false);
-                    int caves = ef.Value<int?>("active_cave_count") ?? 0;
-                    int failed = ef.Value<int?>("failed_count") ?? (ef["failed_toggles"] as JArray)?.Count ?? 0;
-                    int? natActive = ef.Value<int?>("native_active");
-                    int? natTotal = ef.Value<int?>("native_total");
+                    string ver = ef.GetString("version") ?? "?";
+                    bool disAll = ef.GetBool("disabled_all") ?? (ef.GetBool("master_enabled") == false);
+                    int caves = ef.GetInt("active_cave_count") ?? 0;
+                    int failed = ef.GetInt("failed_count") ?? ef.GetArray("failed_toggles")?.Count ?? 0;
+                    int? natActive = ef.GetInt("native_active");
+                    int? natTotal = ef.GetInt("native_total");
                     summary.System.EngineFixesDisabledAll = disAll;
                     summary.System.EngineFixesBanner = disAll
                         ? $"v{ver} (**MASTER DISABLED / DISABLE-ALL**)"
@@ -640,7 +632,7 @@ internal static class BundleSummaryBuilder
                             : $"v{ver} (caves={caves}, failed_toggles={failed})");
                 }
 
-                AddDomainAnomalies(summary, "memory", memSnap["anomalies"] as JArray);
+                AddDomainAnomalies(summary, "memory", memSnap.GetArray("anomalies"));
             }
             catch { }
         }
@@ -650,15 +642,15 @@ internal static class BundleSummaryBuilder
         {
             try
             {
-                string ver = efSnap.Value<string>("version") ?? "?";
-                bool disAll = efSnap.Value<bool?>("master_enabled") == false || efSnap.Value<bool?>("disabled_all") == true;
-                JObject natObj = efSnap["native"] as JObject;
-                JObject natCounts = natObj?["counts"] as JObject;
-                JObject sysObj = efSnap["systems"] as JObject;
-                int? active = natCounts?.Value<int?>("active");
-                int? total = natCounts?.Value<int?>("total");
-                int caves = natCounts?.Value<int?>("caves") ?? 0;
-                int failed = (natCounts?.Value<int?>("failed") ?? 0) + (sysObj?.Value<int?>("faulted") ?? 0);
+                string ver = efSnap.GetString("version") ?? "?";
+                bool disAll = efSnap.GetBool("master_enabled") == false || efSnap.GetBool("disabled_all") == true;
+                JsonObject natObj = efSnap.GetObject("native");
+                JsonObject natCounts = natObj.GetObject("counts");
+                JsonObject sysObj = efSnap.GetObject("systems");
+                int? active = natCounts.GetInt("active");
+                int? total = natCounts.GetInt("total");
+                int caves = natCounts.GetInt("caves") ?? 0;
+                int failed = (natCounts.GetInt("failed") ?? 0) + (sysObj.GetInt("faulted") ?? 0);
                 summary.System.EngineFixesDisabledAll = disAll;
                 summary.System.EngineFixesBanner = disAll
                     ? $"v{ver} (**MASTER DISABLED = OFF**)"
@@ -674,23 +666,23 @@ internal static class BundleSummaryBuilder
         {
             try
             {
-                if (mipObj["unity"] is JObject mu)
+                if (mipObj.GetObject("unity") is JsonObject mu)
                 {
-                    summary.Memory.MipBudgetMb = mu.Value<double?>("budget_mb");
-                    summary.Memory.MipUploadRate10s = mu.Value<double?>("upload_rate_10s_per_sec")
-                        ?? mu.Value<double?>("upload_rate_per_sec");
-                    summary.Memory.MipUploadsTotal = mu.Value<ulong?>("streaming_mipmap_upload_count");
+                    summary.Memory.MipBudgetMb = mu.GetDouble("budget_mb");
+                    summary.Memory.MipUploadRate10s = mu.GetDouble("upload_rate_10s_per_sec")
+                        ?? mu.GetDouble("upload_rate_per_sec");
+                    summary.Memory.MipUploadsTotal = mu.GetULong("streaming_mipmap_upload_count");
                 }
-                if (mipObj["memory"] is JObject mm)
+                if (mipObj.GetObject("memory") is JsonObject mm)
                 {
-                    summary.Memory.MipBudgetMb ??= mm.Value<double?>("budget_mb");
-                    summary.Memory.MipDesiredMb = mm.Value<double?>("desired_texture_mb") ?? mm.Value<double?>("desired_mb");
-                    summary.Memory.MipCurrentMb = mm.Value<double?>("current_texture_mb") ?? mm.Value<double?>("current_mb");
-                    summary.Memory.MipDormantNonstreamMb = mm.Value<double?>("dormant_nonstream_mb");
-                    summary.Memory.MipUploadRate10s ??= mm.Value<double?>("upload_rate_10s_per_sec") ?? mm.Value<double?>("upload_rate_per_sec");
-                    summary.Memory.MipUploadsTotal ??= mm.Value<ulong?>("upload_count");
+                    summary.Memory.MipBudgetMb ??= mm.GetDouble("budget_mb");
+                    summary.Memory.MipDesiredMb = mm.GetDouble("desired_texture_mb") ?? mm.GetDouble("desired_mb");
+                    summary.Memory.MipCurrentMb = mm.GetDouble("current_texture_mb") ?? mm.GetDouble("current_mb");
+                    summary.Memory.MipDormantNonstreamMb = mm.GetDouble("dormant_nonstream_mb");
+                    summary.Memory.MipUploadRate10s ??= mm.GetDouble("upload_rate_10s_per_sec") ?? mm.GetDouble("upload_rate_per_sec");
+                    summary.Memory.MipUploadsTotal ??= mm.GetULong("upload_count");
                 }
-                AddDomainAnomalies(summary, "mipstreaming", mipObj["anomalies"] as JArray);
+                AddDomainAnomalies(summary, "mipstreaming", mipObj.GetArray("anomalies"));
             }
             catch { }
         }
@@ -700,24 +692,24 @@ internal static class BundleSummaryBuilder
         {
             try
             {
-                if (sceneObj["render_textures"] is JObject rtObj)
+                if (sceneObj.GetObject("render_textures") is JsonObject rtObj)
                 {
-                    var dg = rtObj["duplicate_groups"] as JArray ?? rtObj["duplicate_render_textures"] as JArray;
+                    var dg = rtObj.GetArray("duplicate_groups") ?? rtObj.GetArray("duplicate_render_textures");
                     if (dg != null) summary.Memory.DuplicateRtGroups = dg.Count;
                 }
-                AddDomainAnomalies(summary, "scene", sceneObj["anomalies"] as JArray);
+                AddDomainAnomalies(summary, "scene", sceneObj.GetArray("anomalies"));
             }
             catch { }
         }
         if (TryGet("culling", out var cullObj))
-            try { AddDomainAnomalies(summary, "culling", cullObj["anomalies"] as JArray); } catch { }
+            try { AddDomainAnomalies(summary, "culling", cullObj.GetArray("anomalies")); } catch { }
         if (TryGet("bots", out var botsObj))
-            try { AddDomainAnomalies(summary, "bots", botsObj["anomalies"] as JArray); } catch { }
+            try { AddDomainAnomalies(summary, "bots", botsObj.GetArray("anomalies")); } catch { }
         if (TryGet("leaks", out var leaksObj))
             try
             {
-                if (leaksObj["last_scan"] is JObject lsObj)
-                    AddDomainAnomalies(summary, "leaks", lsObj["anomalies"] as JArray);
+                if (leaksObj.GetObject("last_scan") is JsonObject lsObj)
+                    AddDomainAnomalies(summary, "leaks", lsObj.GetArray("anomalies"));
             }
             catch { }
 
@@ -726,18 +718,18 @@ internal static class BundleSummaryBuilder
         {
             try
             {
-                long freezes = hangsObj.Value<long?>("total_freezes") ?? 0;
+                long freezes = hangsObj.GetLong("total_freezes") ?? 0;
                 long loadStalls = 0;
                 long gpHitches = 0;
                 long loadHitches = 0;
-                if (hangsObj["events"] is JArray evArr)
+                if (hangsObj.GetArray("events") is JsonArray evArr)
                 {
                     long gpFreezes = 0;
-                    foreach (var ev in evArr.OfType<JObject>())
+                    foreach (var ev in evArr.OfType<JsonObject>())
                     {
-                        string kind = ev.Value<string>("kind") ?? string.Empty;
-                        string ctx = ev.Value<string>("context") ?? string.Empty;
-                        string screen = ev.Value<string>("screen_type") ?? string.Empty;
+                        string kind = ev.GetString("kind") ?? string.Empty;
+                        string ctx = ev.GetString("context") ?? string.Empty;
+                        string screen = ev.GetString("screen_type") ?? string.Empty;
                         bool nonGameplay = DiagHeuristics.IsNonGameplayHangContext(ctx, screen);
                         if (string.Equals(kind, "freeze", StringComparison.OrdinalIgnoreCase) ||
                             string.Equals(kind, "hang", StringComparison.OrdinalIgnoreCase))
@@ -757,19 +749,19 @@ internal static class BundleSummaryBuilder
                 summary.LoadingStalls = loadStalls;
                 summary.GameplayHitches = gpHitches;
                 summary.LoadingHitches = loadHitches;
-                summary.SampledHitches = hangsObj.Value<long?>("total_hitches") ?? 0;
-                summary.LowFpsBursts = hangsObj.Value<long?>("total_bursts") ?? 0;
-                if (hangsObj["mod_cpu_summary"] is JObject mcsObj && mcsObj["by_plugin"] is JArray byPlug)
+                summary.SampledHitches = hangsObj.GetLong("total_hitches") ?? 0;
+                summary.LowFpsBursts = hangsObj.GetLong("total_bursts") ?? 0;
+                if (hangsObj.GetObject("mod_cpu_summary") is JsonObject mcsObj && mcsObj.GetArray("by_plugin") is JsonArray byPlug)
                 {
-                    foreach (var p in byPlug.OfType<JObject>().Take(16))
+                    foreach (var p in byPlug.OfType<JsonObject>().Take(16))
                     {
                         summary.ModCpuSummary.Add(new ModCpuAttributionDto
                         {
-                            Guid = p.Value<string>("guid") ?? string.Empty,
-                            Name = p.Value<string>("name") ?? p.Value<string>("guid") ?? string.Empty,
-                            MainInclusivePct = p.Value<double?>("main_inclusive_pct") ?? 0,
-                            MainSelfPct = p.Value<double?>("main_self_pct") ?? 0,
-                            WorkerInclusivePct = p.Value<double?>("worker_inclusive_pct") ?? 0
+                            Guid = p.GetString("guid") ?? string.Empty,
+                            Name = p.GetString("name") ?? p.GetString("guid") ?? string.Empty,
+                            MainInclusivePct = p.GetDouble("main_inclusive_pct") ?? 0,
+                            MainSelfPct = p.GetDouble("main_self_pct") ?? 0,
+                            WorkerInclusivePct = p.GetDouble("worker_inclusive_pct") ?? 0
                         });
                     }
                 }
@@ -782,19 +774,19 @@ internal static class BundleSummaryBuilder
         {
             try
             {
-                if (harmObj["subsystem_suspects"] is JArray subs)
+                if (harmObj.GetArray("subsystem_suspects") is JsonArray subs)
                 {
-                    foreach (var s in subs.OfType<JObject>())
+                    foreach (var s in subs.OfType<JsonObject>())
                     {
                         var dto = new SubsystemSuspectsDto
                         {
-                            Subsystem = s.Value<string>("subsystem") ?? string.Empty,
-                            PatchedMethodCount = s.Value<int?>("patched_method_count") ?? 0,
-                            SameMethodCollisions = s.Value<int?>("same_method_collisions") ?? 0,
-                            SameTypeOverlaps = s.Value<int?>("same_type_overlaps") ?? 0
+                            Subsystem = s.GetString("subsystem") ?? string.Empty,
+                            PatchedMethodCount = s.GetInt("patched_method_count") ?? 0,
+                            SameMethodCollisions = s.GetInt("same_method_collisions") ?? 0,
+                            SameTypeOverlaps = s.GetInt("same_type_overlaps") ?? 0
                         };
-                        if (s["mods"] is JArray ma) foreach (var x in ma) if (x != null) dto.Mods.Add(x.ToString());
-                        if (s["api_touches"] is JArray aa) foreach (var x in aa) if (x != null) dto.ApiTouches.Add(x.ToString());
+                        if (s.GetArray("mods") is JsonArray ma) foreach (var x in ma) if (x != null) dto.Mods.Add(x.AsString());
+                        if (s.GetArray("api_touches") is JsonArray aa) foreach (var x in aa) if (x != null) dto.ApiTouches.Add(x.AsString());
                         summary.SubsystemSuspects.Add(dto);
                     }
                     summary.SubsystemSuspects.Sort((a, b) =>
@@ -807,13 +799,13 @@ internal static class BundleSummaryBuilder
                         return sb2.CompareTo(sa);
                     });
                 }
-                if (harmObj["collisions"] is JArray cols)
+                if (harmObj.GetArray("collisions") is JsonArray cols)
                 {
                     var colList = new List<HarmonyCollisionSummaryDto>();
-                    foreach (var c in cols.OfType<JObject>())
+                    foreach (var c in cols.OfType<JsonObject>())
                     {
-                        string tgt = c.Value<string>("target") ?? string.Empty;
-                        string sub = c.Value<string>("subsystem");
+                        string tgt = c.GetString("target") ?? string.Empty;
+                        string sub = c.GetString("subsystem");
                         if (string.IsNullOrEmpty(sub))
                         {
                             int colon = tgt.IndexOf(':');
@@ -829,8 +821,8 @@ internal static class BundleSummaryBuilder
                             Target = tgt,
                             Subsystem = sub
                         };
-                        if (c["owners"] is JArray oa) foreach (var x in oa) if (x != null) dto.Owners.Add(x.ToString());
-                        if (c["risk_flags"] is JArray ra) foreach (var x in ra) if (x != null) dto.RiskFlags.Add(x.ToString());
+                        if (c.GetArray("owners") is JsonArray oa) foreach (var x in oa) if (x != null) dto.Owners.Add(x.AsString());
+                        if (c.GetArray("risk_flags") is JsonArray ra) foreach (var x in ra) if (x != null) dto.RiskFlags.Add(x.AsString());
                         colList.Add(dto);
                     }
                     colList.Sort((a, b) =>
@@ -841,39 +833,39 @@ internal static class BundleSummaryBuilder
                     });
                     summary.HarmonyCollisions.AddRange(colList.Take(200));
                 }
-                if (harmObj["same_type_overlaps"] is JArray sto)
+                if (harmObj.GetArray("same_type_overlaps") is JsonArray sto)
                 {
-                    foreach (var c in sto.OfType<JObject>().Take(100))
+                    foreach (var c in sto.OfType<JsonObject>().Take(100))
                     {
                         var dto = new HarmonyCollisionSummaryDto
                         {
                             Kind = "same_type",
-                            Target = c.Value<string>("declaring_type") ?? c.Value<string>("type") ?? string.Empty,
-                            Subsystem = c.Value<string>("subsystem") ?? string.Empty
+                            Target = c.GetString("declaring_type") ?? c.GetString("type") ?? string.Empty,
+                            Subsystem = c.GetString("subsystem") ?? string.Empty
                         };
-                        if (c["owners"] is JArray oa) foreach (var x in oa) if (x != null) dto.Owners.Add(x.ToString());
+                        if (c.GetArray("owners") is JsonArray oa) foreach (var x in oa) if (x != null) dto.Owners.Add(x.AsString());
                         summary.HarmonyCollisions.Add(dto);
                     }
                 }
 
                 // SPT 5.0 IL2CPP patch health (ModulePatch.Missing, SharedBodyGuard, [InlinedInto])
-                if (harmObj["module_patch_missing"] is JArray mpm)
+                if (harmObj.GetArray("module_patch_missing") is JsonArray mpm)
                 {
                     foreach (var x in mpm)
                     {
-                        string ms = x?.ToString();
+                        string ms = x.AsString();
                         if (!string.IsNullOrWhiteSpace(ms)) summary.ModulePatchMissing.Add(ms);
                     }
                 }
-                if (harmObj["shared_body_guards"] is JArray sbg)
+                if (harmObj.GetArray("shared_body_guards") is JsonArray sbg)
                 {
                     summary.SharedBodyGuardActiveCount = sbg.Count;
                     int skipped = 0;
-                    foreach (var g in sbg.OfType<JObject>())
-                        skipped += g.Value<int?>("skipped_foreign_calls") ?? 0;
+                    foreach (var g in sbg.OfType<JsonObject>())
+                        skipped += g.GetInt("skipped_foreign_calls") ?? 0;
                     summary.SharedBodyGuardSkippedCalls = skipped;
                 }
-                summary.InlinedPatchedTargetsCount = harmObj.Value<int?>("inline_suspects_count") ?? 0;
+                summary.InlinedPatchedTargetsCount = harmObj.GetInt("inline_suspects_count") ?? 0;
             }
             catch { }
         }
@@ -883,20 +875,20 @@ internal static class BundleSummaryBuilder
         {
             try
             {
-                if (ilObj["coreclr_gc"] is JObject clr)
-                    summary.Memory.CoreClrHeapMb = clr.Value<double?>("total_memory_mb") ?? summary.Memory.CoreClrHeapMb;
-                if (ilObj["object_pool"] is JObject pool)
+                if (ilObj.GetObject("coreclr_gc") is JsonObject clr)
+                    summary.Memory.CoreClrHeapMb = clr.GetDouble("total_memory_mb") ?? summary.Memory.CoreClrHeapMb;
+                if (ilObj.GetObject("object_pool") is JsonObject pool)
                 {
-                    int? liveCached = pool.Value<int?>("live_cached_entries");
-                    int? liveDisplaced = pool.Value<int?>("live_displaced_entries");
+                    int? liveCached = pool.GetInt("live_cached_entries");
+                    int? liveDisplaced = pool.GetInt("live_displaced_entries");
                     if (liveCached.HasValue || liveDisplaced.HasValue)
                         summary.Memory.Il2CppPoolLive = (liveCached ?? 0) + (liveDisplaced ?? 0);
                     if (liveDisplaced.HasValue)
                         summary.Memory.Il2CppPoolDisplaced = liveDisplaced.Value;
                 }
-                if (ilObj["class_injector"] is JObject ci)
+                if (ilObj.GetObject("class_injector") is JsonObject ci)
                 {
-                    int? inj = ci.Value<int?>("injected_types_count");
+                    int? inj = ci.GetInt("injected_types_count");
                     if (inj.HasValue && inj.Value >= 0) summary.Memory.ClassInjectorCount = inj.Value;
                 }
             }
@@ -904,38 +896,38 @@ internal static class BundleSummaryBuilder
         }
 
         // session_raids.json
-        if (TryGet("session_raids", out var srObj) && srObj["raids"] is JArray raidsArr)
+        if (TryGet("session_raids", out var srObj) && srObj.GetArray("raids") is JsonArray raidsArr)
         {
-            foreach (var r in raidsArr.OfType<JObject>())
+            foreach (var r in raidsArr.OfType<JsonObject>())
             {
-                var endObj = r["end"] as JObject;
+                var endObj = r.GetObject("end");
                 summary.SessionRaids.Add(new RaidLedgerRowDto
                 {
-                    RaidIndex = r.Value<int?>("raid_index") ?? 0,
-                    Map = r.Value<string>("map") ?? string.Empty,
-                    DurationSec = r.Value<double?>("duration_sec"),
-                    LoadSec = r.Value<double?>("load_sec"),
-                    UnloadSec = r.Value<double?>("exfil_unload_sec") ?? r.Value<double?>("unload_sec"),
-                    EndPrivateMb = r.Value<double?>("end_private_mb") ?? endObj?.Value<double?>("process_private_mb"),
-                    EndMonoMb = r.Value<double?>("end_mono_heap_mb") ?? endObj?.Value<double?>("mono_used_mb"),
-                    EndNonstreamTexMb = r.Value<double?>("end_non_streaming_mb") ?? endObj?.Value<double?>("non_streaming_tex_mb"),
-                    EndBundles = r.Value<int?>("end_bundle_count") ?? endObj?.Value<int?>("bundle_count"),
-                    EndPools = r.Value<int?>("end_pools_count") ?? endObj?.Value<int?>("pools_count"),
-                    EndDontDestroyPools = r.Value<int?>("end_dont_destroy_pools_count") ?? endObj?.Value<int?>("dont_destroy_pools_count"),
-                    EndDxgiLocalMb = r.Value<double?>("end_dxgi_local_mb") ?? endObj?.Value<double?>("dxgi_local_mb"),
-                    EndDxgiNonlocalMb = r.Value<double?>("end_dxgi_nonlocal_mb") ?? endObj?.Value<double?>("dxgi_nonlocal_mb"),
-                    MipUploadsDelta = r.Value<ulong?>("mip_uploads_delta")
+                    RaidIndex = r.GetInt("raid_index") ?? 0,
+                    Map = r.GetString("map") ?? string.Empty,
+                    DurationSec = r.GetDouble("duration_sec"),
+                    LoadSec = r.GetDouble("load_sec"),
+                    UnloadSec = r.GetDouble("exfil_unload_sec") ?? r.GetDouble("unload_sec"),
+                    EndPrivateMb = r.GetDouble("end_private_mb") ?? endObj.GetDouble("process_private_mb"),
+                    EndMonoMb = r.GetDouble("end_mono_heap_mb") ?? endObj.GetDouble("mono_used_mb"),
+                    EndNonstreamTexMb = r.GetDouble("end_non_streaming_mb") ?? endObj.GetDouble("non_streaming_tex_mb"),
+                    EndBundles = r.GetInt("end_bundle_count") ?? endObj.GetInt("bundle_count"),
+                    EndPools = r.GetInt("end_pools_count") ?? endObj.GetInt("pools_count"),
+                    EndDontDestroyPools = r.GetInt("end_dont_destroy_pools_count") ?? endObj.GetInt("dont_destroy_pools_count"),
+                    EndDxgiLocalMb = r.GetDouble("end_dxgi_local_mb") ?? endObj.GetDouble("dxgi_local_mb"),
+                    EndDxgiNonlocalMb = r.GetDouble("end_dxgi_nonlocal_mb") ?? endObj.GetDouble("dxgi_nonlocal_mb"),
+                    MipUploadsDelta = r.GetULong("mip_uploads_delta")
                 });
             }
         }
     }
 
-    private static void AddDomainAnomalies(BundleSummary summary, string domain, JArray arr)
+    private static void AddDomainAnomalies(BundleSummary summary, string domain, JsonArray arr)
     {
         if (arr == null) return;
         foreach (var item in arr)
         {
-            string raw = item?.ToString();
+            string raw = item.AsString();
             if (string.IsNullOrEmpty(raw)) continue;
             string code = raw.Split(':')[0].Trim();
             string sev = (code.Contains("UNION_CRASH") || code.Contains("COROUTINE_DEAD") || code.Contains("VRAM_OVERSUBSCRIBED") || code.Contains("FAILED"))

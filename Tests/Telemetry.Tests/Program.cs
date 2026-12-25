@@ -4,10 +4,9 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 using OdtTelemetry.Shared.Analysis;
 
@@ -116,8 +115,8 @@ internal static class Program
         {
             foreach (string exFile in Directory.GetFiles(examplesDir, "*.json", SearchOption.TopDirectoryOnly))
             {
-                var exObj = JObject.Parse(File.ReadAllText(exFile, Encoding.UTF8));
-                Assert(!string.IsNullOrWhiteSpace(exObj.Value<string>("name")), $"examples/presets/{Path.GetFileName(exFile)}: missing name");
+                var exObj = TelemetryJson.ParseObject(File.ReadAllText(exFile, Encoding.UTF8));
+                Assert(!string.IsNullOrWhiteSpace(exObj.GetString("name")), $"examples/presets/{Path.GetFileName(exFile)}: missing name");
                 if (exObj["phases"] != null)
                 {
                     allPresetPaths.Add(exFile);
@@ -129,32 +128,34 @@ internal static class Program
         {
             string name = Path.GetFileName(path);
             Assert(File.Exists(path), $"Missing preset {name}");
-            var obj = JObject.Parse(File.ReadAllText(path, Encoding.UTF8));
-            Assert(!string.IsNullOrWhiteSpace(obj.Value<string>("name")), $"{name}: missing name");
+            var obj = TelemetryJson.ParseObject(File.ReadAllText(path, Encoding.UTF8));
+            Assert(!string.IsNullOrWhiteSpace(obj.GetString("name")), $"{name}: missing name");
             if (obj["weather"] != null)
             {
-                Assert(obj["weather"] is JObject, $"{name}: weather pre-condition must be a JSON object");
+                Assert(obj["weather"] is JsonObject, $"{name}: weather pre-condition must be a JSON object");
             }
-            var phases = obj["phases"] as JArray;
+            var phases = obj.GetArray("phases");
             Assert(phases != null && phases.Count > 0, $"{name}: missing phases");
-            foreach (var p in phases)
+            foreach (var pNode in phases)
             {
-                Assert(!string.IsNullOrWhiteSpace(p.Value<string>("name")), $"{name}: phase missing name");
+                var p = pNode as JsonObject;
+                Assert(p != null && !string.IsNullOrWhiteSpace(p.GetString("name")), $"{name}: phase missing name");
                 if (p["settle_sec"] != null)
                 {
-                    Assert(p.Value<float>("settle_sec") >= 0f, $"{name}/{p["name"]}: negative settle_sec");
+                    Assert((p.GetFloat("settle_sec") ?? -1f) >= 0f, $"{name}/{p.GetString("name")}: negative settle_sec");
                 }
                 if (p["measure_sec"] != null)
                 {
-                    Assert(p.Value<float>("measure_sec") > 0f, $"{name}/{p["name"]}: non-positive measure_sec");
+                    Assert((p.GetFloat("measure_sec") ?? 0f) > 0f, $"{name}/{p.GetString("name")}: non-positive measure_sec");
                 }
-                var muts = p["mutations"] as JArray;
-                if (!(p.Value<bool?>("baseline") ?? false))
+                var muts = p.GetArray("mutations");
+                if (!(p.GetBool("baseline") ?? false))
                 {
-                    Assert(muts != null && muts.Count > 0, $"{name}/{p["name"]}: non-baseline phase has no mutations");
-                    foreach (var m in muts)
+                    Assert(muts != null && muts.Count > 0, $"{name}/{p.GetString("name")}: non-baseline phase has no mutations");
+                    foreach (var mNode in muts)
                     {
-                        string target = m.Value<string>("target");
+                        var m = mNode as JsonObject;
+                        string target = m.GetString("target");
                         Assert(!string.IsNullOrWhiteSpace(target), $"{name}: mutation missing target");
                         Assert(
                             target.StartsWith("bepinex:", StringComparison.Ordinal) ||
@@ -430,11 +431,11 @@ internal static class Program
         var jsonNickCtx = new ScrubContext { ProfileNickname = "Status" };
         string jsonDoc = @"{""status"": ""ok"", ""name"": ""Status"", ""nickname"": ""Bob \""Ace\"" Smith"", ""last_aggressor"": ""Status"", ""count"": 5}";
         string jsonScrubbed = PrivacyScrubber.ScrubText(jsonDoc, jsonNickCtx, isJson: true);
-        var parsedJson = JObject.Parse(jsonScrubbed);
+        var parsedJson = TelemetryJson.ParseObject(jsonScrubbed);
         Assert(parsedJson["status"] != null, "JSON key 'status' was corrupted when nickname == 'Status'");
-        Assert(parsedJson.Value<string>("name") == "<PLAYER>", "JSON name value not scrubbed");
-        Assert(parsedJson.Value<string>("nickname") == "<PLAYER>", "JSON escaped-quote nickname not scrubbed cleanly");
-        Assert(parsedJson.Value<string>("last_aggressor") == "<PLAYER>", "JSON last_aggressor not scrubbed");
+        Assert(parsedJson.GetString("name") == "<PLAYER>", "JSON name value not scrubbed");
+        Assert(parsedJson.GetString("nickname") == "<PLAYER>", "JSON escaped-quote nickname not scrubbed cleanly");
+        Assert(parsedJson.GetString("last_aggressor") == "<PLAYER>", "JSON last_aggressor not scrubbed");
 
         var lightCtx = new ScrubContext { ProfileNickname = "Light" };
         string memberLog = "Changed Light.shadows on player: Light";

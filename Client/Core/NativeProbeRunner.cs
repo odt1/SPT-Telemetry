@@ -4,7 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
-using Newtonsoft.Json.Linq;
+using System.Text.Json.Nodes;
 using OdtTelemetry.Shared.Contracts;
 using UnityEngine;
 
@@ -73,7 +73,7 @@ internal sealed unsafe class NativeProbeRunner
     private int _startFrame;
     private int _lastFramesElapsed;
     private double _lastDurationSec;
-    private JObject _lastResult;
+    private JsonObject _lastResult;
 
     internal bool IsRunning => _running;
 
@@ -111,14 +111,14 @@ internal sealed unsafe class NativeProbeRunner
             out IntPtr jsonPtr);
 
         string json = TakeNativeString(jsonPtr);
-        JObject obj = !string.IsNullOrEmpty(json)
-            ? JObject.Parse(json)
-            : new JObject { ["ok"] = false, ["error"] = $"OdtNProbe_PeekMemory failed (rc={rc})" };
+        JsonObject obj = !string.IsNullOrEmpty(json)
+            ? TelemetryJson.ParseObject(json)
+            : new JsonObject { ["ok"] = false, ["error"] = $"OdtNProbe_PeekMemory failed (rc={rc})" };
 
         // Enrich decoded pointer/address with module+RVA if it points inside a loaded module
         try
         {
-            string addrHex = obj.Value<string>("address");
+            string addrHex = obj.GetString("address");
             if (!string.IsNullOrEmpty(addrHex) && TryParseHexAddr(addrHex, out ulong resolvedAddr))
                 obj["symbol"] = ResolveCodeAddressLabel(resolvedAddr);
         }
@@ -127,7 +127,7 @@ internal sealed unsafe class NativeProbeRunner
         return obj;
     }
 
-    internal object Start(JObject spec)
+    internal object Start(JsonObject spec)
     {
         if (!HangWatchdog.EnsureNativeLoaded())
             throw new InvalidOperationException("OdtHangWatch.dll is not loaded; native probe unavailable.");
@@ -136,17 +136,17 @@ internal sealed unsafe class NativeProbeRunner
         if (spec == null)
             throw new ArgumentException("Native probe spec JSON body is required.");
 
-        float rawDur = spec.Value<float?>("duration_sec") ?? 3.0f;
+        float rawDur = spec.GetFloat("duration_sec") ?? 3.0f;
         if (float.IsNaN(rawDur) || float.IsInfinity(rawDur)) rawDur = 3.0f;
         float durSec = Math.Clamp(rawDur, 0.25f, 15.0f);
 
-        JArray sitesArr = spec["sites"] as JArray;
+        JsonArray sitesArr = spec.GetArray("sites");
         if (sitesArr == null || sitesArr.Count == 0)
         {
             // Support single-site shorthand directly at top level ({ target, sample, ... })
             if (spec["target"] != null || spec["rva"] != null)
             {
-                sitesArr = new JArray { spec };
+                sitesArr = new JsonArray { spec.DeepClone() };
             }
             else
             {
@@ -159,10 +159,10 @@ internal sealed unsafe class NativeProbeRunner
         var nativeSites = new OdtNProbeSiteConfigNative[sitesArr.Count];
         for (int i = 0; i < sitesArr.Count; i++)
         {
-            if (sitesArr[i] is not JObject sObj)
+            if (sitesArr[i] is not JsonObject sObj)
                 throw new ArgumentException($"sites[{i}] must be a JSON object.");
 
-            string targetStr = sObj.Value<string>("target");
+            string targetStr = sObj.GetString("target");
             string mod;
             ulong rva;
             if (!string.IsNullOrWhiteSpace(targetStr))
@@ -173,26 +173,26 @@ internal sealed unsafe class NativeProbeRunner
             }
             else
             {
-                mod = sObj.Value<string>("module")?.Trim() ?? string.Empty;
-                string rvaRaw = sObj.Value<string>("rva");
+                mod = sObj.GetString("module")?.Trim() ?? string.Empty;
+                string rvaRaw = sObj.GetString("rva");
                 if (string.IsNullOrWhiteSpace(rvaRaw))
                     throw new ArgumentException($"sites[{i}] requires 'target' or 'rva'.");
                 rva = NativeProbeSpecParser.ParseUInt64HexOrDec(rvaRaw, $"sites[{i}].rva");
             }
 
-            string label = sObj.Value<string>("label");
+            string label = sObj.GetString("label");
             if (string.IsNullOrWhiteSpace(label))
                 label = string.IsNullOrEmpty(mod) ? $"0x{rva:X}" : $"{mod}!0x{rva:X}";
 
-            string sampleExpr = sObj.Value<string>("sample") ?? "none";
+            string sampleExpr = sObj.GetString("sample") ?? "none";
             var parsedSample = NativeProbeSpecParser.ParseSampleExpr(sampleExpr);
 
             byte flags = parsedSample.Flags;
-            if (sObj.Value<bool?>("allow_jmp_entry") == true)
+            if (sObj.GetBool("allow_jmp_entry") == true)
                 flags |= ParsedNativeSampleExpr.FlagAllowJmp;
 
-            uint patchLen = sObj.Value<uint?>("patch_len") ?? 0u;
-            byte[] expBytes = NativeProbeSpecParser.ParseHexBytes(sObj.Value<string>("expected_hex"));
+            uint patchLen = sObj.GetUInt("patch_len") ?? 0u;
+            byte[] expBytes = NativeProbeSpecParser.ParseHexBytes(sObj.GetString("expected_hex"));
 
             var cfg = new OdtNProbeSiteConfigNative
             {
@@ -217,13 +217,13 @@ internal sealed unsafe class NativeProbeRunner
 
         int rc = OdtNProbe_Start(nativeSites, (uint)nativeSites.Length, out IntPtr jsonPtr);
         string json = TakeNativeString(jsonPtr);
-        JObject res = !string.IsNullOrEmpty(json)
-            ? JObject.Parse(json)
-            : new JObject { ["active"] = false, ["error"] = $"OdtNProbe_Start failed (rc={rc})" };
+        JsonObject res = !string.IsNullOrEmpty(json)
+            ? TelemetryJson.ParseObject(json)
+            : new JsonObject { ["active"] = false, ["error"] = $"OdtNProbe_Start failed (rc={rc})" };
 
         if (rc != 0)
         {
-            string err = res.Value<string>("error") ?? $"OdtNProbe_Start failed (rc={rc})";
+            string err = res.GetString("error") ?? $"OdtNProbe_Start failed (rc={rc})";
             throw new ArgumentException(err);
         }
 
@@ -274,7 +274,7 @@ internal sealed unsafe class NativeProbeRunner
             float rem = Math.Max(0f, _endAt - Time.realtimeSinceStartup);
             int rc = OdtNProbe_GetStatusJson(out IntPtr jsonPtr);
             string json = TakeNativeString(jsonPtr);
-            JObject obj = (rc == 0 && !string.IsNullOrEmpty(json)) ? JObject.Parse(json) : new JObject();
+            JsonObject obj = (rc == 0 && !string.IsNullOrEmpty(json)) ? TelemetryJson.ParseObject(json) : new JsonObject();
             obj["running"] = true;
             obj["remaining_sec"] = Math.Round(rem, 2);
             obj["frames_elapsed"] = Math.Max(0, Time.frameCount - _startFrame);
@@ -293,7 +293,7 @@ internal sealed unsafe class NativeProbeRunner
         };
     }
 
-    private JObject FinishInternal(string reason)
+    private JsonObject FinishInternal(string reason)
     {
         _running = false;
         int frames = Math.Max(1, Time.frameCount - _startFrame);
@@ -301,9 +301,9 @@ internal sealed unsafe class NativeProbeRunner
 
         int rc = OdtNProbe_Stop(out IntPtr jsonPtr);
         string json = TakeNativeString(jsonPtr);
-        JObject obj = !string.IsNullOrEmpty(json)
-            ? JObject.Parse(json)
-            : new JObject { ["active"] = false, ["error"] = $"OdtNProbe_Stop failed (rc={rc})" };
+        JsonObject obj = !string.IsNullOrEmpty(json)
+            ? TelemetryJson.ParseObject(json)
+            : new JsonObject { ["active"] = false, ["error"] = $"OdtNProbe_Stop failed (rc={rc})" };
 
         obj["running"] = false;
         obj["stop_reason"] = reason;
@@ -312,26 +312,26 @@ internal sealed unsafe class NativeProbeRunner
         EnrichResult(obj, frames);
         _lastResult = obj;
 
-        Plugin.Log?.LogInfo($"[ODT-Telemetry] Native probe finished ({reason}, frames={frames}, sites={obj.Value<int?>("site_count") ?? 0}).");
+        Plugin.Log?.LogInfo($"[ODT-Telemetry] Native probe finished ({reason}, frames={frames}, sites={obj.GetInt("site_count") ?? 0}).");
         return obj;
     }
 
-    private static void EnrichResult(JObject root, int framesElapsed)
+    private static void EnrichResult(JsonObject root, int framesElapsed)
     {
-        if (root["sites"] is not JArray sites) return;
+        if (root.GetArray("sites") is not JsonArray sites) return;
 
         var retAddrsToResolve = new List<string>();
-        foreach (JToken t in sites)
+        foreach (JsonNode t in sites)
         {
-            if (t is not JObject s) continue;
-            long calls = s.Value<long?>("calls") ?? 0L;
+            if (t is not JsonObject s) continue;
+            long calls = s.GetLong("calls") ?? 0L;
             s["calls_per_frame"] = Math.Round((double)calls / Math.Max(1, framesElapsed), 3);
 
-            if (s.Value<bool?>("is_retaddr") == true && s["top_values"] is JArray tv)
+            if (s.GetBool("is_retaddr") == true && s.GetArray("top_values") is JsonArray tv)
             {
-                foreach (JToken vt in tv)
+                foreach (JsonNode vt in tv)
                 {
-                    string hex = vt?["hex"]?.Value<string>();
+                    string hex = (vt as JsonObject).GetString("hex");
                     if (!string.IsNullOrEmpty(hex))
                         retAddrsToResolve.Add(hex);
                 }
@@ -350,14 +350,14 @@ internal sealed unsafe class NativeProbeRunner
         catch { }
 
         var modules = SnapshotProcessModules();
-        foreach (JToken t in sites)
+        foreach (JsonNode t in sites)
         {
-            if (t is not JObject s || s.Value<bool?>("is_retaddr") != true) continue;
-            if (s["top_values"] is not JArray tv) continue;
-            foreach (JToken vt in tv)
+            if (t is not JsonObject s || s.GetBool("is_retaddr") != true) continue;
+            if (s.GetArray("top_values") is not JsonArray tv) continue;
+            foreach (JsonNode vt in tv)
             {
-                if (vt is not JObject vo) continue;
-                string hex = vo.Value<string>("hex");
+                if (vt is not JsonObject vo) continue;
+                string hex = vo.GetString("hex");
                 if (string.IsNullOrEmpty(hex)) continue;
 
                 if (il2cppMap != null && il2cppMap.TryGetValue(hex, out string sym) && !string.IsNullOrEmpty(sym) && sym != "?")

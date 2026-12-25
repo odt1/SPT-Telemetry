@@ -4,14 +4,14 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using Comfort.Common;
 using EFT;
 using EFT.Animations;
 using EFT.InputSystem;
 using EFT.InventoryLogic;
 using EFT.UI.Screens;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 using SPTushonka.Reflection.Patching;
 using UnityEngine;
@@ -287,13 +287,13 @@ internal sealed class RaidControlDomain : ITelemetryDomain
 
     private sealed class SavedPose
     {
-        [JsonProperty("map")] public string Map { get; set; }
-        [JsonProperty("x")] public float X { get; set; }
-        [JsonProperty("y")] public float Y { get; set; }
-        [JsonProperty("z")] public float Z { get; set; }
-        [JsonProperty("yaw")] public float Yaw { get; set; }
-        [JsonProperty("pitch")] public float Pitch { get; set; }
-        [JsonProperty("saved_at")] public string SavedAt { get; set; }
+        [JsonPropertyName("map")] public string Map { get; set; }
+        [JsonPropertyName("x")] public float X { get; set; }
+        [JsonPropertyName("y")] public float Y { get; set; }
+        [JsonPropertyName("z")] public float Z { get; set; }
+        [JsonPropertyName("yaw")] public float Yaw { get; set; }
+        [JsonPropertyName("pitch")] public float Pitch { get; set; }
+        [JsonPropertyName("saved_at")] public string SavedAt { get; set; }
     }
 
     private static string PosesFilePath => Path.Combine(Plugin.PluginDir, "presets", "poses.json");
@@ -308,7 +308,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         try
         {
             string json = File.ReadAllText(path, Encoding.UTF8);
-            var parsed = JsonConvert.DeserializeObject<Dictionary<string, SavedPose>>(json);
+            var parsed = TelemetryJson.Deserialize<Dictionary<string, SavedPose>>(json);
             return parsed != null
                 ? new Dictionary<string, SavedPose>(parsed, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, SavedPose>(StringComparer.OrdinalIgnoreCase);
@@ -325,10 +325,10 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         string path = PosesFilePath;
         string dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        File.WriteAllText(path, JsonConvert.SerializeObject(poses, Formatting.Indented), new UTF8Encoding(false));
+        File.WriteAllText(path, TelemetryJson.SerializeIndented(poses), new UTF8Encoding(false));
     }
 
-    private object ActionPose(JObject body)
+    private object ActionPose(JsonObject body)
     {
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         Player player = gw != null ? gw.MainPlayer : null;
@@ -336,10 +336,10 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             ? gw.LocationId
             : (gw != null && gw.TryCast<HideoutGameWorld>() != null ? "hideout" : SceneManager.GetActiveScene().name);
 
-        string actionAlias = body?.Value<string>("action")?.Trim();
-        string nameAlias = body?.Value<string>("name");
-        string saveName = body?.Value<string>("save");
-        string loadName = body?.Value<string>("load");
+        string actionAlias = body.GetString("action")?.Trim();
+        string nameAlias = body.GetString("name");
+        string saveName = body.GetString("save");
+        string loadName = body.GetString("load");
         if (string.IsNullOrWhiteSpace(saveName) && string.Equals(actionAlias, "save", StringComparison.OrdinalIgnoreCase))
         {
             saveName = nameAlias;
@@ -357,11 +357,11 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             }
         }
 
-        float? x = body?.Value<float?>("x");
-        float? y = body?.Value<float?>("y");
-        float? z = body?.Value<float?>("z");
-        float? yaw = body?.Value<float?>("yaw");
-        float? pitch = body?.Value<float?>("pitch");
+        float? x = body.GetFloat("x");
+        float? y = body.GetFloat("y");
+        float? z = body.GetFloat("z");
+        float? yaw = body.GetFloat("yaw");
+        float? pitch = body.GetFloat("pitch");
 
         if (x.HasValue) ValidateFiniteFloat(x.Value, "x");
         if (y.HasValue) ValidateFiniteFloat(y.Value, "y");
@@ -421,7 +421,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
 
             bool mapMismatch = !string.IsNullOrEmpty(pose.Map) &&
                 !string.Equals(pose.Map, currentMap, StringComparison.OrdinalIgnoreCase);
-            bool force = body?.Value<bool?>("force") ?? false;
+            bool force = body.GetBool("force") ?? false;
             if (mapMismatch && !force)
             {
                 throw new InvalidOperationException(
@@ -542,10 +542,10 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         }
     }
 
-    private object ActionFreezeCam(JObject body)
+    private object ActionFreezeCam(JsonObject body)
     {
         bool wasEnabled = _freezeInput;
-        bool enabled = body?.Value<bool?>("enabled") ?? !_freezeInput;
+        bool enabled = body.GetBool("enabled") ?? !_freezeInput;
         if (enabled)
         {
             Exception patchError = EnsureInputBlockerInstalled();
@@ -567,7 +567,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         };
     }
 
-    private object ActionAds(JObject body)
+    private object ActionAds(JsonObject body)
     {
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         Player player = gw != null ? gw.MainPlayer : null;
@@ -576,11 +576,11 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             throw new InvalidOperationException("Cannot toggle ADS: MainPlayer is not active.");
         }
 
-        bool aiming = body?.Value<bool?>("aiming")
-            ?? body?.Value<bool?>("aim")
-            ?? body?.Value<bool?>("enabled")
+        bool aiming = body.GetBool("aiming")
+            ?? body.GetBool("aim")
+            ?? body.GetBool("enabled")
             ?? true;
-        int? aimIndex = body?.Value<int?>("aim_index");
+        int? aimIndex = body.GetInt("aim_index");
         var pwa = player.ProceduralWeaponAnimation;
 
         var fc = player.HandsController?.TryCast<Player.FirearmController>();
@@ -626,7 +626,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         };
     }
 
-    private object ActionMenuState(JObject body)
+    private object ActionMenuState(JsonObject body)
     {
         var screenCtrl = EftScreenManager.Instance?.CurrentScreenController;
         string screenType = screenCtrl != null ? screenCtrl.ScreenType.ToString() : "None";
@@ -683,7 +683,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         };
     }
 
-    private object ActionLeaveRaid(JObject body)
+    private object ActionLeaveRaid(JsonObject body)
     {
         AbstractGame game = Singleton<AbstractGame>.Instantiated ? Singleton<AbstractGame>.Instance : null;
         if (game == null || !game.InRaid)
@@ -711,7 +711,7 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             throw new InvalidOperationException("Could not resolve active ProfileId to stop raid.");
         }
 
-        string statusStr = body?.Value<string>("exit_status");
+        string statusStr = body.GetString("exit_status");
         ExitStatus exitStatus = ExitStatus.Survived;
         if (!string.IsNullOrWhiteSpace(statusStr) &&
             !Enum.TryParse<ExitStatus>(statusStr.Trim(), ignoreCase: true, out exitStatus))
@@ -722,14 +722,14 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         bool isGearLossStatus = exitStatus == ExitStatus.Left ||
             exitStatus == ExitStatus.Killed ||
             exitStatus == ExitStatus.MissingInAction;
-        bool confirmGearLoss = body?.Value<bool?>("confirm_gear_loss") ?? false;
+        bool confirmGearLoss = body.GetBool("confirm_gear_loss") ?? false;
         if (isGearLossStatus && !confirmGearLoss)
         {
             throw new InvalidOperationException(
                 $"Refusing exit_status '{exitStatus}' without confirm_gear_loss=true because it causes gear loss. Use 'Survived' (default) or pass '\"confirm_gear_loss\": true'.");
         }
 
-        float delay = Math.Max(0f, body?.Value<float?>("delay") ?? 0f);
+        float delay = Math.Max(0f, body.GetFloat("delay") ?? 0f);
 
         var localGame = game.TryCast<BaseLocalGame<EftGamePlayerOwner>>();
         if (localGame != null)

@@ -91,7 +91,6 @@ $requiredFiles = @(
     (Join-Path $patcherStage 'ODT-Telemetry.Preloader.dll'),
     (Join-Path $pluginStage 'ODT-Telemetry.dll'),
     (Join-Path $pluginStage 'ODT-Telemetry.Shared.dll'),
-    (Join-Path $pluginStage 'Newtonsoft.Json.dll'),
     (Join-Path $pluginStage 'OdtHangWatch.dll'),
     (Join-Path $pluginStage 'presets\unity_shadows_ab.json'),
     (Join-Path $hostStage 'telem.exe'),
@@ -106,9 +105,9 @@ $stagedPresets = @(Get-ChildItem -LiteralPath $presetsStage -Filter '*.json' -Fi
 if ($stagedPresets.Count -eq 0) {
     throw "Packaging aborted - no preset JSON files staged under $presetsStage."
 }
-$forbidden = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Include '*.pdb', '*.pyc', '*.pyo' -ErrorAction SilentlyContinue)
+$forbidden = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Include '*.pdb', '*.pyc', '*.pyo', 'Newtonsoft.Json.dll' -ErrorAction SilentlyContinue)
 if ($forbidden.Count -gt 0) {
-    throw ("Packaging aborted - unexpected debug/cache file(s) staged:`n  " + (($forbidden | ForEach-Object { $_.FullName }) -join "`n  "))
+    throw ("Packaging aborted - forbidden file(s) staged (debug/cache or interop-shadowing DLL):`n  " + (($forbidden | ForEach-Object { $_.FullName }) -join "`n  "))
 }
 
 $dist = Join-Path $root 'dist'

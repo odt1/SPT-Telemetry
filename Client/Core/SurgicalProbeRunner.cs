@@ -11,7 +11,6 @@ using System.Threading.Tasks;
 using HarmonyLib;
 using Il2CppInterop.Common;
 using Il2CppInterop.Common.Attributes;
-using Newtonsoft.Json;
 using SPTushonka.Reflection.Patching;
 using UnityEngine;
 
@@ -520,7 +519,7 @@ internal sealed class SurgicalProbeRunner
                     Directory.CreateDirectory(probesDir);
                     string file = Path.Combine(probesDir, $"probe_{RingRecorder.SanitizeToken(specNameSnap)}_{DateTime.Now:HHmmss}.json");
                     tmpFile = file + ".tmp";
-                    File.WriteAllText(tmpFile, JsonConvert.SerializeObject(resultSnap, Formatting.Indented), new UTF8Encoding(false));
+                    File.WriteAllText(tmpFile, TelemetryJson.SerializeIndented(resultSnap), new UTF8Encoding(false));
                     RingRecorder.ReplaceFileAtomic(tmpFile, file);
                 }
                 catch (Exception ex)

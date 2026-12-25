@@ -5,8 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Serialization;
+using System.Text.Json.Nodes;
 using OdtTelemetry.Core;
 using OdtTelemetry.Shared.Analysis;
 using DiagHeuristics = OdtTelemetry.Shared.Analysis.DiagHeuristics;
@@ -18,18 +17,9 @@ namespace OdtTelemetry.Tests;
 
 internal static class SharedV2Tests
 {
-    private static readonly JsonSerializerSettings ClientSnakeSettings = new()
-    {
-        ContractResolver = new DefaultContractResolver
-        {
-            NamingStrategy = new SnakeCaseNamingStrategy()
-        },
-        NullValueHandling = NullValueHandling.Ignore
-    };
-
     public static void RunAll(string modRoot, Action<string, Action> run, Action<bool, string> assert)
     {
-        run("Shared v2: Newtonsoft.Json <-> System.Text.Json SnakeCaseLower wire round-trip", () => TestWireRoundTrip(assert));
+        run("Shared v2: Client TelemetryJson <-> Host System.Text.Json SnakeCaseLower wire round-trip & edge cases", () => TestWireRoundTrip(assert));
         run("Shared v2: DiagHeuristics (pools, rolling mip ring, dup RTs, physics, ragdolls, coroutine kill, subsystems)", () => TestV2Heuristics(assert));
         run("Shared v2: SignalAnalyzer (203ms wave vs noise, 2s step change, high-FPS micro-stutters, covariate diff)", () => TestSignalAnalyzer(assert));
         run("Shared v2: KnownIssuesEngine (HollywoodFX+RagdollKinetics, SPTVRAMCleaner+RaidMenuCleanupFix exempt, low-core affinity, COROUTINE_KILLED)", () => TestKnownIssuesEngine(assert));
@@ -129,12 +119,30 @@ internal static class SharedV2Tests
             }
         };
 
-        // Serialize via Client serializer (Newtonsoft.Json SnakeCase)
-        string clientJson = JsonConvert.SerializeObject(original, ClientSnakeSettings);
+        // Serialize via Client serializer (System.Text.Json SnakeCaseLower via TelemetryJson)
+        string clientJson = TelemetryJson.SerializeSnake(original);
         assert(clientJson.Contains("\"process_affinity_mask\":\"0x5555\""), "Expected snake_case process_affinity_mask");
         assert(clientJson.Contains("\"dxgi_nonlocal_mb\":412.5"), "Expected snake_case dxgi_nonlocal_mb");
         assert(clientJson.Contains("\"gc_mode\":\"Disabled\""), "Expected snake_case gc_mode");
-        assert(clientJson.Contains("\"buffer_upload_kb\":12.0"), "Expected snake_case buffer_upload_kb");
+        assert(clientJson.Contains("\"buffer_upload_kb\":12"), "Expected snake_case buffer_upload_kb");
+
+        // Verify TelemetryJson preserves literal '+' / '<' / '>' (no \u002B / \u003C escaping), NaN, cycles, and tolerant coercion
+        string relaxed = TelemetryJson.Serialize(new { sym = "GameAssembly.dll+0x1234", tag = "<PLAYER>", nanVal = float.NaN });
+        assert(relaxed.Contains("\"GameAssembly.dll+0x1234\""), "Expected unescaped '+' in TelemetryJson output");
+        assert(relaxed.Contains("\"<PLAYER>\""), "Expected unescaped '<PLAYER>' in TelemetryJson output");
+        assert(relaxed.Contains("\"NaN\""), "Expected AllowNamedFloatingPointLiterals for float.NaN");
+
+        var cyc = new Dictionary<string, object> { ["name"] = "loop" };
+        cyc["self"] = cyc;
+        string cycJson = TelemetryJson.Serialize(cyc);
+        assert(cycJson.Contains("\"self\":null"), $"Expected ReferenceHandler.IgnoreCycles to serialize self-reference as null, got: {cycJson}");
+
+        var inMem = new JsonObject(TelemetryJson.NodeOptions) { ["IntVal"] = 42, ["StrFloat"] = "3.5", ["Flag"] = "1" };
+        assert(Math.Abs((inMem.GetDouble("intval") ?? 0) - 42.0) < 0.001, "Expected case-insensitive int -> double coercion on in-memory JsonObject");
+        assert(Math.Abs((inMem.GetFloat("strfloat") ?? 0f) - 3.5f) < 0.001f, "Expected string -> float coercion");
+        assert(inMem.GetBool("flag") == true, "Expected '1' -> true coercion");
+        var bcl = TelemetryJson.UnwrapToBcl(TelemetryJson.ParseObject("{\"a\":123,\"b\":[true,\"x\"]}"));
+        assert(bcl is Dictionary<string, object> d && d["a"] is long l && l == 123L, "Expected UnwrapToBcl to produce plain BCL Dictionary/long");
 
         // Deserialize via Host AOT serializer (System.Text.Json source-gen SnakeCaseLower)
         var roundTripped = System.Text.Json.JsonSerializer.Deserialize(clientJson, TelemetryJsonContext.Default.BundleSummary);
@@ -543,12 +551,28 @@ internal static class SharedV2Tests
         string bench = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "BenchRunner.cs"), Encoding.UTF8);
         assert(bench.Contains("CameraPan") && bench.Contains("CaptureScreenshots"), "BenchRunner.cs missing CameraPan / CaptureScreenshots.");
 
-        // Regression guards from live F10 + gpuprobe verification
+        // Regression guards from live F10 + gpuprobe verification + SPT 5.0 IL2CPP interop anti-shadowing
         string bsb = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "BundleSummaryBuilder.cs"), Encoding.UTF8);
-        assert(!bsb.Contains("]?["), "BundleSummaryBuilder.cs must NEVER chain JToken indexers (]?[ throws on JValue null).");
+        assert(!bsb.Contains("]?["), "BundleSummaryBuilder.cs must NEVER chain JsonNode indexers (]?[ throws on null/primitive).");
         string gpr = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "GpuProbeRunner.cs"), Encoding.UTF8);
         assert(gpr.Contains("BeforeGBuffer") && gpr.Contains("BeforeForwardOpaque"),
             "GpuProbeRunner.cs must select BeforeGBuffer for DeferredShading and BeforeForwardOpaque for Forward.");
+
+        string clientCsproj = File.ReadAllText(Path.Combine(modRoot, "Client", "Telemetry.Client.csproj"), Encoding.UTF8);
+        assert(!clientCsproj.Contains("PackageReference Include=\"Newtonsoft.Json\"", StringComparison.OrdinalIgnoreCase),
+            "Telemetry.Client.csproj must NEVER reference Newtonsoft.Json (shadows BepInEx\\interop\\Newtonsoft.Json.dll and breaks Fika/Harmony).");
+        assert(!clientCsproj.Contains("CopyToOutputDirectory=\"PreserveNewest\" Link=\"Newtonsoft.Json.dll\"", StringComparison.OrdinalIgnoreCase),
+            "Telemetry.Client.csproj must NEVER stage Newtonsoft.Json.dll to plugin output.");
+        string testsCsproj = File.ReadAllText(Path.Combine(modRoot, "Tests", "Telemetry.Tests", "Telemetry.Tests.csproj"), Encoding.UTF8);
+        assert(!testsCsproj.Contains("PackageReference Include=\"Newtonsoft.Json\"", StringComparison.OrdinalIgnoreCase),
+            "Telemetry.Tests.csproj must not depend on Newtonsoft.Json.");
+        string pkgScript = File.ReadAllText(Path.Combine(modRoot, "tools", "package.ps1"), Encoding.UTF8);
+        assert(!pkgScript.Contains("(Join-Path $pluginStage 'Newtonsoft.Json.dll')", StringComparison.OrdinalIgnoreCase)
+            && pkgScript.Contains("'Newtonsoft.Json.dll'", StringComparison.OrdinalIgnoreCase),
+            "tools/package.ps1 must forbid Newtonsoft.Json.dll in staged packages.");
+        string coreDomain = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "CoreDomain.cs"), Encoding.UTF8);
+        assert(coreDomain.Contains("INTEROP_SHADOW_DLL:Newtonsoft.Json.dll", StringComparison.Ordinal),
+            "CoreDomain.AuditInstallHygiene must detect plugins shipping shadowing Newtonsoft.Json.dll.");
     }
 
     private static void TestNativeProbeSpecParser(Action<bool, string> assert)

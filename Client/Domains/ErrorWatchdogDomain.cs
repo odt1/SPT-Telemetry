@@ -3,12 +3,12 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using BepInEx.Logging;
 using HarmonyLib;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Config;
 using OdtTelemetry.Core;
 using OdtTelemetry.Shared.Analysis;
@@ -676,7 +676,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         };
     }
 
-    private object ActionClearErrors(JObject body)
+    private object ActionClearErrors(JsonObject body)
     {
         lock (_errorLock)
         {

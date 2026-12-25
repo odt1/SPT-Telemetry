@@ -13,9 +13,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Shared\Telemetry.Shared.csproj" />
-    <!-- Own managed Newtonsoft.Json on CoreCLR .NET 10 (never reference the game's hollowed Il2CppNewtonsoft.Json). -->
-    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" GeneratePathProperty="true" />
-    <None Include="$(PkgNewtonsoft_Json)\lib\net6.0\Newtonsoft.Json.dll" CopyToOutputDirectory="PreserveNewest" Link="Newtonsoft.Json.dll" />
+    <!-- Strictly use built-in System.Text.Json on .NET 10. Never ship Newtonsoft.Json.dll in plugins/, as it shadows BepInEx\interop\Newtonsoft.Json.dll. -->
   </ItemGroup>
 
   <ItemGroup>

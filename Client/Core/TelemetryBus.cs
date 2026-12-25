@@ -3,8 +3,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json.Nodes;
 using BepInEx.Unity.IL2CPP;
-using Newtonsoft.Json.Linq;
 using OdtTelemetry.Core;
 
 namespace OdtTelemetry;
@@ -53,7 +53,7 @@ public static class TelemetryBus
             => !string.IsNullOrEmpty(target) && target.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase);
 
         public object Get(string target) => _get(target);
-        public void Set(string target, JToken value) => _set(target, UnwrapTokenToBcl(value));
+        public void Set(string target, JsonNode value) => _set(target, UnwrapTokenToBcl(value));
         public void Restore(string target, object savedState) => _restore(target, savedState);
     }
 
@@ -65,26 +65,8 @@ public static class TelemetryBus
 
     public static bool IsAttached => _registry != null;
 
-    private static object UnwrapTokenToBcl(JToken token)
-    {
-        if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Undefined) return null;
-        if (token is JValue jv) return jv.Value;
-        if (token is JObject jo)
-        {
-            var dict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-            foreach (var prop in jo.Properties())
-                dict[prop.Name] = UnwrapTokenToBcl(prop.Value);
-            return dict;
-        }
-        if (token is JArray ja)
-        {
-            var list = new List<object>(ja.Count);
-            for (int i = 0; i < ja.Count; i++)
-                list.Add(UnwrapTokenToBcl(ja[i]));
-            return list;
-        }
-        return token.ToString();
-    }
+    private static object UnwrapTokenToBcl(JsonNode token)
+        => TelemetryJson.UnwrapToBcl(token);
 
     internal static void Attach(TelemetryRegistry registry)
     {

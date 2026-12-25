@@ -115,10 +115,14 @@ public sealed class Plugin : BasePlugin
     private volatile bool _remoteControlDisabledPending;
     private volatile bool _hangConfigDirty;
     private volatile bool _recorderConfigDirty;
-    private float _nextLedgerTickAt;
+    private long _nextLedgerTickQpc;
+    private bool _cachedIsFocused = true;
+    private int _cachedTargetFrameRate = -1;
+    private byte _cachedGcModeEnabled = 1;
+    private System.Threading.Tasks.Task _priorCrashTask;
     private object _lastScreenController;
     private string _lastScreenType;
-    private readonly Dictionary<string, float> _lastUpdateErrAt = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _lastUpdateErrQpc = new(StringComparer.Ordinal);
 
     public override void Load()
     {
@@ -147,8 +151,11 @@ public sealed class Plugin : BasePlugin
         _hostBehaviour.Bind(this);
         HostObject = _hostBehaviour.gameObject;
 
-        _hudBannerHost = AddComponent<HudBannerHost>();
-        _hudBannerHost.enabled = false;
+        if (!Il2CppSymbolResolver.IsHeadlessRuntime())
+        {
+            _hudBannerHost = AddComponent<HudBannerHost>();
+            _hudBannerHost.enabled = false;
+        }
 
         _recorder = new RingRecorder();
         _recorder.Initialize(
@@ -395,9 +402,11 @@ public sealed class Plugin : BasePlugin
 
     internal void TickFromHost()
     {
-        EtwEmitter.SetFrame(Time.frameCount);
+        int frame = Time.frameCount;
+        long nowQpc = QpcClock.Now();
+        EtwEmitter.SetFrame(frame);
 
-        try { _hangWatchdog?.TickHeartbeat(); }
+        try { _hangWatchdog?.TickHeartbeat(frame, nowQpc, _cachedIsFocused, _cachedTargetFrameRate); }
         catch (Exception ex) { LogUpdateError("HangWatchdog", ex); }
 
         try { SyncControlPlaneFromConfig(); }
@@ -406,7 +415,7 @@ public sealed class Plugin : BasePlugin
         try { _mainThread.Drain(); }
         catch (Exception ex) { LogUpdateError("MainThreadDrain", ex); }
 
-        try { _recorder.CommitPendingFrame(TelemetryConfig.AutoHitchDumpMs.Value); }
+        try { _recorder.CommitPendingFrame(TelemetryConfig.AutoHitchDumpMs.Value, _cachedGcModeEnabled, nowQpc); }
         catch (Exception ex) { LogUpdateError("CommitPendingFrame", ex); }
 
         try { _bench?.Tick(); }
@@ -427,16 +436,18 @@ public sealed class Plugin : BasePlugin
         try { PollHotkeys(); }
         catch (Exception ex) { LogUpdateError("PollHotkeys", ex); }
 
-        try { _recorder.BeginNextFrame(_registry, TelemetryConfig.EnableFlightRecorder.Value); }
+        try { _recorder.BeginNextFrame(_registry, TelemetryConfig.EnableFlightRecorder.Value, frame, nowQpc); }
         catch (Exception ex) { LogUpdateError("BeginNextFrame", ex); }
 
-        try { PollScreenBreadcrumb(); }
-        catch { }
-
-        float now = Time.realtimeSinceStartup;
-        if (now >= _nextLedgerTickAt)
+        if (nowQpc >= _nextLedgerTickQpc)
         {
-            _nextLedgerTickAt = now + 0.5f;
+            _nextLedgerTickQpc = nowQpc + (QpcClock.Frequency / 2L);
+
+            try { _cachedIsFocused = Application.isFocused; } catch { }
+            try { _cachedTargetFrameRate = Application.targetFrameRate; } catch { }
+            try { _cachedGcModeEnabled = GarbageCollector.GCMode == GarbageCollector.Mode.Enabled ? (byte)1 : (byte)0; } catch { }
+            try { PollScreenBreadcrumb(frame); } catch { }
+
             if (!_sessionHistoryInitialized)
             {
                 _sessionHistoryInitialized = true;
@@ -455,8 +466,8 @@ public sealed class Plugin : BasePlugin
                 ReplaySnapshotBundler.QueryProcessMemoryBytes(out _, out long privBytes);
                 float boehmMb = (float)Il2CppSymbolResolver.GetBoehmUsedMb();
                 HangWatchdog.UpdateBlackBoxVitals(
-                    Time.frameCount,
-                    QpcClock.Now(),
+                    frame,
+                    nowQpc,
                     (float)(privBytes / (1024.0 * 1024.0)),
                     boehmMb,
                     scalars.VramLocalMb,
@@ -475,7 +486,7 @@ public sealed class Plugin : BasePlugin
         }
     }
 
-    private void PollScreenBreadcrumb()
+    private void PollScreenBreadcrumb(int frame)
     {
         if (!Singleton<IScreenManager>.Instantiated) return;
         var ctrl = EftScreenManager.Instance?.CurrentScreenController;
@@ -491,26 +502,135 @@ public sealed class Plugin : BasePlugin
             {
                 from = prevType,
                 to = nextType
-            }, Time.frameCount, mirrorEtw: true);
+            }, frame, mirrorEtw: true);
         }
     }
 
     private void LogUpdateError(string stage, Exception ex)
     {
-        float now = Time.realtimeSinceStartup;
-        if (!_lastUpdateErrAt.TryGetValue(stage, out float last) || now - last >= 5f)
+        long nowQpc = QpcClock.Now();
+        if (!_lastUpdateErrQpc.TryGetValue(stage, out long last) || nowQpc - last >= QpcClock.Frequency * 5L)
         {
-            _lastUpdateErrAt[stage] = now;
+            _lastUpdateErrQpc[stage] = nowQpc;
             Log?.LogError($"[ODT-Telemetry] Update.{stage} error: {ex}");
         }
+    }
+
+    private static bool IsProcessAliveByPid(int pid)
+    {
+        if (pid <= 0) return false;
+        if (pid == CurrentPid) return true;
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return !proc.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false; // Process does not exist.
+        }
+        catch
+        {
+            // Access denied or transient failure: conservatively treat as alive so we never clobber a running peer.
+            return true;
+        }
+    }
+
+    private static bool TryParseBlackboxPid(string fileName, out int pid)
+    {
+        pid = 0;
+        if (string.IsNullOrEmpty(fileName)) return false;
+        const string prefix = "blackbox_";
+        if (!fileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+        int dot = fileName.IndexOf('.', prefix.Length);
+        if (dot <= prefix.Length) return false;
+        return int.TryParse(fileName.Substring(prefix.Length, dot - prefix.Length), out pid) && pid > 0;
     }
 
     private void CheckAndPackagePriorCrashOnStartup()
     {
         try
         {
-            string prevBb = Path.Combine(PluginDir, "blackbox.bin.prev");
-            bool hasPrevBb = File.Exists(prevBb);
+            string claimedBbPath = null;
+            string priorBbJson = null;
+
+            // Scan both legacy blackbox.bin(.prev) and per-PID blackbox_<pid>.bin(.prev) files
+            // so concurrent FIKA Headless processes never clobber live sibling blackboxes.
+            var candidates = new List<string>();
+            string legacyPrev = Path.Combine(PluginDir, "blackbox.bin.prev");
+            if (File.Exists(legacyPrev)) candidates.Add(legacyPrev);
+            if (Directory.Exists(PluginDir))
+            {
+                foreach (string f in Directory.GetFiles(PluginDir, "blackbox_*.bin*", SearchOption.TopDirectoryOnly))
+                {
+                    string name = Path.GetFileName(f);
+                    if (name.EndsWith(".handled", StringComparison.OrdinalIgnoreCase)
+                        || name.Contains(".claiming.", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (TryParseBlackboxPid(name, out int filePid))
+                    {
+                        if (filePid == CurrentPid && name.EndsWith(".bin", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (IsProcessAliveByPid(filePid))
+                            continue;
+                    }
+                    candidates.Add(f);
+                }
+            }
+
+            candidates.Sort((a, b) => File.GetLastWriteTimeUtc(b).CompareTo(File.GetLastWriteTimeUtc(a)));
+            foreach (string cand in candidates)
+            {
+                string claimPath = cand + $".claiming.{CurrentPid}";
+                try
+                {
+                    File.Move(cand, claimPath);
+                }
+                catch
+                {
+                    continue; // Locked by live process or already claimed by a sibling instance.
+                }
+
+                string json = HangWatchdog.TryReadPreviousBlackBoxJson(claimPath);
+                bool wasClean = false;
+                if (!string.IsNullOrWhiteSpace(json) && TelemetryJson.TryParseObject(json, out var bbObj))
+                {
+                    wasClean = bbObj.GetBool("clean_exit") ?? false;
+                    int hdrPid = bbObj.GetInt("pid") ?? 0;
+                    if (hdrPid > 0 && hdrPid != CurrentPid && IsProcessAliveByPid(hdrPid))
+                    {
+                        // Defensive restore (unlikely since we checked filename PID).
+                        try { File.Move(claimPath, cand); } catch { }
+                        continue;
+                    }
+                }
+
+                if (wasClean)
+                {
+                    // Cleanly exited dead sibling blackbox: prune silently.
+                    try { File.Delete(claimPath); } catch { }
+                    continue;
+                }
+
+                if (claimedBbPath == null)
+                {
+                    claimedBbPath = claimPath;
+                    priorBbJson = json;
+                }
+                else
+                {
+                    try
+                    {
+                        string handledOld = cand + ".handled";
+                        if (File.Exists(handledOld)) File.Delete(handledOld);
+                        File.Move(claimPath, handledOld);
+                    }
+                    catch { }
+                }
+            }
+
+            bool hasPrevBb = claimedBbPath != null;
             string latestCrashRaw = null;
             if (Directory.Exists(CapturesDir))
             {
@@ -535,21 +655,20 @@ public sealed class Plugin : BasePlugin
 
             if (!hasPrevBb && string.IsNullOrEmpty(latestCrashRaw)) return;
 
-            string priorBbJson = hasPrevBb ? HangWatchdog.TryReadPreviousBlackBoxJson(prevBb) : null;
             if (hasPrevBb)
             {
                 try
                 {
-                    string handled = prevBb + ".handled";
+                    string handled = Path.Combine(PluginDir, "blackbox.bin.prev.handled");
                     if (File.Exists(handled)) File.Delete(handled);
-                    File.Move(prevBb, handled);
+                    File.Move(claimedBbPath, handled);
                 }
                 catch { }
             }
 
             _previousSessionNote = !string.IsNullOrEmpty(latestCrashRaw)
                 ? $"Prior session crashed (crash record: {Path.GetFileName(latestCrashRaw)})."
-                : "Prior session ended uncleanly (blackbox.bin was not marked clean).";
+                : "Prior session ended uncleanly (blackbox was not marked clean).";
 
             var scrubCtx = ReplaySnapshotBundler.BuildScrubContextOnMainThread();
             bool scrubZip = TelemetryConfig.ScrubPersonalInfo?.Value ?? true;
@@ -564,7 +683,7 @@ public sealed class Plugin : BasePlugin
             }
             catch { }
 
-            System.Threading.Tasks.Task.Run(() =>
+            _priorCrashTask = System.Threading.Tasks.Task.Run(() =>
             {
                 bool hasCrashRaw = !string.IsNullOrEmpty(latestCrashRaw) && File.Exists(latestCrashRaw);
                 string zipPath = BundleSummaryBuilder.PackagePriorCrashReport(
@@ -657,6 +776,7 @@ public sealed class Plugin : BasePlugin
         try { _gpuProbe?.Shutdown(); } catch { }
         try { _nativeProbe?.Shutdown(); } catch { }
         try { _recorder?.Shutdown(); } catch { }
+        try { _priorCrashTask?.Wait(2000); } catch { }
         try { ReplaySnapshotBundler.WaitForPendingWrites(3000); } catch { }
         try { TelemetryBus.Detach(); } catch { }
         try { _registry?.ShutdownAll(); } catch { }
@@ -926,7 +1046,7 @@ public sealed class Plugin : BasePlugin
                 cpu_cores = SystemInfo.processorCount,
                 gpu = SystemInfo.graphicsDeviceName,
                 gpu_vram_mb = SystemInfo.graphicsMemorySize,
-                gpu_api = SystemInfo.graphicsDeviceType.ToString(),
+                gpu_api = Il2CppSymbolResolver.GetEffectiveGpuApiString(),
                 system_ram_mb = SystemInfo.systemMemorySize,
                 is_headless = Il2CppSymbolResolver.IsHeadlessRuntime()
             },

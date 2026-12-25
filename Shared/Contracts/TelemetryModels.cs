@@ -144,7 +144,13 @@ public sealed class SessionHeartbeatRow
     public int PhysicsBodies { get; set; }
     public long ErrorsRealTotal { get; set; }
     // v3 SPT 5.0 additive columns (-1 on legacy SPT 4.1 17-column heartbeat CSVs)
+#if NET10_0_OR_GREATER
+    [System.Text.Json.Serialization.JsonPropertyName("coreclr_heap_mb")]
+#endif
     public double CoreClrHeapMb { get; set; } = -1.0;
+#if NET10_0_OR_GREATER
+    [System.Text.Json.Serialization.JsonPropertyName("il2cpp_pool_live")]
+#endif
     public int Il2CppPoolLive { get; set; } = -1;
 }
 
@@ -162,6 +168,7 @@ public sealed class TimelineEvent
 public sealed class SessionHistoryEntry
 {
     public string SessionId { get; set; } = string.Empty;
+    public int Pid { get; set; }
     public string Utc { get; set; } = string.Empty;
     public bool CleanExit { get; set; }
     public string EftVersion { get; set; } = string.Empty;
@@ -361,8 +368,17 @@ public sealed class MemorySummaryDto
     public int? DuplicateRtGroups { get; set; }
     public int? ActiveClothCount { get; set; }
     // SPT 5.0 IL2CPP + CoreCLR .NET 10 runtime memory metrics
+#if NET10_0_OR_GREATER
+    [System.Text.Json.Serialization.JsonPropertyName("coreclr_heap_mb")]
+#endif
     public double? CoreClrHeapMb { get; set; }
+#if NET10_0_OR_GREATER
+    [System.Text.Json.Serialization.JsonPropertyName("il2cpp_pool_live")]
+#endif
     public int? Il2CppPoolLive { get; set; }
+#if NET10_0_OR_GREATER
+    [System.Text.Json.Serialization.JsonPropertyName("il2cpp_pool_displaced")]
+#endif
     public int? Il2CppPoolDisplaced { get; set; }
     public int? ClassInjectorCount { get; set; }
 }

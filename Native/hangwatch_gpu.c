@@ -637,19 +637,24 @@ static void gpu_end_frame_slot_rt(void) {
 
 static void __stdcall odt_gpu_render_event(int event_id) {
     InterlockedIncrement(&g_gpu.in_render_cb);
+    int kind = event_id & GPU_EVT_MASK;
+    int ev_gen = (event_id & GPU_EVT_GEN_MASK) >> GPU_EVT_GEN_SHIFT;
+    int cur_gen = (int)(InterlockedCompareExchange(&g_gpu.probe_gen, 0, 0) & 0x0F);
+
     if (!InterlockedCompareExchange(&g_gpu.active, 0, 0) || !g_gpu.ctx) {
+        // If stopped mid-frame after FRAME_BEGIN, close the active disjoint query cleanly on RenderThread.
+        if (g_gpu.ctx && kind == GPU_EVT_FRAME_END && ev_gen == cur_gen && g_gpu.active_slot >= 0) {
+            gpu_end_frame_slot_rt();
+        }
         InterlockedDecrement(&g_gpu.in_render_cb);
         return;
     }
 
-    int ev_gen = (event_id & GPU_EVT_GEN_MASK) >> GPU_EVT_GEN_SHIFT;
-    int cur_gen = (int)(InterlockedCompareExchange(&g_gpu.probe_gen, 0, 0) & 0x0F);
     if (ev_gen != cur_gen) {
         InterlockedDecrement(&g_gpu.in_render_cb);
         return;
     }
 
-    int kind = event_id & GPU_EVT_MASK;
     int idx = event_id & GPU_EVT_PASS_MASK;
 
     if (kind == GPU_EVT_FRAME_BEGIN) {
@@ -798,9 +803,9 @@ ODT_EXPORT int __cdecl OdtGpu_StopProbe(void) {
     InterlockedExchange(&g_gpu.active, 0);
     gpu_uninstall_vtable_hooks_locked();
     int drained = gpu_drain_callbacks_locked(250u);
-    g_gpu.active_pass = -1;
-    g_gpu.active_slot = -1;
     if (drained) {
+        g_gpu.active_pass = -1;
+        g_gpu.active_slot = -1;
         gpu_release_ring_locked();
     }
     ReleaseSRWLockExclusive(&g_gpu.lock);
@@ -831,6 +836,14 @@ ODT_EXPORT int __cdecl OdtGpu_PollResultsJson(char **out_json) {
     *out_json = NULL;
 
     AcquireSRWLockExclusive(&g_gpu.lock);
+    // Drain RenderThread callbacks BEFORE reading accumulators when stopped so we never race RenderThread writes.
+    int is_active = (InterlockedCompareExchange(&g_gpu.active, 0, 0) != 0);
+    if (!is_active) {
+        if (!gpu_drain_callbacks_locked(250u)) {
+            ReleaseSRWLockExclusive(&g_gpu.lock);
+            return -3;
+        }
+    }
     // Do NOT call ID3D11DeviceContext::GetData from Unity's MainThread here (D3D11 ImmediateContext
     // is single-threaded to Unity's RenderThread; frames 0..N-4 were already retired on RenderThread).
 
@@ -872,7 +885,9 @@ ODT_EXPORT int __cdecl OdtGpu_PollResultsJson(char **out_json) {
     }
 
     jw_puts(&jw, "]}");
-    if (!InterlockedCompareExchange(&g_gpu.active, 0, 0) && gpu_drain_callbacks_locked(50u)) {
+    if (!is_active) {
+        g_gpu.active_pass = -1;
+        g_gpu.active_slot = -1;
         gpu_release_ring_locked();
     }
     ReleaseSRWLockExclusive(&g_gpu.lock);

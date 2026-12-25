@@ -37,7 +37,7 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
 
     public void Register(TelemetryRegistry registry)
     {
-        registry.RegisterAction("menu", "start_raid", ActionStartRaid, "location", "bot_amount", "difficulty", "side", "time", "bosses", "allow_locked");
+        registry.RegisterAction("menu", "start_raid", ActionStartRaid, "location", "bot_amount", "difficulty", "side", "time", "bosses", "allow_locked", "fika_host");
         registry.RegisterAction("menu", "select_character", ActionSelectCharacter, "mode");
     }
 
@@ -137,6 +137,21 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
 
     private object ActionStartRaid(JsonObject body)
     {
+        if (Il2CppSymbolResolver.IsHeadlessRuntime())
+        {
+            throw new InvalidOperationException(
+                "menu/start_raid is not supported under Fika.Headless (headless raids are initiated by FIKA clients/headless controller rather than TarkovApplication.OnReadyToStartMatchingAsync).");
+        }
+
+        var loadedPlugins = BepInEx.Unity.IL2CPP.IL2CPPChainloader.Instance?.Plugins;
+        bool hasFikaCore = loadedPlugins != null && loadedPlugins.ContainsKey("com.fika.core");
+        bool fikaHost = body.GetBool("fika_host") ?? false;
+        if (hasFikaCore && !fikaHost)
+        {
+            throw new InvalidOperationException(
+                "Fika.Core intercepts LocalGameMatching/LocalGameCreate and will hang if a raid is started without creating a FIKA match. Pass '\"fika_host\": true' to host a FIKA raid via FikaBackendUtils.CreateMatch, or launch from the FIKA UI.");
+        }
+
         if (Singleton<GameWorld>.Instantiated)
         {
             var gw = Singleton<GameWorld>.Instance;
@@ -274,14 +289,21 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
         }, mirrorEtw: true);
 
         // Fire-and-forget matching/loading; caller polls GET /status until in_raid == true.
-        Task matchingTask = app.OnReadyToStartMatchingAsync().AsManaged();
-        matchingTask.ContinueWith(t =>
+        if (hasFikaCore && fikaHost)
         {
-            if (t.IsFaulted)
+            StartFikaHostMatchAndRaid(loadedPlugins["com.fika.core"]?.Instance?.GetType().Assembly, app, rs);
+        }
+        else
+        {
+            Task matchingTask = app.OnReadyToStartMatchingAsync().AsManaged();
+            matchingTask.ContinueWith(t =>
             {
-                Plugin.Log?.LogError($"[ODT-Telemetry] menu/start_raid OnReadyToStartMatchingAsync faulted: {t.Exception}");
-            }
-        }, TaskScheduler.Default);
+                if (t.IsFaulted)
+                {
+                    Plugin.Log?.LogError($"[ODT-Telemetry] menu/start_raid OnReadyToStartMatchingAsync faulted: {t.Exception}");
+                }
+            }, TaskScheduler.Default);
+        }
 
         var notes = new List<string>
         {
@@ -292,6 +314,7 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
         return new
         {
             started = true,
+            fika_host = hasFikaCore && fikaHost,
             location = location.Id,
             location_name = location.Name,
             raid_mode = rs.RaidMode.ToString(),
@@ -304,6 +327,54 @@ internal sealed class MenuAutomationDomain : ITelemetryDomain
             random_time = taw.IsRandomTime,
             notes
         };
+    }
+
+    private static void StartFikaHostMatchAndRaid(System.Reflection.Assembly fikaAsm, TarkovApplication app, RaidSettings rs)
+    {
+        Type utilsType = fikaAsm?.GetType("Fika.Core.Main.Utils.FikaBackendUtils")
+            ?? throw new InvalidOperationException("Fika.Core is loaded but FikaBackendUtils was not found.");
+        var createMatch = utilsType.GetMethod(
+            "CreateMatch",
+            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static,
+            null,
+            new[] { typeof(string), typeof(string), typeof(RaidSettings) },
+            null)
+            ?? throw new InvalidOperationException("FikaBackendUtils.CreateMatch(string, string, RaidSettings) was not found.");
+
+        string profileId = null;
+        string pmcName = null;
+        try
+        {
+            var profProp = utilsType.GetProperty("Profile", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+            object prof = profProp?.GetValue(null);
+            profileId = prof?.GetType().GetProperty("ProfileId")?.GetValue(prof) as string;
+            var nameProp = utilsType.GetProperty("PMCName", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+            pmcName = nameProp?.GetValue(null) as string;
+        }
+        catch { }
+
+        if (string.IsNullOrWhiteSpace(profileId))
+            profileId = app.Session?.Profile?.Id ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(pmcName))
+            pmcName = app.Session?.Profile?.Nickname ?? "Host";
+
+        var createTask = createMatch.Invoke(null, new object[] { profileId, pmcName, rs }) as Task
+            ?? throw new InvalidOperationException("FikaBackendUtils.CreateMatch did not return a Task.");
+
+        _ = StartAfterFikaMatchAsync(createTask, app);
+    }
+
+    private static async Task StartAfterFikaMatchAsync(Task createTask, TarkovApplication app)
+    {
+        try
+        {
+            await createTask;
+            await app.OnReadyToStartMatchingAsync().AsManaged();
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log?.LogError($"[ODT-Telemetry] menu/start_raid (fika_host) faulted: {ex}");
+        }
     }
 
     private static LocationSettings.Location ResolveLocation(

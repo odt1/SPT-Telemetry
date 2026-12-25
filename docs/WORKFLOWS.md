@@ -174,7 +174,7 @@ Never trust "feels smoother" numbers. Always compare before/after builds or conf
    .\telem.exe logs path\to\CrashReport.zip --file tushonka
    .\telem.exe logs path\to\CrashReport.zip --file Player-prev
    ```
-   `telem crash` symbolizes `GameAssembly.dll+0xRVA` frames offline via `MethodAddressToToken.db` (or `methods.tsv`), resolves Windows/CoreCLR/native DLL PDBs via `dbghelp.dll`, disassembles the 32 bytes around `RIP` with `Iced`, reads `blackbox.bin` breadcrumbs, and checks Windows Event Log Display Event `4101` for GPU driver TDR resets within `+-10 min`.
+   `telem crash` symbolizes `GameAssembly.dll+0xRVA` frames offline via `MethodAddressToToken.db` (or `methods.tsv`), resolves Windows/CoreCLR/native DLL PDBs via `dbghelp.dll`, disassembles the 64 bytes around `RIP` with `Iced`, reads `blackbox_<pid>.bin` breadcrumbs, and checks Windows Event Log Display Event `4101` for GPU driver TDR resets within `+-10 min`.
 3. **If the game crashed before bundling**:
    ```powershell
    .\telem.exe harvest

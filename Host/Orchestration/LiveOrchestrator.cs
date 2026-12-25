@@ -774,25 +774,75 @@ internal static class LiveOrchestrator
         string referer,
         string secFetchSite,
         string contentType,
-        long contentLength)
+        long contentLength,
+        int expectedPort = 0,
+        bool hasEntityBody = false)
     {
         if (!isLoopback) return (403, "Forbidden: loopback only");
         if (!string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)) return (405, "Method Not Allowed");
         string path = (rawPath ?? string.Empty).Split('?')[0];
         if (!string.Equals(path, "/trigger", StringComparison.Ordinal)) return (404, "Not Found");
-        if (!string.IsNullOrEmpty(hostHeader))
+        if (string.IsNullOrWhiteSpace(hostHeader))
+            return (403, "Forbidden: missing Host header");
+
+        string trimmedHost = hostHeader.Trim();
+        string hostPart;
+        string portPart = null;
+        if (trimmedHost.StartsWith("[", StringComparison.Ordinal))
         {
-            string h = hostHeader.Split(':')[0].Trim();
-            if (!h.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) && !h.Equals("localhost", StringComparison.OrdinalIgnoreCase))
-                return (403, "Forbidden Host header");
+            int close = trimmedHost.IndexOf(']');
+            if (close <= 1) return (403, "Forbidden Host header");
+            hostPart = trimmedHost.Substring(1, close - 1);
+            if (close < trimmedHost.Length - 1)
+            {
+                if (trimmedHost[close + 1] != ':') return (403, "Forbidden Host header");
+                portPart = trimmedHost.Substring(close + 2);
+            }
         }
+        else
+        {
+            int colon = trimmedHost.IndexOf(':');
+            if (colon >= 0)
+            {
+                if (trimmedHost.IndexOf(':', colon + 1) >= 0) return (403, "Forbidden Host header");
+                hostPart = trimmedHost.Substring(0, colon);
+                portPart = trimmedHost.Substring(colon + 1);
+            }
+            else
+            {
+                hostPart = trimmedHost;
+            }
+        }
+
+        if (!hostPart.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            && !hostPart.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            && !hostPart.Equals("::1", StringComparison.Ordinal))
+        {
+            return (403, "Forbidden Host header");
+        }
+        if (expectedPort > 0)
+        {
+            if (portPart != null)
+            {
+                if (!int.TryParse(portPart, NumberStyles.None, CultureInfo.InvariantCulture, out int parsedPort)
+                    || parsedPort != expectedPort)
+                {
+                    return (403, "Forbidden Host port");
+                }
+            }
+            else if (expectedPort != 80)
+            {
+                return (403, "Forbidden Host port");
+            }
+        }
+
         if (!string.IsNullOrEmpty(origin) || !string.IsNullOrEmpty(referer))
             return (403, "Forbidden: browser cross-origin request blocked");
         if (!string.IsNullOrEmpty(secFetchSite) && !secFetchSite.Equals("none", StringComparison.OrdinalIgnoreCase))
             return (403, "Forbidden: browser Sec-Fetch-Site blocked");
         if (contentLength > 16384)
             return (413, "Request body too large");
-        if (contentLength > 0 && (string.IsNullOrEmpty(contentType) || contentType.IndexOf("application/json", StringComparison.OrdinalIgnoreCase) < 0))
+        if ((hasEntityBody || contentLength > 0) && (string.IsNullOrEmpty(contentType) || contentType.IndexOf("application/json", StringComparison.OrdinalIgnoreCase) < 0))
             return (415, "Unsupported Media Type: expected application/json");
         return (200, null);
     }
@@ -823,7 +873,9 @@ internal static class LiveOrchestrator
                 req.Headers["Referer"],
                 req.Headers["Sec-Fetch-Site"],
                 req.ContentType,
-                req.ContentLength64);
+                req.ContentLength64,
+                expectedPort: listenPort,
+                hasEntityBody: req.HasEntityBody);
 
             if (code != 200)
             {

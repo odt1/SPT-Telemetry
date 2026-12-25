@@ -351,7 +351,7 @@ function renderStaticChrome(){
 
   let vHtml = "";
   if(sys.engine_fixes_disabled_all){
-    vHtml += `<div class="warn-banner"><strong>WARNING:</strong> EngineFixes <code>Disable all fixes (A/B test)</code> is currently ON. Performance numbers in this capture do not include EngineFixes optimizations.</div>`;
+    vHtml += `<div class="warn-banner"><strong>WARNING:</strong> EngineFixes optimizations are currently disabled (<code>Master Enabled = OFF</code> in 5.0, or <code>Disable all fixes (A/B test) = ON</code> in 4.1). Performance numbers in this capture do not include EngineFixes optimizations.</div>`;
   }
   vHtml += `<div class="verdict ${vCls}">
     <div>
@@ -562,7 +562,8 @@ function renderContent(){
       <div class="kv"><span class="k" title="Median (p50) and 5% worst (p95) frame rates over the capture window">FPS (Median / 95th)</span><span class="v">${fmt(fr.fps_p50)} / ${fmt(fr.fps_p95)} FPS</span></div>
       <div class="kv"><span class="k" title="Lower is smoother. p95 shows choppy frames; max shows the single worst stall">Frametime (p50 / p95 / Max)</span><span class="v">${fmt(fr.p50_dt_ms,2)} / ${fmt(fr.p95_dt_ms,2)} / <span class="${(fr.max_dt_ms||0)>=250?"v-bad":((fr.max_dt_ms||0)>=50?"v-warn":"")}">${fmt(fr.max_dt_ms,1)} ms</span></span></div>
       <div class="kv"><span class="k" title="Unity PlayerLoop average time: Update (scripts/AI), PreLate (animators), PostLate (rendering), PresentWait (GPU/vsync wait)">Stages (Upd / Pre / Post / Wait)</span><span class="v">${fmt(fr.stage_update_mean_ms,2)} / ${fmt(fr.stage_prelate_mean_ms,2)} / ${fmt(fr.stage_postlate_mean_ms,2)} / ${fmt(fr.stage_present_wait_mean_ms,2)} ms</span></div>
-      <div class="kv"><span class="k" title="Garbage-collection pauses, >2s gameplay freezes, and >250ms hitches">GC / Freezes / Hitches</span><span class="v">${fr.gc_gen0_frames||0} GC | <span class="${(D.gameplay_freezes||0)>0?"v-bad":"v-ok"}">${D.gameplay_freezes||0} freezes</span> | ${D.sampled_hitches||0} hitches</span></div>
+      <div class="kv"><span class="k" title="Garbage-collection pauses, >2s gameplay freezes (plus loading stalls), and >250ms hitches (gameplay + loading)">GC / Freezes / Hitches</span><span class="v">${fr.gc_gen0_frames||0} GC | <span class="${(D.gameplay_freezes||0)>0?"v-bad":"v-ok"}">${D.gameplay_freezes||0} freezes${(D.loading_stalls||0)>0?" (+"+D.loading_stalls+" load)":""}</span> | ${(D.gameplay_hitches||0)+(D.loading_hitches||0) > 0 ? `${D.gameplay_hitches||0} hitches${(D.loading_hitches||0)>0?" (+"+D.loading_hitches+" load)":""}` : `${D.sampled_hitches||0} hitches`}</span></div>
+      ${D.present_mon && D.present_mon.frames > 0 ? `<div class="kv"><span class="k" title="PresentMon hardware presentation pacing and CPU/GPU busy split">PresentMon (${D.present_mon.frames}f)</span><span class="v">${fmt(D.present_mon.fps_p50)} FPS | CPU ${fmt(D.present_mon.cpu_busy_p50_ms,2)} / GPU ${fmt(D.present_mon.gpu_busy_p50_ms,2)} ms${D.present_mon.bottleneck_hint?" ("+esc(D.present_mon.bottleneck_hint)+")":""}</span></div>`:""}
       ${fr.scoped_split?`<div class="kv"><span class="k">Scoped vs Unscoped</span><span class="v">${fmt(fr.scoped_split.unscoped_p50_ms,2)} -> ${fmt(fr.scoped_split.scoped_p50_ms,2)} ms (${fr.scoped_split.delta_p50_ms>=0?"+":""}${fmt(fr.scoped_split.delta_p50_ms,2)} ms)</span></div>`:""}
       ${(fr.draw_calls_mean!=null&&fr.draw_calls_mean>=0)?`<div class="kv"><span class="k">Mean Draw Calls</span><span class="v">${fmt(fr.draw_calls_mean,0)}</span></div>`:((fr.setpass_mean!=null&&fr.setpass_mean>=0)?`<div class="kv"><span class="k" title="Unity 6 Release fallback when Draw Calls counter is unavailable">Mean SetPass Calls</span><span class="v">${fmt(fr.setpass_mean,0)}</span></div>`:"")}
     </div>
@@ -938,7 +939,13 @@ function renderContent(){
   if(btnScale) btnScale.onclick = () => { state.chartAutoScale = !state.chartAutoScale; renderContent(); };
   document.querySelectorAll("[data-hb]").forEach(b => b.onclick = () => { state.hbMetric = b.dataset.hb; renderContent(); });
 
-  // Draw interactive charts
+  drawCharts();
+}
+
+function drawCharts(){
+  const fr = D.frames || {};
+  const hasDt = (D.chart_time_s||[]).length > 1;
+  const hasHb = (D.session_heartbeat||[]).length > 1;
   if(hasDt){
     const autoCeil = Math.max((fr.p95_dt_ms || 16) * 2.6, 35);
     drawInteractiveChart("dtChart", "dtTip", D.chart_time_s, [
@@ -969,7 +976,7 @@ document.getElementById("searchInput").oninput = e => {
   renderContent();
 };
 window.addEventListener("resize", () => {
-  if((D.chart_time_s||[]).length > 1 || (D.session_heartbeat||[]).length > 1) renderContent();
+  if((D.chart_time_s||[]).length > 1 || (D.session_heartbeat||[]).length > 1) drawCharts();
 });
 
 renderStaticChrome();

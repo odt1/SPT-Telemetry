@@ -92,7 +92,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 frame = Time.frameCount,
                 name = victim.Profile?.Nickname ?? victim.name,
                 profile_id = victim.ProfileId,
-                is_ai = victim.IsAI,
+                is_ai = IsPlayerAiOrFikaObservedAi(victim),
                 role = victim.Profile?.Info?.Settings?.Role.ToString(),
                 pos = new { x = Math.Round(pos.x, 2), y = Math.Round(pos.y, 2), z = Math.Round(pos.z, 2) },
                 damage_type = damageInfo != null ? damageInfo.DamageType.ToString() : "Unknown",
@@ -221,6 +221,10 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 try { isYourPlayer = ip.IsYourPlayer; } catch { continue; }
                 if (isYourPlayer) continue;
 
+                // On FIKA Coop clients, exclude human teammates from bot counters while accurately
+                // recognizing FikaPlayer.IsObservedAI bots whose native EFT Player.IsAI is false.
+                if (!IsObservedAiOrBot(ip)) continue;
+
                 bool isAlive = true;
                 try { if (ip.HealthController != null) isAlive = ip.HealthController.IsAlive; } catch { continue; }
                 if (!isAlive) continue;
@@ -231,7 +235,10 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 obsAlive++;
                 if (hasRefPos)
                 {
-                    float sqrDist = (pos - refPos).sqrMagnitude;
+                    float dx = pos.x - refPos.x;
+                    float dy = pos.y - refPos.y;
+                    float dz = pos.z - refPos.z;
+                    float sqrDist = dx * dx + dy * dy + dz * dz;
                     if (sqrDist <= 900f) obs30++;
                     if (sqrDist <= 6400f) obs80++;
                 }
@@ -242,7 +249,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 {
                     vis = GeometryUtility.TestPlanesAABB(
                         EnsureFrustumPlanes(),
-                        new Bounds(pos + new Vector3(0f, 0.9f, 0f), new Vector3(0.8f, 1.8f, 0.8f)));
+                        new Bounds(new Vector3 { x = pos.x, y = pos.y + 0.9f, z = pos.z }, new Vector3 { x = 0.8f, y = 1.8f, z = 0.8f }));
                 }
                 if (vis) obsVisible++;
             }
@@ -276,11 +283,14 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             Vector3 pos = player.Position;
             if (hasRefPos)
             {
-                float sqrDist = (pos - refPos).sqrMagnitude;
+                float dx = pos.x - refPos.x;
+                float dy = pos.y - refPos.y;
+                float dz = pos.z - refPos.z;
+                float sqrDist = dx * dx + dy * dy + dz * dz;
                 if (sqrDist <= 900f) within30++;
                 if (sqrDist <= 6400f) within80++;
             }
-            if (CheckBotVisible(player, pos, hasCam, out _, out _)) visible++;
+            if (CheckBotVisible(player, pos, hasCam, out _, out _, computeFrustumWhenHasSkin: false)) visible++;
 
             IAnimator bodyAnim = GetSafeBodyAnimator(player);
             if (bodyAnim != null && bodyAnim.enabled) animActive++;
@@ -382,6 +392,14 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
 
     private object ActionClearBots(JsonObject body)
     {
+        bool forceDesync = body.GetBool("force_desync") ?? false;
+        if (!forceDesync && TryGetFikaConnectedPeerCount(out int humanPlayers, out bool isHeadless)
+            && ((isHeadless && humanPlayers > 0) || (!isHeadless && humanPlayers > 1)))
+        {
+            throw new InvalidOperationException(
+                $"Refusing bots/clear while {humanPlayers} FIKA human player(s) are in raid because direct BotDespawn bypasses HostGameController.DespawnBot and leaves ghost ObservedPlayers on peers. Pass '\"force_desync\": true' to override.");
+        }
+
         BotsController botsController = GetBotsController();
         if (botsController == null || botsController.Bots == null)
         {
@@ -852,8 +870,7 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
             try { if (ip.HealthController != null) isAlive = ip.HealthController.IsAlive; } catch { }
             if (isAlive) aliveCount++;
 
-            bool isAi = false;
-            try { isAi = ip.IsAI; } catch { }
+            bool isAi = IsObservedAiOrBot(ip);
             if (isAi) aiCount++;
             else humanPeerCount++;
 
@@ -1117,6 +1134,113 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         if (_aiCorePatch != null) { try { _aiCorePatch.Disable(); } catch { } _aiCorePatch = null; }
     }
 
+    // --- FIKA 5.0 Optional Reflection Bridge (zero compile-time dependency on Fika.Core) ---
+
+    private static bool _fikaReflectChecked;
+    private static Type _fikaPlayerType;
+    private static MethodInfo _tryCastFikaPlayer;
+    private static FieldInfo _fikaIsObservedAiField;
+    private static PropertyInfo _fikaIsObservedAiProp;
+    private static Type _fikaCoopHandlerType;
+    private static MethodInfo _fikaTryGetCoopHandler;
+    private static PropertyInfo _fikaHumanPlayersProp;
+
+    private static void EnsureFikaReflectionResolved()
+    {
+        if (_fikaReflectChecked) return;
+        try
+        {
+            var plugins = BepInEx.Unity.IL2CPP.IL2CPPChainloader.Instance?.Plugins;
+            if (plugins == null || !plugins.TryGetValue("com.fika.core", out var info))
+            {
+                if (plugins != null && plugins.Count > 0) _fikaReflectChecked = true;
+                return;
+            }
+            _fikaReflectChecked = true;
+            Assembly fikaAsm = info?.Instance?.GetType().Assembly;
+            if (fikaAsm == null) return;
+
+            _fikaPlayerType = fikaAsm.GetType("Fika.Core.Main.Players.FikaPlayer");
+            if (_fikaPlayerType != null)
+            {
+                _fikaIsObservedAiField = _fikaPlayerType.GetField("IsObservedAI", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _fikaIsObservedAiProp = _fikaPlayerType.GetProperty("IsObservedAI", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                var openTryCast = typeof(Il2CppObjectBase).GetMethod(nameof(Il2CppObjectBase.TryCast), BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (openTryCast != null)
+                    _tryCastFikaPlayer = openTryCast.MakeGenericMethod(_fikaPlayerType);
+            }
+
+            _fikaCoopHandlerType = fikaAsm.GetType("Fika.Core.Main.Components.CoopHandler");
+            if (_fikaCoopHandlerType != null)
+            {
+                _fikaTryGetCoopHandler = _fikaCoopHandlerType.GetMethod("TryGetCoopHandler", BindingFlags.Public | BindingFlags.Static);
+                _fikaHumanPlayersProp = _fikaCoopHandlerType.GetProperty("HumanPlayers", BindingFlags.Public | BindingFlags.Instance);
+            }
+        }
+        catch { }
+    }
+
+    internal static bool TryGetFikaConnectedPeerCount(out int humanPlayers, out bool isHeadless)
+    {
+        humanPlayers = 0;
+        isHeadless = Il2CppSymbolResolver.IsHeadlessRuntime();
+        EnsureFikaReflectionResolved();
+        if (_fikaTryGetCoopHandler == null || _fikaHumanPlayersProp == null) return false;
+        try
+        {
+            object[] args = new object[1];
+            if (_fikaTryGetCoopHandler.Invoke(null, args) is bool ok && ok && args[0] != null)
+            {
+                if (_fikaHumanPlayersProp.GetValue(args[0]) is System.Collections.ICollection col)
+                {
+                    humanPlayers = col.Count;
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool TryReadFikaObservedAi(Il2CppObjectBase obj)
+    {
+        if (obj == null) return false;
+        EnsureFikaReflectionResolved();
+        if (_fikaPlayerType == null || (_fikaIsObservedAiField == null && _fikaIsObservedAiProp == null))
+            return false;
+        try
+        {
+            object fikaObj = _fikaPlayerType.IsInstanceOfType(obj)
+                ? (object)obj
+                : _tryCastFikaPlayer?.Invoke(obj, null);
+            if (fikaObj == null) return false;
+            if (_fikaIsObservedAiField != null)
+                return _fikaIsObservedAiField.GetValue(fikaObj) is bool fb && fb;
+            if (_fikaIsObservedAiProp != null)
+                return _fikaIsObservedAiProp.GetValue(fikaObj) is bool pb && pb;
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool IsPlayerAiOrFikaObservedAi(Player p)
+    {
+        if (p == null) return false;
+        try { if (p.IsAI) return true; } catch { }
+        return TryReadFikaObservedAi(p);
+    }
+
+    private static bool IsObservedAiOrBot(IPlayer ip)
+    {
+        if (ip == null) return false;
+        try { if (ip.IsAI) return true; } catch { }
+        if (TryReadFikaObservedAi(ip as Il2CppObjectBase)) return true;
+        // On non-FIKA clients without BotsController (e.g. EFT NextObservedPlayer in singleplayer), keep true fallback only when FIKA is absent.
+        var plugins = BepInEx.Unity.IL2CPP.IL2CPPChainloader.Instance?.Plugins;
+        bool hasFika = plugins != null && plugins.ContainsKey("com.fika.core");
+        return !hasFika;
+    }
+
     // --- Helpers ---
 
     private static BotsController GetBotsController()
@@ -1129,12 +1253,8 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
         return botGame.BotsController;
     }
 
-    private bool CheckBotVisible(Player player, Vector3 pos, bool hasCam, out bool inFrustum, out bool rendererVisible)
+    private bool CheckBotVisible(Player player, Vector3 pos, bool hasCam, out bool inFrustum, out bool rendererVisible, bool computeFrustumWhenHasSkin = true)
     {
-        inFrustum = hasCam && GeometryUtility.TestPlanesAABB(
-            EnsureFrustumPlanes(),
-            new Bounds(pos + new Vector3(0f, 0.9f, 0f), new Vector3(0.8f, 1.8f, 0.8f)));
-
         rendererVisible = false;
         bool hasAnySkin = false;
         PlayerBody body = player.PlayerBody;
@@ -1161,6 +1281,16 @@ internal sealed class BotsDomain : ITelemetryDomain, IMutatorHandler
                 if (rendererVisible) break;
             }
         }
+
+        if (hasAnySkin && !computeFrustumWhenHasSkin)
+        {
+            inFrustum = rendererVisible;
+            return rendererVisible;
+        }
+
+        inFrustum = hasCam && GeometryUtility.TestPlanesAABB(
+            EnsureFrustumPlanes(),
+            new Bounds(new Vector3 { x = pos.x, y = pos.y + 0.9f, z = pos.z }, new Vector3 { x = 0.8f, y = 1.8f, z = 0.8f }));
 
         return hasAnySkin ? rendererVisible : inFrustum;
     }

@@ -37,6 +37,7 @@ public sealed class ModRequirement
 public sealed class ConfigPredicate
 {
     public string GuidContains { get; set; } = string.Empty;
+    public string SectionContains { get; set; } = string.Empty;
     public string KeyContains { get; set; } = string.Empty;
     public string ExpectedValue { get; set; }
     public string NotValue { get; set; }
@@ -136,8 +137,9 @@ public static class KnownIssuesEngine
         var allCfgs = summary.Configs ?? new List<ConfigEntryDto>();
         var telemReplayKey = allCfgs.FirstOrDefault(c =>
             (c.Guid ?? string.Empty).IndexOf("odt.telemetry", StringComparison.OrdinalIgnoreCase) >= 0
-            && ((c.Key ?? string.Empty).IndexOf("replay", StringComparison.OrdinalIgnoreCase) >= 0
-                || (c.Key ?? string.Empty).IndexOf("flush", StringComparison.OrdinalIgnoreCase) >= 0));
+            && (string.Equals((c.Key ?? string.Empty).Trim(), "Flush Instant Replay", StringComparison.OrdinalIgnoreCase)
+                || ((c.Section ?? string.Empty).IndexOf("hotkey", StringComparison.OrdinalIgnoreCase) >= 0
+                    && (c.Key ?? string.Empty).IndexOf("replay", StringComparison.OrdinalIgnoreCase) >= 0)));
         bool telemUsesF10 = telemReplayKey == null
             || string.IsNullOrWhiteSpace(telemReplayKey.Value)
             || Regex.IsMatch(telemReplayKey.Value, @"\bF10\b", RegexOptions.IgnoreCase);
@@ -436,6 +438,7 @@ public static class KnownIssuesEngine
         {
             var entry = configs.FirstOrDefault(c =>
                 (string.IsNullOrEmpty(chk.GuidContains) || (c.Guid ?? string.Empty).IndexOf(chk.GuidContains, StringComparison.OrdinalIgnoreCase) >= 0 || (c.PluginName ?? string.Empty).IndexOf(chk.GuidContains, StringComparison.OrdinalIgnoreCase) >= 0)
+                && (string.IsNullOrEmpty(chk.SectionContains) || (c.Section ?? string.Empty).IndexOf(chk.SectionContains, StringComparison.OrdinalIgnoreCase) >= 0)
                 && (string.IsNullOrEmpty(chk.KeyContains) || (c.Key ?? string.Empty).IndexOf(chk.KeyContains, StringComparison.OrdinalIgnoreCase) >= 0));
 
             if (entry == null)

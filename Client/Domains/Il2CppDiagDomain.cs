@@ -893,7 +893,15 @@ internal sealed class Il2CppDiagDomain : ITelemetryDomain
                         var fi = new FileInfo(candidate);
                         mainBytes = fi.Length;
                         using var fs = new FileStream(candidate, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        const long maxTailBytes = 256L * 1024L;
+                        bool sought = false;
+                        if (fs.Length > maxTailBytes)
+                        {
+                            fs.Seek(-maxTailBytes, SeekOrigin.End);
+                            sought = true;
+                        }
                         using var sr = new StreamReader(fs);
+                        if (sought) sr.ReadLine(); // discard partial leading line after seek
                         var ring = new Queue<string>(12);
                         string line;
                         while ((line = sr.ReadLine()) != null)

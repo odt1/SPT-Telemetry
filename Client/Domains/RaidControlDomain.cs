@@ -24,7 +24,6 @@ internal sealed class RaidControlDomain : ITelemetryDomain
 {
     private static volatile bool _freezeInput;
     private InputManagerUpdateBlockPatch _updateBlockPatch;
-    private InputManagerFixedUpdateBlockPatch _fixedUpdateBlockPatch;
     private bool _inputBlockerInstalled;
     private bool _wasInRaid;
 
@@ -40,28 +39,10 @@ internal sealed class RaidControlDomain : ITelemetryDomain
     }
 
     internal static bool IsHeadlessRuntime()
-    {
-        try
-        {
-            return Application.isBatchMode || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+        => Il2CppSymbolResolver.IsHeadlessRuntime();
 
     internal static bool IsGameWorldInRaid(GameWorld gw)
-    {
-        if (gw == null || gw.TryCast<HideoutGameWorld>() != null) return false;
-        if (gw.MainPlayer != null) return true;
-        if (IsHeadlessRuntime())
-        {
-            if (gw.RegisteredPlayers != null && gw.RegisteredPlayers.Count > 0) return true;
-            if (gw.AllAlivePlayersList != null && gw.AllAlivePlayersList.Count > 0) return true;
-        }
-        return false;
-    }
+        => Il2CppSymbolResolver.IsGameWorldInRaid(gw);
 
     public void OnTick2Hz(ref WorldScalars scalars)
     {
@@ -138,12 +119,6 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             try { _updateBlockPatch.Disable(); }
             catch (Exception ex) { Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed disabling InputManager.Update freeze patch: {ex.Message}"); }
             _updateBlockPatch = null;
-        }
-        if (_fixedUpdateBlockPatch != null)
-        {
-            try { _fixedUpdateBlockPatch.Disable(); }
-            catch (Exception ex) { Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed disabling InputManager.FixedUpdate freeze patch: {ex.Message}"); }
-            _fixedUpdateBlockPatch = null;
         }
         _inputBlockerInstalled = false;
     }
@@ -235,17 +210,6 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         private static bool Prefix() => !_freezeInput;
     }
 
-    private sealed class InputManagerFixedUpdateBlockPatch : ModulePatch
-    {
-        protected override MethodBase GetTargetMethod()
-        {
-            return typeof(InputManager).GetMethod("FixedUpdate", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-        }
-
-        [PatchPrefix]
-        private static bool Prefix() => !_freezeInput;
-    }
-
     private Exception EnsureInputBlockerInstalled()
     {
         if (_inputBlockerInstalled) return null;
@@ -254,19 +218,8 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         {
             _updateBlockPatch = new InputManagerUpdateBlockPatch();
             _updateBlockPatch.Enable();
-            try
-            {
-                _fixedUpdateBlockPatch = new InputManagerFixedUpdateBlockPatch();
-                _fixedUpdateBlockPatch.Enable();
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogDebug($"[ODT-Telemetry] Optional InputManager.FixedUpdate freeze patch skipped: {ex.Message}");
-                _fixedUpdateBlockPatch = null;
-            }
             _inputBlockerInstalled = true;
-            Plugin.Log?.LogDebug("[ODT-Telemetry] Input blocker installed via ModulePatch on InputManager.Update" +
-                (_fixedUpdateBlockPatch != null ? " + FixedUpdate" : string.Empty));
+            Plugin.Log?.LogDebug("[ODT-Telemetry] Input blocker installed via ModulePatch on InputManager.Update");
             return null;
         }
         catch (Exception ex)
@@ -325,7 +278,17 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         string path = PosesFilePath;
         string dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        File.WriteAllText(path, TelemetryJson.SerializeIndented(poses), new UTF8Encoding(false));
+        string tmp = $"{path}.{Environment.ProcessId}.tmp";
+        try
+        {
+            File.WriteAllText(tmp, TelemetryJson.SerializeIndented(poses), new UTF8Encoding(false));
+            RingRecorder.ReplaceFileAtomic(tmp, path);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
     }
 
     private object ActionPose(JsonObject body)
@@ -696,6 +659,15 @@ internal sealed class RaidControlDomain : ITelemetryDomain
             throw new InvalidOperationException($"Cannot leave raid: raid is already {game.Status}.");
         }
 
+        bool isHeadless = IsHeadlessRuntime();
+        bool forceDisconnectPeers = body.GetBool("force_disconnect_peers") ?? false;
+        if (!forceDisconnectPeers && BotsDomain.TryGetFikaConnectedPeerCount(out int fikaHumans, out bool fikaHeadless)
+            && ((fikaHeadless && fikaHumans > 0) || (!fikaHeadless && fikaHumans > 1)))
+        {
+            throw new InvalidOperationException(
+                $"Refusing menu/leave_raid while {fikaHumans} FIKA human player(s) are connected to this raid (stopping the host disconnects peers). Pass '\"force_disconnect_peers\": true' to override.");
+        }
+
         string profileId = game.ProfileId;
         if (string.IsNullOrEmpty(profileId) && Singleton<GameWorld>.Instantiated)
         {
@@ -708,7 +680,14 @@ internal sealed class RaidControlDomain : ITelemetryDomain
         }
         if (string.IsNullOrEmpty(profileId))
         {
-            throw new InvalidOperationException("Could not resolve active ProfileId to stop raid.");
+            if (isHeadless)
+            {
+                profileId = string.Empty; // Fika HeadlessGame.Stop accepts empty/null profileId
+            }
+            else
+            {
+                throw new InvalidOperationException("Could not resolve active ProfileId to stop raid.");
+            }
         }
 
         string statusStr = body.GetString("exit_status");

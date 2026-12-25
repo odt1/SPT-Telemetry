@@ -1144,8 +1144,8 @@ CORE DOMAIN
                           {"op":"set_member","type":"...","member":"...","value":...,"instance_id":0}
                         Batched (up to 64 queries in one round-trip):
                           {"queries":[{"id":"q1","op":"get_member","type":"...","member":"..."}, ...]}
-  core/screenshot       Capture a PNG screenshot from the live game viewport.
-                        Body: {"path":"C:\\Temp\\shot.png","super_size":1}
+  core/screenshot       Capture a PNG screenshot from the live game viewport (confined to captures/).
+                        Body: {"path":"shot.png","super_size":1}
   core/modprofiler      Toggle ModProfiler headless capture mode if ModProfiler is installed.
                         Body: {"headless":true}
 

@@ -17,6 +17,26 @@
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
 
+  <Target Name="GeneratePreloaderInfo" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_PreloaderVersion>$([System.Text.RegularExpressions.Regex]::Replace('$(Version)', '[-+].*$', ''))</_PreloaderVersion>
+      <_PreloaderInfoFile>$(IntermediateOutputPath)PreloaderInfo.g.cs</_PreloaderInfoFile>
+    </PropertyGroup>
+    <ItemGroup>
+      <_PreloaderInfoLine Include="// &lt;auto-generated&gt; from Directory.Build.props. Do not edit." />
+      <_PreloaderInfoLine Include="namespace $(RootNamespace)%3B" />
+      <_PreloaderInfoLine Include="internal static class PreloaderInfo" />
+      <_PreloaderInfoLine Include="{" />
+      <_PreloaderInfoLine Include="    public const string Version = &quot;$(_PreloaderVersion)&quot;%3B" />
+      <_PreloaderInfoLine Include="}" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_PreloaderInfoFile)" Lines="@(_PreloaderInfoLine)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(_PreloaderInfoFile)" />
+      <FileWrites Include="$(_PreloaderInfoFile)" />
+    </ItemGroup>
+  </Target>
+
   <ItemGroup Condition="'$(SptUseLocalRefs)' != 'true'">
     <PackageReference Include="BepInEx.Preloader.Core" Version="$(SptBepInExVersion)" IncludeAssets="compile" PrivateAssets="all" />
   </ItemGroup>

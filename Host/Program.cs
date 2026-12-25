@@ -490,12 +490,21 @@ internal static class Program
         if (!string.IsNullOrEmpty(guid)) qs.Add($"guid={Uri.EscapeDataString(guid)}");
         if (!string.IsNullOrEmpty(section)) qs.Add($"section={Uri.EscapeDataString(section)}");
         if (changedOnly) qs.Add("changed_only=true");
-        for (int i = 0; i < args.Length - 1; i++)
+        for (int i = 0; i < args.Length; i++)
         {
-            if (args[i] == "--param")
+            string kv = null;
+            if (args[i] == "--param" && i + 1 < args.Length)
             {
-                int eq = args[i + 1].IndexOf('=');
-                if (eq > 0) qs.Add($"{Uri.EscapeDataString(args[i + 1].Substring(0, eq))}={Uri.EscapeDataString(args[i + 1].Substring(eq + 1))}");
+                kv = args[++i];
+            }
+            else if (args[i].StartsWith("--param=", StringComparison.Ordinal))
+            {
+                kv = args[i].Substring("--param=".Length);
+            }
+            if (!string.IsNullOrEmpty(kv))
+            {
+                int eq = kv.IndexOf('=');
+                if (eq > 0) qs.Add($"{Uri.EscapeDataString(kv.Substring(0, eq))}={Uri.EscapeDataString(kv.Substring(eq + 1))}");
             }
         }
         string querySuffix = qs.Count > 0 ? "?" + string.Join("&", qs) : string.Empty;
@@ -1593,13 +1602,20 @@ internal static class Program
                 sb.AppendLine();
                 sb.AppendLine($"## `{lbl}`");
                 if (s.TryGetProperty("orig_bytes", out var ob))
-                    sb.AppendLine($"- **Bytes**: `{ob.GetString()}` (cave `{s.GetProperty("cave").GetString()}`)");
+                {
+                    string caveStr = s.TryGetProperty("cave", out var cvEl) && cvEl.ValueKind == JsonValueKind.String ? cvEl.GetString() : "?";
+                    sb.AppendLine($"- **Bytes**: `{ob.GetString()}` (cave `{caveStr}`)");
+                }
 
                 if (s.TryGetProperty("threads", out var ths) && ths.ValueKind == JsonValueKind.Array && ths.GetArrayLength() > 0)
                 {
                     var tp = new List<string>();
                     foreach (var th in ths.EnumerateArray())
-                        tp.Add($"TID {th.GetProperty("tid").GetInt32()}: {th.GetProperty("calls").GetInt64():N0}");
+                    {
+                        int tid = th.TryGetProperty("tid", out var tidEl) && tidEl.TryGetInt32(out int tv) ? tv : 0;
+                        long tCalls = th.TryGetProperty("calls", out var tcEl) && tcEl.TryGetInt64(out long tcv) ? tcv : 0;
+                        tp.Add($"TID {tid}: {tCalls:N0}");
+                    }
                     sb.AppendLine($"- **Threads**: {string.Join(", ", tp)}");
                 }
 
@@ -1983,8 +1999,19 @@ internal static class Program
             "--assembly", "-a", "--namespace", "-n", "--search", "-s"
         };
         if (jsonTakesValue) optsWithVal.Add("--json");
+        bool afterDashDash = false;
         for (int i = 0; i < args.Length; i++)
         {
+            if (afterDashDash)
+            {
+                list.Add(args[i]);
+                continue;
+            }
+            if (args[i] == "--")
+            {
+                afterDashDash = true;
+                continue;
+            }
             if (args[i].StartsWith("-", StringComparison.Ordinal))
             {
                 if (!args[i].Contains('=') && optsWithVal.Contains(args[i])) i++;

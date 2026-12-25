@@ -169,7 +169,7 @@ internal static class LiveInspector
                 continue;
             }
 
-            GameObject go = obj as GameObject ?? (obj as Component)?.gameObject;
+            GameObject go = obj.TryCast<GameObject>() ?? obj.TryCast<Component>()?.gameObject;
             string objScene = go != null && go.scene.IsValid() ? go.scene.name : null;
             if (!string.IsNullOrEmpty(sceneFilter) &&
                 (string.IsNullOrEmpty(objScene) || objScene.IndexOf(sceneFilter, StringComparison.OrdinalIgnoreCase) < 0))
@@ -180,8 +180,8 @@ internal static class LiveInspector
             totalMatched++;
             if (results.Count >= maxResults) continue;
 
-            Behaviour beh = obj as Behaviour;
-            Renderer rend = obj as Renderer;
+            Behaviour beh = obj.TryCast<Behaviour>();
+            Renderer rend = obj.TryCast<Renderer>();
 
             results.Add(new
             {
@@ -309,6 +309,28 @@ internal static class LiveInspector
         };
     }
 
+    private static void EnsureInspectWriteAllowed(Type rootType, Type currentType, object current, MemberInfo leafMember)
+    {
+        Assembly telemetryAsm = typeof(Plugin).Assembly;
+        if (rootType?.Assembly == telemetryAsm
+            || currentType?.Assembly == telemetryAsm
+            || leafMember?.DeclaringType?.Assembly == telemetryAsm)
+        {
+            throw new UnauthorizedAccessException(
+                "Mutating ODT-Telemetry internal fields/properties via core/inspect set_member is forbidden (prevents triple-gate self-escalation).");
+        }
+
+        if (current is BepInEx.Configuration.ConfigEntryBase ceb)
+        {
+            CoreDomain.EnsureConfigMutationAllowed(ceb.ConfigFile, ceb);
+        }
+        else if (current is BepInEx.Configuration.ConfigFile cf && ReferenceEquals(cf, Plugin.Instance?.Config))
+        {
+            throw new UnauthorizedAccessException(
+                "Mutating ODT-Telemetry's ConfigFile directly via core/inspect set_member is forbidden.");
+        }
+    }
+
     private static object InspectSetMember(JsonObject body)
     {
         string typeName = body.GetString("type");
@@ -316,16 +338,18 @@ internal static class LiveInspector
         string sceneFilter = body.GetString("scene");
         int? instanceId = body.GetInt("instance_id");
         string memberPath = body.GetString("member");
-        JsonNode valueToken = body.GetNode("value");
+        bool hasValue = body.TryGetNode("value", out JsonNode valueToken);
 
         if (string.IsNullOrWhiteSpace(memberPath))
             throw new ArgumentException("core/inspect set_member requires 'member'.");
-        if (valueToken == null)
+        if (!hasValue)
             throw new ArgumentException("core/inspect set_member requires 'value'.");
 
         bool scanAll = body.GetBool("scan_all") ?? false;
         SplitImplicitMemberChain(ref typeName, ref memberPath);
         ResolveInspectRoot(typeName, path, sceneFilter, instanceId, scanAll, out object rootInstance, out Type rootType, out string targetLabel);
+
+        EnsureInspectWriteAllowed(rootType, rootType, rootInstance, null);
 
         var tokens = ParseMemberPath(memberPath);
         if (tokens.Count == 0 || tokens[tokens.Count - 1].IsIndex)
@@ -353,6 +377,7 @@ internal static class LiveInspector
                     SuggestMembers(currentType, tok.Name, current == null));
             }
 
+            next = UnwrapIl2CppObject(next);
             if (next == null || IsDestroyedUnityObject(next, out _))
                 throw new NullReferenceException($"Intermediate member '{tok.Raw}' in '{memberPath}' is null or destroyed.");
 
@@ -366,6 +391,7 @@ internal static class LiveInspector
             });
             current = next;
             currentType = next.GetType();
+            EnsureInspectWriteAllowed(rootType, currentType, current, null);
         }
 
         string leaf = tokens[tokens.Count - 1].Name;
@@ -378,6 +404,7 @@ internal static class LiveInspector
         var prop = FindPropertyInHierarchy(currentType, leaf, flags);
         if (prop != null && prop.CanWrite && prop.GetIndexParameters().Length == 0)
         {
+            EnsureInspectWriteAllowed(rootType, currentType, current, prop);
             object oldVal = prop.CanRead ? prop.GetValue(current) : null;
             object converted = CoreDomain.ConvertTokenToType(valueToken, prop.PropertyType);
             prop.SetValue(current, converted);
@@ -398,6 +425,7 @@ internal static class LiveInspector
         var field = FindFieldInHierarchy(currentType, leaf, flags);
         if (field != null && !field.IsInitOnly && !field.IsLiteral)
         {
+            EnsureInspectWriteAllowed(rootType, currentType, current, field);
             object oldVal = field.GetValue(current);
             object converted = CoreDomain.ConvertTokenToType(valueToken, field.FieldType);
             field.SetValue(current, converted);
@@ -1160,8 +1188,16 @@ internal static class LiveInspector
     private static bool IsCloningUnityAssetProperty(object instance, string propName)
     {
         if (instance == null) return false;
+        if (instance is Il2CppObjectBase ilObj)
+        {
+            if (ilObj.TryCast<Renderer>() != null && (propName == "material" || propName == "materials")) return true;
+            if (ilObj.TryCast<MeshFilter>() != null && propName == "mesh") return true;
+            if (ilObj.TryCast<Collider>() != null && propName == "material") return true;
+            return false;
+        }
         if (instance is Renderer && (propName == "material" || propName == "materials")) return true;
         if (instance is MeshFilter && propName == "mesh") return true;
+        if (instance is Collider && propName == "material") return true;
         return false;
     }
 
@@ -1185,7 +1221,9 @@ internal static class LiveInspector
             catch { }
         }
 
-        GameObject go = instance as GameObject ?? (instance as Component)?.gameObject;
+        GameObject go = instance is Il2CppObjectBase ilInst
+            ? (ilInst.TryCast<GameObject>() ?? ilInst.TryCast<Component>()?.gameObject)
+            : (instance as GameObject ?? (instance as Component)?.gameObject);
         if (go != null)
         {
             var comps = new List<object>();

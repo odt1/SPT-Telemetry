@@ -396,7 +396,8 @@ internal static class ReplaySnapshotBundler
                     captured_at_utc = payload.CapturedAtUtc,
                     status = payload.Status,
                     system = payload.SystemInfo,
-                    server_mods = serverModsInfo
+                    server_mods = serverModsInfo,
+                    session_delta = payload.SessionDelta
                 });
                 WriteTextAtomic(Path.Combine(handle.Directory, "status.json"), statusJsonText);
             }
@@ -1122,7 +1123,7 @@ internal static class ReplaySnapshotBundler
             system_ram_mb = SystemInfo.systemMemorySize,
             gpu = SystemInfo.graphicsDeviceName,
             gpu_vram_mb = SystemInfo.graphicsMemorySize,
-            gpu_api = SystemInfo.graphicsDeviceType.ToString(),
+            gpu_api = Il2CppSymbolResolver.GetEffectiveGpuApiString(),
             gpu_driver = SystemInfo.graphicsDeviceVersion,
             display = new
             {
@@ -1258,7 +1259,7 @@ internal static class ReplaySnapshotBundler
         }
 
         GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
-        bool inHideout = gw is HideoutGameWorld;
+        bool inHideout = gw != null && gw.TryCast<HideoutGameWorld>() != null;
         Player mp = gw != null ? gw.MainPlayer : null;
         bool inRaid = Il2CppSymbolResolver.IsGameWorldInRaid(gw);
 

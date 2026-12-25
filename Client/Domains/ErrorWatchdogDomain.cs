@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -8,6 +9,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
 using OdtTelemetry.Config;
 using OdtTelemetry.Core;
@@ -26,6 +28,27 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
     private const int MaxErrorKeys = 512;
     private const int MaxGcFlips = 100;
     private const int MaxFirstChanceSamples = 16;
+    private const int MaxPendingRawErrors = 256;
+
+    private readonly struct PendingRawError
+    {
+        public readonly string Source;
+        public readonly string Kind;
+        public readonly string Message;
+        public readonly string StackTrace;
+        public readonly int Frame;
+        public readonly long Qpc;
+
+        public PendingRawError(string source, string kind, string message, string stackTrace, int frame, long qpc)
+        {
+            Source = source;
+            Kind = kind;
+            Message = message;
+            StackTrace = stackTrace;
+            Frame = frame;
+            Qpc = qpc;
+        }
+    }
 
     private static readonly Regex StackFrameTypeRegex = new(
         @"(?:at\s+|DMD<)?(?<type>[A-Za-z_][A-Za-z0-9_.+`]*)(?:\:\:|\.)(?<method>[A-Za-z_<>0-9|`$]+)\s*(?:\(|>|\[|$)",
@@ -39,6 +62,8 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
 
     private readonly object _errorLock = new();
     private readonly object _firstChanceLock = new();
+    private readonly ConcurrentQueue<PendingRawError> _pendingRawErrors = new();
+    private int _pendingRawCount;
     private readonly Dictionary<string, ErrorBucket> _errors = new(StringComparer.Ordinal);
     private readonly List<object> _gcFlips = new();
     private readonly List<object> _firstChanceSamples = new();
@@ -57,6 +82,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
     // Cached namespace/type -> ModOwnerInfo index built lazily from loaded CoreCLR plugin assemblies
     private readonly object _typeMapLock = new();
     private Dictionary<string, ModOwnerInfo> _pluginTypeOwners;
+    private int _pluginCountAtTypeMapBuild = -1;
     private Dictionary<string, string[]> _harmonyPatchedOwners;
     private long _harmonyCacheBuiltTick;
 
@@ -86,6 +112,9 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
     public void OnTick2Hz(ref WorldScalars scalars)
     {
         _lastFrameCount = Time.frameCount;
+
+        // Process queued raw errors from Unity/BepInEx/worker callbacks safely on MainThread.
+        DrainPendingRawErrors();
 
         // FirstChanceException rate calculation (zero alloc on steady state).
         float nowFc = Time.realtimeSinceStartup;
@@ -204,12 +233,59 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         try { AppDomain.CurrentDomain.FirstChanceException -= OnFirstChanceException; } catch { }
     }
 
+    private void EnqueueRawError(string source, string kind, string message, string stackTrace, bool writeBlackBoxImmediately = false)
+    {
+        int frame = _lastFrameCount;
+        long qpc = QpcClock.Now();
+        string firstLine = ExtractFirstLine(message);
+        bool isNoise = DiagHeuristics.IsBenignErrorNoise(source, firstLine);
+
+        Interlocked.Increment(ref _totalErrors);
+        if (!isNoise)
+        {
+            Interlocked.Increment(ref _realErrorsCount);
+            if (writeBlackBoxImmediately)
+            {
+                try
+                {
+                    string prefix = firstLine.Length > 120 ? firstLine.Substring(0, 120) : firstLine;
+                    HangWatchdog.AppendBlackBoxLog(qpc, frame, $"[{source}] {prefix}");
+                }
+                catch { }
+            }
+        }
+
+        if (Interlocked.Increment(ref _pendingRawCount) <= MaxPendingRawErrors)
+        {
+            _pendingRawErrors.Enqueue(new PendingRawError(source, kind, message, stackTrace, frame, qpc));
+        }
+        else
+        {
+            Interlocked.Decrement(ref _pendingRawCount);
+        }
+    }
+
+    private void DrainPendingRawErrors()
+    {
+        int processed = 0;
+        while (processed < MaxPendingRawErrors && _pendingRawErrors.TryDequeue(out var raw))
+        {
+            Interlocked.Decrement(ref _pendingRawCount);
+            processed++;
+            try
+            {
+                ProcessQueuedError(raw.Source, raw.Kind, raw.Message, raw.StackTrace, raw.Frame, raw.Qpc);
+            }
+            catch { }
+        }
+    }
+
     private void OnUnityLogMessage(string condition, string stackTrace, LogType type)
     {
         if (type != LogType.Error && type != LogType.Exception && type != LogType.Assert) return;
         if (_inLogHook) return;
         _inLogHook = true;
-        try { RecordError("unity", type.ToString(), condition, stackTrace); }
+        try { EnqueueRawError("unity", type.ToString(), condition, stackTrace); }
         finally { _inLogHook = false; }
     }
 
@@ -224,7 +300,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
             string src = args.Source?.SourceName ?? "BepInEx";
             string msg = args.Data?.ToString() ?? string.Empty;
             if (string.IsNullOrEmpty(msg)) return;
-            RecordError($"bepinex:{src}", args.Level.ToString(), msg, null);
+            EnqueueRawError($"bepinex:{src}", args.Level.ToString(), msg, null);
         }
         finally { _inLogHook = false; }
     }
@@ -236,7 +312,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         try
         {
             var inner = e.Exception.InnerException ?? e.Exception;
-            RecordError("task_unobserved", inner.GetType().FullName, inner.Message, inner.StackTrace);
+            EnqueueRawError("task_unobserved", inner.GetType().FullName, inner.Message, inner.StackTrace);
         }
         finally { _inLogHook = false; }
     }
@@ -247,10 +323,12 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         _inLogHook = true;
         try
         {
+            // Keep fatal unhandled-exception path lock-light: write blackbox breadcrumb immediately and
+            // enqueue without running AppDomain/Harmony reflection on the dying thread.
             if (e?.ExceptionObject is Exception ex)
-                RecordError("appdomain_unhandled", ex.GetType().FullName, ex.Message, ex.StackTrace);
+                EnqueueRawError("appdomain_unhandled", ex.GetType().FullName, ex.Message, ex.StackTrace, writeBlackBoxImmediately: true);
             else
-                RecordError("appdomain_unhandled", "NonException", e?.ExceptionObject?.ToString() ?? "unknown", null);
+                EnqueueRawError("appdomain_unhandled", "NonException", e?.ExceptionObject?.ToString() ?? "unknown", null, writeBlackBoxImmediately: true);
         }
         finally { _inLogHook = false; }
     }
@@ -287,17 +365,13 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
         finally { _inFirstChance = false; }
     }
 
-    private void RecordError(string source, string kind, string message, string stackTrace)
+    private void ProcessQueuedError(string source, string kind, string message, string stackTrace, int frame, long qpc)
     {
         string firstLine = ExtractFirstLine(message);
         string prefix = firstLine.Length > 120 ? firstLine.Substring(0, 120) : firstLine;
         string key = $"{source}|{kind}|{prefix}";
 
         bool isNoise = DiagHeuristics.IsBenignErrorNoise(source, firstLine);
-        int frame = _lastFrameCount;
-
-        Interlocked.Increment(ref _totalErrors);
-        if (!isNoise) Interlocked.Increment(ref _realErrorsCount);
 
         bool shouldEmitEvent = false;
         long countAfter = 1;
@@ -406,9 +480,9 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
 
         try
         {
-            if (!isNoise)
+            if (!isNoise && !string.Equals(source, "appdomain_unhandled", StringComparison.Ordinal))
             {
-                HangWatchdog.AppendBlackBoxLog(QpcClock.Now(), frame, $"[{source}] {prefix}");
+                HangWatchdog.AppendBlackBoxLog(qpc, frame, $"[{source}] {prefix}");
             }
         }
         catch { }
@@ -518,19 +592,23 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
     private void EnsureAttributionCaches()
     {
         long nowTicks = Environment.TickCount64;
-        if (_pluginTypeOwners != null && _harmonyPatchedOwners != null && (nowTicks - _harmonyCacheBuiltTick) < 15000)
+        int curPluginCount = IL2CPPChainloader.Instance?.Plugins?.Count ?? 0;
+        if (_pluginTypeOwners != null && _pluginCountAtTypeMapBuild == curPluginCount
+            && _harmonyPatchedOwners != null && (nowTicks - _harmonyCacheBuiltTick) < 15000)
         {
             return;
         }
 
         lock (_typeMapLock)
         {
-            if (_pluginTypeOwners != null && _harmonyPatchedOwners != null && (nowTicks - _harmonyCacheBuiltTick) < 15000)
+            curPluginCount = IL2CPPChainloader.Instance?.Plugins?.Count ?? 0;
+            if (_pluginTypeOwners != null && _pluginCountAtTypeMapBuild == curPluginCount
+                && _harmonyPatchedOwners != null && (nowTicks - _harmonyCacheBuiltTick) < 15000)
             {
                 return;
             }
 
-            if (_pluginTypeOwners == null)
+            if (_pluginTypeOwners == null || _pluginCountAtTypeMapBuild != curPluginCount)
             {
                 var map = new Dictionary<string, ModOwnerInfo>(StringComparer.Ordinal);
                 try
@@ -557,6 +635,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
                 }
                 catch { }
                 _pluginTypeOwners = map;
+                _pluginCountAtTypeMapBuild = curPluginCount;
             }
 
             var hMap = new Dictionary<string, string[]>(StringComparer.Ordinal);
@@ -614,6 +693,7 @@ internal sealed class ErrorWatchdogDomain : ITelemetryDomain
 
     private object SnapshotErrors(Dictionary<string, string> query)
     {
+        DrainPendingRawErrors();
         List<object> rows;
         List<object> gcFlipsCopy;
         int dropped;

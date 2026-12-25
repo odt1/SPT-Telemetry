@@ -33,6 +33,7 @@ internal sealed class HarmonyAuditDomain : ITelemetryDomain
 
     public void OnShutdown()
     {
+        PatchApiTouchCache.Clear();
     }
 
     private object SnapshotHarmony(Dictionary<string, string> query)

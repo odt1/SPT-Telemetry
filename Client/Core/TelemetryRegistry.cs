@@ -120,6 +120,7 @@ internal sealed class ProbeSpec
 
 internal sealed class TelemetryRegistry
 {
+    private readonly object _sync = new();
     private readonly List<ITelemetryDomain> _domains = new();
     private readonly Dictionary<string, Func<Dictionary<string, string>, object>> _snapshots =
         new(StringComparer.OrdinalIgnoreCase);
@@ -137,49 +138,71 @@ internal sealed class TelemetryRegistry
     private readonly Dictionary<string, Func<ProbeSpec>> _probePresets =
         new(StringComparer.OrdinalIgnoreCase);
 
-    internal IReadOnlyList<ITelemetryDomain> Domains => _domains;
+    internal IReadOnlyList<ITelemetryDomain> Domains
+    {
+        get { lock (_sync) { return _domains.ToArray(); } }
+    }
 
     internal void RegisterDomain(ITelemetryDomain domain)
     {
         if (domain == null) throw new ArgumentNullException(nameof(domain));
-        _domains.Add(domain);
+        lock (_sync)
+        {
+            _domains.Add(domain);
+        }
         domain.Register(this);
     }
 
     internal void RegisterSnapshot(string name, Func<Dictionary<string, string>, object> handler, params string[] paramNames)
     {
-        _snapshots[name] = handler ?? throw new ArgumentNullException(nameof(handler));
-        _builtInSnapshots.Add(name);
-        if (paramNames != null && paramNames.Length > 0)
-            _snapshotParams[name] = paramNames;
+        if (handler == null) throw new ArgumentNullException(nameof(handler));
+        lock (_sync)
+        {
+            _snapshots[name] = handler;
+            _builtInSnapshots.Add(name);
+            if (paramNames != null && paramNames.Length > 0)
+                _snapshotParams[name] = paramNames;
+        }
     }
 
     internal void RegisterExternalSnapshot(string name, Func<Dictionary<string, string>, object> handler, params string[] paramNames)
     {
-        if (_builtInSnapshots.Contains(name))
-            throw new InvalidOperationException($"Cannot overwrite built-in Telemetry snapshot '{name}' from TelemetryBus.");
-        _snapshots[name] = handler ?? throw new ArgumentNullException(nameof(handler));
-        if (paramNames != null && paramNames.Length > 0)
-            _snapshotParams[name] = paramNames;
+        if (handler == null) throw new ArgumentNullException(nameof(handler));
+        lock (_sync)
+        {
+            if (_builtInSnapshots.Contains(name))
+                throw new InvalidOperationException($"Cannot overwrite built-in Telemetry snapshot '{name}' from TelemetryBus.");
+            _snapshots[name] = handler;
+            if (paramNames != null && paramNames.Length > 0)
+                _snapshotParams[name] = paramNames;
+        }
     }
 
     internal void RegisterAction(string domain, string verb, Func<JsonObject, object> handler, params string[] paramNames)
     {
+        if (handler == null) throw new ArgumentNullException(nameof(handler));
         string key = $"{domain}/{verb}";
-        _actions[key] = handler ?? throw new ArgumentNullException(nameof(handler));
-        _builtInActions.Add(key);
-        if (paramNames != null && paramNames.Length > 0)
-            _actionParams[key] = paramNames;
+        lock (_sync)
+        {
+            _actions[key] = handler;
+            _builtInActions.Add(key);
+            if (paramNames != null && paramNames.Length > 0)
+                _actionParams[key] = paramNames;
+        }
     }
 
     internal void RegisterExternalAction(string domain, string verb, Func<JsonObject, object> handler, params string[] paramNames)
     {
+        if (handler == null) throw new ArgumentNullException(nameof(handler));
         string key = $"{domain}/{verb}";
-        if (_builtInActions.Contains(key))
-            throw new InvalidOperationException($"Cannot overwrite built-in Telemetry action '{key}' from TelemetryBus.");
-        _actions[key] = handler ?? throw new ArgumentNullException(nameof(handler));
-        if (paramNames != null && paramNames.Length > 0)
-            _actionParams[key] = paramNames;
+        lock (_sync)
+        {
+            if (_builtInActions.Contains(key))
+                throw new InvalidOperationException($"Cannot overwrite built-in Telemetry action '{key}' from TelemetryBus.");
+            _actions[key] = handler;
+            if (paramNames != null && paramNames.Length > 0)
+                _actionParams[key] = paramNames;
+        }
     }
 
     internal static void PruneEphemeralModulePatchMissing(string patchClassName)
@@ -211,32 +234,59 @@ internal sealed class TelemetryRegistry
     internal void RegisterMutator(IMutatorHandler handler)
     {
         if (handler == null) throw new ArgumentNullException(nameof(handler));
-        _mutators.Add(handler);
+        lock (_sync)
+        {
+            _mutators.Add(handler);
+        }
     }
 
     internal void RegisterProbePreset(string name, Func<ProbeSpec> factory)
     {
-        _probePresets[name] = factory ?? throw new ArgumentNullException(nameof(factory));
+        if (factory == null) throw new ArgumentNullException(nameof(factory));
+        lock (_sync)
+        {
+            _probePresets[name] = factory;
+        }
     }
 
     internal bool TryGetSnapshot(string name, out Func<Dictionary<string, string>, object> handler)
-        => _snapshots.TryGetValue(name, out handler);
+    {
+        lock (_sync)
+        {
+            return _snapshots.TryGetValue(name, out handler);
+        }
+    }
 
     internal bool TryGetAction(string domain, string verb, out Func<JsonObject, object> handler)
-        => _actions.TryGetValue($"{domain}/{verb}", out handler);
+    {
+        lock (_sync)
+        {
+            return _actions.TryGetValue($"{domain}/{verb}", out handler);
+        }
+    }
 
     internal IMutatorHandler FindMutator(string target)
     {
-        for (int i = 0; i < _mutators.Count; i++)
+        IMutatorHandler[] snapshot;
+        lock (_sync)
         {
-            if (_mutators[i].CanHandle(target)) return _mutators[i];
+            snapshot = _mutators.ToArray();
+        }
+        for (int i = 0; i < snapshot.Length; i++)
+        {
+            if (snapshot[i].CanHandle(target)) return snapshot[i];
         }
         return null;
     }
 
     internal bool TryCreateProbePreset(string name, out ProbeSpec spec)
     {
-        if (_probePresets.TryGetValue(name, out var factory))
+        Func<ProbeSpec> factory;
+        lock (_sync)
+        {
+            _probePresets.TryGetValue(name, out factory);
+        }
+        if (factory != null)
         {
             spec = factory();
             return spec != null;
@@ -247,48 +297,75 @@ internal sealed class TelemetryRegistry
 
     internal void Tick2Hz(ref WorldScalars scalars)
     {
-        for (int i = 0; i < _domains.Count; i++)
+        ITelemetryDomain[] snapshot;
+        lock (_sync)
+        {
+            snapshot = _domains.ToArray();
+        }
+        for (int i = 0; i < snapshot.Length; i++)
         {
             try
             {
-                _domains[i].OnTick2Hz(ref scalars);
+                snapshot[i].OnTick2Hz(ref scalars);
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogWarning($"[ODT-Telemetry] Domain '{_domains[i].Name}' OnTick2Hz error: {ex.Message}");
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] Domain '{snapshot[i].Name}' OnTick2Hz error: {ex.Message}");
             }
         }
     }
 
     internal void ShutdownAll()
     {
-        for (int i = _domains.Count - 1; i >= 0; i--)
+        ITelemetryDomain[] snapshot;
+        lock (_sync)
+        {
+            snapshot = _domains.ToArray();
+        }
+        for (int i = snapshot.Length - 1; i >= 0; i--)
         {
             try
             {
-                _domains[i].OnShutdown();
+                snapshot[i].OnShutdown();
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogWarning($"[ODT-Telemetry] Domain '{_domains[i].Name}' OnShutdown error: {ex.Message}");
+                Plugin.Log?.LogWarning($"[ODT-Telemetry] Domain '{snapshot[i].Name}' OnShutdown error: {ex.Message}");
             }
         }
     }
 
     internal object GetCapabilities(bool remoteControlEnabled = false)
     {
+        string[] domains;
+        string[] snapshots;
+        Dictionary<string, string[]> snapshotParams;
+        string[] actions;
+        Dictionary<string, string[]> actionParams;
+        object[] mutators;
+        string[] probePresets;
+        lock (_sync)
+        {
+            domains = _domains.Select(d => d.Name).ToArray();
+            snapshots = _snapshots.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray();
+            snapshotParams = _snapshotParams.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(kv => kv.Key, kv => kv.Value);
+            actions = _actions.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray();
+            actionParams = _actionParams.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(kv => kv.Key, kv => kv.Value);
+            mutators = _mutators.Select(m => (object)new { prefix = m.Prefix, description = m.Description }).ToArray();
+            probePresets = _probePresets.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray();
+        }
         return new
         {
             version = ModInfo.DisplayVersion,
             guid = ModInfo.Guid,
             remote_control_enabled = remoteControlEnabled,
-            domains = _domains.Select(d => d.Name).ToArray(),
-            snapshots = _snapshots.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),
-            snapshot_params = _snapshotParams.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(kv => kv.Key, kv => kv.Value),
-            actions = _actions.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),
-            action_params = _actionParams.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(kv => kv.Key, kv => kv.Value),
-            mutators = _mutators.Select(m => new { prefix = m.Prefix, description = m.Description }).ToArray(),
-            probe_presets = _probePresets.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray(),
+            domains,
+            snapshots,
+            snapshot_params = snapshotParams,
+            actions,
+            action_params = actionParams,
+            mutators,
+            probe_presets = probePresets,
             bus = TelemetryBus.GetSummary()
         };
     }

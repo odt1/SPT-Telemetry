@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Reflection;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -10,6 +11,41 @@ namespace OdtTelemetry.Core;
 
 internal static class TelemetryJson
 {
+    private sealed class IntPtrStringConverter : JsonConverter<IntPtr>
+    {
+        public override IntPtr Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            => reader.TokenType == JsonTokenType.Number ? (IntPtr)reader.GetInt64() : IntPtr.Zero;
+
+        public override void Write(Utf8JsonWriter writer, IntPtr value, JsonSerializerOptions options)
+            => writer.WriteStringValue($"0x{value.ToInt64():X}");
+    }
+
+    private sealed class UIntPtrStringConverter : JsonConverter<UIntPtr>
+    {
+        public override UIntPtr Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            => reader.TokenType == JsonTokenType.Number ? (UIntPtr)reader.GetUInt64() : UIntPtr.Zero;
+
+        public override void Write(Utf8JsonWriter writer, UIntPtr value, JsonSerializerOptions options)
+            => writer.WriteStringValue($"0x{value.ToUInt64():X}");
+    }
+
+    private sealed class MemberInfoStringConverter : JsonConverter<MemberInfo>
+    {
+        public override bool CanConvert(Type typeToConvert) => typeof(MemberInfo).IsAssignableFrom(typeToConvert);
+
+        public override MemberInfo Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            => null;
+
+        public override void Write(Utf8JsonWriter writer, MemberInfo value, JsonSerializerOptions options)
+        {
+            if (value == null) { writer.WriteNullValue(); return; }
+            if (value is Type t)
+                writer.WriteStringValue(t.FullName ?? t.Name);
+            else
+                writer.WriteStringValue(value.DeclaringType != null ? $"{value.DeclaringType.FullName}.{value.Name}" : value.Name);
+        }
+    }
+
     internal static readonly JsonNodeOptions NodeOptions = new()
     {
         PropertyNameCaseInsensitive = true
@@ -33,12 +69,15 @@ internal static class TelemetryJson
             IncludeFields = true,
             PropertyNameCaseInsensitive = true,
             ReferenceHandler = ReferenceHandler.IgnoreCycles,
-            NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
+            NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals | JsonNumberHandling.AllowReadingFromString,
             ReadCommentHandling = JsonCommentHandling.Skip,
             AllowTrailingCommas = true,
             WriteIndented = indented,
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         };
+        opts.Converters.Add(new IntPtrStringConverter());
+        opts.Converters.Add(new UIntPtrStringConverter());
+        opts.Converters.Add(new MemberInfoStringConverter());
         if (snakeCase)
         {
             opts.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
@@ -46,6 +85,12 @@ internal static class TelemetryJson
         }
         return opts;
     }
+
+    internal static string StripBom(string json)
+        => !string.IsNullOrEmpty(json) && json[0] == '\uFEFF' ? json.Substring(1) : json;
+
+    internal static JsonObject NewObject()
+        => new(NodeOptions);
 
     internal static string Serialize(object value)
         => JsonSerializer.Serialize<object>(value, DefaultOptions);
@@ -60,31 +105,36 @@ internal static class TelemetryJson
         => JsonSerializer.Serialize<object>(value, SnakeCaseIndentedOptions);
 
     internal static T Deserialize<T>(string json)
-        => JsonSerializer.Deserialize<T>(json, DefaultOptions);
+        => JsonSerializer.Deserialize<T>(StripBom(json), DefaultOptions);
 
     internal static T DeserializeSnake<T>(string json)
-        => JsonSerializer.Deserialize<T>(json, SnakeCaseOptions);
+        => JsonSerializer.Deserialize<T>(StripBom(json), SnakeCaseOptions);
 
     internal static JsonNode ParseNode(string json)
-        => JsonNode.Parse(json, NodeOptions, DocOptions);
+        => JsonNode.Parse(StripBom(json), NodeOptions, DocOptions);
 
     internal static JsonObject ParseObject(string json)
     {
-        var node = JsonNode.Parse(json, NodeOptions, DocOptions);
+        var node = JsonNode.Parse(StripBom(json), NodeOptions, DocOptions);
         if (node is not JsonObject obj)
             throw new JsonException("Expected a JSON object.");
+        // Force case-insensitive dictionary build eagerly so case-colliding keys surface now.
+        _ = obj.Count;
         return obj;
     }
 
     internal static bool TryParseObject(string json, out JsonObject obj)
     {
         obj = null;
-        if (string.IsNullOrWhiteSpace(json)) return false;
+        string clean = StripBom(json);
+        if (string.IsNullOrWhiteSpace(clean)) return false;
         try
         {
-            var node = JsonNode.Parse(json, NodeOptions, DocOptions);
-            obj = node as JsonObject;
-            return obj != null;
+            var node = JsonNode.Parse(clean, NodeOptions, DocOptions);
+            if (node is not JsonObject jo) return false;
+            _ = jo.Count;
+            obj = jo;
+            return true;
         }
         catch
         {
@@ -115,6 +165,12 @@ internal static class TelemetryJson
 
     internal static JsonNode GetNode(this JsonObject obj, string key)
         => obj != null && obj.TryGetPropertyValue(key, out var node) ? node : null;
+
+    internal static bool TryGetNode(this JsonObject obj, string key, out JsonNode node)
+    {
+        node = null;
+        return obj != null && obj.TryGetPropertyValue(key, out node);
+    }
 
     internal static string GetString(this JsonObject obj, string key)
         => obj != null && obj.TryGetPropertyValue(key, out var node) ? node.AsString() : null;

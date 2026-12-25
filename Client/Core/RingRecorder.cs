@@ -148,6 +148,14 @@ internal sealed class RingRecorder
     private ProfilerRecorder _recBatches;
     private ProfilerRecorder _recSkinnedMeshes;
     private ProfilerRecorder _recGcCollect;
+    private bool _validMainThread;
+    private bool _validRenderThread;
+    private bool _validDrawCalls;
+    private bool _validSetPass;
+    private bool _validShadowCasters;
+    private bool _validBatches;
+    private bool _validSkinnedMeshes;
+    private bool _validGcCollect;
     private long _lastBoehmUsedBytes;
 
     // Nested camera stack (depth 16, zero alloc, keyed by native IL2CPP Pointer to avoid wrapper identity mismatch)
@@ -204,7 +212,7 @@ internal sealed class RingRecorder
     private volatile byte _currentIsSettle;
 
     // Optional PlayerLoop 5-phase timing + FinishFrameRendering/Present split (surgical attach/detach; never replaces other mods' loops)
-    private bool _playerLoopActive;
+    private volatile bool _playerLoopActive;
     private bool _hasFinishRenderMarkers;
     private readonly long[] _phaseTicks = new long[5]; // Early, Fixed, Update, PreLate, PostLate
     private long _finishRenderTicks;
@@ -212,14 +220,15 @@ internal sealed class RingRecorder
     private int _activeLoopPhase = -1;
     private long _loopPhaseStartQpc;
     private int _loopSilentFrames;
-    private float _lastLoopRestoreAt = -100f;
+    private long _lastLoopRestoreQpc;
     private bool _alwaysTimeLoop;
 
     // Cached 2 Hz scalars
     private WorldScalars _scalars = WorldScalars.CreateDefault();
-    private float _next2HzAt;
-    private float _lastAutoHitchAt = -100f;
+    private long _next2HzQpc;
+    private long _lastAutoHitchQpc;
     private volatile bool _suppressNextHitchFrame;
+    private readonly List<Task> _pendingReplayWrites = new();
 
     // Rolling quick stats (last 120 frames, reusable zero-alloc scratch buffer)
     private readonly float[] _recentDt = new float[120];
@@ -293,10 +302,8 @@ internal sealed class RingRecorder
     // Step A of Update() (runs BEFORE BenchRunner.Tick / PollHotkeys):
     // Commits Frame N-1 using previously stashed Early/Fixed stage ticks for Frame N-1 while
     // stashing the just-finished Frame N Early/Fixed ticks for BeginNextFrame().
-    internal void CommitPendingFrame(float autoHitchMs)
+    internal void CommitPendingFrame(float autoHitchMs, byte gcModeEnabled, long nowQpc)
     {
-        long nowQpc = QpcClock.Now();
-
         if (_playerLoopActive)
         {
             _nextStageEarlyTicks = _phaseTicks[0];
@@ -324,7 +331,7 @@ internal sealed class RingRecorder
         long boehmUsedBytesNow = 0L;
         bool hasBoehmNow = Il2CppSymbolResolver.TryReadBoehmGcBytes(out boehmUsedBytesNow, out _, out _);
         int boehmGcHit = 0;
-        if (_recGcCollect.Valid && _recGcCollect.Count > 0 && _recGcCollect.LastValue > 0)
+        if (_validGcCollect && _recGcCollect.Count > 0 && _recGcCollect.LastValue > 0)
         {
             boehmGcHit = 1;
         }
@@ -360,13 +367,13 @@ internal sealed class RingRecorder
             IsSettle = _pendingIsSettle,
 
             DtMs = dtMs,
-            MainThreadMs = (_recMainThread.Valid && _recMainThread.Count > 0) ? (float)(_recMainThread.LastValue * 1e-6) : -1f,
+            MainThreadMs = (_validMainThread && _recMainThread.Count > 0) ? (float)(_recMainThread.LastValue * 1e-6) : -1f,
 
-            DrawCalls = (_recDrawCalls.Valid && _recDrawCalls.Count > 0) ? (int)_recDrawCalls.LastValue : -1,
-            SetPass = (_recSetPass.Valid && _recSetPass.Count > 0) ? (int)_recSetPass.LastValue : -1,
-            ShadowCasters = (_recShadowCasters.Valid && _recShadowCasters.Count > 0) ? (int)_recShadowCasters.LastValue : -1,
-            Batches = (_recBatches.Valid && _recBatches.Count > 0) ? (int)_recBatches.LastValue : -1,
-            SkinnedMeshes = (_recSkinnedMeshes.Valid && _recSkinnedMeshes.Count > 0) ? (int)_recSkinnedMeshes.LastValue : -1,
+            DrawCalls = (_validDrawCalls && _recDrawCalls.Count > 0) ? (int)_recDrawCalls.LastValue : -1,
+            SetPass = (_validSetPass && _recSetPass.Count > 0) ? (int)_recSetPass.LastValue : -1,
+            ShadowCasters = (_validShadowCasters && _recShadowCasters.Count > 0) ? (int)_recShadowCasters.LastValue : -1,
+            Batches = (_validBatches && _recBatches.Count > 0) ? (int)_recBatches.LastValue : -1,
+            SkinnedMeshes = (_validSkinnedMeshes && _recSkinnedMeshes.Count > 0) ? (int)_recSkinnedMeshes.LastValue : -1,
 
             CamCount = (byte)Math.Min(_accCamCount, 255),
             MainTotalMs = (float)(_accMainTotalTicks * TicksToMs),
@@ -385,7 +392,7 @@ internal sealed class RingRecorder
 
             GcGen0Delta = gcDelta,
             MonoHeapMb = hasBoehmNow ? (float)(boehmUsedBytesNow / 1048576.0) : (float)Il2CppSymbolResolver.GetBoehmUsedMb(),
-            GcModeEnabled = GarbageCollector.GCMode == GarbageCollector.Mode.Enabled ? (byte)1 : (byte)0,
+            GcModeEnabled = gcModeEnabled,
 
             IsScoped = (_scalars.IsScoped || _accOpticTotalTicks > 0) ? (byte)1 : (byte)0,
             CamTurnDeg = _frameCamTurnDeg,
@@ -420,7 +427,7 @@ internal sealed class RingRecorder
             SmoothieLodSkipped = _scalars.SmoothieLodSkipped,
             DistantShadowRemaining = _scalars.DistantShadowRemaining,
 
-            RenderThreadMs = (_recRenderThread.Valid && _recRenderThread.Count > 0) ? (float)(_recRenderThread.LastValue * 1e-6) : -1f,
+            RenderThreadMs = (_validRenderThread && _recRenderThread.Count > 0) ? (float)(_recRenderThread.LastValue * 1e-6) : -1f,
             StagePresentWaitMs = stagePresentWaitMs,
             VramLocalMb = _scalars.VramLocalMb,
             VramNonlocalMb = _scalars.VramNonlocalMb,
@@ -452,18 +459,19 @@ internal sealed class RingRecorder
                 _captureChunks[chunkIdx][offset] = sample;
                 _captureTotalCount++;
             }
-        }
 
-        _recentDt[_recentHead] = dtMs;
-        _recentHead = (_recentHead + 1) % _recentDt.Length;
-        if (_recentCount < _recentDt.Length) _recentCount++;
+            _recentDt[_recentHead] = dtMs;
+            _recentHead = (_recentHead + 1) % _recentDt.Length;
+            if (_recentCount < _recentDt.Length) _recentCount++;
+        }
 
         bool suppressHitch = _suppressNextHitchFrame;
         if (suppressHitch) _suppressNextHitchFrame = false;
 
-        if (!suppressHitch && autoHitchMs > 0f && dtMs >= autoHitchMs && Time.realtimeSinceStartup - _lastAutoHitchAt > 2f)
+        if (!suppressHitch && autoHitchMs > 0f && dtMs >= autoHitchMs
+            && (_lastAutoHitchQpc == 0 || (nowQpc - _lastAutoHitchQpc) > QpcClock.Frequency * 2L))
         {
-            _lastAutoHitchAt = Time.realtimeSinceStartup;
+            _lastAutoHitchQpc = nowQpc;
             EventBus.Emit("hitch", "recorder", new
             {
                 dt_ms = Math.Round(dtMs, 2),
@@ -477,19 +485,19 @@ internal sealed class RingRecorder
         if (_playerLoopActive)
         {
             bool postLateOk = stagePostLate > 0 && (!_hasFinishRenderMarkers || _accCamCount == 0 || _finishRenderTicks > 0);
-            CheckPlayerLoopAlive(totalLoopTicks > 0 && postLateOk);
+            CheckPlayerLoopAlive(totalLoopTicks > 0 && postLateOk, nowQpc);
         }
     }
 
     // Step B of Update() (runs AFTER BenchRunner.Tick / SurgicalProbeRunner.Tick / PollHotkeys):
     // Always refreshes 2 Hz world scalars & domain watchdogs, then prepares Frame N accumulators
     // and snapshots the active phase/settle tags after any phase transitions.
-    internal void BeginNextFrame(TelemetryRegistry registry, bool flightRecorderEnabled)
+    internal void BeginNextFrame(TelemetryRegistry registry, bool flightRecorderEnabled, int frame, long nowQpc)
     {
         // Always tick 2 Hz domains (LeakWatchdogDomain, BotsDomain, etc.) even when flight recorder is off.
-        if (Time.realtimeSinceStartup >= _next2HzAt)
+        if (nowQpc >= _next2HzQpc)
         {
-            _next2HzAt = Time.realtimeSinceStartup + 0.5f;
+            _next2HzQpc = nowQpc + (QpcClock.Frequency / 2L);
             registry.Tick2Hz(ref _scalars);
         }
 
@@ -543,7 +551,7 @@ internal sealed class RingRecorder
         _finishRenderStartQpc = 0;
 
         _pendingStartQpc = QpcClock.Now();
-        _pendingFrame = Time.frameCount;
+        _pendingFrame = frame;
         _pendingGcGen0 = GC.CollectionCount(0);
         _pendingPhaseIdx = _currentPhaseIdx;
         _pendingIsSettle = _currentIsSettle;
@@ -696,7 +704,7 @@ internal sealed class RingRecorder
         else
         {
             string eventsPath = handle.EventsJsonlPath;
-            _ = Task.Run(() =>
+            var t = Task.Run(() =>
             {
                 try
                 {
@@ -707,6 +715,7 @@ internal sealed class RingRecorder
                     Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed writing replay events.jsonl ({eventsPath}): {ex.Message}");
                 }
             });
+            TrackBackgroundWrite(t);
         }
 
         if (flashHud)
@@ -721,7 +730,7 @@ internal sealed class RingRecorder
         var handle = FlushReplaySnapshot(capturesRoot, seconds, tag, out var snapshot, flashHud: true, deferEventsWrite: true);
         string[] eventLines = handle.PendingEventLines;
         handle.PendingEventLines = null;
-        Task.Run(() =>
+        var t = Task.Run(() =>
         {
             try
             {
@@ -744,11 +753,25 @@ internal sealed class RingRecorder
                 }
             }
         });
+        TrackBackgroundWrite(t);
         return handle;
+    }
+
+    private void TrackBackgroundWrite(Task task)
+    {
+        lock (_sync)
+        {
+            _pendingReplayWrites.RemoveAll(t => t.IsCompleted);
+            _pendingReplayWrites.Add(task);
+        }
     }
 
     private static (string Id, string Dir) AllocateCaptureDir(string capturesRoot, string baseId)
     {
+        if (Il2CppSymbolResolver.IsHeadlessRuntime())
+        {
+            baseId = $"{baseId}_p{Environment.ProcessId}";
+        }
         string id = baseId;
         string dir = Path.Combine(capturesRoot, id);
         int suffix = 2;
@@ -815,45 +838,51 @@ internal sealed class RingRecorder
 
     internal bool TryGetRollingPercentilesMs(out double p50Ms, out double p95Ms)
     {
-        int n = _recentCount;
-        if (n <= 0)
+        lock (_sync)
         {
-            p50Ms = 0.0;
-            p95Ms = 0.0;
-            return false;
+            int n = _recentCount;
+            if (n <= 0)
+            {
+                p50Ms = 0.0;
+                p95Ms = 0.0;
+                return false;
+            }
+            if (n > _recentScratch.Length) n = _recentScratch.Length;
+            Array.Copy(_recentDt, 0, _recentScratch, 0, n);
+            Array.Sort(_recentScratch, 0, n);
+            p50Ms = _recentScratch[n / 2];
+            p95Ms = _recentScratch[Math.Min(n - 1, (int)(n * 0.95))];
+            return true;
         }
-        if (n > _recentScratch.Length) n = _recentScratch.Length;
-        Array.Copy(_recentDt, 0, _recentScratch, 0, n);
-        Array.Sort(_recentScratch, 0, n);
-        p50Ms = _recentScratch[n / 2];
-        p95Ms = _recentScratch[Math.Min(n - 1, (int)(n * 0.95))];
-        return true;
     }
 
     internal object GetRollingStats()
     {
-        int n = _recentCount;
-        if (n == 0)
+        lock (_sync)
         {
-            return new { samples = 0, fps = 0.0, p50_ms = 0.0, p95_ms = 0.0, mean_ms = 0.0 };
-        }
-        if (n > _recentScratch.Length) n = _recentScratch.Length;
-        Array.Copy(_recentDt, 0, _recentScratch, 0, n);
-        Array.Sort(_recentScratch, 0, n);
+            int n = _recentCount;
+            if (n == 0)
+            {
+                return new { samples = 0, fps = 0.0, p50_ms = 0.0, p95_ms = 0.0, mean_ms = 0.0 };
+            }
+            if (n > _recentScratch.Length) n = _recentScratch.Length;
+            Array.Copy(_recentDt, 0, _recentScratch, 0, n);
+            Array.Sort(_recentScratch, 0, n);
 
-        double sum = 0;
-        for (int i = 0; i < n; i++) sum += _recentScratch[i];
-        double mean = sum / n;
-        double p50 = _recentScratch[n / 2];
-        double p95 = _recentScratch[Math.Min(n - 1, (int)(n * 0.95))];
-        return new
-        {
-            samples = n,
-            fps = mean > 0.001 ? Math.Round(1000.0 / mean, 1) : 0.0,
-            mean_ms = Math.Round(mean, 3),
-            p50_ms = Math.Round(p50, 3),
-            p95_ms = Math.Round(p95, 3)
-        };
+            double sum = 0;
+            for (int i = 0; i < n; i++) sum += _recentScratch[i];
+            double mean = sum / n;
+            double p50 = _recentScratch[n / 2];
+            double p95 = _recentScratch[Math.Min(n - 1, (int)(n * 0.95))];
+            return new
+            {
+                samples = n,
+                fps = mean > 0.001 ? Math.Round(1000.0 / mean, 1) : 0.0,
+                mean_ms = Math.Round(mean, 3),
+                p50_ms = Math.Round(p50, 3),
+                p95_ms = Math.Round(p95, 3)
+            };
+        }
     }
 
     internal void Shutdown()
@@ -870,6 +899,17 @@ internal sealed class RingRecorder
         _camKindCache.Clear();
         EnablePlayerLoopTiming(false);
         SetRecordersActive(false);
+
+        Task[] pending;
+        lock (_sync)
+        {
+            pending = _pendingReplayWrites.FindAll(t => t != null && !t.IsCompleted).ToArray();
+            _pendingReplayWrites.Clear();
+        }
+        if (pending.Length > 0)
+        {
+            try { Task.WaitAll(pending, 2000); } catch { }
+        }
     }
 
     private void SetRecordersActive(bool active)
@@ -886,18 +926,28 @@ internal sealed class RingRecorder
             _recBatches = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Batches Count", 15);
             _recSkinnedMeshes = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Visible Skinned Meshes Count", 15);
             try { _recGcCollect = ProfilerRecorder.StartNew(ProfilerCategory.Scripts, "GC.Collect", 15); } catch { }
+            _validMainThread = _recMainThread.Valid;
+            _validRenderThread = _recRenderThread.Valid;
+            _validDrawCalls = _recDrawCalls.Valid;
+            _validSetPass = _recSetPass.Valid;
+            _validShadowCasters = _recShadowCasters.Valid;
+            _validBatches = _recBatches.Valid;
+            _validSkinnedMeshes = _recSkinnedMeshes.Valid;
+            _validGcCollect = _recGcCollect.Valid;
             HookCameras(true);
         }
         else
         {
-            if (_recMainThread.Valid) _recMainThread.Dispose();
-            if (_recRenderThread.Valid) _recRenderThread.Dispose();
-            if (_recDrawCalls.Valid) _recDrawCalls.Dispose();
-            if (_recSetPass.Valid) _recSetPass.Dispose();
-            if (_recShadowCasters.Valid) _recShadowCasters.Dispose();
-            if (_recBatches.Valid) _recBatches.Dispose();
-            if (_recSkinnedMeshes.Valid) _recSkinnedMeshes.Dispose();
-            if (_recGcCollect.Valid) _recGcCollect.Dispose();
+            if (_validMainThread) _recMainThread.Dispose();
+            if (_validRenderThread) _recRenderThread.Dispose();
+            if (_validDrawCalls) _recDrawCalls.Dispose();
+            if (_validSetPass) _recSetPass.Dispose();
+            if (_validShadowCasters) _recShadowCasters.Dispose();
+            if (_validBatches) _recBatches.Dispose();
+            if (_validSkinnedMeshes) _recSkinnedMeshes.Dispose();
+            if (_validGcCollect) _recGcCollect.Dispose();
+            _validMainThread = _validRenderThread = _validDrawCalls = _validSetPass =
+                _validShadowCasters = _validBatches = _validSkinnedMeshes = _validGcCollect = false;
             HookCameras(false);
         }
     }
@@ -971,19 +1021,26 @@ internal sealed class RingRecorder
         return kind;
     }
 
+    private static float ComputeQuaternionAngleDeg(in Quaternion a, in Quaternion b)
+    {
+        float dot = MathF.Abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);
+        if (dot >= 0.999999f) return 0f;
+        return MathF.Acos(Math.Min(1f, dot)) * (2f * 180f / MathF.PI);
+    }
+
     private void OnCameraPreCull(Camera cam)
     {
-        if (cam == null) return;
+        if (cam is null || cam.Pointer == IntPtr.Zero) return;
         long now = QpcClock.Now();
         byte kind = ClassifyCamera(cam);
         _accCamCount++;
 
         if (kind == 1)
         {
-            Quaternion rot = cam.transform.rotation;
+            cam.transform.GetPositionAndRotation(out _, out var rot);
             if (_hasPrevMainRot)
             {
-                _frameCamTurnDeg = Quaternion.Angle(_prevMainRot, rot);
+                _frameCamTurnDeg = ComputeQuaternionAngleDeg(_prevMainRot, rot);
             }
             _prevMainRot = rot;
             _hasPrevMainRot = true;
@@ -1003,7 +1060,7 @@ internal sealed class RingRecorder
 
     private void OnCameraPreRender(Camera cam)
     {
-        if (cam == null || _camDepth <= 0) return;
+        if (cam is null || _camDepth <= 0 || cam.Pointer == IntPtr.Zero) return;
         long now = QpcClock.Now();
         IntPtr camPtr = cam.Pointer;
         for (int i = _camDepth - 1; i >= 0; i--)
@@ -1018,7 +1075,7 @@ internal sealed class RingRecorder
 
     private void OnCameraPostRender(Camera cam)
     {
-        if (cam == null || _camDepth <= 0) return;
+        if (cam is null || _camDepth <= 0 || cam.Pointer == IntPtr.Zero) return;
         long now = QpcClock.Now();
         IntPtr camPtr = cam.Pointer;
         int idx = -1;
@@ -1277,6 +1334,7 @@ internal sealed class RingRecorder
     {
         PlayerLoopSystem.UpdateFunction del = new Action(() =>
         {
+            if (!_playerLoopActive) return;
             long now = QpcClock.Now();
             if (_activeLoopPhase >= 0 && _activeLoopPhase < 5)
             {
@@ -1295,6 +1353,7 @@ internal sealed class RingRecorder
     {
         PlayerLoopSystem.UpdateFunction del = new Action(() =>
         {
+            if (!_playerLoopActive) return;
             _finishRenderStartQpc = QpcClock.Now();
         });
         retained.Add(del);
@@ -1307,6 +1366,7 @@ internal sealed class RingRecorder
     {
         PlayerLoopSystem.UpdateFunction del = new Action(() =>
         {
+            if (!_playerLoopActive) return;
             long start = _finishRenderStartQpc;
             _finishRenderStartQpc = 0;
             if (start > 0)
@@ -1319,7 +1379,7 @@ internal sealed class RingRecorder
         return new PlayerLoopSystem(markerType, null, del, IntPtr.Zero, IntPtr.Zero);
     }
 
-    private void CheckPlayerLoopAlive(bool markersAlive)
+    private void CheckPlayerLoopAlive(bool markersAlive, long nowQpc)
     {
         if (markersAlive)
         {
@@ -1328,10 +1388,10 @@ internal sealed class RingRecorder
         }
 
         _loopSilentFrames++;
-        if (_loopSilentFrames >= 30 && Time.realtimeSinceStartup - _lastLoopRestoreAt >= 5f)
+        if (_loopSilentFrames >= 30 && (_lastLoopRestoreQpc == 0 || (nowQpc - _lastLoopRestoreQpc) >= QpcClock.Frequency * 5L))
         {
             _loopSilentFrames = 0;
-            _lastLoopRestoreAt = Time.realtimeSinceStartup;
+            _lastLoopRestoreQpc = nowQpc;
             EventBus.Emit("player_loop_markers_dropped", "recorder", null, mirrorEtw: true);
             TryAttachPlayerLoop();
         }

@@ -1,5 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace OdtTelemetry.Core;
@@ -34,8 +38,19 @@ internal static class PrivacyScrubber
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
+    private static readonly JsonSerializerOptions ScrubJsonWriteOptions = new()
+    {
+        WriteIndented = false,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    private static readonly Regex AuthHeaderQuotedRegex = new(
+        @"(?<prefix>(?<![?&])(?:\bAuthorization|\bX-Api-Key|\bApiKey|\bapi_key|\bAccessToken|\baccess_token|\bRefreshToken|\brefresh_token|\bSessionToken|\bsession_token|\bSessionId|\bsession_id|\bAuthToken|\bauth_token|\bPassword|\bPasswd|\bSecret|\bWebhookUrl|\bwebhook_url)[ \t]{0,8}""?[ \t]{0,8}[:=][ \t]{0,8}""(?:(?:Bearer|Basic)[ \t]+)?)(?<val>[^""\r\n]{4,})(?="")",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
     private static readonly Regex AuthHeaderRegex = new(
-        @"(?<prefix>(?<![?&])(?:\bAuthorization|\bX-Api-Key|\bApiKey|\bapi_key|\bAccessToken|\baccess_token|\bRefreshToken|\brefresh_token|\bSessionToken|\bsession_token|\bSessionId|\bsession_id|\bAuthToken|\bauth_token|\bPassword|\bPasswd|\bSecret|\bWebhookUrl|\bwebhook_url)\s*""?\s*[:=]\s*""?(?:(?:Bearer|Basic)\s+)?)(?<val>[A-Za-z0-9._\-+/=:?&#]{6,})",
+        @"(?<prefix>(?<![?&])(?:\bAuthorization|\bX-Api-Key|\bApiKey|\bapi_key|\bAccessToken|\baccess_token|\bRefreshToken|\brefresh_token|\bSessionToken|\bsession_token|\bSessionId|\bsession_id|\bAuthToken|\bauth_token|\bPassword|\bPasswd|\bSecret|\bWebhookUrl|\bwebhook_url)[ \t]{0,8}""?[ \t]{0,8}[:=][ \t]{0,8}""?(?:(?:Bearer|Basic)[ \t]+)?)(?<val>[A-Za-z0-9._\-+/=:?&#]{6,})",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -50,32 +65,32 @@ internal static class PrivacyScrubber
         RegexTimeout);
 
     private static readonly Regex CliTokenRegex = new(
-        @"(?<prefix>(?:-token|--token|-session|--session)[=\s]+""?)(?<val>[^""\s,}]+)",
+        @"(?<prefix>(?:-token|--token|-session|--session)[=\s]+""?)(?<val>[^""\\\s,}]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
     private static readonly Regex KeyValueTokenRegex = new(
-        @"(?<prefix>\bkey\s*:\s*(?:token|session|password|passwd|secret|apikey|api_key|auth)\s+value\s*:\s*""?)(?<val>[^""\s,}]+)",
+        @"(?<prefix>\bkey\s*:\s*(?:token|session|password|passwd|secret|apikey|api_key|auth)\s+value\s*:\s*""?)(?<val>[^""\\\s,}]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
     private static readonly Regex JsonBackendUrlRegex = new(
-        @"(?<prefix>""?(?:BackendUrl|ServerUrl|HostUrl|RemoteUrl|MatchmakerUrl|WebhookUrl)""?\s*[:=]\s*""?)(?<url>https?://[^""'\s,}]+)",
+        @"(?<prefix>""?(?:BackendUrl|ServerUrl|HostUrl|RemoteUrl|MatchmakerUrl|WebhookUrl)""?[ \t]{0,8}[:=][ \t]{0,8}""?)(?<url>https?://[^""'\\\s,}]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
     private static readonly Regex UrlHostRegex = new(
-        @"(?<scheme>(?:https?|wss?|udp|tcp)://)(?:(?<userinfo>[^/\s""'<>?#)\]}@;]+)@)?(?<host>\[[0-9A-Fa-f:.]+\]|[^/\s""'<>:,}?#)\]\[;]+)(?<port>:\d{2,5})?",
+        @"(?<scheme>(?:https?|wss?|udp|tcp)://)(?:(?<userinfo>[^/\\\s""'<>?#)\]}@;]+)@)?(?<host>\[[0-9A-Fa-f:.]+\]|[^/\\\s""'<>:,}?#)\]\[;]+)(?<port>:\d{2,5})?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
     private static readonly Regex UrlQuerySecretRegex = new(
-        @"(?<prefix>[?&](?:token|api_key|apikey|key|auth|auth_token|access_token|refresh_token|sig|secret|password|session|session_id|session_token)=)(?<val>[^&\s""'<>#)\]}]+)",
+        @"(?<prefix>[?&](?:token|api_key|apikey|key|auth|auth_token|access_token|refresh_token|sig|secret|password|session|session_id|session_token)=)(?<val>[^&\\\s""'<>#)\]}]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
     private static readonly Regex DiscordWebhookPathRegex = new(
-        @"(?<prefix>/api/(?:v\d+/)?webhooks/\d+/)(?<token>[^/\s""'<>?#)\]}]+)",
+        @"(?<prefix>/api/(?:v\d+/)?webhooks/\d+/)(?<token>[^/\\\s""'<>?#)\]}]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -84,8 +99,53 @@ internal static class PrivacyScrubber
         RegexOptions.Compiled,
         RegexTimeout);
 
+    private static readonly Regex BracketedIpv6WithPortRegex = new(
+        @"\[(?<ip>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[A-Za-z0-9_.\-]+)?)\](?<port>:\d{2,5})?",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
     private static readonly Regex ContextIpRegex = new(
-        @"(?<prefix>\b(?:(?:ip|host|endpoint|peer|remote|server|client|address)\s*""?\s*[:=]\s*""?|connect(?:ing|ed)?\s+to(?:\s*[:=]\s*|\s+)""?))(?<ip>(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![\d.])",
+        @"(?<prefix>\b(?:(?:ips?|host|endpoint|peer|remote|server|client|address)[ \t]{0,8}""?[ \t]{0,8}[:=][ \t]{0,8}""?|connect(?:ing|ed)?[ \t]+to(?:[ \t]{0,8}[:=][ \t]{0,8}|[ \t]{1,8})""?))(?<ip>(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![\d.])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex ContextIpv6Regex = new(
+        @"(?<prefix>\b(?:(?:ips?|host|endpoint|peer|remote|server|client|address)[ \t]{0,8}""?[ \t]{0,8}[:=][ \t]{0,8}""?|connect(?:ing|ed)?[ \t]+to(?:[ \t]{0,8}[:=][ \t]{0,8}|[ \t]{1,8})""?))(?<ip>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[A-Za-z0-9_.\-]+)?)(?![0-9A-Fa-f:])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex CachedLocalIpsRegex = new(
+        @"(?<prefix>\bCached\s+local\s+IPs\s*:\s*)(?<list>[^\r\n]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex BareIpv4InListRegex = new(
+        @"(?<![\d.])(?<ip>(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![\d.])",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex BareIpv6InListRegex = new(
+        @"(?<![0-9A-Fa-f:])(?<ip>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[A-Za-z0-9_.\-]+)?)(?![0-9A-Fa-f:])",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex FikaPeerConnRegex = new(
+        @"(?<prefix>\bReceived\s+connection\s+from\s+)[0-9a-fA-F]{24}\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex FikaQueueingProfileRegex = new(
+        @"(?<prefix>\bQueueing\s+profile\s*:\s*)[^,\r\n]+,\s*[0-9a-fA-F]{24}\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex FikaPeerConnectedRegex = new(
+        @"(?<prefix>\()[0-9a-fA-F]{24}(?<suffix>\)\s+connected\s+with\b)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex FikaRaidCodeRegex = new(
+        @"(?<prefix>\bRaid\s*Code\s*[:=]\s*""?)(?<val>[^\s""',}\r\n]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 
@@ -156,6 +216,9 @@ internal static class PrivacyScrubber
         "remoteip",
         "publicip",
         "externalip",
+        "forceip",
+        "forcebindip",
+        "bindip",
         "authkey",
         "sessionid"
     };
@@ -257,6 +320,224 @@ internal static class PrivacyScrubber
     {
         if (string.IsNullOrEmpty(text)) return text;
 
+        if (isJson)
+        {
+            if (TryScrubJsonDocument(text, ctx, out string scrubbedJson))
+                return scrubbedJson;
+            if (text.IndexOf('\n') >= 0 && TryScrubJsonLines(text, ctx, out string scrubbedJsonl))
+                return scrubbedJsonl;
+        }
+
+        return ScrubPlainText(text, ctx, isJson);
+    }
+
+    private static bool TryScrubJsonDocument(string text, ScrubContext ctx, out string result)
+    {
+        result = null;
+        try
+        {
+            string clean = text.Length > 0 && text[0] == '\uFEFF' ? text.Substring(1) : text;
+            var node = JsonNode.Parse(clean, null, new JsonDocumentOptions
+            {
+                CommentHandling = JsonCommentHandling.Skip,
+                AllowTrailingCommas = true
+            });
+            if (node == null) return false;
+            var scrubbed = ScrubJsonNodeRecursive(node, null, ctx);
+            result = scrubbed == null ? "null" : scrubbed.ToJsonString(ScrubJsonWriteOptions);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryScrubJsonLines(string text, ScrubContext ctx, out string result)
+    {
+        result = null;
+        string[] lines = text.Split('\n');
+        int jsonLineCount = 0;
+        var sb = new StringBuilder(text.Length);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string rawLine = lines[i];
+            bool hadCr = rawLine.EndsWith("\r", StringComparison.Ordinal);
+            string line = hadCr ? rawLine.Substring(0, rawLine.Length - 1) : rawLine;
+            if (!string.IsNullOrWhiteSpace(line) && TryScrubJsonDocument(line, ctx, out string scrubbedLine))
+            {
+                jsonLineCount++;
+                sb.Append(scrubbedLine);
+            }
+            else
+            {
+                sb.Append(ScrubPlainText(line, ctx, isJson: false));
+            }
+            if (hadCr) sb.Append('\r');
+            if (i + 1 < lines.Length) sb.Append('\n');
+        }
+        if (jsonLineCount == 0) return false;
+        result = sb.ToString();
+        return true;
+    }
+
+    private static JsonNode ScrubJsonNodeRecursive(JsonNode node, string propName, ScrubContext ctx)
+    {
+        if (node == null) return null;
+
+        if (node is JsonObject obj)
+        {
+            // If this object looks like a serialized ConfigEntryDto ({section, key, value, default_value}),
+            // ensure sensitive config keys scrub their values even when loaded from disk.
+            string cfgSection = TryGetStringLeaf(obj, "section");
+            string cfgKey = TryGetStringLeaf(obj, "key");
+            bool isSensitiveCfgObj = !string.IsNullOrEmpty(cfgKey) && IsSensitiveConfigKey(cfgSection, cfgKey);
+
+            var keys = new List<string>(obj.Count);
+            foreach (var kv in obj) keys.Add(kv.Key);
+            for (int i = 0; i < keys.Count; i++)
+            {
+                string k = keys[i];
+                JsonNode child = obj[k];
+                if (child == null) continue;
+                if (isSensitiveCfgObj &&
+                    (string.Equals(k, "value", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(k, "default_value", StringComparison.OrdinalIgnoreCase)) &&
+                    TryGetExactString(child, out string cfgVal))
+                {
+                    obj[k] = JsonValue.Create(ScrubConfigValue(cfgSection, cfgKey, cfgVal));
+                    continue;
+                }
+                JsonNode replacement = ScrubJsonNodeRecursive(child, k, ctx);
+                if (!ReferenceEquals(replacement, child))
+                {
+                    obj[k] = replacement;
+                }
+            }
+            return obj;
+        }
+
+        if (node is JsonArray arr)
+        {
+            for (int i = 0; i < arr.Count; i++)
+            {
+                JsonNode child = arr[i];
+                if (child == null) continue;
+                JsonNode replacement = ScrubJsonNodeRecursive(child, null, ctx);
+                if (!ReferenceEquals(replacement, child))
+                {
+                    arr[i] = replacement;
+                }
+            }
+            return arr;
+        }
+
+        if (TryGetExactString(node, out string s))
+        {
+            string scrubbed = ScrubJsonStringLeaf(s, propName, ctx);
+            if (!string.Equals(scrubbed, s, StringComparison.Ordinal))
+            {
+                return JsonValue.Create(scrubbed);
+            }
+        }
+        return node;
+    }
+
+    private static bool TryGetExactString(JsonNode node, out string value)
+    {
+        value = null;
+        if (node is not JsonValue jv) return false;
+        if (jv.TryGetValue<JsonElement>(out var el))
+        {
+            if (el.ValueKind == JsonValueKind.String)
+            {
+                value = el.GetString();
+                return true;
+            }
+            return false;
+        }
+        return jv.TryGetValue<string>(out value);
+    }
+
+    private static string TryGetStringLeaf(JsonObject obj, string key)
+    {
+        foreach (var kv in obj)
+        {
+            if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase) && TryGetExactString(kv.Value, out string s))
+                return s;
+        }
+        return null;
+    }
+
+    private static string ScrubJsonStringLeaf(string val, string propName, ScrubContext ctx)
+    {
+        if (string.IsNullOrEmpty(val)) return val;
+
+        if (!string.IsNullOrEmpty(propName))
+        {
+            if (string.Equals(propName, "profile_id", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "profileId", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "aid", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "account_id", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "accountId", StringComparison.OrdinalIgnoreCase))
+            {
+                if (val.Length >= 12 && !string.Equals(val, "<PROFILE_ID>", StringComparison.Ordinal))
+                    return "<PROFILE_ID>";
+            }
+
+            if (string.Equals(propName, "profile_name", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "nickname", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "last_aggressor", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "aggressor", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.Equals(val, "<PLAYER>", StringComparison.Ordinal))
+                    return "<PLAYER>";
+            }
+
+            if (string.Equals(propName, "Cookie", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "Set-Cookie", StringComparison.OrdinalIgnoreCase))
+            {
+                return "<REDACTED>";
+            }
+
+            if (string.Equals(propName, "name", StringComparison.OrdinalIgnoreCase) &&
+                ctx != null && !string.IsNullOrWhiteSpace(ctx.ProfileNickname) &&
+                string.Equals(val.Trim(), ctx.ProfileNickname.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return "<PLAYER>";
+            }
+
+            if (string.Equals(propName, "BackendUrl", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "ServerUrl", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "HostUrl", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "RemoteUrl", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "MatchmakerUrl", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "WebhookUrl", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsLoopbackUrl(val))
+                {
+                    string u = ScrubUrlHost(val);
+                    return ScrubPlainText(u, ctx, isJson: true);
+                }
+            }
+            else if (IsSensitiveConfigKey(propName))
+            {
+                if (!string.Equals(val, "true", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(val, "false", StringComparison.OrdinalIgnoreCase) &&
+                    !IsCleanLoopbackConfigValue(val))
+                {
+                    return "<REDACTED>";
+                }
+            }
+        }
+
+        return ScrubPlainText(val, ctx, isJson: true);
+    }
+
+    private static string ScrubPlainText(string text, ScrubContext ctx, bool isJson)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+
         string s = text;
 
         // 1. Explicit install root and user profile paths (raw, forward-slash, and JSON-escaped forms)
@@ -291,6 +572,7 @@ internal static class PrivacyScrubber
 
         // 3. Session cookies, tokens, auth headers, CLI tokens
         s = SafeReplace(s, PhpSessIdRegex, "${prefix}<REDACTED>");
+        s = SafeReplace(s, AuthHeaderQuotedRegex, "${prefix}<REDACTED>");
         s = SafeReplace(s, AuthHeaderRegex, "${prefix}<REDACTED>");
         s = SafeReplace(s, JsonCookieHeaderRegex, "${prefix}<REDACTED>\"");
         s = SafeReplace(s, PlainCookieHeaderRegex, "${prefix}<REDACTED>");
@@ -322,11 +604,28 @@ internal static class PrivacyScrubber
         s = SafeReplace(s, UrlQuerySecretRegex, "${prefix}<REDACTED>");
         s = SafeReplace(s, DiscordWebhookPathRegex, "${prefix}<REDACTED>");
 
-        // 6. IPv4:port and keyword-prefixed IPv4 (avoids touching version numbers like 0.16.9.40743)
+        // 6. IPv4:port, IPv6, keyword-prefixed IPs, and FIKA Cached local IPs / peer logs
+        s = SafeReplace(s, CachedLocalIpsRegex, m =>
+        {
+            string list = m.Groups["list"].Value;
+            list = SafeReplace(list, BareIpv4InListRegex, im =>
+                IsLoopbackOrWildcardIp(im.Groups["ip"].Value) ? im.Value : "<REMOTE_IP>");
+            list = SafeReplace(list, BareIpv6InListRegex, im =>
+                IsNonLoopbackIpv6(im.Groups["ip"].Value) ? "<REMOTE_IP>" : im.Value);
+            return m.Groups["prefix"].Value + list;
+        });
+
         s = SafeReplace(s, IpWithPortRegex, m =>
         {
             string ip = m.Groups["ip"].Value;
             if (IsLoopbackOrWildcardIp(ip)) return m.Value;
+            return "<REMOTE_IP>" + m.Groups["port"].Value;
+        });
+
+        s = SafeReplace(s, BracketedIpv6WithPortRegex, m =>
+        {
+            string ip = m.Groups["ip"].Value;
+            if (!IsNonLoopbackIpv6(ip)) return m.Value;
             return "<REMOTE_IP>" + m.Groups["port"].Value;
         });
 
@@ -336,6 +635,18 @@ internal static class PrivacyScrubber
             if (IsLoopbackOrWildcardIp(ip)) return m.Value;
             return m.Groups["prefix"].Value + "<REMOTE_IP>";
         });
+
+        s = SafeReplace(s, ContextIpv6Regex, m =>
+        {
+            string ip = m.Groups["ip"].Value;
+            if (!IsNonLoopbackIpv6(ip)) return m.Value;
+            return m.Groups["prefix"].Value + "<REMOTE_IP>";
+        });
+
+        s = SafeReplace(s, FikaPeerConnRegex, "${prefix}<PROFILE_ID>");
+        s = SafeReplace(s, FikaQueueingProfileRegex, "${prefix}<PLAYER>, <PROFILE_ID>");
+        s = SafeReplace(s, FikaPeerConnectedRegex, "${prefix}<PROFILE_ID>${suffix}");
+        s = SafeReplace(s, FikaRaidCodeRegex, "${prefix}<REDACTED>");
 
         // 7. Structured JSON profile_id / nickname / last_aggressor fields and SPT profile filenames
         s = SafeReplace(s, ProfilePathHexRegex, "${prefix}<PROFILE_ID>${suffix}");
@@ -436,13 +747,33 @@ internal static class PrivacyScrubber
     private static string SafeReplace(string input, Regex regex, string replacement)
     {
         try { return regex.Replace(input, replacement); }
-        catch (RegexMatchTimeoutException) { return input; }
+        catch (RegexMatchTimeoutException)
+        {
+            if (input.IndexOf('\n') < 0) return input;
+            var lines = input.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                try { lines[i] = regex.Replace(lines[i], replacement); }
+                catch (RegexMatchTimeoutException) { }
+            }
+            return string.Join("\n", lines);
+        }
     }
 
     private static string SafeReplace(string input, Regex regex, MatchEvaluator evaluator)
     {
         try { return regex.Replace(input, evaluator); }
-        catch (RegexMatchTimeoutException) { return input; }
+        catch (RegexMatchTimeoutException)
+        {
+            if (input.IndexOf('\n') < 0) return input;
+            var lines = input.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                try { lines[i] = regex.Replace(lines[i], evaluator); }
+                catch (RegexMatchTimeoutException) { }
+            }
+            return string.Join("\n", lines);
+        }
     }
 
     private static string SafeReplace(string input, Regex regex, MatchEvaluator evaluator, int count)
@@ -585,6 +916,27 @@ internal static class PrivacyScrubber
         return string.Equals(ip, "127.0.0.1", StringComparison.Ordinal)
             || string.Equals(ip, "0.0.0.0", StringComparison.Ordinal)
             || string.Equals(ip, "255.255.255.255", StringComparison.Ordinal);
+    }
+
+    private static bool IsNonLoopbackIpv6(string ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip)) return false;
+        string trimmed = ip.Trim();
+        int pct = trimmed.IndexOf('%');
+        if (pct >= 0) trimmed = trimmed.Substring(0, pct);
+        if (string.Equals(trimmed, "::1", StringComparison.Ordinal)
+            || string.Equals(trimmed, "::", StringComparison.Ordinal)
+            || string.Equals(trimmed, "0:0:0:0:0:0:0:1", StringComparison.Ordinal)
+            || string.Equals(trimmed, "0:0:0:0:0:0:0:0", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        if (trimmed.Contains("::", StringComparison.Ordinal))
+            return trimmed.Length > 2;
+        int colons = 0;
+        for (int i = 0; i < trimmed.Length; i++)
+            if (trimmed[i] == ':') colons++;
+        return colons == 7;
     }
 
     private static bool IsSafePublicHost(string host)

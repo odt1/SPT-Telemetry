@@ -15,7 +15,7 @@ namespace OdtTelemetry.Preloader;
 /// crash handler (strictly never VEH/VCH so IL2CPP and CoreCLR exception handling remain untouched),
 /// detects Wine/Proton, and records startup plugin breadcrumbs via public BepInEx ILogListener.
 /// </summary>
-[PatcherPluginInfo("com.odt.telemetry.preloader", "ODT-Telemetry Preloader", "3.0.2")]
+[PatcherPluginInfo("com.odt.telemetry.preloader", "ODT-Telemetry Preloader", PreloaderInfo.Version)]
 public sealed class CrashPreloader : BasePatcher
 {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -40,6 +40,33 @@ public sealed class CrashPreloader : BasePatcher
         try
         {
             string pluginDir = Path.Combine(Paths.PluginPath, "ODT-Telemetry");
+
+            // Upgrade guard (3.0.0/3.0.1 -> 3.0.2+): remove any leftover managed Newtonsoft.Json.dll
+            // inside our own plugin folder BEFORE IL2CPPChainloader scans plugins, otherwise it shadows
+            // BepInEx\interop\Newtonsoft.Json.dll and breaks Fika.Core and Harmony patches.
+            try
+            {
+                string staleNewtonsoft = Path.Combine(pluginDir, "Newtonsoft.Json.dll");
+                if (File.Exists(staleNewtonsoft))
+                {
+                    try
+                    {
+                        File.Delete(staleNewtonsoft);
+                        Log.LogWarning($"Removed obsolete '{staleNewtonsoft}' from a prior Telemetry install to prevent shadowing BepInEx\\interop\\Newtonsoft.Json.dll.");
+                    }
+                    catch
+                    {
+                        string quarantine = staleNewtonsoft + ".obsolete";
+                        File.Move(staleNewtonsoft, quarantine, overwrite: true);
+                        Log.LogWarning($"Quarantined obsolete '{staleNewtonsoft}' -> '{quarantine}' to prevent shadowing BepInEx\\interop\\Newtonsoft.Json.dll.");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.LogError($"Found obsolete '{Path.Combine(pluginDir, "Newtonsoft.Json.dll")}' and could not remove it automatically ({ex.Message}). Please delete it manually.");
+            }
+
             string dllPath = Path.Combine(pluginDir, "OdtHangWatch.dll");
             if (!File.Exists(dllPath))
             {
@@ -56,7 +83,7 @@ public sealed class CrashPreloader : BasePatcher
 
             string capturesDir = Path.Combine(pluginDir, "captures");
             Directory.CreateDirectory(capturesDir);
-            string blackboxPath = Path.Combine(pluginDir, "blackbox.bin");
+            string blackboxPath = Path.Combine(pluginDir, $"blackbox_{Environment.ProcessId}.bin");
 
             int rc = OdtCrash_Init(capturesDir, blackboxPath, 0u);
             if (rc == 0)

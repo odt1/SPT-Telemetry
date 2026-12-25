@@ -1,6 +1,6 @@
 # SPT-Telemetry
 
-> **v3.0 (`3.0.1`)** - Built for **SPT 5.0.x** (Unity `6000.5.7f1` IL2CPP, `BepInXDX` / BepInEx 6, CoreCLR `.NET 10`), with full backwards-compatible offline analysis for legacy SPT 4.1 bundles.
+> **v3.0 (`3.0.2`)** - Built for **SPT 5.0.x** (Unity `6000.5.7f1` IL2CPP, `BepInXDX` / BepInEx 6, CoreCLR `.NET 10`), with full backwards-compatible offline analysis for legacy SPT 4.1 bundles.
 
 One-button last-60-seconds bug reports, early-boot crash capture, microsecond performance profiling, live IL2CPP inspection, and automated A/B benchmarking for SPT 5.0 players and mod developers.
 
@@ -16,6 +16,10 @@ No extra apps, no runtimes, and no configuration needed:
 2. **Play normally**: Leave it installed 24/7. Everything developer-focused or heavy is turned **off by default** (zero open network ports, zero remote control, `< 0.05 ms/frame` flight recorder overhead).
 3. **Press `F10` when something goes wrong**: Hit a stutter, freeze, FPS drop, error, or mod bug? Press **`F10`** once. A small banner in the top-left confirms your report is saved. *(If the game crashed to desktop, launch the game again and a `CrashReport-<timestamp>.zip` is created automatically on startup.)*
 4. **Share the `.zip`**: Open `BepInEx\plugins\ODT-Telemetry\captures\`, grab the newest `.zip`, and attach it to your Discord or GitHub bug report. Want to inspect it yourself? Open the `.zip` and double-click **`REPORT.html`** in any browser.
+
+**Upgrading from `3.0.0` or `3.0.1`**: `3.0.2` removes the bundled `Newtonsoft.Json.dll` (now using built-in `.NET 10` `System.Text.Json`) so it can never shadow `BepInEx\interop\Newtonsoft.Json.dll`. The preloader removes any leftover `BepInEx\plugins\ODT-Telemetry\Newtonsoft.Json.dll` automatically before plugins load, or you can delete that file manually after extracting.
+
+**Coop / FIKA & Headless compatibility**: When running on a FIKA server with mod-check enabled, add `"com.odt.telemetry"` to `client.mods.optional` in the FIKA server config so individual players can install Telemetry without requiring every peer to match. Multi-instance FIKA Headless setups use per-PID blackbox files (`blackbox_<pid>.bin`) and support `-telem-port=<port>` (or automatic port stepping starting from `7777`).
 
 **Automatic privacy protection**: OS usernames, Windows/Linux/Wine user paths, install folders, machine names, profile IDs and nicknames, tokens, sensitive config values, and external server addresses are redacted automatically from every file inside the `.zip` (including `REPORT.html`, logs, and crash dumps).
 

@@ -119,50 +119,111 @@ internal sealed class LoopbackServer
 
     internal void Start() => Start(Port);
 
+    internal static int? TryReadCliPortOverride()
+    {
+        try
+        {
+            var args = Environment.GetCommandLineArgs();
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i] ?? string.Empty;
+                if (a.StartsWith("-telem-port=", StringComparison.OrdinalIgnoreCase)
+                    || a.StartsWith("--telem-port=", StringComparison.OrdinalIgnoreCase))
+                {
+                    int eq = a.IndexOf('=');
+                    if (int.TryParse(a.Substring(eq + 1).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int p)
+                        && p >= 1024 && p <= 65535)
+                        return p;
+                }
+                else if ((string.Equals(a, "-telem-port", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(a, "--telem-port", StringComparison.OrdinalIgnoreCase))
+                    && i + 1 < args.Length
+                    && int.TryParse(args[i + 1]?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int p2)
+                    && p2 >= 1024 && p2 <= 65535)
+                {
+                    return p2;
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
     internal void Start(int port)
     {
         lock (_lifecycleLock)
         {
-            if (IsRunning && _port == port) return;
+            int? cliOverride = TryReadCliPortOverride();
+            int basePort = cliOverride ?? port;
+            bool allowHeadlessAutoStep = !cliOverride.HasValue && Il2CppSymbolResolver.IsHeadlessRuntime();
+
+            if (IsRunning && _port == basePort) return;
             if (IsRunning)
             {
                 StopLocked();
             }
 
-            CancellationTokenSource cts = null;
-            HttpListener listener = null;
-            try
+            int maxAttempts = allowHeadlessAutoStep ? 16 : 1;
+            Exception lastEx = null;
+            for (int offset = 0; offset < maxAttempts; offset++)
             {
-                cts = new CancellationTokenSource();
-                listener = new HttpListener();
-                listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-                listener.Start();
-                Volatile.Write(ref _port, port);
-                var activeListener = listener;
-                var token = cts.Token;
-                _cts = cts;
-                cts = null;
-                Volatile.Write(ref _listener, activeListener);
-                listener = null;
-                _loopTask = Task.Run(() => AcceptLoopAsync(activeListener, token));
-                Plugin.Log?.LogInfo(
-                    $"[ODT-Telemetry] Control plane listening on http://127.0.0.1:{port}/ (remote_control={(RemoteControlEnabled ? "on" : "off")})");
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogError($"[ODT-Telemetry] Failed to start loopback server on port {port}: {ex}");
-                if (listener != null)
+                int candidatePort = basePort + offset;
+                if (candidatePort > 65535) break;
+
+                CancellationTokenSource cts = null;
+                HttpListener listener = null;
+                try
                 {
-                    try { listener.Stop(); } catch { }
-                    try { listener.Close(); } catch { }
+                    cts = new CancellationTokenSource();
+                    listener = new HttpListener();
+                    listener.Prefixes.Add($"http://127.0.0.1:{candidatePort}/");
+                    listener.Start();
+                    Volatile.Write(ref _port, candidatePort);
+                    var activeListener = listener;
+                    var token = cts.Token;
+                    _cts = cts;
+                    cts = null;
+                    Volatile.Write(ref _listener, activeListener);
+                    listener = null;
+                    _loopTask = Task.Run(() => AcceptLoopAsync(activeListener, token));
+                    string note = offset > 0 ? $" (auto-stepped from {basePort} for multi-instance headless)" : string.Empty;
+                    Plugin.Log?.LogInfo(
+                        $"[ODT-Telemetry] Control plane listening on http://127.0.0.1:{candidatePort}/{note} (remote_control={(RemoteControlEnabled ? "on" : "off")})");
+                    return;
                 }
-                if (cts != null)
+                catch (HttpListenerException hlex) when (offset + 1 < maxAttempts)
                 {
-                    try { cts.Cancel(); } catch { }
-                    try { cts.Dispose(); } catch { }
+                    lastEx = hlex;
+                    if (listener != null)
+                    {
+                        try { listener.Stop(); } catch { }
+                        try { listener.Close(); } catch { }
+                    }
+                    if (cts != null)
+                    {
+                        try { cts.Cancel(); } catch { }
+                        try { cts.Dispose(); } catch { }
+                    }
                 }
-                StopLocked();
+                catch (Exception ex)
+                {
+                    lastEx = ex;
+                    if (listener != null)
+                    {
+                        try { listener.Stop(); } catch { }
+                        try { listener.Close(); } catch { }
+                    }
+                    if (cts != null)
+                    {
+                        try { cts.Cancel(); } catch { }
+                        try { cts.Dispose(); } catch { }
+                    }
+                    break;
+                }
             }
+
+            Plugin.Log?.LogError($"[ODT-Telemetry] Failed to start loopback server on port {basePort}: {lastEx}");
+            StopLocked();
         }
     }
 
@@ -649,20 +710,30 @@ internal sealed class LoopbackServer
                             string rva = body.GetString("rva");
                             uint readBytes = body.GetUInt("bytes") ?? 64u;
                             long[] chain = null;
-                            if (body["chain"] is JsonArray chArr && chArr.Count > 0)
+                            if (body.TryGetPropertyValue("chain", out var chainNode) && chainNode != null)
                             {
-                                chain = new long[chArr.Count];
-                                for (int ci = 0; ci < chArr.Count; ci++)
+                                if (chainNode is JsonArray chArr)
                                 {
-                                    JsonNode ct = chArr[ci];
-                                    chain[ci] = ct.IsIntegerNode(out long intVal)
-                                        ? intVal
-                                        : OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseInt64HexOrDec(ct.AsString(), $"chain[{ci}]");
+                                    if (chArr.Count > 0)
+                                    {
+                                        chain = new long[chArr.Count];
+                                        for (int ci = 0; ci < chArr.Count; ci++)
+                                        {
+                                            JsonNode ct = chArr[ci];
+                                            chain[ci] = ct.IsIntegerNode(out long intVal)
+                                                ? intVal
+                                                : OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseInt64HexOrDec(ct.AsString(), $"chain[{ci}]");
+                                        }
+                                    }
                                 }
-                            }
-                            else if (!string.IsNullOrWhiteSpace(body.GetString("chain")))
-                            {
-                                chain = OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseChainOffsets(body.GetString("chain"));
+                                else
+                                {
+                                    string chainStr = chainNode.AsString();
+                                    if (!string.IsNullOrWhiteSpace(chainStr))
+                                    {
+                                        chain = OdtTelemetry.Shared.Contracts.NativeProbeSpecParser.ParseChainOffsets(chainStr);
+                                    }
+                                }
                             }
 
                             payload = await _mainThread.RunAsync(() =>
@@ -803,7 +874,15 @@ internal sealed class LoopbackServer
                     else if (method == "POST" && (path == "/jit/resolve" || path == "/il2cpp/resolve"))
                     {
                         JsonObject body = await ReadBodyJsonAsync(ctx.Request).ConfigureAwait(false);
-                        var addrs = body["addresses"]?.ToObject<List<string>>() ?? new List<string>();
+                        var addrs = new List<string>();
+                        if (body.GetArray("addresses") is JsonArray addrArr)
+                        {
+                            for (int ai = 0; ai < addrArr.Count; ai++)
+                            {
+                                string s = addrArr[ai]?.AsString();
+                                if (!string.IsNullOrWhiteSpace(s)) addrs.Add(s);
+                            }
+                        }
                         if (addrs.Count > MaxJitResolveAddresses)
                         {
                             throw new ArgumentException($"Too many addresses in {path} request ({addrs.Count} > {MaxJitResolveAddresses}).");
@@ -863,6 +942,16 @@ internal sealed class LoopbackServer
                 statusCode = 400;
                 payload = new { error = ex.Message, exception = ex.GetType().FullName };
             }
+            catch (FormatException ex)
+            {
+                statusCode = 400;
+                payload = new { error = ex.Message, exception = ex.GetType().FullName };
+            }
+            catch (OverflowException ex)
+            {
+                statusCode = 400;
+                payload = new { error = ex.Message, exception = ex.GetType().FullName };
+            }
             catch (Exception ex)
             {
                 statusCode = 500;
@@ -889,10 +978,29 @@ internal sealed class LoopbackServer
             error = statusCode >= 200 && statusCode < 300 ? null : payload
         };
 
+        byte[] bytes;
+        try
+        {
+            bytes = Encoding.UTF8.GetBytes(TelemetryJson.Serialize(envelope));
+        }
+        catch (Exception serEx)
+        {
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed to serialize HTTP response for {ctx?.Request?.HttpMethod} {ctx?.Request?.Url?.AbsolutePath}: {serEx.Message}");
+            statusCode = 500;
+            var fallback = new
+            {
+                ok = false,
+                qpc_ticks = QpcClock.Now(),
+                qpc_freq = QpcClock.Frequency,
+                data = (object)null,
+                error = new { error = $"Response serialization failed: {serEx.Message}", exception = serEx.GetType().FullName }
+            };
+            bytes = Encoding.UTF8.GetBytes(TelemetryJson.Serialize(fallback));
+        }
+
         bool writeOk = false;
         try
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(TelemetryJson.Serialize(envelope));
             ctx.Response.StatusCode = statusCode;
             if (statusCode >= 400)
             {
@@ -907,7 +1015,7 @@ internal sealed class LoopbackServer
         }
         catch
         {
-            // Client disconnected or serialization/write failed.
+            // Client disconnected or socket write failed.
         }
         finally
         {

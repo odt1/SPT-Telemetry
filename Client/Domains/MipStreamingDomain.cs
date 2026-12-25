@@ -27,7 +27,7 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
 {
     private const double BytesPerMb = 1048576.0;
 
-    private static readonly PropertyInfo LoadAllMipsProp = ResolveLoadAllMipsProperty();
+    private static volatile bool _loadAllMipsUnsupported;
     private static volatile bool _minimumMipUnsupported;
     private static ulong _prevUploadCount;
     private static float _prevUploadSampleAt = -1f;
@@ -78,23 +78,15 @@ internal sealed class MipStreamingDomain : ITelemetryDomain
         _lastRingSceneKey = null;
     }
 
-    private static PropertyInfo ResolveLoadAllMipsProperty()
-    {
-        try
-        {
-            return typeof(Texture2D).GetProperty("loadAllMips", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
     private static bool ReadLoadAllMips(Texture2D tex)
     {
-        if (LoadAllMipsProp == null || tex == null) return false;
-        try { return LoadAllMipsProp.GetValue(tex) is bool b && b; }
-        catch { return false; }
+        if (_loadAllMipsUnsupported || tex == null) return false;
+        try { return tex.loadAllMips; }
+        catch
+        {
+            _loadAllMipsUnsupported = true;
+            return false;
+        }
     }
 
     private static int ReadMinimumMipmapLevel(Texture2D tex)

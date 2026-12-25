@@ -483,19 +483,35 @@ internal static class BundleSummaryBuilder
                 }
                 if (modsObj.GetObject("install_hygiene") is JsonObject hyObj && hyObj.GetArray("warnings") is JsonArray hyw)
                 {
+                    int warnIdx = 0;
                     foreach (var w in hyw)
                     {
                         string ws = w.AsString();
-                        if (!string.IsNullOrEmpty(ws))
-                            summary.Findings.Add(new Finding
-                            {
-                                Id = "INSTALL_HYGIENE_" + ws.Split(':')[0],
-                                Severity = FindingSeverity.Medium,
-                                Category = "hygiene",
-                                Domain = "mods",
-                                Title = $"Install hygiene warning: {ws}",
-                                Recommendation = "Resolve duplicate DLLs or non-standard install path before troubleshooting mod conflicts."
-                            });
+                        if (string.IsNullOrEmpty(ws)) continue;
+                        warnIdx++;
+                        bool isInteropShadow = ws.StartsWith("INTEROP_SHADOW_DLL", StringComparison.OrdinalIgnoreCase);
+                        string kind = ws.Split(':')[0];
+                        string detailToken = ws.Length > kind.Length + 1 ? ws.Substring(kind.Length + 1) : string.Empty;
+                        string suffix = new string(detailToken.Where(c => char.IsLetterOrDigit(c) || c == '_').Take(24).ToArray()).ToUpperInvariant();
+                        string id = string.IsNullOrEmpty(suffix)
+                            ? $"INSTALL_HYGIENE_{kind}_{warnIdx}"
+                            : $"INSTALL_HYGIENE_{kind}_{suffix}";
+                        summary.Findings.Add(new Finding
+                        {
+                            Id = id,
+                            Severity = isInteropShadow ? FindingSeverity.Critical : FindingSeverity.Medium,
+                            Category = isInteropShadow ? "conflict" : "hygiene",
+                            Domain = "mods",
+                            Title = isInteropShadow
+                                ? $"Critical interop shadow DLL detected: {ws}"
+                                : $"Install hygiene warning: {ws}",
+                            Detail = isInteropShadow
+                                ? "A managed DLL inside BepInEx/plugins has the same assembly name as an IL2CPP interop assembly in BepInEx/interop, shadowing it in BepInEx's assembly resolver and causing crashes (e.g. Fika.Core Il2CppReferenceArray or InterfaceMarshaler COMException)."
+                                : ws,
+                            Recommendation = isInteropShadow
+                                ? "Delete the shadowed managed DLL (e.g. stale Newtonsoft.Json.dll) from BepInEx/plugins or update the mod to a System.Text.Json build."
+                                : "Resolve duplicate DLLs or non-standard install path before troubleshooting mod conflicts."
+                        });
                     }
                 }
             }

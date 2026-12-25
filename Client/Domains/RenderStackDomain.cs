@@ -1640,25 +1640,40 @@ internal sealed class RenderStackDomain : ITelemetryDomain
 
             if (inRaid && !isHeadless && pcExists && pcAdaptiveGridReady)
             {
-                pcCellId = PerfectCullingCrossSceneSampler._cullingCellId;
-                pcActiveCellNull = PerfectCullingCrossSceneSampler._activeCell == null;
-                if (!pcJobInFlight)
+                var cellLock = PerfectCullingCrossSceneSampler.kSetCullingCellLock;
+                bool lockTaken = false;
+                try
                 {
-                    int rawOverlap = PerfectCullingCrossSceneSampler._numOverlapCells;
-                    pcOverlapCells = rawOverlap > 0 ? rawOverlap : 0;
-                    int allowed = 0;
-                    var snapArr = PerfectCullingCrossSceneSampler.kTempOverlapSnapAllowed;
-                    if (snapArr != null && pcOverlapCells > 0)
+                    if (cellLock != null)
+                        Il2CppSystem.Threading.Monitor.TryEnter(cellLock, 0, ref lockTaken);
+                    if (cellLock == null || lockTaken)
                     {
-                        int n = Math.Min(pcOverlapCells, snapArr.Length);
-                        for (int i = 0; i < n; i++)
+                        pcCellId = PerfectCullingCrossSceneSampler._cullingCellId;
+                        pcActiveCellNull = PerfectCullingCrossSceneSampler._activeCell == null;
+                        if (!pcJobInFlight)
                         {
-                            if (snapArr[i]) allowed++;
+                            int rawOverlap = PerfectCullingCrossSceneSampler._numOverlapCells;
+                            pcOverlapCells = rawOverlap > 0 ? rawOverlap : 0;
+                            int allowed = 0;
+                            var snapArr = PerfectCullingCrossSceneSampler.kTempOverlapSnapAllowed;
+                            if (snapArr != null && pcOverlapCells > 0)
+                            {
+                                int n = Math.Min(pcOverlapCells, snapArr.Length);
+                                for (int i = 0; i < n; i++)
+                                {
+                                    if (snapArr[i]) allowed++;
+                                }
+                            }
+                            pcSnapAllowed = allowed;
                         }
+                        pcLodBias = Math.Round(PerfectCullingCrossSceneSampler._lodBias, 4);
                     }
-                    pcSnapAllowed = allowed;
                 }
-                pcLodBias = Math.Round(PerfectCullingCrossSceneSampler._lodBias, 4);
+                finally
+                {
+                    if (lockTaken && cellLock != null)
+                        Il2CppSystem.Threading.Monitor.Exit(cellLock);
+                }
             }
 
             var allSwitchers = ScreenDistanceSwitcher.AllSwitchers;

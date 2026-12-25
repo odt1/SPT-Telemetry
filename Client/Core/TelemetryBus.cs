@@ -60,7 +60,7 @@ public static class TelemetryBus
     private static readonly object Sync = new();
     private static readonly List<Action<TelemetryRegistry>> PendingRegistrations = new();
     private static readonly List<ExternalContributorRecord> Records = new();
-    private static TelemetryRegistry _registry;
+    private static volatile TelemetryRegistry _registry;
     private static bool _reflectionDiscoveryRun;
 
     public static bool IsAttached => _registry != null;
@@ -98,8 +98,11 @@ public static class TelemetryBus
 
     internal static void RunReflectionDiscoveryOnce()
     {
-        if (_reflectionDiscoveryRun || _registry == null) return;
-        _reflectionDiscoveryRun = true;
+        lock (Sync)
+        {
+            if (_reflectionDiscoveryRun || _registry == null) return;
+            _reflectionDiscoveryRun = true;
+        }
 
         try
         {

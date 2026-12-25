@@ -45,6 +45,8 @@ typedef struct CrashModEntry {
     uint64_t base;
     uint32_t image_size;
     uint32_t timestamp;
+    uint32_t pdata_rva;
+    uint32_t pdata_size;
     uint8_t  pdb_guid[16];
     uint32_t pdb_age;
     uint8_t  has_pdb;
@@ -64,7 +66,8 @@ static HANDLE        g_bb_mapping        = NULL;
 static OdtBlackBox  *g_bb_view           = NULL;
 static LPTOP_LEVEL_EXCEPTION_FILTER g_orig_uef      = NULL;
 static LPTOP_LEVEL_EXCEPTION_FILTER volatile g_rechained_uef = NULL;
-static volatile LONG                g_uef_depth     = 0;
+static DWORD                        g_uef_depth_tls = TLS_OUT_OF_INDEXES;
+static volatile LONG                g_uef_depth_fb  = 0;
 static char          g_wine_info[128];
 
 static SRWLOCK       g_crash_mod_lock    = SRWLOCK_INIT;
@@ -147,6 +150,14 @@ static void extract_pe_rsds(uint64_t mod_base, CrashModEntry *entry) {
     entry->image_size = nt.OptionalHeader.SizeOfImage;
     entry->timestamp  = nt.FileHeader.TimeDateStamp;
 
+    if (nt.OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+        IMAGE_DATA_DIRECTORY excDir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        if (excDir.VirtualAddress != 0u && excDir.Size >= sizeof(RUNTIME_FUNCTION)) {
+            entry->pdata_rva  = excDir.VirtualAddress;
+            entry->pdata_size = excDir.Size;
+        }
+    }
+
     if (nt.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_DEBUG) return;
     IMAGE_DATA_DIRECTORY dbgDir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
     if (dbgDir.VirtualAddress == 0u || dbgDir.Size < sizeof(IMAGE_DEBUG_DIRECTORY)) return;
@@ -224,6 +235,57 @@ static int find_crash_mod_lockless(uint64_t ip, const char **out_name, uint64_t 
         }
     }
     return 0;
+}
+
+static int lookup_runtime_function_lockless(uint64_t ip, RUNTIME_FUNCTION *out_rf, uint64_t *out_image_base) {
+    if (!out_rf || !out_image_base) return 0;
+    int active = (int)(InterlockedCompareExchange(&g_crash_mod_active, 0, 0) & 1);
+    LONG cnt = InterlockedCompareExchange(&g_crash_mod_count[active], 0, 0);
+    if (cnt <= 0) return 0;
+    if ((uint32_t)cnt > ODT_CRASH_MOD_CAP) cnt = (LONG)ODT_CRASH_MOD_CAP;
+    const CrashModEntry *mods = g_crash_mods[active];
+    for (LONG i = 0; i < cnt; ++i) {
+        uint64_t b = mods[i].base;
+        uint64_t end = b + (uint64_t)mods[i].image_size;
+        if (ip < b || ip >= end) continue;
+        if (mods[i].pdata_rva == 0u || mods[i].pdata_size < sizeof(RUNTIME_FUNCTION)) return 0;
+
+        uint32_t rva = (uint32_t)(ip - b);
+        uint32_t lo = 0u;
+        uint32_t hi = mods[i].pdata_size / (uint32_t)sizeof(RUNTIME_FUNCTION);
+        uint64_t pdata_va = b + (uint64_t)mods[i].pdata_rva;
+        while (lo < hi) {
+            uint32_t mid = lo + ((hi - lo) >> 1);
+            RUNTIME_FUNCTION rf;
+            if (!safe_read_proc_mem(pdata_va + (uint64_t)mid * sizeof(RUNTIME_FUNCTION), &rf, sizeof(rf)))
+                return 0;
+            if (rva < rf.BeginAddress) {
+                hi = mid;
+            } else if (rva >= rf.EndAddress) {
+                lo = mid + 1u;
+            } else {
+                *out_rf = rf;
+                *out_image_base = b;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static int is_pid_currently_alive(uint32_t pid) {
+    if (pid == 0u) return 0;
+    if (pid == (uint32_t)GetCurrentProcessId()) return 1;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) {
+        // ERROR_ACCESS_DENIED means a process with that PID exists (higher privilege/protected); treat as alive.
+        return (GetLastError() == ERROR_ACCESS_DENIED) ? 1 : 0;
+    }
+    DWORD ec = 0;
+    int alive = (GetExitCodeProcess(h, &ec) && ec == STILL_ACTIVE) ? 1 : 0;
+    CloseHandle(h);
+    return alive;
 }
 
 static void write_crash_raw_json_to_file(const EXCEPTION_POINTERS *ep, const WCHAR *out_file_path) {
@@ -486,9 +548,17 @@ static void handle_fatal_exception_once(EXCEPTION_POINTERS *ep) {
 static LONG WINAPI odt_unhandled_exception_filter(EXCEPTION_POINTERS *ep) {
     handle_fatal_exception_once(ep);
 
-    // Break mutual recursion when Unity/Mono saved our preloader filter as its prev_uef
-    // and OdtCrash_RechainHandlers later saved Unity's filter as g_rechained_uef.
-    LONG depth = InterlockedIncrement(&g_uef_depth);
+    // Break mutual recursion per-thread (lockless TLS) when Unity/CoreCLR saved our preloader
+    // filter as its prev_uef and OdtCrash_RechainHandlers later saved Unity's filter as g_rechained_uef.
+    LONG depth = 0;
+    if (g_uef_depth_tls != TLS_OUT_OF_INDEXES) {
+        uintptr_t cur = (uintptr_t)TlsGetValue(g_uef_depth_tls);
+        depth = (LONG)(cur + 1u);
+        TlsSetValue(g_uef_depth_tls, (LPVOID)(uintptr_t)depth);
+    } else {
+        depth = InterlockedIncrement(&g_uef_depth_fb);
+    }
+
     LPTOP_LEVEL_EXCEPTION_FILTER rechained =
         (LPTOP_LEVEL_EXCEPTION_FILTER)InterlockedCompareExchangePointer(
             (PVOID volatile *)&g_rechained_uef, NULL, NULL);
@@ -501,7 +571,12 @@ static LONG WINAPI odt_unhandled_exception_filter(EXCEPTION_POINTERS *ep) {
         }
     }
     LONG rc = next ? next(ep) : EXCEPTION_CONTINUE_SEARCH;
-    InterlockedDecrement(&g_uef_depth);
+
+    if (g_uef_depth_tls != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(g_uef_depth_tls, (LPVOID)(uintptr_t)(depth > 0 ? (depth - 1) : 0));
+    } else {
+        InterlockedDecrement(&g_uef_depth_fb);
+    }
     return rc;
 }
 
@@ -517,6 +592,8 @@ ODT_EXPORT int32_t OdtCrash_Init(const wchar_t *captures_dir, const wchar_t *bla
         return 0;
     }
 
+    g_uef_depth_tls = TlsAlloc();
+
     if (captures_dir && captures_dir[0] != L'\0') {
         wcsncpy(g_crash_cap_dir, captures_dir, CAPTURES_DIR_LEN - 1u);
         g_crash_cap_dir[CAPTURES_DIR_LEN - 1u] = L'\0';
@@ -527,20 +604,24 @@ ODT_EXPORT int32_t OdtCrash_Init(const wchar_t *captures_dir, const wchar_t *bla
         wcsncpy(g_crash_bb_path, blackbox_path, DUMP_PATH_LEN - 1u);
         g_crash_bb_path[DUMP_PATH_LEN - 1u] = L'\0';
 
-        // Preserve any previous dirty blackbox.bin -> blackbox.bin.prev for next-launch crash bundling
+        // Preserve any previous dirty blackbox -> .prev ONLY if the owning PID has already exited
+        // (prevents multi-instance FIKA Headless processes sharing one folder from clobbering live siblings).
         HANDLE hPrev = CreateFileW(g_crash_bb_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hPrev != INVALID_HANDLE_VALUE) {
             uint32_t hdr[4] = { 0, 0, 0, 0 }; // magic, version, pid, clean_exit
             DWORD nr = 0;
+            int should_preserve = 0;
             if (ReadFile(hPrev, hdr, (DWORD)sizeof(hdr), &nr, NULL) && nr == (DWORD)sizeof(hdr) &&
-                hdr[0] == ODT_BB_MAGIC && hdr[1] == ODT_BB_VERSION && hdr[3] == 0u) {
-                CloseHandle(hPrev);
+                hdr[0] == ODT_BB_MAGIC && hdr[1] == ODT_BB_VERSION && hdr[3] == 0u &&
+                !is_pid_currently_alive(hdr[2])) {
+                should_preserve = 1;
+            }
+            CloseHandle(hPrev);
+            if (should_preserve) {
                 WCHAR prev_path[DUMP_PATH_LEN];
                 _snwprintf(prev_path, DUMP_PATH_LEN, L"%ls.prev", g_crash_bb_path);
                 prev_path[DUMP_PATH_LEN - 1u] = L'\0';
                 CopyFileW(g_crash_bb_path, prev_path, FALSE);
-            } else {
-                CloseHandle(hPrev);
             }
         }
 

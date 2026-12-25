@@ -914,6 +914,7 @@ static int unwind_frame_seh(
 }
 
 static int find_crash_mod_lockless(uint64_t ip, const char **out_name, uint64_t *out_rva);
+static int lookup_runtime_function_lockless(uint64_t ip, RUNTIME_FUNCTION *out_rf, uint64_t *out_image_base);
 
 static void unwind_offline_ex(
     const CONTEXT *ctx,
@@ -961,7 +962,17 @@ static void unwind_offline_ex(
         }
 
         DWORD64 image_base = 0;
-        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)lookup_ip, &image_base, NULL);
+        RUNTIME_FUNCTION local_rf;
+        PRUNTIME_FUNCTION rf = NULL;
+        if (crash_lockless) {
+            uint64_t ib = 0;
+            if (lookup_runtime_function_lockless(lookup_ip, &local_rf, &ib)) {
+                rf = &local_rf;
+                image_base = (DWORD64)ib;
+            }
+        } else {
+            rf = RtlLookupFunctionEntry((DWORD64)lookup_ip, &image_base, NULL);
+        }
 
         uint8_t is_jit = (mod_idx < 0) ? 1u : 0u;
         if (!rf && mod_idx < 0) {
@@ -1430,9 +1441,36 @@ static void jw_json_str_n(JsonWriter *w, const char *s, size_t max_len) {
         else if (c == '\r') jw_puts(w, "\\r");
         else if (c == '\t') jw_puts(w, "\\t");
         else if (c < 0x20u) jw_printf(w, "\\u%04x", (unsigned int)c);
-        else {
+        else if (c < 0x80u) {
             char ch = (char)c;
             w->append(w, &ch, 1u);
+        } else {
+            // Validate UTF-8 multibyte sequence so fixed-buffer truncation never emits malformed UTF-8 JSON.
+            size_t seq_len = 0u;
+            if ((c & 0xE0u) == 0xC0u && c >= 0xC2u) seq_len = 2u;
+            else if ((c & 0xF0u) == 0xE0u) seq_len = 3u;
+            else if ((c & 0xF8u) == 0xF0u && c <= 0xF4u) seq_len = 4u;
+
+            int valid = 0;
+            if (seq_len >= 2u && i + seq_len <= max_len) {
+                valid = 1;
+                for (size_t k = 1u; k < seq_len; ++k) {
+                    if (p[i + k] == 0u || (p[i + k] & 0xC0u) != 0x80u) { valid = 0; break; }
+                }
+                if (valid && seq_len == 3u) {
+                    unsigned char c1 = p[i + 1u];
+                    if ((c == 0xE0u && c1 < 0xA0u) || (c == 0xEDu && c1 >= 0xA0u)) valid = 0;
+                } else if (valid && seq_len == 4u) {
+                    unsigned char c1 = p[i + 1u];
+                    if ((c == 0xF0u && c1 < 0x90u) || (c == 0xF4u && c1 >= 0x90u)) valid = 0;
+                }
+            }
+            if (valid) {
+                w->append(w, (const char *)(p + i), seq_len);
+                i += seq_len - 1u;
+            } else {
+                w->append(w, "\xEF\xBF\xBD", 3u);
+            }
         }
     }
     jw_puts(w, "\"");
@@ -2569,13 +2607,18 @@ static SRWLOCK          g_dxgi_lock         = SRWLOCK_INIT;
 static HMODULE          g_dxgi_mod          = NULL;
 static OdtDxgiAdapter3 *g_dxgi_adapter      = NULL;
 static uint32_t         g_dxgi_best_vendor  = 0u;
+static int              g_dxgi_unavailable  = 0;
 
 static int acquire_dxgi_adapter_locked(void) {
     if (g_dxgi_adapter) return 1;
+    if (g_dxgi_unavailable) return 0;
 
     if (!g_dxgi_mod) {
         g_dxgi_mod = LoadLibraryW(L"dxgi.dll");
-        if (!g_dxgi_mod) return 0;
+        if (!g_dxgi_mod) {
+            g_dxgi_unavailable = 1;
+            return 0;
+        }
     }
 
     fn_CreateDXGIFactory1_t pCreateFactory1 =
@@ -2626,7 +2669,10 @@ static int acquire_dxgi_adapter_locked(void) {
     }
 
     factory->lpVtbl->Release(factory);
-    if (!best_adapter) return 0;
+    if (!best_adapter) {
+        g_dxgi_unavailable = 1;
+        return 0;
+    }
 
     g_dxgi_adapter = best_adapter;
     g_dxgi_best_vendor = best_vendor;

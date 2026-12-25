@@ -101,7 +101,7 @@ All live actions require `Enable HTTP Control Plane` + `Enable Remote Control` (
 |---|---|---|
 | `core/set_config` | `guid=... section=... key=... value=true persist=false` | Update any BepInEx `ConfigEntry` live (default `persist=false`) |
 | `core/inspect` | `{"op":"find_objects"\|"get_member"\|"set_member"}` or `{"queries":[...]}` | Live Unity/C# inspector (up to 64 batched queries; CLI shortcut: `telem inspect`) |
-| `core/screenshot` | `path=C:\Temp\shot.png super_size=1` | Capture viewport PNG |
+| `core/screenshot` | `path=shot.png super_size=1` | Capture viewport PNG (confined to `captures/`) |
 | `core/modprofiler` | `headless=true` | Toggle ModProfiler headless mode if present |
 | `weather/set` | `cloud_density=-1.0 fog=0 rain=0 hour=12` | Override EFT weather immediately (`WeatherControllerRs` or `Mono`) |
 | `weather/lock` | `locked=true` | Lock/unlock weather against dynamic drift |

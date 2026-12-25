@@ -99,6 +99,8 @@ internal sealed class CaptureHandle : IDisposable
     public List<string> ListFiles(string prefix = "")
     {
         string normPrefix = NormalizePath(prefix);
+        if (!string.IsNullOrEmpty(normPrefix) && !IsSafeRelPath(normPrefix))
+            return new List<string>();
         if (IsZip)
         {
             return _zipMap.Keys
@@ -491,9 +493,29 @@ internal sealed class CaptureHandle : IDisposable
         string fileName = SanitizePathToken(Path.GetFileName(norm));
         if (string.IsNullOrEmpty(fileName)) return null;
         string dest = Path.Combine(_materializedTempDir, fileName);
-        using var src = entry.Open();
-        using var dst = File.Create(dest);
-        src.CopyTo(dst);
+        bool isLargeTrace = norm.EndsWith(".etl", StringComparison.OrdinalIgnoreCase)
+            || norm.EndsWith(".duckdb", StringComparison.OrdinalIgnoreCase);
+        long maxBytes = isLargeTrace ? (4L * 1024L * 1024L * 1024L) : (256L * 1024L * 1024L);
+        try
+        {
+            using var src = entry.Open();
+            using var dst = File.Create(dest);
+            byte[] buf = new byte[65536];
+            long total = 0;
+            int read;
+            while ((read = src.Read(buf, 0, buf.Length)) > 0)
+            {
+                total += read;
+                if (total > maxBytes)
+                    throw new InvalidDataException($"Archive entry '{norm}' exceeds maximum safe materialized size ({maxBytes / (1024 * 1024)} MB).");
+                dst.Write(buf, 0, read);
+            }
+        }
+        catch
+        {
+            try { if (File.Exists(dest)) File.Delete(dest); } catch { }
+            throw;
+        }
         return dest;
     }
 
@@ -684,6 +706,15 @@ internal sealed class CaptureHandle : IDisposable
                 }
             }
         }
+
+        if (root.TryGetProperty("session_delta", out var sdEl) && sdEl.ValueKind == JsonValueKind.Object)
+        {
+            try
+            {
+                s.SessionDelta = JsonSerializer.Deserialize(sdEl.GetRawText(), TelemetryJsonContext.Default.SessionDeltaSummary);
+            }
+            catch { }
+        }
     }
 
     private static void PopulateMods(BundleSummary s, JsonElement root)
@@ -739,6 +770,41 @@ internal sealed class CaptureHandle : IDisposable
             {
                 if (item.ValueKind == JsonValueKind.String) AddHook(item.GetString(), null);
                 else AddHook(Str(item, "name") ?? Str(item, "file"), Str(item, "product_version") ?? Str(item, "file_version"));
+            }
+        }
+
+        if (root.TryGetProperty("install_hygiene", out var hyObj) && hyObj.ValueKind == JsonValueKind.Object
+            && hyObj.TryGetProperty("warnings", out var hyw) && hyw.ValueKind == JsonValueKind.Array)
+        {
+            int warnIdx = 0;
+            foreach (var item in hyw.EnumerateArray())
+            {
+                string ws = item.ValueKind == JsonValueKind.String ? item.GetString() : item.ToString();
+                if (string.IsNullOrWhiteSpace(ws)) continue;
+                warnIdx++;
+                bool isInteropShadow = ws.StartsWith("INTEROP_SHADOW_DLL", StringComparison.OrdinalIgnoreCase);
+                string kind = ws.Split(':')[0];
+                string detailToken = ws.Length > kind.Length + 1 ? ws.Substring(kind.Length + 1) : string.Empty;
+                string suffix = new string(detailToken.Where(c => char.IsLetterOrDigit(c) || c == '_').Take(24).ToArray()).ToUpperInvariant();
+                string id = string.IsNullOrEmpty(suffix)
+                    ? $"INSTALL_HYGIENE_{kind}_{warnIdx}"
+                    : $"INSTALL_HYGIENE_{kind}_{suffix}";
+                s.Findings.Add(new Finding
+                {
+                    Id = id,
+                    Severity = isInteropShadow ? FindingSeverity.Critical : FindingSeverity.Medium,
+                    Category = isInteropShadow ? "conflict" : "hygiene",
+                    Domain = "mods",
+                    Title = isInteropShadow
+                        ? $"Critical interop shadow DLL detected: {ws}"
+                        : $"Install hygiene warning: {ws}",
+                    Detail = isInteropShadow
+                        ? "A managed DLL inside BepInEx/plugins has the same assembly name as an IL2CPP interop assembly in BepInEx/interop, shadowing it in BepInEx's assembly resolver and causing crashes (e.g. Fika.Core Il2CppReferenceArray or InterfaceMarshaler COMException)."
+                        : ws,
+                    Recommendation = isInteropShadow
+                        ? "Delete the shadowed managed DLL (e.g. stale Newtonsoft.Json.dll) from BepInEx/plugins or update the mod to a System.Text.Json build."
+                        : "Resolve duplicate DLLs or non-standard install path before troubleshooting mod conflicts."
+                });
             }
         }
     }
@@ -1368,10 +1434,16 @@ internal sealed class CaptureHandle : IDisposable
         string raw = ReadText("logs/Player-prev.log") ?? ReadText("Player-prev.log");
         if (string.IsNullOrWhiteSpace(raw)) return;
         var notes = new List<string>();
+        bool hasIl2CppCrash = raw.IndexOf("il2cpp_", StringComparison.OrdinalIgnoreCase) >= 0
+            && (raw.IndexOf("ERROR: SymGetSymFromAddr64", StringComparison.OrdinalIgnoreCase) >= 0
+                || raw.IndexOf("Stack Trace of Crashed Thread", StringComparison.OrdinalIgnoreCase) >= 0
+                || raw.IndexOf("========== OUTPUTTING STACK TRACE ==================", StringComparison.OrdinalIgnoreCase) >= 0
+                || Regex.IsMatch(raw, @"0x[0-9A-Fa-f]{8,16}\s+\(GameAssembly(?:\.dll)?\)\s+il2cpp_", RegexOptions.IgnoreCase));
         bool crash = raw.IndexOf("Crash!!!", StringComparison.OrdinalIgnoreCase) >= 0
             || raw.IndexOf("Access Violation", StringComparison.OrdinalIgnoreCase) >= 0
             || raw.IndexOf("mono_add_process_object", StringComparison.OrdinalIgnoreCase) >= 0
-            || raw.IndexOf("il2cpp_", StringComparison.OrdinalIgnoreCase) >= 0
+            || raw.IndexOf("Got a SIGSEGV", StringComparison.OrdinalIgnoreCase) >= 0
+            || hasIl2CppCrash
             || (raw.IndexOf("GameAssembly.dll", StringComparison.OrdinalIgnoreCase) >= 0
                 && raw.IndexOf("ERROR: SymGetSymFromAddr64", StringComparison.OrdinalIgnoreCase) >= 0);
         if (crash)

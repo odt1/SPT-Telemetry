@@ -67,7 +67,7 @@
       "detail": "Brighter Interiors is loaded alongside EngineFixes with 'Remove redundant per-frame memory allocations' active.",
       "recommendation": "Disable EngineFixes 'Remove redundant per-frame memory allocations' if interior lighting or exposure flickers with Brighter Interiors.",
       "require_all_mods": [
-        { "tokens": ["com.odt.enginefixes", "enginefixes"] },
+        { "tokens": ["com.odt.enginefixes", "enginefixes"], "max_version": "0.99.99" },
         { "tokens": ["brighterinteriors", "brighter interiors"] }
       ],
       "config_checks": [
@@ -96,7 +96,7 @@
         { "tokens": ["realsoundsimulation", "real sound simulation"] }
       ],
       "config_checks": [
-        { "guid_contains": "odt.telemetry", "key_contains": "replay", "expected_value": "F10", "match_if_missing": true }
+        { "guid_contains": "odt.telemetry", "section_contains": "Hotkeys", "key_contains": "replay", "expected_value": "F10", "match_if_missing": true }
       ]
     },
     {
@@ -119,7 +119,7 @@
       "detail": "FuckThisCulling is installed alongside EngineFixes while 'Skip out-of-range hidden shadow meshes' is enabled.",
       "recommendation": "Turn OFF 'Skip out-of-range hidden shadow meshes' in EngineFixes Section 2 (F12 Advanced) when using FuckThisCulling.",
       "require_all_mods": [
-        { "tokens": ["com.odt.enginefixes", "enginefixes"] },
+        { "tokens": ["com.odt.enginefixes", "enginefixes"], "max_version": "0.99.99" },
         { "tokens": ["com.rootdarkarchon.fuckthisculling", "fuckthisculling", "fuck this culling"] }
       ],
       "config_checks": [
@@ -135,6 +135,32 @@
       "recommendation": "Audit active SVM preset toggles if reproducing bot, loot, or economy issues.",
       "require_all_mods": [
         { "tokens": ["servervaluemodifier", "server value modifier", "ghostfenixx-svm", "kmyuhkyuk-svm"] }
+      ]
+    },
+    {
+      "id": "CONFLICT_FIKA_HEADLESS_INVALID_PLUGIN",
+      "severity": "CRITICAL",
+      "category": "crash",
+      "title": "Incompatible client plugin installed on FIKA Headless (intentional deadlock)",
+      "detail": "Fika.Headless is loaded alongside a plugin on its invalidPluginList (visual/UI/RAM/leaderboard client mods). Fika.Headless intentionally halts the main thread via Thread.Sleep(-1) when any blacklisted plugin is present.",
+      "recommendation": "Remove the incompatible client-only plugin from the FIKA Headless BepInEx/plugins folder.",
+      "require_all_mods": [
+        { "tokens": ["com.fika.headless", "fika.headless"] },
+        {
+          "tokens": [
+            "com.amanda.graphics",
+            "com.amanda.sense",
+            "vip.tommysoucy.morecheckmarks",
+            "com.kmyuhkyuk.eftapi",
+            "com.mpstark.dynamicmaps",
+            "ihanamies.lootvalue",
+            "com.cactuspie.ramcleanerinterval",
+            "com.tyr.declutter",
+            "sptvramcleaner.uniqueguid",
+            "harmonyzt.sptleaderboard",
+            "com.acidphantasm.stattrack"
+          ]
+        }
       ]
     }
   ]

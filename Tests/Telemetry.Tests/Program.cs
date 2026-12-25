@@ -46,6 +46,7 @@ internal static class Program
         Run("EngineFixes v0.21.4 escape-hatch compatibility + sustained low-FPS burst, NVML/VRAM, opt-in freeze dumps, and per-mod CPU/GPU attribution", () => TestV0214CompatAndDropDiagnostics(repoRoot));
         SharedV2Tests.RunAll(repoRoot, Run, Assert);
         HostV2Tests.RunAll(repoRoot, Run, Assert);
+        Wave1Wave2Tests.RunAll(repoRoot, Run, Assert);
 
         Console.WriteLine($"\nResult: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -542,8 +543,10 @@ internal static class Program
             "BotsDomain must support peer-client RegisteredPlayers (ObservedPlayerView) fallback.");
 
         string raid = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RaidControlDomain.cs"), Encoding.UTF8);
-        Assert(raid.Contains("IsHeadlessRuntime") && raid.Contains("GraphicsDeviceType.Null") && raid.Contains("IsGameWorldInRaid"),
-            "RaidControlDomain must detect Headless batchmode/Null GPU and treat active GameWorld as in_raid.");
+        string resolver = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "Il2CppSymbolResolver.cs"), Encoding.UTF8);
+        Assert(raid.Contains("IsHeadlessRuntime") && raid.Contains("IsGameWorldInRaid")
+            && resolver.Contains("GraphicsDeviceType.Null") && resolver.Contains("com.fika.headless"),
+            "RaidControlDomain + Il2CppSymbolResolver must detect Headless batchmode/Null GPU/Fika.Headless and treat active GameWorld as in_raid.");
 
         string plugin = File.ReadAllText(Path.Combine(modRoot, "Client", "Plugin.cs"), Encoding.UTF8);
         Assert(plugin.Contains("is_headless = Il2CppSymbolResolver.IsHeadlessRuntime()"),

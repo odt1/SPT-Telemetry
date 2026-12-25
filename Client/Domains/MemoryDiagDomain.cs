@@ -175,7 +175,8 @@ internal sealed class MemoryDiagDomain : ITelemetryDomain
             object depGraphSummary = null;
             try
             {
-                if (factory.EasyAssets is Diz.Resources.EasyAssets ea && ea.System?.Nodes != null)
+                var ea = factory.EasyAssets?.TryCast<Diz.Resources.EasyAssets>();
+                if (ea != null && ea.System?.Nodes != null)
                 {
                     var nodes = ea.System.Nodes;
                     int loadedN = 0, loadingN = 0, failedN = 0, unloadingN = 0;

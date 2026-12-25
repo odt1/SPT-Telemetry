@@ -252,8 +252,16 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     runtime_type = runtimeType,
                     reason
                 });
+                return;
             }
-            return;
+            if (depth >= 1) return;
+            // Fall through for Il2CppSystem.Collections.Generic.* (List/HashSet/Dictionary) so retained wrappers
+            // stored inside IL2CPP collections held on plugin statics are still inspected.
+            string fullName = ilObj.GetType().FullName ?? string.Empty;
+            if (!fullName.StartsWith("Il2CppSystem.Collections.", StringComparison.Ordinal))
+            {
+                return;
+            }
         }
 
         if (depth >= 1) return;
@@ -284,6 +292,36 @@ internal sealed class LeakWatchdogDomain : ITelemetryDomain
                     if (++count > MaxCollectionEntries || findings.Count >= MaxFindings) break;
                     if (item is Il2CppObjectBase)
                         InspectCandidateValue(item, modGuid, modName, typeName, $"{fieldName}[]", inRaid, findings, 1);
+                }
+            }
+            catch { }
+        }
+        else if (val is Il2CppObjectBase ilDict && (ilDict.GetType().FullName ?? string.Empty).StartsWith("Il2CppSystem.Collections.Generic.Dictionary`", StringComparison.Ordinal))
+        {
+            try
+            {
+                var t = ilDict.GetType();
+                var keysObj = t.GetProperty("Keys", BindingFlags.Public | BindingFlags.Instance)?.GetValue(ilDict);
+                var valsObj = t.GetProperty("Values", BindingFlags.Public | BindingFlags.Instance)?.GetValue(ilDict);
+                if (keysObj is IEnumerable kSeq)
+                {
+                    int kc = 0;
+                    foreach (object k in kSeq)
+                    {
+                        if (++kc > MaxCollectionEntries || findings.Count >= MaxFindings) break;
+                        if (k is Il2CppObjectBase)
+                            InspectCandidateValue(k, modGuid, modName, typeName, $"{fieldName}[key]", inRaid, findings, 1);
+                    }
+                }
+                if (valsObj is IEnumerable vSeq)
+                {
+                    int vc = 0;
+                    foreach (object v in vSeq)
+                    {
+                        if (++vc > MaxCollectionEntries || findings.Count >= MaxFindings) break;
+                        if (v is Il2CppObjectBase)
+                            InspectCandidateValue(v, modGuid, modName, typeName, $"{fieldName}[val]", inRaid, findings, 1);
+                    }
                 }
             }
             catch { }

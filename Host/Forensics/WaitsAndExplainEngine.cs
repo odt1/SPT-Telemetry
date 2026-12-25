@@ -2305,10 +2305,12 @@ internal static class WaitsAndExplainEngine
             }
 
             // 3. On-CPU ETW samples in [qStart, qEnd]
+            int onCpuCount = 0;
             if (etwRows.Count > 0)
             {
                 hasDetails = true;
                 var inWin = etwRows.Where(x => x.Qpc >= qStart && x.Qpc <= qEnd).ToList();
+                onCpuCount = inWin.Count;
                 var topSyms = inWin.GroupBy(x => $"{x.Module}!{x.Symbol}")
                     .OrderByDescending(g => g.Count())
                     .Take(5)
@@ -2316,19 +2318,21 @@ internal static class WaitsAndExplainEngine
                 sb.Append($"- **On-CPU ETW Samples**: {inWin.Count} sample(s)");
                 if (topSyms.Count > 0) sb.Append(" -> ").Append(string.Join(", ", topSyms));
                 sb.Append('\n');
+            }
 
-                // 4. Automatic off-CPU CSwitch fallback when on-CPU coverage < 50% of spike duration!
-                if (hasEtl && offUs != 0 && r.DtMs >= 15.0 && inWin.Count < r.DtMs * 0.5)
+            // 4. Automatic off-CPU CSwitch fallback when trace.etl exists and on-CPU coverage < 50% of spike duration
+            // (runs for both legacy etw_samples.csv and v2/v3 --wpr captures where etwRows is empty).
+            if (hasEtl && offUs != 0 && r.DtMs >= 15.0 && onCpuCount < r.DtMs * 0.5)
+            {
+                long sUs = (long)((qStart * 1_000_000.0 / freq) - offUs) - 2000;
+                long eUs = (long)((qEnd * 1_000_000.0 / freq) - offUs) + 2000;
+                var waits = ExtractOffCpuWaits(etlPath, mainTid, sUs, eUs, minGapMs: 4.0, topN: 3);
+                if (waits.Count > 0)
                 {
-                    long sUs = (long)((qStart * 1_000_000.0 / freq) - offUs) - 2000;
-                    long eUs = (long)((qEnd * 1_000_000.0 / freq) - offUs) + 2000;
-                    var waits = ExtractOffCpuWaits(etlPath, mainTid, sUs, eUs, minGapMs: 4.0, topN: 3);
-                    if (waits.Count > 0)
-                    {
-                        sb.Append("- **Off-CPU Wait / Blocking Process (Auto `CSwitch` Fallback)**:\n");
-                        foreach (var w in waits)
-                            sb.Append($"  - `{w.DurationMs:F2} ms` `{w.WaitReason}` blocked/woken by `{w.BlockingProcess}` (TID {w.BlockingTid})\n");
-                    }
+                    hasDetails = true;
+                    sb.Append("- **Off-CPU Wait / Blocking Process (Auto `CSwitch` Fallback)**:\n");
+                    foreach (var w in waits)
+                        sb.Append($"  - `{w.DurationMs:F2} ms` `{w.WaitReason}` blocked/woken by `{w.BlockingProcess}` (TID {w.BlockingTid})\n");
                 }
             }
 
@@ -2559,6 +2563,7 @@ internal static class WaitsAndExplainEngine
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             RedirectStandardInput = stdin != null,
+            StandardInputEncoding = stdin != null ? new UTF8Encoding(false) : null,
             CreateNoWindow = true
         };
         if (extraEnv != null)

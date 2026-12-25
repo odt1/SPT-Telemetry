@@ -66,6 +66,7 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
 
     private UeReflectionCache _cache;
     private bool _resolveAttempted;
+    private int _lastResolvePluginCount = -1;
 
     public string Name => "ue";
 
@@ -186,11 +187,12 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
     private UeReflectionCache ResolveBridge()
     {
         if (_cache != null) return _cache;
-        if (_resolveAttempted) return null;
+        var plugins = IL2CPPChainloader.Instance?.Plugins;
+        int curCount = plugins?.Count ?? -1;
+        if (_resolveAttempted && curCount == _lastResolvePluginCount) return null;
 
         try
         {
-            var plugins = IL2CPPChainloader.Instance?.Plugins;
             if (plugins == null) return null;
 
             Assembly ueAsm = null;
@@ -228,6 +230,7 @@ internal sealed class UnityExplorerBridgeDomain : ITelemetryDomain
             }
 
             _resolveAttempted = true;
+            _lastResolvePluginCount = curCount;
             if (ueAsm == null) return null;
 
             const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;

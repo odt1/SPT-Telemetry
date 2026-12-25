@@ -650,10 +650,33 @@ internal static class Il2CppSymbolResolver
     internal static bool IsGameWorldInRaid(GameWorld gw)
     {
         if (gw == null) return false;
-        if (gw is HideoutGameWorld) return false;
+        if (gw.TryCast<HideoutGameWorld>() != null) return false;
         try
         {
-            return gw.MainPlayer != null || !string.IsNullOrEmpty(gw.LocationId);
+            if (gw.MainPlayer != null || !string.IsNullOrEmpty(gw.LocationId))
+                return true;
+            if (gw.RegisteredPlayers != null && gw.RegisteredPlayers.Count > 0)
+                return true;
+            if (IsHeadlessRuntime())
+            {
+                var game = Comfort.Common.Singleton<AbstractGame>.Instance;
+                if (game != null && (game.Status == GameStatus.Started || game.Status == GameStatus.Starting || game.Status == GameStatus.SoftStopping))
+                    return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool IsFikaHeadlessPluginLoaded()
+    {
+        try
+        {
+            var plugins = BepInEx.Unity.IL2CPP.IL2CPPChainloader.Instance?.Plugins;
+            return plugins != null && plugins.ContainsKey("com.fika.headless");
         }
         catch
         {
@@ -663,15 +686,51 @@ internal static class Il2CppSymbolResolver
 
     internal static bool IsHeadlessRuntime()
     {
-        if (_cachedIsHeadless.HasValue) return _cachedIsHeadless.Value;
-        bool headless = false;
+        if (!_cachedIsHeadless.HasValue)
+        {
+            bool headless = false;
+            try
+            {
+                headless = SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null
+                    || Application.isBatchMode;
+            }
+            catch { }
+            if (!headless)
+            {
+                try
+                {
+                    var args = Environment.GetCommandLineArgs();
+                    for (int i = 0; i < args.Length; i++)
+                    {
+                        if (string.Equals(args[i], "-nographics", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(args[i], "-batchmode", StringComparison.OrdinalIgnoreCase))
+                        {
+                            headless = true;
+                            break;
+                        }
+                    }
+                }
+                catch { }
+            }
+            _cachedIsHeadless = headless;
+        }
+        return _cachedIsHeadless.Value || IsFikaHeadlessPluginLoaded();
+    }
+
+    internal static string GetEffectiveGpuApiString()
+    {
         try
         {
-            headless = SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null
-                || Application.isBatchMode;
+            var gdt = SystemInfo.graphicsDeviceType;
+            if (IsHeadlessRuntime() && gdt != UnityEngine.Rendering.GraphicsDeviceType.Null)
+            {
+                return $"Null (spoofed as {gdt} by Fika.Headless)";
+            }
+            return gdt.ToString();
         }
-        catch { }
-        _cachedIsHeadless = headless;
-        return headless;
+        catch
+        {
+            return "Unknown";
+        }
     }
 }

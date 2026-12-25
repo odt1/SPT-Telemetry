@@ -298,7 +298,7 @@ string.Format("Updated mipMapBias on {0} textures", touched)
 **What Telemetry does**:
 - `BepInEx\patchers\ODT-Telemetry.Preloader.dll` loads `OdtHangWatch.dll` *before any plugin initializes*, continuously records boot and scene breadcrumbs in a 64 KB memory-mapped `blackbox.bin`, and chains `SetUnhandledExceptionFilter` (never VEH/VCH) to write `crash_raw.json` directly via native Win32 calls.
 - On the next launch, Telemetry automatically bundles `CrashReport-<timestamp>.zip` (or run `.\telem.exe harvest` offline while the game is closed).
-- `telem crash` resolves `GameAssembly.dll+0xRVA` frames **with zero PDBs** via `MethodAddressToToken.db` (or `methods.tsv`), symbolizes OS/CoreCLR/native DLLs via `dbghelp.dll`, disassembles the 32 bytes around faulting `RIP` via `Iced` x64, prints `blackbox.bin` breadcrumbs, and checks Windows Event Log Display Event `4101` for GPU driver TDR resets within `+-10 min`.
+- `telem crash` resolves `GameAssembly.dll+0xRVA` frames **with zero PDBs** via `MethodAddressToToken.db` (or `methods.tsv`), symbolizes OS/CoreCLR/native DLLs via `dbghelp.dll`, disassembles the 64 bytes around faulting `RIP` via `Iced` x64, prints `blackbox_<pid>.bin` breadcrumbs, and checks Windows Event Log Display Event `4101` for GPU driver TDR resets within `+-10 min`.
 
 ```powershell
 # 1. Symbolize a player's CrashReport.zip or crash_raw.json completely offline and render HTML

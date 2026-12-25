@@ -137,7 +137,8 @@ internal sealed class HangWatchdog
         if (!EnsureNativeLoaded()) return;
         try
         {
-            OdtCrash_Init(capturesDir, Path.Combine(pluginDir, "blackbox.bin"), 0u);
+            string bbPath = Path.Combine(pluginDir, $"blackbox_{Environment.ProcessId}.bin");
+            OdtCrash_Init(capturesDir, bbPath, 0u);
             OdtCrash_RechainHandlers();
             OdtCrash_SetBreadcrumb("telemetry_awake", "ODT-Telemetry initialized");
         }
@@ -257,9 +258,11 @@ internal sealed class HangWatchdog
     private long _totalFreezes;
     private long _totalBursts;
     private int _freezeDumpsWritten;
-    private float _lastFreezeDumpAt = -100f;
+    private long _lastFreezeDumpQpc;
     private int _lastLowFpsArmed = -1;
     private int _cachedLowFpsThreshMs = 50;
+    private int _cachedHitchMs = 250;
+    private readonly List<Task> _pendingFreezeWrites = new();
 
     internal bool IsRunning => _running;
     internal static bool IsNativeLoaded => _nativeLoaded;
@@ -409,6 +412,7 @@ internal sealed class HangWatchdog
             : 0u;
         uint lowFpsSustainMs = (uint)Math.Clamp(TelemetryConfig.LowFpsBurstSustainMs?.Value ?? 3000, 500, 30000);
         _cachedLowFpsThreshMs = (int)lowFpsThreshMs;
+        _cachedHitchMs = (int)hitchMs;
         _lastLowFpsArmed = -1;
 
         try
@@ -459,21 +463,22 @@ internal sealed class HangWatchdog
         }
     }
 
-    internal void TickHeartbeat()
+    internal void TickHeartbeat(int frame, long qpc, bool isFocused, int targetFrameRate)
     {
         if (!_running) return;
 
-        int frame = Time.frameCount;
-        long qpc = QpcClock.Now();
-        // Suppress during BepInEx Chainloader bootstrap (frame < 2) so startup mod loading isn't logged as a gameplay freeze.
-        int suppress = (Volatile.Read(ref _suppressDepth) > 0 || frame < 2) ? 1 : 0;
+        // Suppress during BepInEx Chainloader bootstrap (frame < 2) and whenever an intentional low
+        // targetFrameRate cap (e.g. Fika.Headless idle targetFrameRate = 1 -> 1000 ms/frame) exceeds
+        // or approaches the hitch threshold so the watchdog does not storm SuspendThread at 1 Hz.
+        bool capExceedsHitch = targetFrameRate > 0 && _cachedHitchMs > 0
+            && (1000.0 / targetFrameRate) >= _cachedHitchMs * 0.85;
+        int suppress = (Volatile.Read(ref _suppressDepth) > 0 || frame < 2 || capExceedsHitch) ? 1 : 0;
 
-        // Disarm sustained low-FPS bursts while unfocused, during startup, or when user intentionally capped FPS near threshold.
+        // Disarm sustained low-FPS bursts while unfocused, during startup, or when FPS is intentionally capped near threshold.
         int wantArmed = 0;
-        if (_cachedLowFpsThreshMs > 0 && Application.isFocused && frame >= 120)
+        if (_cachedLowFpsThreshMs > 0 && isFocused && frame >= 120)
         {
-            int tfr = Application.targetFrameRate;
-            bool capTooLow = tfr > 0 && (1000.0 / tfr) >= _cachedLowFpsThreshMs * 0.85;
+            bool capTooLow = targetFrameRate > 0 && (1000.0 / targetFrameRate) >= _cachedLowFpsThreshMs * 0.85;
             wantArmed = capTooLow ? 0 : 1;
         }
 
@@ -503,6 +508,16 @@ internal sealed class HangWatchdog
     internal void Shutdown()
     {
         Stop();
+        Task[] pending;
+        lock (_sync)
+        {
+            pending = _pendingFreezeWrites.Where(t => t != null && !t.IsCompleted).ToArray();
+            _pendingFreezeWrites.Clear();
+        }
+        if (pending.Length > 0)
+        {
+            try { Task.WaitAll(pending, 2000); } catch { }
+        }
     }
 
     internal object BuildSnapshot()
@@ -765,7 +780,7 @@ internal sealed class HangWatchdog
                 {
                     _recentEvents.RemoveAt(0);
                 }
-                _recentEvents.Add(ev);
+                _recentEvents.Add((JsonObject)ev.DeepClone());
             }
 
             string eventType = isFreeze ? "hang_freeze" : (isBurst ? "hang_low_fps_burst" : "hang_hitch");
@@ -1161,9 +1176,9 @@ internal sealed class HangWatchdog
         // Skip spawning standalone *_hang folders during initial game bootstrap while plugins/scenes initialize
         // (the freeze is still recorded inside hangs.json and EventBus).
         if (Time.frameCount < 30) return;
-        float now = Time.realtimeSinceStartup;
-        if (now - _lastFreezeDumpAt < 5f) return;
-        _lastFreezeDumpAt = now;
+        long nowQpc = QpcClock.Now();
+        if (_lastFreezeDumpQpc > 0 && (nowQpc - _lastFreezeDumpQpc) < QpcClock.Frequency * 5L) return;
+        _lastFreezeDumpQpc = nowQpc;
 
         try
         {
@@ -1171,7 +1186,7 @@ internal sealed class HangWatchdog
             var evClone = (JsonObject)ev.DeepClone();
             lock (_sync) { _freezeDumpsWritten++; }
 
-            Task.Run(() =>
+            var task = Task.Run(() =>
             {
                 try
                 {
@@ -1186,6 +1201,11 @@ internal sealed class HangWatchdog
                     Plugin.Log?.LogWarning($"[ODT-Telemetry] Failed writing hang capture ({handle.Directory}): {ex.Message}");
                 }
             });
+            lock (_sync)
+            {
+                _pendingFreezeWrites.RemoveAll(t => t.IsCompleted);
+                _pendingFreezeWrites.Add(task);
+            }
         }
         catch (Exception ex)
         {

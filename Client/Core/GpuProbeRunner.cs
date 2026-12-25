@@ -127,6 +127,8 @@ internal sealed class GpuProbeRunner
         string cameraFilter = null)
     {
         if (_running) throw new InvalidOperationException("A GPU probe is already running.");
+        if (Il2CppSymbolResolver.IsHeadlessRuntime())
+            throw new InvalidOperationException("GPU probe is unavailable in headless/batchmode runtime (even if SystemInfo.graphicsDeviceType is spoofed as Direct3D11 by Fika.Headless).");
         if (!HangWatchdog.EnsureNativeLoaded())
             throw new InvalidOperationException("OdtHangWatch.dll is not loaded; native D3D11 timestamps unavailable.");
         if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11)
@@ -438,7 +440,12 @@ internal sealed class GpuProbeRunner
         float actualDur = Math.Max(0.01f, Time.realtimeSinceStartup - _startedAt);
         int elapsedFrames = Math.Max(1, Time.frameCount - _startFrame);
 
-        try { OdtGpu_StopProbe(); } catch { }
+        int stopRc = 0;
+        try { stopRc = OdtGpu_StopProbe(); } catch (Exception ex) { stopRc = -99; _lastError = ex.Message; }
+        if (stopRc != 0)
+        {
+            Plugin.Log?.LogWarning($"[ODT-Telemetry] OdtGpu_StopProbe returned {stopRc} (RenderThread drain still pending).");
+        }
         UninstallComputeBufferPatches();
         RestoreCommandBuffers();
         HookSceneUnloaded(false);
@@ -450,8 +457,16 @@ internal sealed class GpuProbeRunner
         IntPtr ptr = IntPtr.Zero;
         try
         {
-            if (OdtGpu_PollResultsJson(out ptr) == 0 && ptr != IntPtr.Zero)
+            int pollRc = OdtGpu_PollResultsJson(out ptr);
+            for (int retry = 0; retry < 10 && pollRc == -3; retry++)
+            {
+                System.Threading.Thread.Sleep(15);
+                pollRc = OdtGpu_PollResultsJson(out ptr);
+            }
+            if (pollRc == 0 && ptr != IntPtr.Zero)
                 rawJson = Marshal.PtrToStringUTF8(ptr);
+            else if (pollRc != 0)
+                _lastError = $"OdtGpu_PollResultsJson returned {pollRc}";
         }
         catch (Exception ex) { _lastError = ex.Message; }
         finally
@@ -814,17 +829,23 @@ internal sealed class GpuProbeRunner
                 if (copyCount != null)
                     TryPatchBufferMethod(copyCount, m => new CopyCountPatch(m), seenNativeRvas: seenNativeRvas);
 
-                bool patchedCmdDispatch = false;
+                bool patchedDirect = false;
+                bool patchedIndirect = false;
                 foreach (var m in typeof(CommandBuffer).GetMethods(anyInstance))
                 {
                     if (m.IsGenericMethod) continue;
-                    if (m.Name == "Internal_DispatchCompute" || m.Name == "Internal_DispatchComputeIndirect")
+                    if (m.Name == "Internal_DispatchCompute")
                     {
                         if (TryPatchBufferMethod(m, target => new CmdDispatchPatch(target), allowSameTypeSharedAlias: true, seenNativeRvas: seenNativeRvas))
-                            patchedCmdDispatch = true;
+                            patchedDirect = true;
+                    }
+                    else if (m.Name == "Internal_DispatchComputeIndirect")
+                    {
+                        if (TryPatchBufferMethod(m, target => new CmdDispatchPatch(target), allowSameTypeSharedAlias: true, seenNativeRvas: seenNativeRvas))
+                            patchedIndirect = true;
                     }
                 }
-                if (!patchedCmdDispatch)
+                if (!patchedDirect || !patchedIndirect)
                 {
                     foreach (var m in typeof(CommandBuffer).GetMethods(BindingFlags.Public | BindingFlags.Instance))
                     {
@@ -833,7 +854,12 @@ internal sealed class GpuProbeRunner
                         {
                             var ps = m.GetParameters();
                             if (ps.Length >= 3 && ps[0].ParameterType == typeof(ComputeShader))
-                                TryPatchBufferMethod(m, target => new CmdDispatchPatch(target), allowSameTypeSharedAlias: true, seenNativeRvas: seenNativeRvas);
+                            {
+                                bool isIndirect = ps[2].ParameterType == typeof(ComputeBuffer)
+                                    || ps[2].ParameterType == typeof(GraphicsBuffer);
+                                if ((isIndirect && !patchedIndirect) || (!isIndirect && !patchedDirect))
+                                    TryPatchBufferMethod(m, target => new CmdDispatchPatch(target), allowSameTypeSharedAlias: true, seenNativeRvas: seenNativeRvas);
+                            }
                         }
                     }
                 }

@@ -139,7 +139,7 @@ typedef struct NProbeInsnInfo {
 
 static int nprobe_parse_modrm(
     const uint8_t *code, size_t max_len, size_t pos,
-    int addr16, size_t *out_next, uint8_t *out_modrm,
+    size_t *out_next, uint8_t *out_modrm,
     uint8_t *out_has_rip, uint8_t *out_rip_off)
 {
     if (pos >= max_len) return 0;
@@ -147,15 +147,6 @@ static int nprobe_parse_modrm(
     uint8_t mod = (modrm >> 6) & 3u;
     uint8_t rm  = modrm & 7u;
     if (out_modrm) *out_modrm = modrm;
-
-    if (addr16) {
-        if (mod == 0u && rm == 6u) pos += 2u;
-        else if (mod == 1u) pos += 1u;
-        else if (mod == 2u) pos += 2u;
-        if (pos > max_len) return 0;
-        *out_next = pos;
-        return 1;
-    }
 
     if (mod != 3u && rm == 4u) {
         if (pos >= max_len) return 0;
@@ -186,7 +177,6 @@ static NProbeInsnInfo nprobe_decode_insn(const uint8_t *code, size_t max_len) {
 
     size_t pos = 0u;
     int op66 = 0;
-    int addr67 = 0;
     uint8_t rex = 0u;
 
     // Legacy prefixes
@@ -200,8 +190,8 @@ static NProbeInsnInfo nprobe_decode_insn(const uint8_t *code, size_t max_len) {
             op66 = 1;
             pos++;
         } else if (b == 0x67u) {
-            addr67 = 1;
-            pos++;
+            // 0x67 address-size override in 64-bit mode switches to 32-bit addressing; fail closed.
+            return info;
         } else {
             break;
         }
@@ -222,7 +212,7 @@ static NProbeInsnInfo nprobe_decode_insn(const uint8_t *code, size_t max_len) {
             return info;
         }
         uint8_t modrm = 0u;
-        if (!nprobe_parse_modrm(code, max_len, pos, addr67, &pos, &modrm, &info.has_rip_rel, &info.rip_disp_off))
+        if (!nprobe_parse_modrm(code, max_len, pos, &pos, &modrm, &info.has_rip_rel, &info.rip_disp_off))
             return info;
         // 0F 3A map (map==3) and select map==1 opcodes take imm8
         if (map == 3u || (map == 1u && (op == 0xC2u || op == 0xC4u || op == 0xC5u || op == 0xC6u ||
@@ -253,7 +243,7 @@ static NProbeInsnInfo nprobe_decode_insn(const uint8_t *code, size_t max_len) {
         if (op2 == 0x38u || op2 == 0x3Au) {
             if (pos >= max_len) return info;
             pos++; // op3
-            if (!nprobe_parse_modrm(code, max_len, pos, addr67, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
+            if (!nprobe_parse_modrm(code, max_len, pos, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
                 return info;
             if (op2 == 0x3Au) pos += 1u;
             if (pos > max_len || pos > 15u) return info;
@@ -272,8 +262,8 @@ static NProbeInsnInfo nprobe_decode_insn(const uint8_t *code, size_t max_len) {
             return info;
         }
 
-        // 0F 05 syscall, 0F 0B ud2, 0F 31 rdtsc, 0F A2 cpuid, 0F C8..CF bswap
-        if (op2 == 0x05u || op2 == 0x0Bu || op2 == 0x31u || op2 == 0xA2u ||
+        // 0F 05 syscall, 0F 0B ud2, 0F 31 rdtsc, 0F 77 emms, 0F A2 cpuid, 0F C8..CF bswap
+        if (op2 == 0x05u || op2 == 0x0Bu || op2 == 0x31u || op2 == 0x77u || op2 == 0xA2u ||
             (op2 >= 0xC8u && op2 <= 0xCFu)) {
             info.len = (uint8_t)pos;
             info.valid = 1u;
@@ -287,13 +277,13 @@ static NProbeInsnInfo nprobe_decode_insn(const uint8_t *code, size_t max_len) {
                          op2 == 0xC2u || op2 == 0xC4u || op2 == 0xC5u || op2 == 0xC6u);
         if ((op2 >= 0x10u && op2 <= 0x1Fu) ||
             (op2 >= 0x28u && op2 <= 0x2Fu) ||
-            (op2 >= 0x40u && op2 <= 0x7Fu) ||
+            (op2 >= 0x40u && op2 <= 0x7Fu && op2 != 0x77u) ||
             (op2 >= 0x90u && op2 <= 0x9Fu) ||
             op2 == 0xA3u || op2 == 0xA4u || op2 == 0xA5u || op2 == 0xABu || op2 == 0xACu ||
             op2 == 0xADu || op2 == 0xAEu || op2 == 0xAFu ||
             (op2 >= 0xB0u && op2 <= 0xC7u) ||
             (op2 >= 0xD0u)) {
-            if (!nprobe_parse_modrm(code, max_len, pos, addr67, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
+            if (!nprobe_parse_modrm(code, max_len, pos, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
                 return info;
             if (need_imm8) pos += 1u;
             if (pos > max_len || pos > 15u) return info;
@@ -361,7 +351,7 @@ static NProbeInsnInfo nprobe_decode_insn(const uint8_t *code, size_t max_len) {
     else if (op < 0x40u) {
         uint8_t low = op & 7u;
         if (low <= 3u) {
-            if (!nprobe_parse_modrm(code, max_len, pos, addr67, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
+            if (!nprobe_parse_modrm(code, max_len, pos, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
                 return info;
         } else if (low == 4u) {
             pos += 1u;
@@ -373,7 +363,7 @@ static NProbeInsnInfo nprobe_decode_insn(const uint8_t *code, size_t max_len) {
     }
     // MOVSXD (63), IMUL (69, 6B)
     else if (op == 0x63u || op == 0x69u || op == 0x6Bu) {
-        if (!nprobe_parse_modrm(code, max_len, pos, addr67, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
+        if (!nprobe_parse_modrm(code, max_len, pos, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
             return info;
         if (op == 0x69u) pos += imm_oz;
         else if (op == 0x6Bu) pos += 1u;
@@ -381,7 +371,7 @@ static NProbeInsnInfo nprobe_decode_insn(const uint8_t *code, size_t max_len) {
     // 80..8F (ALU imm, TEST, XCHG, MOV, LEA, POP r/m)
     else if (op >= 0x80u && op <= 0x8Fu) {
         if (op == 0x82u) return info;
-        if (!nprobe_parse_modrm(code, max_len, pos, addr67, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
+        if (!nprobe_parse_modrm(code, max_len, pos, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
             return info;
         if (op == 0x80u || op == 0x83u) pos += 1u;
         else if (op == 0x81u) pos += imm_oz;
@@ -407,7 +397,7 @@ static NProbeInsnInfo nprobe_decode_insn(const uint8_t *code, size_t max_len) {
     // Shifts (C0/C1/D0..D3), MOV r/m, imm (C6/C7)
     else if (op == 0xC0u || op == 0xC1u || op == 0xC6u || op == 0xC7u ||
              (op >= 0xD0u && op <= 0xD3u)) {
-        if (!nprobe_parse_modrm(code, max_len, pos, addr67, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
+        if (!nprobe_parse_modrm(code, max_len, pos, &pos, NULL, &info.has_rip_rel, &info.rip_disp_off))
             return info;
         if (op == 0xC0u || op == 0xC1u || op == 0xC6u) pos += 1u;
         else if (op == 0xC7u) pos += imm_oz;
@@ -415,7 +405,7 @@ static NProbeInsnInfo nprobe_decode_insn(const uint8_t *code, size_t max_len) {
     // Unary Grp3 (F6/F7) and Inc/Dec/Call/Jmp/Push Grp4/5 (FE/FF)
     else if (op == 0xF6u || op == 0xF7u || op == 0xFEu || op == 0xFFu) {
         uint8_t modrm = 0u;
-        if (!nprobe_parse_modrm(code, max_len, pos, addr67, &pos, &modrm, &info.has_rip_rel, &info.rip_disp_off))
+        if (!nprobe_parse_modrm(code, max_len, pos, &pos, &modrm, &info.has_rip_rel, &info.rip_disp_off))
             return info;
         uint8_t reg_op = (modrm >> 3) & 7u;
         if (op == 0xF6u && (reg_op == 0u || reg_op == 1u)) pos += 1u;
@@ -519,7 +509,7 @@ static int nprobe_collect_threads_snap(DWORD self_tid, HANDLE *handles, DWORD *t
         do {
             if (te.th32OwnerProcessID != self_pid || te.th32ThreadID == self_tid) continue;
             if (*count >= cap) break;
-            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
             if (h) {
                 handles[*count] = h;
                 tids[*count] = te.th32ThreadID;
@@ -603,7 +593,8 @@ static int nprobe_stw_execute(
         for (uint32_t pass = 0; pass < (nt_ok ? NPROBE_PATCH_FIXPOINT : 1u); ++pass) {
             for (size_t i = suspended; i < count; ++i) {
                 if (SuspendThread(handles[i]) == (DWORD)-1) {
-                    // Thread already exited; clear slot
+                    // Thread already exited; close handle and clear slot
+                    CloseHandle(handles[i]);
                     handles[i] = NULL;
                 }
             }
@@ -622,7 +613,14 @@ static int nprobe_stw_execute(
             CONTEXT ctx;
             memset(&ctx, 0, sizeof(ctx));
             ctx.ContextFlags = CONTEXT_CONTROL;
-            if (!GetThreadContext(handles[i], &ctx)) continue;
+            if (!GetThreadContext(handles[i], &ctx)) {
+                DWORD exit_code = 0;
+                if (GetExitCodeThread(handles[i], &exit_code) && exit_code != STILL_ACTIVE) {
+                    continue; // Thread exited before context read
+                }
+                conflict = 1;
+                break;
+            }
             uintptr_t rip = (uintptr_t)ctx.Rip;
             for (size_t k = 0; k < op_count; ++k) {
                 uintptr_t s = (uintptr_t)ops[k].target;
@@ -827,6 +825,8 @@ static __attribute__((noinline)) void nprobe_record_sample(const NProbeRegFrame 
     if (kind == NPROBE_SAMPLE_REG) {
         raw = base_val;
     } else {
+        HANDLE self = GetCurrentProcess();
+        SIZE_T got = 0;
         uint64_t addr = base_val + (uint64_t)(int64_t)s->cfg.offset1;
         if (!nprobe_is_plausible_user_ptr(addr)) {
             InterlockedIncrement64(&s->bad_ptr_count);
@@ -835,7 +835,11 @@ static __attribute__((noinline)) void nprobe_record_sample(const NProbeRegFrame 
         }
         if (kind == NPROBE_SAMPLE_DEREF2) {
             uint64_t mid = 0ULL;
-            memcpy(&mid, (const void *)(uintptr_t)addr, 8u);
+            if (!ReadProcessMemory(self, (LPCVOID)(uintptr_t)addr, &mid, 8u, &got) || got != 8u) {
+                InterlockedIncrement64(&s->bad_ptr_count);
+                InterlockedIncrement64(&s->hist[23]);
+                return;
+            }
             addr = mid + (uint64_t)(int64_t)s->cfg.offset2;
             if (!nprobe_is_plausible_user_ptr(addr)) {
                 InterlockedIncrement64(&s->bad_ptr_count);
@@ -843,33 +847,21 @@ static __attribute__((noinline)) void nprobe_record_sample(const NProbeRegFrame 
                 return;
             }
         }
+        SIZE_T want = 8u;
         switch (s->cfg.value_type) {
             case NPROBE_VAL_U8:
-            case NPROBE_VAL_I8: {
-                uint8_t v = 0;
-                memcpy(&v, (const void *)(uintptr_t)addr, 1u);
-                raw = v;
-                break;
-            }
+            case NPROBE_VAL_I8:  want = 1u; break;
             case NPROBE_VAL_U16:
-            case NPROBE_VAL_I16: {
-                uint16_t v = 0;
-                memcpy(&v, (const void *)(uintptr_t)addr, 2u);
-                raw = v;
-                break;
-            }
+            case NPROBE_VAL_I16: want = 2u; break;
             case NPROBE_VAL_U32:
             case NPROBE_VAL_I32:
-            case NPROBE_VAL_F32: {
-                uint32_t v = 0;
-                memcpy(&v, (const void *)(uintptr_t)addr, 4u);
-                raw = v;
-                break;
-            }
-            default: {
-                memcpy(&raw, (const void *)(uintptr_t)addr, 8u);
-                break;
-            }
+            case NPROBE_VAL_F32: want = 4u; break;
+            default:             want = 8u; break;
+        }
+        if (!ReadProcessMemory(self, (LPCVOID)(uintptr_t)addr, &raw, want, &got) || got != want) {
+            InterlockedIncrement64(&s->bad_ptr_count);
+            InterlockedIncrement64(&s->hist[23]);
+            return;
         }
     }
 
@@ -1020,13 +1012,14 @@ static size_t nprobe_emit_trampoline(
             int32_t d32 = (int32_t)new_disp;
             memcpy(dst + dst_insn_off + ii->rip_disp_off, &d32, 4u);
         } else if (ii->is_jmp_rel32) {
+            size_t rel_off = (size_t)ii->len - 4u;
             int32_t orig_rel = 0;
-            memcpy(&orig_rel, site->orig_bytes + src_off + 1u, 4u);
-            intptr_t abs_target = (intptr_t)(site->site_addr + src_off + 5u) + (intptr_t)orig_rel;
-            intptr_t new_rel = abs_target - (intptr_t)(dst + dst_insn_off + 5u);
+            memcpy(&orig_rel, site->orig_bytes + src_off + rel_off, 4u);
+            intptr_t abs_target = (intptr_t)(site->site_addr + src_off + ii->len) + (intptr_t)orig_rel;
+            intptr_t new_rel = abs_target - (intptr_t)(dst + dst_insn_off + ii->len);
             if (new_rel < INT32_MIN || new_rel > INT32_MAX) return 0u;
             int32_t r32 = (int32_t)new_rel;
-            memcpy(dst + dst_insn_off + 1u, &r32, 4u);
+            memcpy(dst + dst_insn_off + rel_off, &r32, 4u);
             ended_with_jmp = 1;
         }
         src_off += ii->len;
@@ -1250,6 +1243,10 @@ static char *nprobe_build_state_json(int is_active, const char *error_msg) {
         NP_JW_PUTS(jb, "]}");
     }
     NP_JW_PUTS(jb, "]}");
+    if (jb.err) {
+        free(jb.buf);
+        return NULL;
+    }
     return jb.buf;
 }
 
@@ -1287,6 +1284,7 @@ ODT_EXPORT int32_t OdtNProbe_PeekMemory(
             snprintf(msg, sizeof(msg), "Module not loaded: %s", module_utf8);
             NP_JW_STR(jb, msg);
             NP_JW_PUTS(jb, "}");
+            if (jb.err) { free(jb.buf); return -5; }
             *out_json = jb.buf;
             return -2;
         }
@@ -1309,6 +1307,7 @@ ODT_EXPORT int32_t OdtNProbe_PeekMemory(
             JsonWriter jb; NP_JW_INIT(jb, 512u);
             NP_JW_PRINTF(jb, "{\"ok\":false,\"error\":\"Pointer chain read failed at step %u (addr 0x%llX)\",\"failed_step\":%u,\"failed_address\":\"0x%llX\"}",
                 i, (unsigned long long)cur_addr, i, (unsigned long long)cur_addr);
+            if (jb.err) { free(jb.buf); return -5; }
             *out_json = jb.buf;
             return -3;
         }
@@ -1326,6 +1325,7 @@ ODT_EXPORT int32_t OdtNProbe_PeekMemory(
         JsonWriter jb; NP_JW_INIT(jb, 512u);
         NP_JW_PRINTF(jb, "{\"ok\":false,\"error\":\"Memory read failed at 0x%llX (unmapped or protected)\",\"address\":\"0x%llX\"}",
             (unsigned long long)cur_addr, (unsigned long long)cur_addr);
+        if (jb.err) { free(jb.buf); return -5; }
         *out_json = jb.buf;
         return -4;
     }
@@ -1376,6 +1376,10 @@ ODT_EXPORT int32_t OdtNProbe_PeekMemory(
     else NP_JW_PRINTF(jb, "\"f32\":%.6g},", (double)f32_v);
     NP_JW_PRINTF(jb, "\"code_preview\":{\"auto_patch_len\":%u,\"probeable\":%s,\"starts_with_jmp\":%s}}",
         auto_len, probeable ? "true" : "false", (buf[0] == 0xE9u || buf[0] == 0xEBu) ? "true" : "false");
+    if (jb.err) {
+        free(jb.buf);
+        return -5;
+    }
 
     *out_json = jb.buf;
     return 0;
@@ -1391,6 +1395,7 @@ ODT_EXPORT int32_t OdtNProbe_Start(
     if (!sites || site_count == 0u || site_count > NPROBE_MAX_SITES) {
         JsonWriter jb; NP_JW_INIT(jb, 128u);
         NP_JW_PUTS(jb, "{\"active\":false,\"error\":\"site_count must be between 1 and 8\"}");
+        if (jb.err) { free(jb.buf); return -1; }
         *out_json = jb.buf;
         return -1;
     }
@@ -1402,10 +1407,16 @@ ODT_EXPORT int32_t OdtNProbe_Start(
     }
 
     AcquireSRWLockExclusive(&g_nprobe.lock);
-    if (InterlockedCompareExchange(&g_nprobe.active, 0, 0) != 0) {
+    LONG cur_active = InterlockedCompareExchange(&g_nprobe.active, 0, 0);
+    if (cur_active != 0) {
         ReleaseSRWLockExclusive(&g_nprobe.lock);
-        JsonWriter jb; NP_JW_INIT(jb, 128u);
-        NP_JW_PUTS(jb, "{\"active\":true,\"error\":\"A native probe is already active; stop it first.\"}");
+        JsonWriter jb; NP_JW_INIT(jb, 160u);
+        if (cur_active == 2) {
+            NP_JW_PUTS(jb, "{\"active\":true,\"error\":\"Previous native probe failed to revert; retry OdtNProbe_Stop before starting a new probe.\"}");
+        } else {
+            NP_JW_PUTS(jb, "{\"active\":true,\"error\":\"A native probe is already active; stop it first.\"}");
+        }
+        if (jb.err) { free(jb.buf); return -2; }
         *out_json = jb.buf;
         return -2;
     }
@@ -1510,9 +1521,15 @@ ODT_EXPORT int32_t OdtNProbe_Start(
                 snprintf(err_buf, sizeof(err_buf), "Site '%s': stolen bytes contain CALL/RET/branch at +%u (fail-closed)", rt->cfg.label, (unsigned)pos);
                 goto fail_cleanup;
             }
-            if (ii.is_jmp_rel32 && pos > 0u) {
-                snprintf(err_buf, sizeof(err_buf), "Site '%s': mid-sequence JMP at +%u (fail-closed)", rt->cfg.label, (unsigned)pos);
-                goto fail_cleanup;
+            if (ii.is_jmp_rel32) {
+                if (pos > 0u) {
+                    snprintf(err_buf, sizeof(err_buf), "Site '%s': mid-sequence JMP at +%u (fail-closed)", rt->cfg.label, (unsigned)pos);
+                    goto fail_cleanup;
+                }
+                if (!(rt->cfg.flags & NPROBE_FLAG_ALLOW_JMP)) {
+                    snprintf(err_buf, sizeof(err_buf), "Site '%s': entry instruction is JMP rel32 (already hooked); set allow_jmp_entry=true to chain", rt->cfg.label);
+                    goto fail_cleanup;
+                }
             }
             decoded_insns[i][ic++] = ii;
             pos += ii.len;
@@ -1640,7 +1657,16 @@ ODT_EXPORT int32_t OdtNProbe_Stop(char **out_json) {
     }
     int reverted = nprobe_stw_execute(ops, g_nprobe.site_count, NULL, 0u);
     g_nprobe.stop_qpc = qpc_now();
-    InterlockedExchange(&g_nprobe.active, 0);
+    if (!reverted) {
+        // Keep active = 2 (revert pending) so OdtNProbe_Start cannot zero g_nprobe.sites
+        // under live trampoline caves, and a subsequent OdtNProbe_Stop call can retry revert.
+        InterlockedExchange(&g_nprobe.active, 2);
+        if (out_json) {
+            *out_json = nprobe_build_state_json(1, "Warning: failed to revert one or more probe sites; caves kept live and retry stop required");
+        }
+        ReleaseSRWLockExclusive(&g_nprobe.lock);
+        return -1;
+    }
 
     // 2. Drain in_flight == 0 across all sites.
     int all_idle = 0;
@@ -1658,7 +1684,7 @@ ODT_EXPORT int32_t OdtNProbe_Stop(char **out_json) {
 
     // 3. Verify zero thread RIPs inside any cave page via stop-the-world check before VirtualFree.
     int caves_clear = 0;
-    if (reverted && all_idle && g_nprobe.cave_alloc_count > 0u) {
+    if (all_idle && g_nprobe.cave_alloc_count > 0u) {
         NProbeAddrRange watch[NPROBE_MAX_SITES];
         for (uint32_t a = 0; a < g_nprobe.cave_alloc_count; ++a) {
             watch[a].start = (uintptr_t)g_nprobe.cave_allocs[a];
@@ -1684,19 +1710,20 @@ ODT_EXPORT int32_t OdtNProbe_Stop(char **out_json) {
         g_nprobe.cave_alloc_count = 0u;
     }
 
+    InterlockedExchange(&g_nprobe.active, 0);
     if (out_json) {
-        *out_json = nprobe_build_state_json(0, reverted ? NULL : "Warning: failed to revert one or more probe sites");
+        *out_json = nprobe_build_state_json(0, NULL);
     }
     ReleaseSRWLockExclusive(&g_nprobe.lock);
-    return reverted ? 0 : -1;
+    return 0;
 }
 
 ODT_EXPORT int32_t OdtNProbe_GetStatusJson(char **out_json) {
     if (!out_json) return -1;
     *out_json = NULL;
     AcquireSRWLockShared(&g_nprobe.lock);
-    int act = (InterlockedCompareExchange(&g_nprobe.active, 0, 0) != 0);
-    *out_json = nprobe_build_state_json(act, NULL);
+    LONG act = InterlockedCompareExchange(&g_nprobe.active, 0, 0);
+    *out_json = nprobe_build_state_json(act != 0 ? 1 : 0, act == 2 ? "Revert pending; retry OdtNProbe_Stop" : NULL);
     ReleaseSRWLockShared(&g_nprobe.lock);
     return 0;
 }

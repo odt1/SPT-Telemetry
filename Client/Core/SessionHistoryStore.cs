@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using BepInEx;
 using BepInEx.Unity.IL2CPP;
@@ -22,14 +23,54 @@ internal sealed class SessionHistoryStore
     private static readonly UTF8Encoding Utf8NoBom = new(false);
 
     private readonly string _historyPath;
+    private readonly string _mutexName;
     private readonly object _fileLock = new();
     private volatile SessionHistoryEntry _current;
     private volatile SessionDeltaSummary _deltaSinceLastClean;
+    private bool _cleanExitRequested;
+    private double? _pendingCleanFpsP50;
+    private long _pendingCleanRealErrors;
     internal SessionDeltaSummary DeltaSinceLastClean => _deltaSinceLastClean;
 
     internal SessionHistoryStore(string pluginDir)
     {
         _historyPath = Path.Combine(pluginDir, "session_history.jsonl");
+        _mutexName = BuildMutexName(_historyPath);
+    }
+
+    private static string BuildMutexName(string path)
+    {
+        try
+        {
+            using var sha = SHA256.Create();
+            byte[] h = sha.ComputeHash(Utf8NoBom.GetBytes(Path.GetFullPath(path).ToLowerInvariant()));
+            return "Local\\ODT_Telemetry_SessionHistory_" + BitConverter.ToString(h, 0, 8).Replace("-", "");
+        }
+        catch
+        {
+            return "Local\\ODT_Telemetry_SessionHistory";
+        }
+    }
+
+    private void WithCrossProcessLock(Action action)
+    {
+        Mutex mutex = null;
+        bool acquired = false;
+        try
+        {
+            mutex = new Mutex(false, _mutexName);
+            try { acquired = mutex.WaitOne(2500); }
+            catch (AbandonedMutexException) { acquired = true; }
+            action();
+        }
+        finally
+        {
+            if (acquired && mutex != null)
+            {
+                try { mutex.ReleaseMutex(); } catch { }
+            }
+            try { mutex?.Dispose(); } catch { }
+        }
     }
 
     internal void InitializeOnStartup(string eftVersion)
@@ -40,7 +81,8 @@ internal sealed class SessionHistoryStore
         string cfgDir = string.Empty;
         try { cfgDir = Path.Combine(BepInEx.Paths.BepInExRootPath, "config"); } catch { }
         string ver = eftVersion ?? string.Empty;
-        string sessionId = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss");
+        int pid = Environment.ProcessId;
+        string sessionId = $"{DateTime.UtcNow:yyyyMMdd-HHmmss}_p{pid}";
         string utc = DateTime.UtcNow.ToString("O");
 
         Task.Run(() =>
@@ -51,6 +93,7 @@ internal sealed class SessionHistoryStore
                 var entry = new SessionHistoryEntry
                 {
                     SessionId = sessionId,
+                    Pid = pid,
                     Utc = utc,
                     CleanExit = false,
                     EftVersion = ver,
@@ -61,15 +104,24 @@ internal sealed class SessionHistoryStore
 
                 lock (_fileLock)
                 {
-                    var prior = LoadEntries();
-                    var baseline = prior.LastOrDefault(e => e.CleanExit) ?? prior.LastOrDefault();
-                    if (baseline != null)
-                        _deltaSinceLastClean = ComputeDelta(baseline, entry);
+                    if (_cleanExitRequested)
+                    {
+                        entry.CleanExit = true;
+                        entry.FpsP50 = _pendingCleanFpsP50;
+                        entry.RealErrorsCount = _pendingCleanRealErrors;
+                    }
+                    WithCrossProcessLock(() =>
+                    {
+                        var prior = LoadEntries();
+                        var baseline = prior.LastOrDefault(e => e.CleanExit) ?? prior.LastOrDefault();
+                        if (baseline != null)
+                            _deltaSinceLastClean = ComputeDelta(baseline, entry);
 
-                    _current = entry;
-                    prior.Add(entry);
-                    if (prior.Count > MaxEntries) prior.RemoveRange(0, prior.Count - MaxEntries);
-                    SaveEntriesAtomic(prior);
+                        _current = entry;
+                        prior.Add(entry);
+                        if (prior.Count > MaxEntries) prior.RemoveRange(0, prior.Count - MaxEntries);
+                        SaveEntriesAtomic(prior);
+                    });
                 }
             }
             catch { }
@@ -82,17 +134,23 @@ internal sealed class SessionHistoryStore
         {
             lock (_fileLock)
             {
+                _cleanExitRequested = true;
+                _pendingCleanFpsP50 = fpsP50;
+                _pendingCleanRealErrors = realErrors;
                 var cur = _current;
                 if (cur == null) return;
                 cur.CleanExit = true;
                 cur.FpsP50 = fpsP50;
                 cur.RealErrorsCount = realErrors;
-                var entries = LoadEntries();
-                int idx = entries.FindIndex(e => e.SessionId == cur.SessionId);
-                if (idx >= 0) entries[idx] = cur;
-                else entries.Add(cur);
-                if (entries.Count > MaxEntries) entries.RemoveRange(0, entries.Count - MaxEntries);
-                SaveEntriesAtomic(entries);
+                WithCrossProcessLock(() =>
+                {
+                    var entries = LoadEntries();
+                    int idx = entries.FindIndex(e => e.SessionId == cur.SessionId);
+                    if (idx >= 0) entries[idx] = cur;
+                    else entries.Add(cur);
+                    if (entries.Count > MaxEntries) entries.RemoveRange(0, entries.Count - MaxEntries);
+                    SaveEntriesAtomic(entries);
+                });
             }
         }
         catch { }
@@ -120,7 +178,7 @@ internal sealed class SessionHistoryStore
         var sb = new StringBuilder();
         foreach (var e in entries)
             sb.AppendLine(TelemetryJson.SerializeSnake(e));
-        string tmp = _historyPath + ".tmp";
+        string tmp = $"{_historyPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         try
         {
             File.WriteAllText(tmp, sb.ToString(), Utf8NoBom);

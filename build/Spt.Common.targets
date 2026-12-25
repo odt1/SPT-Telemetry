@@ -84,6 +84,24 @@
   <!-- Debug: copy into the install. Fails loudly if the game holds the dll open. -->
   <Target Name="SptDeploy" AfterTargets="Build" DependsOnTargets="_SptCollectPayload;_SptCheckDeployOwnership"
           Condition="'$(SptDeploy)' == 'true' and '$(Configuration)' == 'Debug' and '$(DesignTimeBuild)' != 'true' and '$(SptDeployDir)' != ''">
+    <!-- Step 0: Read prior .spt-toolchain manifest (if any) and remove files that were previously
+         deployed by this toolchain but dropped from the current build (e.g. removed dependencies),
+         while never touching user-owned data such as captures/ or presets/poses.json. -->
+    <PropertyGroup>
+      <_SptPriorDeployExists>$([System.IO.File]::Exists('$(_SptDeployMarker)'))</_SptPriorDeployExists>
+    </PropertyGroup>
+    <ReadLinesFromFile File="$(_SptDeployMarker)" Condition="'$(_SptPriorDeployExists)' == 'True'">
+      <Output TaskParameter="Lines" ItemName="_SptPriorMarkerLines" />
+    </ReadLinesFromFile>
+    <ItemGroup Condition="'$(_SptPriorDeployExists)' == 'True'">
+      <_SptCurrentRel Include="@(_SptPayload->'%(RecursiveDir)%(Filename)%(Extension)')" />
+      <_SptPriorRel Include="@(_SptPriorMarkerLines)"
+                    Condition="'%(Identity)' != '' and !$([System.String]::Copy('%(Identity)').StartsWith('Deployed by ')) and !$([System.String]::Copy('%(Identity)').StartsWith('#'))" />
+      <_SptObsoleteRel Include="@(_SptPriorRel)" Exclude="@(_SptCurrentRel)" />
+      <_SptObsoleteFiles Include="@(_SptObsoleteRel->'$(SptDeployDir)%(Identity)')" />
+    </ItemGroup>
+    <Delete Files="@(_SptObsoleteFiles)" Condition="'@(_SptObsoleteFiles)' != ''" ContinueOnError="WarnAndContinue" />
+
     <Copy SourceFiles="@(_SptPayload)" DestinationFiles="@(_SptPayload->'$(SptDeployDir)%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true" Retries="2" RetryDelayMilliseconds="500" />
     <ItemGroup>

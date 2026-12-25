@@ -94,39 +94,18 @@ internal sealed class CoreDomain : ITelemetryDomain
             InstallGlobalConfigWatchers();
         }
 
-        // Base 2 Hz gameplay & quality scalars (refined by RaidControlDomain/RenderStackDomain/BotsDomain)
-        try
+        // Skip 2 Hz DXGI/NVML GPU polling on headless servers (no real D3D11 display adapter).
+        if (Il2CppSymbolResolver.IsHeadlessRuntime())
         {
-            GameWorld gw = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
-            bool inHideout = gw != null && gw.TryCast<HideoutGameWorld>() != null;
-            bool inRaid = RaidControlDomain.IsGameWorldInRaid(gw);
-            scalars.InHideout = inHideout;
-            scalars.InRaid = inRaid;
-            scalars.MapId = inHideout ? "hideout" : (inRaid ? (gw.LocationId ?? "raid") : "menu");
-            scalars.BotsAlive = gw?.AllAlivePlayersList?.Count ?? 0;
-
-            Player mp = gw != null ? gw.MainPlayer : null;
-            if (mp != null)
-            {
-                Vector3 pos = mp.Position;
-                Vector2 rot = mp.Rotation;
-                scalars.PosX = pos.x;
-                scalars.PosY = pos.y;
-                scalars.PosZ = pos.z;
-                scalars.Yaw = rot.x;
-                scalars.Pitch = rot.y;
-                scalars.IsScoped = mp.ProceduralWeaponAnimation != null && mp.ProceduralWeaponAnimation.IsAiming;
-            }
-            else
-            {
-                scalars.IsScoped = false;
-            }
-
-            scalars.ShadowCascades = QualitySettings.shadowCascades;
-            scalars.ShadowDist = QualitySettings.shadowDistance;
-            scalars.LodBias = QualitySettings.lodBias;
+            scalars.VramLocalMb = -1f;
+            scalars.VramNonlocalMb = -1f;
+            scalars.VramBudgetMb = -1f;
+            scalars.GpuUtilPct = -1;
+            scalars.GpuClockMhz = -1;
+            scalars.GpuTempC = -1;
+            scalars.GpuThrottleMask = 0UL;
+            return;
         }
-        catch { }
 
         // 2 Hz DXGI 1.4 local/non-local VRAM & optional NVML GPU telemetry (~15 us, zero admin).
         if (HangWatchdog.TryQueryVramInfo(out double localMb, out double budgetMb, out double nonlocalMb, out _))
@@ -383,6 +362,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         public void Set(string target, JsonNode value)
         {
             ResolveConfigTarget(target, out var config, out var entry);
+            EnsureConfigMutationAllowed(config, entry);
             object converted = ConvertTokenToType(value, entry.SettingType);
             bool prevSave = config.SaveOnConfigSet;
             config.SaveOnConfigSet = false;
@@ -424,6 +404,26 @@ internal sealed class CoreDomain : ITelemetryDomain
             {
                 config.SaveOnConfigSet = prev;
             }
+        }
+    }
+
+    internal static bool IsProtectedControlPlaneConfig(string guid, string section)
+    {
+        return string.Equals((guid ?? string.Empty).Trim(), ModInfo.Guid, StringComparison.OrdinalIgnoreCase)
+            && string.Equals((section ?? string.Empty).Trim(), "Control Plane", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static void EnsureConfigMutationAllowed(ConfigFile config, ConfigEntryBase entry, string requestedGuid = null, string requestedSection = null)
+    {
+        bool isTelemetryConfig = (config != null && ReferenceEquals(config, Plugin.Instance?.Config))
+            || string.Equals((requestedGuid ?? string.Empty).Trim(), ModInfo.Guid, StringComparison.OrdinalIgnoreCase);
+        if (!isTelemetryConfig) return;
+
+        string sec = entry?.Definition?.Section ?? requestedSection ?? string.Empty;
+        if (string.Equals(sec.Trim(), "Control Plane", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new UnauthorizedAccessException(
+                "Modifying ODT-Telemetry's 'Control Plane' security settings over HTTP is forbidden (prevents triple-gate self-escalation). Use F12 ConfigurationManager or 'telem.dev on' in the ~ console.");
         }
     }
 
@@ -1240,16 +1240,21 @@ internal sealed class CoreDomain : ITelemetryDomain
         string guid = body.GetString("guid");
         string section = body.GetString("section");
         string key = body.GetString("key");
-        JsonNode valueToken = body.GetNode("value");
+        bool hasValue = body.TryGetNode("value", out JsonNode valueToken);
         bool persist = body.GetBool("persist") ?? false;
 
         if (string.IsNullOrWhiteSpace(guid) || string.IsNullOrWhiteSpace(section) || string.IsNullOrWhiteSpace(key))
         {
             throw new ArgumentException("core/set_config requires 'guid', 'section', and 'key'.");
         }
-        if (valueToken == null)
+        if (!hasValue)
         {
             throw new ArgumentException("core/set_config requires 'value'.");
+        }
+
+        if (IsProtectedControlPlaneConfig(guid, section))
+        {
+            EnsureConfigMutationAllowed(null, null, guid, section);
         }
 
         var pluginInfo = FindPluginInfo(guid)
@@ -1261,6 +1266,8 @@ internal sealed class CoreDomain : ITelemetryDomain
         {
             throw new KeyNotFoundException($"Config entry '[{section}] {key}' not found on plugin '{guid}'.");
         }
+
+        EnsureConfigMutationAllowed(config, entry, pluginInfo.Metadata?.GUID ?? guid, entry.Definition?.Section);
 
         object oldValue = entry.BoxedValue;
         object newValue = ConvertTokenToType(valueToken, entry.SettingType);

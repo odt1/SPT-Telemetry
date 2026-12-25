@@ -427,5 +427,23 @@ internal static class Wave1Wave2Tests
             "hangwatch_nprobe.c must keep sticky active=2 state on failed OdtNProbe_Stop revert");
         assert(nprobeC.Contains("0x7FE00000ULL", StringComparison.Ordinal) && nprobeC.Contains("far_cave", StringComparison.Ordinal) && nprobeC.Contains("use_far_cave", StringComparison.Ordinal),
             "hangwatch_nprobe.c must search full +/-2046 MB near-RIP window and support 14-byte FF 25 far-cave fallback");
+        assert(nprobeC.Contains("NPROBE_FREE_SPAN_RING", StringComparison.Ordinal) && nprobeC.Contains("pending_count", StringComparison.Ordinal) && nprobeC.Contains(".reverted", StringComparison.Ordinal),
+            "hangwatch_nprobe.c must use forward-scan downward span ring and per-site revert fallback");
+
+        string benchRunnerCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Core", "BenchRunner.cs"));
+        assert(benchRunnerCs.Contains("Il2CppSymbolResolver.IsHeadlessRuntime()", StringComparison.Ordinal),
+            "BenchRunner must skip freeze_cam, camera_pan, and screenshots on headless runtimes");
+
+        string liveOrchCs = File.ReadAllText(Path.Combine(modRoot, "Host", "Orchestration", "LiveOrchestrator.cs"));
+        assert(liveOrchCs.Contains("out bool isHeadless", StringComparison.Ordinal) && liveOrchCs.Contains("!isHeadless", StringComparison.Ordinal),
+            "LiveOrchestrator.RunBenchAndAnalyze must bypass the BattleUI screen gate on headless runtimes");
+
+        assert(coreDomain.Contains("RegisterAction(\"core\", \"mutator\", ActionMutator", StringComparison.Ordinal)
+            && coreDomain.Contains("UnwrapMutatorDisplayValue", StringComparison.Ordinal),
+            "CoreDomain must expose core/mutator action with SavedConfigState unwrapping and privacy scrubbing");
+
+        string hostProgramCs = File.ReadAllText(Path.Combine(modRoot, "Host", "Program.cs"));
+        assert(hostProgramCs.Contains("client.BaseUrl", StringComparison.Ordinal),
+            "Host CmdDoctor must report the resolved control plane URL/port");
     }
 }

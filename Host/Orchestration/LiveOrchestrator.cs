@@ -379,7 +379,8 @@ internal static class LiveOrchestrator
     internal static int RunBenchAndAnalyze(string specBody, bool wait, bool asJson, string outPath, bool allowUi = false)
     {
         using var live = new LiveHttpClient(timeoutSec: 30.0);
-        if (live.TryGetScreenState(out bool inRaid, out string screen)
+        if (live.TryGetScreenState(out bool inRaid, out string screen, out bool isHeadless)
+            && !isHeadless
             && inRaid
             && !string.IsNullOrEmpty(screen)
             && !string.Equals(screen, "BattleUI", StringComparison.OrdinalIgnoreCase))

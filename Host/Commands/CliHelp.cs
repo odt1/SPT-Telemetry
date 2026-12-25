@@ -46,7 +46,8 @@ WHAT IT IS
   backwards-compatible offline forensics for legacy SPT 4.1 bundles. Works in two modes:
     1) Offline forensics on any player .zip, extracted capture dir, raw-log dir, or crash_raw.json
        (zero game connection, zero external tools required).
-    2) Live control plane against a running client on http://127.0.0.1:7777 (opt-in in BepInEx F12).
+    2) Live control plane against a running client on http://127.0.0.1:7777 (or :7779 on
+       headless instances; override with --port <N> or TELEM_PORT; opt-in in BepInEx F12).
 
 GUI DRAG & DROP
   Drop any replay .zip, capture folder, folder of multiple .zips, or crash_raw.json directly onto
@@ -103,7 +104,7 @@ DEEP-DIVE REFERENCE TOPICS (run these for zero-context onboarding!)
   telem help <command>     Detailed flags, behavior, and copy-paste examples for any command above
   telem <command> --help   Same as 'telem help <command>'
   telem help domains       In-depth guide to all 17 snapshot domains, query params, and anomalies
-  telem help actions       All 26 live actions with exact JSON bodies, key=value, and PS 5.1 examples
+  telem help actions       All 27 live actions with exact JSON bodies, key=value, and PS 5.1 examples
   telem help mutators      All mutator keys (bepinex/unity/eft/ext) + ExperimentSpec & ProbeSpec JSON
   telem help env           Environment variables (TELEM_PORT/HOST), F12 safe defaults, PS 5.1 quoting
 """;
@@ -120,21 +121,23 @@ DEEP-DIVE REFERENCE TOPICS (run these for zero-context onboarding!)
 
             "doctor" => """
 USAGE
-  telem doctor [--json]
+  telem doctor [--port N] [--json]
 
 DESCRIPTION
   Inspects the local environment and live game connectivity in one read-only call:
     - Administrator elevation status (required only for --wpr / --presentmon)
     - Resolved SPT root, captures directory, and offline PDB symbols path
     - Optional external tool discovery (duckdb.exe, wpr.exe, xperf.exe, PresentMon-*-x64.exe)
-    - Live loopback control plane reachability on 127.0.0.1:7777, plugin version, and whether
-      'Enable Remote Control' is turned on in BepInEx F12
+    - Live loopback control plane reachability on 127.0.0.1:<port> (default 7777, headless 7779),
+      plugin version, and whether 'Enable Remote Control' is turned on in BepInEx F12
 
 OPTIONS
+  --port N     Override target loopback port (e.g. --port 7779 for a headless instance)
   --json       Emit machine-readable JSON (recommended first step for AI agents and scripts)
 
 EXAMPLES
   telem doctor
+  telem doctor --port 7779
   telem doctor --json
 """,
 
@@ -712,7 +715,7 @@ USAGE
 
 DESCRIPTION
   Executes any live control action on POST /action/<domain>/<verb>. Requires Enable Remote Control
-  in BepInEx F12. Run 'telem help actions' for all 26 actions, or 'telem caps --summary' to see
+  in BepInEx F12. Run 'telem help actions' for all 27 actions, or 'telem caps --summary' to see
   currently mounted actions. Piped stdin is read automatically even without '--file -'.
 
   POWERSHELL 5.1 QUOTING TIPS:
@@ -1124,7 +1127,7 @@ Combine multiple domains in one call: `telem snap mods,errors,memory,mipstreamin
 """;
 
     private static string GetActionsHelp() => """
-ODT-TELEMETRY v3.0 - ALL 26 LIVE ACTIONS (`telem action <domain>/<verb> [key=value | --file -]`)
+ODT-TELEMETRY v3.0 - ALL 27 LIVE ACTIONS (`telem action <domain>/<verb> [key=value | --file -]`)
 
 All live actions require 'Enable HTTP Control Plane' AND 'Enable Remote Control' in BepInEx F12.
 In Windows PowerShell 5.1, always pipe JSON via stdin ('--file -') so quotes are never stripped:
@@ -1135,6 +1138,10 @@ In Windows PowerShell 5.1, always pipe JSON via stdin ('--file -') so quotes are
 CORE DOMAIN
   core/set_config       Update a BepInEx ConfigEntry live (default persist=false, safe rollback).
                         Body: {"guid":"...","section":"...","key":"...","value":true,"persist":false}
+  core/mutator          Read or update any registered mutator live (bepinex:*, unity:QualitySettings.*,
+                        eft:*, or external TelemetryBus.RegisterMutator keys; defaults to 'set' when
+                        value is given, otherwise 'get').
+                        Body: {"target":"eft:Bots.PauseAI"} | {"target":"mymod:fast_path","value":false}
   core/inspect          Inspect/modify live Unity & C# objects (prefer 'telem inspect' for get_member).
                         Single ops:
                           {"op":"find_objects","type":"UnityEngine.Camera","name_contains":"FPS",
@@ -1296,7 +1303,9 @@ ODT-TELEMETRY v3.0 - ENVIRONMENT, SAFE DEFAULTS & OPERATIONAL RULES
 
 1. ENVIRONMENT VARIABLES (all optional)
    TELEM_HOST                  Loopback host for live HTTP calls (default: 127.0.0.1)
-   TELEM_PORT                  Loopback port for live HTTP calls (default: 7777; also --port N)
+   TELEM_PORT                  Loopback port for live HTTP calls (default: 7777; headless instances
+                               default to 7779 and auto-step around busy ports skipping 7778, or
+                               accept -telem-port=<port>; override per command with --port N)
    TELEM_SPT_PATH / SPT_PATH   SPT install root (auto-detected from exe/cwd parent dirs, else C:\Games\SPT5)
    TELEM_IL2CPP_METHODS_TSV    Optional path to offline EFT methods.tsv for GameAssembly.dll crash symbols
    TELEM_CAPTURES_DIR          Captures root for latest[~N] and list (default: <SPT>\BepInEx\plugins\ODT-Telemetry\captures)

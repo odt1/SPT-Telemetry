@@ -88,12 +88,13 @@ internal sealed class LiveHttpClient : IDisposable
     }
 
     /// <summary>
-    /// Reads current in_raid and screen name from /status for preflight bench guards.
+    /// Reads current in_raid, screen name, and headless flag from /status for preflight bench guards.
     /// </summary>
-    public bool TryGetScreenState(out bool inRaid, out string screen)
+    public bool TryGetScreenState(out bool inRaid, out string screen, out bool isHeadless)
     {
         inRaid = false;
         screen = string.Empty;
+        isHeadless = false;
         try
         {
             string raw = GetRaw("/status");
@@ -103,6 +104,11 @@ internal sealed class LiveHttpClient : IDisposable
                 inRaid = true;
             if (r.TryGetProperty("screen", out var sc) && sc.ValueKind == JsonValueKind.String)
                 screen = sc.GetString() ?? string.Empty;
+            if (r.TryGetProperty("is_headless", out var ih) && ih.ValueKind == JsonValueKind.True)
+                isHeadless = true;
+            else if (r.TryGetProperty("system", out var sys) && sys.ValueKind == JsonValueKind.Object
+                && sys.TryGetProperty("is_headless", out var sih) && sih.ValueKind == JsonValueKind.True)
+                isHeadless = true;
             return true;
         }
         catch

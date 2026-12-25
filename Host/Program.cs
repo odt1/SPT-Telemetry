@@ -176,7 +176,7 @@ internal static class Program
             sb.Append($"    \"xperf\": {{ \"found\": {(xperf != null ? "true" : "false")}, \"path\": {JsonStr(xperf)} }},\n");
             sb.Append($"    \"presentmon\": {{ \"found\": {(pm != null ? "true" : "false")}, \"path\": {JsonStr(pm)} }}\n");
             sb.Append("  },\n");
-            sb.Append($"  \"control_plane\": {{ \"reachable\": {(reachable ? "true" : "false")}, \"remote_control_enabled\": {(remoteCtrl ? "true" : "false")}, \"version\": {JsonStr(ver)} }}\n");
+            sb.Append($"  \"control_plane\": {{ \"url\": {JsonStr(client.BaseUrl)}, \"reachable\": {(reachable ? "true" : "false")}, \"remote_control_enabled\": {(remoteCtrl ? "true" : "false")}, \"version\": {JsonStr(ver)} }}\n");
             sb.Append("}\n");
             Console.Write(sb.ToString());
             return 0;
@@ -189,7 +189,7 @@ internal static class Program
         Console.WriteLine($"  Symbols:       {HostPaths.ResolveSymbolsPath()}");
         Console.WriteLine($"  IL2CPP Map:    {methodMap ?? "(not found)"}");
         Console.WriteLine($"  IL2CPP TSV:    {methodsTsv ?? "(not found)"}");
-        Console.WriteLine($"  Control Plane: {(reachable ? $"reachable (v{ver}, remote_control={remoteCtrl})" : "not reachable")}");
+        Console.WriteLine($"  Control Plane: {client.BaseUrl} - {(reachable ? $"reachable (v{ver}, remote_control={remoteCtrl})" : "not reachable")}");
         Console.WriteLine($"  DuckDB (opt):  {duck ?? "(not installed)"}");
         Console.WriteLine($"  WPR (opt):     {wpr ?? "(not installed)"}");
         Console.WriteLine($"  xperf (opt):   {xperf ?? "(not installed)"}");

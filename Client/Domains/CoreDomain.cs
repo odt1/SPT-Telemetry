@@ -48,6 +48,7 @@ internal sealed class CoreDomain : ITelemetryDomain
     };
 
     private static string _cachedAssemblyCSharpHash;
+    private TelemetryRegistry _registry;
     private readonly List<(ConfigFile Config, EventHandler<SettingChangedEventArgs> Handler)> _globalConfigHooks = new();
     private bool _globalConfigHooksInstalled;
     private float? _shadowDistOverride;
@@ -71,6 +72,7 @@ internal sealed class CoreDomain : ITelemetryDomain
 
     public void Register(TelemetryRegistry registry)
     {
+        _registry = registry;
         _mainThreadId = Environment.CurrentManagedThreadId;
         registry.RegisterMutator(new BepInExConfigMutator());
         registry.RegisterMutator(new UnityQualityMutator(this));
@@ -80,6 +82,7 @@ internal sealed class CoreDomain : ITelemetryDomain
         registry.RegisterSnapshot("player_state", _ => ReplaySnapshotBundler.BuildPlayerStateSnapshot());
 
         registry.RegisterAction("core", "set_config", ActionSetConfig);
+        registry.RegisterAction("core", "mutator", ActionMutator, "target", "op", "value");
         registry.RegisterAction("core", "inspect", ActionInspect);
         registry.RegisterAction("core", "screenshot", ActionScreenshot);
         registry.RegisterAction("core", "modprofiler", ActionModProfiler);
@@ -1320,6 +1323,86 @@ internal sealed class CoreDomain : ITelemetryDomain
             new_value = ToJsonSafeValue(actualNew, entry.SettingType),
             persisted = persist
         };
+    }
+
+    private object ActionMutator(JsonObject body)
+    {
+        string target = body.GetString("target")?.Trim();
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            throw new ArgumentException("core/mutator requires 'target' (e.g. 'bepinex:<guid>:<section>:<key>', 'unity:QualitySettings.shadowDistance', 'eft:Bots.PauseAI', or a TelemetryBus mutator key).");
+        }
+
+        var handler = _registry?.FindMutator(target)
+            ?? throw new KeyNotFoundException($"No registered mutator handles target '{target}'.");
+
+        bool hasValue = body.TryGetNode("value", out JsonNode valueToken);
+        string opRaw = body.GetString("op")?.Trim();
+        string op = string.IsNullOrEmpty(opRaw) ? (hasValue ? "set" : "get") : opRaw.ToLowerInvariant();
+        bool scrub = TelemetryConfig.ScrubPersonalInfo == null || TelemetryConfig.ScrubPersonalInfo.Value;
+
+        if (op == "get")
+        {
+            object rawVal = handler.Get(target);
+            object displayVal = UnwrapMutatorDisplayValue(rawVal, scrub);
+            return new
+            {
+                target,
+                mutator = handler.Prefix,
+                op = "get",
+                value = displayVal
+            };
+        }
+
+        if (op == "set")
+        {
+            if (!hasValue)
+            {
+                throw new ArgumentException("core/mutator with op='set' requires 'value'.");
+            }
+
+            object oldRaw = handler.Get(target);
+            handler.Set(target, valueToken);
+            object newRaw = null;
+            try { newRaw = handler.Get(target); } catch { }
+
+            object oldDisplay = UnwrapMutatorDisplayValue(oldRaw, scrub);
+            object newDisplay = UnwrapMutatorDisplayValue(newRaw, scrub);
+
+            EventBus.Emit("mutator_set", "core", new
+            {
+                target,
+                mutator = handler.Prefix,
+                old_value = oldDisplay,
+                new_value = newDisplay
+            });
+
+            return new
+            {
+                target,
+                mutator = handler.Prefix,
+                op = "set",
+                old_value = oldDisplay,
+                new_value = newDisplay
+            };
+        }
+
+        throw new ArgumentException($"Unsupported core/mutator op '{opRaw}'. Expected 'get' or 'set'.");
+    }
+
+    private static object UnwrapMutatorDisplayValue(object raw, bool scrub)
+    {
+        if (raw is SavedConfigState scs)
+        {
+            object safe = ToJsonSafeValue(scs.OriginalValue, scs.Entry?.SettingType);
+            if (scrub && scs.Entry?.Definition != null)
+            {
+                bool sens = PrivacyScrubber.IsSensitiveConfigKey(scs.Entry.Definition.Section, scs.Entry.Definition.Key);
+                safe = ScrubJsonSafeConfigValue(scs.Entry.Definition.Section, scs.Entry.Definition.Key, sens, safe);
+            }
+            return safe;
+        }
+        return raw == null ? null : ToJsonSafeValue(raw, raw.GetType());
     }
 
     private object ActionInspect(JsonObject body) => LiveInspector.Execute(body);

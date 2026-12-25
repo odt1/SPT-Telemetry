@@ -427,4 +427,4 @@ TelemetryBusBridge.RegisterCaveRange("mymod_fast_scan_avx2", caveStart, caveEnd,
 TelemetryBusBridge.EmitEvent("cache_rebuild", "mymod", new { entries = 1024 });
 ```
 
-See [docs/MOD_INTEGRATION.md](MOD_INTEGRATION.md) for the complete `TelemetryBus` API contract, [docs/HTTP_API.md](HTTP_API.md) for all 17 snapshots and 26 actions, and [docs/WORKFLOWS.md](WORKFLOWS.md) for step-by-step operational playbooks.
+See [docs/MOD_INTEGRATION.md](MOD_INTEGRATION.md) for the complete `TelemetryBus` API contract, [docs/HTTP_API.md](HTTP_API.md) for all 17 snapshots and 27 actions, and [docs/WORKFLOWS.md](WORKFLOWS.md) for step-by-step operational playbooks.

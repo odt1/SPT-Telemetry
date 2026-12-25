@@ -96,6 +96,7 @@ typedef struct NProbeSiteRuntime {
     uint8_t *cave_entry;
     size_t   cave_size;
     uint8_t  is_far_cave;
+    uint8_t  reverted;
 
     volatile LONG64 in_flight;
     volatile LONG64 total_calls;
@@ -678,11 +679,49 @@ static int nprobe_stw_execute(
 // Near-RIP RW -> RX cave allocator (within +/- 2046 MB of target site)
 // -----------------------------------------------------------------------------
 
+static uint8_t *nprobe_try_alloc_in_free_region(
+    uintptr_t region_base,
+    size_t region_size,
+    size_t size,
+    uintptr_t min_addr,
+    uintptr_t max_addr,
+    uintptr_t gran,
+    int downward)
+{
+    uintptr_t region_end = (region_size <= UINTPTR_MAX - region_base)
+        ? (region_base + region_size)
+        : max_addr;
+    uintptr_t clamped_start = (region_base < min_addr) ? min_addr : region_base;
+    uintptr_t clamped_end = (region_end > max_addr) ? max_addr : region_end;
+    if (clamped_start > UINTPTR_MAX - (gran - 1u)) return NULL;
+    clamped_start = (clamped_start + gran - 1u) & ~(gran - 1u);
+
+    if (clamped_end <= clamped_start || (clamped_end - clamped_start) < size)
+        return NULL;
+
+    uintptr_t max_cand = (clamped_end - size) & ~(gran - 1u);
+    if (max_cand < clamped_start)
+        return NULL;
+
+    // Try up to 8 stepped 64 KB candidates within the free region in case of transient races
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        uintptr_t step = (uintptr_t)attempt * gran;
+        if (step > max_cand - clamped_start) break;
+        uintptr_t cand = downward ? (max_cand - step) : (clamped_start + step);
+        if (cand >= min_addr && cand <= max_addr && (max_addr - cand) >= size) {
+            void *mem = VirtualAlloc((LPVOID)cand, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (mem) return (uint8_t *)mem;
+        }
+    }
+    return NULL;
+}
+
 static uint8_t *nprobe_alloc_near_rip(uintptr_t target, size_t size) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     uintptr_t gran = (uintptr_t)si.dwAllocationGranularity;
     if (gran < 0x10000u) gran = 0x10000u;
+    if (size == 0u || size > SIZE_MAX - (gran - 1u)) return NULL;
     size = (size + gran - 1u) & ~(gran - 1u);
 
     const uintptr_t max_dist = 0x7FE00000ULL; // 2046 MB (full +/-2 GB rel32 reach with 2 MB margin)
@@ -695,56 +734,76 @@ static uint8_t *nprobe_alloc_near_rip(uintptr_t target, size_t size) {
     if (max_addr <= min_addr || (max_addr - min_addr) < size)
         return NULL;
 
-    // Scan upward from target first, then downward
-    for (int dir = 0; dir < 2; ++dir) {
-        uintptr_t probe = (dir == 0)
-            ? ((target <= UINTPTR_MAX - gran) ? ((target + gran) & ~(gran - 1u)) : max_addr)
-            : ((target > gran) ? ((target - gran) & ~(gran - 1u)) : 0u);
-        while ((dir == 0 && probe < max_addr && (max_addr - probe) >= size) ||
-               (dir == 1 && probe >= min_addr)) {
-            MEMORY_BASIC_INFORMATION mbi;
-            if (VirtualQuery((LPCVOID)probe, &mbi, sizeof(mbi)) == 0) break;
-            if (mbi.State == MEM_FREE) {
-                uintptr_t region_start = (uintptr_t)mbi.BaseAddress;
-                uintptr_t region_end = (mbi.RegionSize <= UINTPTR_MAX - region_start)
-                    ? (region_start + mbi.RegionSize)
-                    : max_addr;
-                if (region_start < min_addr) region_start = min_addr;
-                if (region_end > max_addr) region_end = max_addr;
-                region_start = (region_start + gran - 1u) & ~(gran - 1u);
-                if (region_end > region_start && (region_end - region_start) >= size) {
-                    uintptr_t max_cand = (region_end - size) & ~(gran - 1u);
-                    // Try up to 8 stepped 64 KB candidates within the free region in case of transient races
-                    for (int attempt = 0; attempt < 8; ++attempt) {
-                        uintptr_t step = (uintptr_t)attempt * gran;
-                        uintptr_t cand;
-                        if (dir == 0) {
-                            if (step > max_cand - region_start) break;
-                            cand = region_start + step;
-                        } else {
-                            if (step > max_cand - region_start) break;
-                            cand = max_cand - step;
-                        }
-                        if (cand >= min_addr && cand <= max_addr && (max_addr - cand) >= size) {
-                            void *mem = VirtualAlloc((LPVOID)cand, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-                            if (mem) return (uint8_t *)mem;
-                        }
-                    }
+    // 1. Scan upward from target first via VirtualQuery region jumps.
+    uintptr_t cur = (target <= UINTPTR_MAX - gran)
+        ? ((target + gran) & ~(gran - 1u))
+        : max_addr;
+    while (cur < max_addr && (max_addr - cur) >= size) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) == 0) break;
+        if (mbi.State == MEM_FREE) {
+            uint8_t *mem = nprobe_try_alloc_in_free_region(
+                (uintptr_t)mbi.BaseAddress, mbi.RegionSize, size, min_addr, max_addr, gran, 0);
+            if (mem) return mem;
+        }
+        uintptr_t base = (uintptr_t)mbi.BaseAddress;
+        if (mbi.RegionSize == 0u || mbi.RegionSize > UINTPTR_MAX - base) break;
+        uintptr_t next = base + mbi.RegionSize;
+        if (next <= cur || next > UINTPTR_MAX - (gran - 1u)) break;
+        cur = (next + gran - 1u) & ~(gran - 1u);
+    }
+
+    // 2. Scan below target via a single forward VirtualQuery pass over [min_addr, target).
+    // Windows VirtualQuery always returns mbi.BaseAddress == page-aligned query address, so a
+    // backward 64 KB walk wastes up to 32k syscalls and retries the top of the same free span.
+    // Collect the highest 256 suitable MEM_FREE spans and try top-down (closest to target first).
+    typedef struct {
+        uintptr_t start;
+        uintptr_t end;
+    } NProbeFreeSpan;
+
+    enum { NPROBE_FREE_SPAN_RING = 256 };
+    NProbeFreeSpan spans[NPROBE_FREE_SPAN_RING];
+    size_t span_total = 0u;
+
+    cur = min_addr;
+    while (cur < target) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) == 0) break;
+        uintptr_t base = (uintptr_t)mbi.BaseAddress;
+        if (mbi.RegionSize == 0u || mbi.RegionSize > UINTPTR_MAX - base) break;
+        uintptr_t next = base + mbi.RegionSize;
+
+        if (mbi.State == MEM_FREE) {
+            uintptr_t cs = (base < min_addr) ? min_addr : base;
+            uintptr_t ce = (next > target) ? target : next;
+            if (cs <= UINTPTR_MAX - (gran - 1u)) {
+                cs = (cs + gran - 1u) & ~(gran - 1u);
+                if (ce > cs && (ce - cs) >= size) {
+                    spans[span_total % NPROBE_FREE_SPAN_RING].start = cs;
+                    spans[span_total % NPROBE_FREE_SPAN_RING].end = ce;
+                    span_total++;
                 }
             }
-            if (dir == 0) {
-                uintptr_t base = (uintptr_t)mbi.BaseAddress;
-                if (mbi.RegionSize == 0u || mbi.RegionSize > UINTPTR_MAX - base) break;
-                uintptr_t next = base + mbi.RegionSize;
-                if (next <= probe) break;
-                probe = (next + gran - 1u) & ~(gran - 1u);
-            } else {
-                uintptr_t base = (uintptr_t)mbi.BaseAddress;
-                if (base <= min_addr || base <= gran) break;
-                probe = (base - gran) & ~(gran - 1u);
-            }
         }
+        if (next <= cur) break;
+        cur = next;
     }
+
+    size_t to_try = (span_total < (size_t)NPROBE_FREE_SPAN_RING) ? span_total : (size_t)NPROBE_FREE_SPAN_RING;
+    for (size_t i = 0u; i < to_try; ++i) {
+        size_t idx = (span_total - 1u - i) % (size_t)NPROBE_FREE_SPAN_RING;
+        uint8_t *mem = nprobe_try_alloc_in_free_region(
+            spans[idx].start,
+            spans[idx].end - spans[idx].start,
+            size,
+            min_addr,
+            max_addr,
+            gran,
+            1);
+        if (mem) return mem;
+    }
+
     return NULL;
 }
 
@@ -1787,21 +1846,53 @@ ODT_EXPORT int32_t OdtNProbe_Stop(char **out_json) {
         return 0;
     }
 
-    // 1. Stop-the-world restore original bytes at all probed sites.
+    // 1. Stop-the-world restore original bytes at all un-reverted probed sites.
+    // Try one combined STW pass first; if multi-threaded contention blocks the batch and
+    // multiple sites remain, fall back to reverting each remaining site individually so one
+    // hot site cannot strand the rest.
     NProbePatchOp ops[NPROBE_MAX_SITES];
+    uint32_t op_site_idx[NPROBE_MAX_SITES];
+    uint32_t pending_count = 0u;
     for (uint32_t i = 0; i < g_nprobe.site_count; ++i) {
-        ops[i].target = g_nprobe.sites[i].site_addr;
-        ops[i].bytes  = g_nprobe.sites[i].orig_bytes;
-        ops[i].len    = g_nprobe.sites[i].stolen_len;
+        if (g_nprobe.sites[i].reverted) continue;
+        ops[pending_count].target = g_nprobe.sites[i].site_addr;
+        ops[pending_count].bytes  = g_nprobe.sites[i].orig_bytes;
+        ops[pending_count].len    = g_nprobe.sites[i].stolen_len;
+        op_site_idx[pending_count] = i;
+        pending_count++;
     }
-    int reverted = nprobe_stw_execute(ops, g_nprobe.site_count, NULL, 0u);
+
+    uint32_t remaining_unreverted = 0u;
+    if (pending_count > 0u) {
+        if (nprobe_stw_execute(ops, pending_count, NULL, 0u)) {
+            for (uint32_t k = 0; k < pending_count; ++k) {
+                g_nprobe.sites[op_site_idx[k]].reverted = 1u;
+            }
+        } else if (pending_count > 1u) {
+            for (uint32_t k = 0; k < pending_count; ++k) {
+                if (nprobe_stw_execute(&ops[k], 1u, NULL, 0u)) {
+                    g_nprobe.sites[op_site_idx[k]].reverted = 1u;
+                } else {
+                    remaining_unreverted++;
+                }
+            }
+        } else {
+            remaining_unreverted = pending_count;
+        }
+    }
+
     g_nprobe.stop_qpc = qpc_now();
-    if (!reverted) {
+    if (remaining_unreverted > 0u) {
         // Keep active = 2 (revert pending) so OdtNProbe_Start cannot zero g_nprobe.sites
-        // under live trampoline caves, and a subsequent OdtNProbe_Stop call can retry revert.
+        // under live trampoline caves, and a subsequent OdtNProbe_Stop call retries only
+        // the remaining un-reverted site(s).
         InterlockedExchange(&g_nprobe.active, 2);
         if (out_json) {
-            *out_json = nprobe_build_state_json(1, "Warning: failed to revert one or more probe sites; caves kept live and retry stop required");
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                "Warning: failed to revert %u of %u probe site(s); caves kept live and retry stop required",
+                remaining_unreverted, g_nprobe.site_count);
+            *out_json = nprobe_build_state_json(1, msg);
         }
         ReleaseSRWLockExclusive(&g_nprobe.lock);
         return -1;

@@ -23,7 +23,7 @@ internal static class HostV2Tests
         run("Host v2: LiveOrchestrator watch CSRF, Host, Content-Type, and body-size hardening", () => TestWatchCsrfValidation(assert));
         run("Host v2: CaptureHandle parity, path-traversal guard, temp cleanup, DiffEngine, TriageEngine, and LogAndTimelineQuery", () => TestCaptureDiffTriageAndQueries(assert));
         run("Host v2: WaitsAndExplainEngine CSV quoting and Butterfly schema parsing", () => TestWaitsAndButterfly(assert));
-        run("Host v2: CliHelp covers every command, all 17 domains, all 26 actions, mutators, and env", () => TestCliHelpCoverage(assert));
+        run("Host v2: CliHelp covers every command, all 17 domains, all 27 actions, mutators, and env", () => TestCliHelpCoverage(assert));
         run("Host v2: Core-review regression invariants across Client, Native, Preloader, and Packaging", () => TestCoreReviewInvariants(modRoot, assert));
         run("Host v2: v2.0.1 live-capture regressions (WPR profile, gpuprobe 160/idempotency/callers, CaptureStore Private MB/status, ledger, leaks)", () => TestLiveCaptureRegressions(modRoot, assert));
         run("Host v2: v2.0.2 waits ReadyThread/wakers, PresentMon SUMMARY/diff/sql, ETW butterfly+JIT, app_version, watchdog fast-path, explain fallback", () => TestV202ForensicsAndClientFixes(modRoot, assert));
@@ -405,9 +405,9 @@ internal static class HostV2Tests
             assert(domHelp.Contains(d, StringComparison.Ordinal), $"CliHelp 'domains' missing domain '{d}'");
 
         string actHelp = CliHelp.GetHelpText("actions");
-        string[] all26Actions =
+        string[] all27Actions =
         {
-            "core/set_config", "core/inspect", "core/screenshot", "core/modprofiler",
+            "core/set_config", "core/mutator", "core/inspect", "core/screenshot", "core/modprofiler",
             "weather/set", "weather/lock", "raid/pose", "raid/freeze_cam", "raid/ads",
             "menu/state", "menu/select_character", "menu/start_raid", "menu/leave_raid",
             "bots/pause_ai", "bots/clear", "bots/spawn",
@@ -415,7 +415,7 @@ internal static class HostV2Tests
             "il2cpp/resolve_rva", "il2cpp/dump_type", "il2cpp/list_types",
             "ue/eval", "ue/inspect", "ue/hooks", "ue/ui"
         };
-        foreach (string a in all26Actions)
+        foreach (string a in all27Actions)
             assert(actHelp.Contains(a, StringComparison.Ordinal), $"CliHelp 'actions' missing action '{a}'");
 
         string typeHelp = CliHelp.GetHelpText("type");

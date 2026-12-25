@@ -1197,6 +1197,62 @@ int main(void) {
         printf("  PASS[17]: far-cave RIP-rel rejection + 14-byte FF 25 probe + XMM preservation + exact 32-byte revert ok\n");
     }
 
+    // -------------------------------------------------------------------------
+    // Test 18: Near-RIP forward-scan allocator (upward + downward span ring) & per-site reverted state
+    // -------------------------------------------------------------------------
+    printf("[Test 18] Near-RIP downward VirtualQuery forward-scan allocator & multi-site revert state...\n");
+    {
+        // Reserve a high-address dummy target where upward allocation hits the user-VA ceiling or
+        // test directly with a target near lpMaximumApplicationAddress to force the downward span ring.
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        // Place target at the last 64 KB boundary below lpMaximumApplicationAddress so zero
+        // full 64 KB slots remain upward, forcing the downward forward-scan span ring.
+        uintptr_t near_top = ((uintptr_t)si.lpMaximumApplicationAddress) & ~(uintptr_t)0xFFFFULL;
+        uint8_t *down_mem = nprobe_alloc_near_rip(near_top, 0x10000u);
+        if (!down_mem) {
+            fprintf(stderr, "FAIL[18a]: nprobe_alloc_near_rip failed near top of user VA (0x%llX)\n",
+                (unsigned long long)near_top);
+            return 1;
+        }
+        intptr_t delta = (intptr_t)down_mem - (intptr_t)near_top;
+        if (delta >= 0 || delta < -(intptr_t)0x7FE00000LL) {
+            fprintf(stderr, "FAIL[18b]: expected downward near-RIP allocation within -2046 MB, got delta=%lld\n",
+                (long long)delta);
+            VirtualFree(down_mem, 0, MEM_RELEASE);
+            return 1;
+        }
+        VirtualFree(down_mem, 0, MEM_RELEASE);
+
+        // Verify two-site start/stop marks both sites reverted cleanly
+        OdtNProbeSiteConfig two[2];
+        memset(two, 0, sizeof(two));
+        snprintf(two[0].label, sizeof(two[0].label), "t18_fn1");
+        two[0].rva = (uint64_t)(uintptr_t)&nprobe_target_fn1;
+        snprintf(two[1].label, sizeof(two[1].label), "t18_fn2");
+        two[1].rva = (uint64_t)(uintptr_t)&nprobe_target_fn2;
+        if (OdtNProbe_Start(two, 2u, &json) != 0) {
+            fprintf(stderr, "FAIL[18c]: 2-site start failed: %s\n", json ? json : "(null)");
+            if (json) OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+        if (g_nprobe.sites[0].reverted != 0u || g_nprobe.sites[1].reverted != 0u) {
+            fprintf(stderr, "FAIL[18d]: sites must start with reverted==0\n");
+            OdtNProbe_Stop(NULL);
+            return 1;
+        }
+        if (OdtNProbe_Stop(&json) != 0 || g_nprobe.sites[0].reverted != 1u || g_nprobe.sites[1].reverted != 1u) {
+            fprintf(stderr, "FAIL[18e]: 2-site stop did not mark all sites reverted (r0=%u r1=%u json=%s)\n",
+                (unsigned)g_nprobe.sites[0].reverted, (unsigned)g_nprobe.sites[1].reverted, json ? json : "(null)");
+            if (json) OdtHang_FreeString(json);
+            return 1;
+        }
+        OdtHang_FreeString(json);
+        printf("  PASS[18]: downward forward-scan near-RIP allocation (delta=%lld MB) + multi-site revert tracking ok\n",
+            (long long)(delta / (1024LL * 1024LL)));
+    }
+
     printf("OK: all OdtHangWatch tests passed!\n");
     return 0;
 }

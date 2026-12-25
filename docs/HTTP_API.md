@@ -85,9 +85,9 @@ Every HTTP response returns `application/json; charset=utf-8` wrapped in a consi
 }
 ```
 
-## All 26 Built-In Control Actions (`POST /action/<domain>/<verb>`)
+## All 27 Built-In Control Actions (`POST /action/<domain>/<verb>`)
 
-- **Core**: `core/set_config` (`guid`, `section`, `key`, `value`, `persist=false`), `core/inspect`, `core/screenshot` (`path`, `super_size`), `core/modprofiler` (`headless`).
+- **Core**: `core/set_config` (`guid`, `section`, `key`, `value`, `persist=false`), `core/mutator` (`target`, `op`: `get`|`set`, `value`), `core/inspect`, `core/screenshot` (`path`, `super_size`), `core/modprofiler` (`headless`).
 - **Weather & Render**: `weather/set` (`cloud_density`, `fog`, `rain`, `wind_magnitude`, `hour`), `weather/lock` (`locked`).
 - **Raid Control**: `raid/pose` (`save` | `load` | `action:list/delete`), `raid/freeze_cam` (`enabled`), `raid/ads` (`aiming`, `aim_index`).
 - **Menu Automation**: `menu/state` (`{}`), `menu/select_character` (`mode`: `"Pve"` default or `"Regular"`), `menu/start_raid` (`location`, `bot_amount`, `difficulty`, `side`, `time`, `bosses`, `allow_locked`), `menu/leave_raid` (`exit_status`).

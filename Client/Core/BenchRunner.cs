@@ -253,9 +253,10 @@ internal sealed class BenchRunner
                 EventBus.Emit("unity_explorer_ui_open", "bench", new { phase = -1, at = "start" });
             }
             HookSceneUnloaded(true);
+            bool isHeadless = Il2CppSymbolResolver.IsHeadlessRuntime();
             _weFrozeCam = false;
             _hasPanAnchor = false;
-            if (spec.CameraPan != null && spec.CameraPan.Enabled)
+            if (!isHeadless && spec.CameraPan != null && spec.CameraPan.Enabled)
             {
                 try
                 {
@@ -269,7 +270,7 @@ internal sealed class BenchRunner
                 }
                 catch { }
             }
-            if (spec.FreezeCam && _registry.TryGetAction("raid", "freeze_cam", out var freezeAct))
+            if (!isHeadless && spec.FreezeCam && _registry.TryGetAction("raid", "freeze_cam", out var freezeAct))
             {
                 try
                 {
@@ -660,6 +661,7 @@ internal sealed class BenchRunner
     private void CapturePhaseScreenshotNow()
     {
         if (_phaseScreenshotTaken || _spec == null || !_spec.CaptureScreenshots || _capture == null) return;
+        if (Il2CppSymbolResolver.IsHeadlessRuntime()) return;
         _phaseScreenshotTaken = true;
         try
         {

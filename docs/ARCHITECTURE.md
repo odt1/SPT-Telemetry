@@ -15,7 +15,7 @@ flowchart LR
         HW["OdtHangWatch.dll (Hang + Crash blackbox.bin + Backtrace + D3D11 GPU Probe + Native Probe)"]
         SYM["Il2CppSymbolResolver (MethodAddressToToken.db + NativeCaves)"]
         RR["RingRecorder (70-col 36k ring) + SessionHeartbeatRing (19-col, 1 hr)"]
-        DOM["14x ITelemetryDomain (17 snapshots, 26 actions) + TelemetryBus"]
+        DOM["14x ITelemetryDomain (17 snapshots, 27 actions) + TelemetryBus"]
         UE["UnityExplorerBridgeDomain (soft reflection + triple-gated ue/eval)"]
         BR["BenchRunner (A/B + camera_pan + screenshots)"]
         GP["GpuProbeRunner (4-frame D3D11 TS + ComputeBuffer callers)"]

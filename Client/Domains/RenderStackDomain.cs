@@ -113,22 +113,34 @@ internal sealed class RenderStackDomain : ITelemetryDomain
         var pbrSky = FindFeature<PbrSky>(activeStack);
         if (pbrSky != null)
         {
-            float sinAlt = Mathf.Clamp(pbrSky.SunDirection.y, -1f, 1f);
-            scalars.SunAltDeg = Mathf.Asin(sinAlt) * Mathf.Rad2Deg;
-            Light sun = pbrSky.Sun;
-            if (sun != null)
+            try
             {
-                scalars.SunIntensity = sun.intensity;
-                scalars.SunShadowsMode = (int)sun.shadows;
+                float sinAlt = Mathf.Clamp(pbrSky.SunDirection.y, -1f, 1f);
+                scalars.SunAltDeg = Mathf.Asin(sinAlt) * Mathf.Rad2Deg;
             }
+            catch { }
+            try
+            {
+                Light sun = pbrSky.Sun;
+                if (sun != null)
+                {
+                    scalars.SunIntensity = sun.intensity;
+                    scalars.SunShadowsMode = (int)sun.shadows;
+                }
+            }
+            catch { }
         }
         else
         {
             ITODSky todSky = GetTodSky();
             if (todSky != null)
             {
-                float sinAlt = Mathf.Clamp(todSky.SunDirection.y, -1f, 1f);
-                scalars.SunAltDeg = Mathf.Asin(sinAlt) * Mathf.Rad2Deg;
+                try
+                {
+                    float sinAlt = Mathf.Clamp(todSky.SunDirection.y, -1f, 1f);
+                    scalars.SunAltDeg = Mathf.Asin(sinAlt) * Mathf.Rad2Deg;
+                }
+                catch { }
                 Light light = GetTodSkyLight(todSky);
                 if (light != null)
                 {
@@ -150,8 +162,12 @@ internal sealed class RenderStackDomain : ITelemetryDomain
         }
         else if (pbrSky != null)
         {
-            scalars.Clouds = pbrSky.Cloudiness;
-            scalars.Fog = pbrSky.Fogginess;
+            try
+            {
+                scalars.Clouds = pbrSky.Cloudiness;
+                scalars.Fog = pbrSky.Fogginess;
+            }
+            catch { }
         }
 
         scalars.ShadowCascades = QualitySettings.shadowCascades;
@@ -1971,7 +1987,14 @@ internal sealed class RenderStackDomain : ITelemetryDomain
     private static Light GetSunLight()
     {
         var pbrSky = FindFeature<PbrSky>(TryGetPrimaryRenderStack(allowSceneScan: false));
-        if (pbrSky != null && pbrSky.Sun != null) return pbrSky.Sun;
+        if (pbrSky != null)
+        {
+            try
+            {
+                if (pbrSky.Sun != null) return pbrSky.Sun;
+            }
+            catch { }
+        }
         return GetTodSkyLight(GetTodSky());
     }
 
@@ -2025,26 +2048,50 @@ internal sealed class RenderStackDomain : ITelemetryDomain
 
         if (pbrSky != null)
         {
+            // Fika.Headless (Null Device) leaves Sky_Rs backing references uninitialized so IsDay/SunDirection
+            // can throw Il2CppException(NullReferenceException); guard each read so /snapshot/shadows stays healthy.
             float? hour = null;
+            bool? isDay = null;
+            double? sunAltDeg = null;
+            double? moonAltDeg = null;
+            object sunDirObj = null;
+            double? sunVisibility = null;
+            double? clearSky = null;
+            double? cloudiness = null;
+            double? fogginess = null;
+            try { if (TODSkyProvider.IsAvailable) hour = TODSkyProvider.Hour; } catch { }
+            try { isDay = pbrSky.IsDay; } catch { }
             try
             {
-                if (TODSkyProvider.IsAvailable) hour = TODSkyProvider.Hour;
+                var sd = pbrSky.SunDirection;
+                sunAltDeg = Math.Round(Mathf.Asin(Mathf.Clamp(sd.y, -1f, 1f)) * Mathf.Rad2Deg, 2);
+                sunDirObj = new { x = Math.Round(sd.x, 4), y = Math.Round(sd.y, 4), z = Math.Round(sd.z, 4) };
             }
             catch { }
+            try
+            {
+                var md = pbrSky.MoonDirection;
+                moonAltDeg = Math.Round(Mathf.Asin(Mathf.Clamp(md.y, -1f, 1f)) * Mathf.Rad2Deg, 2);
+            }
+            catch { }
+            try { sunVisibility = Math.Round(pbrSky.SunVisibility, 4); } catch { }
+            try { clearSky = Math.Round(pbrSky.ClearSky, 4); } catch { }
+            try { cloudiness = Math.Round(pbrSky.Cloudiness, 4); } catch { }
+            try { fogginess = Math.Round(pbrSky.Fogginess, 4); } catch { }
 
             return new
             {
                 backend = "RenderStack.PbrSky",
-                is_day = pbrSky.IsDay,
-                is_night = !pbrSky.IsDay,
+                is_day = isDay,
+                is_night = isDay.HasValue ? (bool?)!isDay.Value : null,
                 hour,
-                sun_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(pbrSky.SunDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
-                moon_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(pbrSky.MoonDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
-                sun_direction = new { x = Math.Round(pbrSky.SunDirection.x, 4), y = Math.Round(pbrSky.SunDirection.y, 4), z = Math.Round(pbrSky.SunDirection.z, 4) },
-                sun_visibility = Math.Round(pbrSky.SunVisibility, 4),
-                clear_sky = Math.Round(pbrSky.ClearSky, 4),
-                cloudiness = Math.Round(pbrSky.Cloudiness, 4),
-                fogginess = Math.Round(pbrSky.Fogginess, 4),
+                sun_alt_deg = sunAltDeg,
+                moon_alt_deg = moonAltDeg,
+                sun_direction = sunDirObj,
+                sun_visibility = sunVisibility,
+                clear_sky = clearSky,
+                cloudiness,
+                fogginess,
                 light = lightObj
             };
         }
@@ -2052,18 +2099,45 @@ internal sealed class RenderStackDomain : ITelemetryDomain
         if (todSky != null)
         {
             var fullSky = todSky.TryCast<TOD_Sky>();
+            bool? isDay = null;
+            float? hour = null;
+            double? sunAltDeg = null;
+            double? moonAltDeg = null;
+            object sunDirObj = null;
+            double? sunVisibility = null;
+            double? clearSky = null;
+            float? updateInterval = null;
+            try { isDay = todSky.IsDay; } catch { }
+            try { hour = todSky.Cycle != null ? (float?)todSky.Cycle.Hour : null; } catch { }
+            try
+            {
+                var sd = todSky.SunDirection;
+                sunAltDeg = Math.Round(Mathf.Asin(Mathf.Clamp(sd.y, -1f, 1f)) * Mathf.Rad2Deg, 2);
+                sunDirObj = new { x = Math.Round(sd.x, 4), y = Math.Round(sd.y, 4), z = Math.Round(sd.z, 4) };
+            }
+            catch { }
+            try
+            {
+                if (fullSky != null)
+                    moonAltDeg = Math.Round(Mathf.Asin(Mathf.Clamp(fullSky.MoonDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2);
+            }
+            catch { }
+            try { sunVisibility = Math.Round(todSky.SunVisibility, 4); } catch { }
+            try { clearSky = Math.Round(todSky.ClearSky, 4); } catch { }
+            try { updateInterval = todSky.UpdateInterval; } catch { }
+
             return new
             {
                 backend = fullSky != null ? "TOD_Sky" : "ITODSky",
-                is_day = todSky.IsDay,
-                is_night = !todSky.IsDay,
-                hour = todSky.Cycle != null ? (float?)todSky.Cycle.Hour : null,
-                sun_alt_deg = Math.Round(Mathf.Asin(Mathf.Clamp(todSky.SunDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2),
-                moon_alt_deg = fullSky != null ? (double?)Math.Round(Mathf.Asin(Mathf.Clamp(fullSky.MoonDirection.y, -1f, 1f)) * Mathf.Rad2Deg, 2) : null,
-                sun_direction = new { x = Math.Round(todSky.SunDirection.x, 4), y = Math.Round(todSky.SunDirection.y, 4), z = Math.Round(todSky.SunDirection.z, 4) },
-                sun_visibility = Math.Round(todSky.SunVisibility, 4),
-                clear_sky = Math.Round(todSky.ClearSky, 4),
-                update_interval = todSky.UpdateInterval,
+                is_day = isDay,
+                is_night = isDay.HasValue ? (bool?)!isDay.Value : null,
+                hour,
+                sun_alt_deg = sunAltDeg,
+                moon_alt_deg = moonAltDeg,
+                sun_direction = sunDirObj,
+                sun_visibility = sunVisibility,
+                clear_sky = clearSky,
+                update_interval = updateInterval,
                 light = lightObj
             };
         }

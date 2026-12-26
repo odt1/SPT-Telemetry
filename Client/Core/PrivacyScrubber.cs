@@ -275,10 +275,42 @@ internal static class PrivacyScrubber
             || trimmed.EndsWith("_ips", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static readonly HashSet<string> NonSensitiveExactKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // ODT-Telemetry's own UTC+PID capture baseline ID in status.json session_delta (never an auth/EFT session token).
+        "baseline_session_id",
+        "baselinesessionid"
+    };
+
+    private static bool LooksLikeCodeSignatureKey(string key)
+    {
+        if (string.IsNullOrEmpty(key)) return false;
+        // Mutator targets like "bepinex:com.author.mod:Net:API Key (optional)" are real config targets, never method signatures.
+        if (key.StartsWith("bepinex:", StringComparison.OrdinalIgnoreCase)) return false;
+        // Assembly-qualified generic type keys in harmony.json all_targets (e.g. "...Version=0.0.0.0, Culture=neutral, PublicKeyToken=null...").
+        if (key.IndexOf(", Version=", StringComparison.Ordinal) >= 0 ||
+            key.IndexOf("PublicKeyToken=", StringComparison.Ordinal) >= 0)
+            return true;
+        // Method signature dictionary keys (e.g. "Assembly-CSharp:EFT.TarkovApplication.LocalGameMatching(..., CancellationToken)").
+        int colon = key.IndexOf(':');
+        if (colon > 0)
+        {
+            int dot = key.IndexOf('.', colon + 1);
+            if (dot > colon && (key.IndexOf('(', dot) > 0 || key.IndexOf('[', dot) > 0))
+                return true;
+        }
+        return false;
+    }
+
     internal static bool IsSensitiveConfigKey(string key)
     {
         if (string.IsNullOrWhiteSpace(key)) return false;
-        string normalized = key.Replace(" ", string.Empty).Replace("-", string.Empty).Replace("_", string.Empty);
+        string trimmed = key.Trim();
+        if (NonSensitiveExactKeys.Contains(trimmed) || LooksLikeCodeSignatureKey(trimmed))
+            return false;
+        string normalized = trimmed.Replace(" ", string.Empty).Replace("-", string.Empty).Replace("_", string.Empty);
+        if (NonSensitiveExactKeys.Contains(normalized))
+            return false;
         for (int i = 0; i < SensitiveConfigKeyTokens.Length; i++)
         {
             if (normalized.IndexOf(SensitiveConfigKeyTokens[i], StringComparison.OrdinalIgnoreCase) >= 0)

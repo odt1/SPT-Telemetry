@@ -540,7 +540,12 @@ internal static class Wave1Wave2Tests
           "WebhookUrl": "https://hooks.slack.com/services/T000/B000/SUPERSECRET",
           "RaidCode": "XYZZY99",
           "C:\\Users\\Alice\\secret.txt": "ok",
-          "6b2aad57d2767585fc94978b": "ok"
+          "6b2aad57d2767585fc94978b": "ok",
+          "baseline_session_id": "20261225-060249_p1234",
+          "all_targets": {
+            "Assembly-CSharp:EFT.TarkovApplication.LocalGameMatching(TimeAndWeatherSettings, Boolean, CancellationToken)": ["Fika.Core", "SPTushonka SinglePlayer"],
+            "Assembly-CSharp:Foo[[Bar, Assembly-CSharp, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null]].Run": ["EngineFixes"]
+          }
         }
         """;
         string scrubbedJson = PrivacyScrubber.ScrubText(jsonSecrets, ctx, isJson: true);
@@ -558,7 +563,20 @@ internal static class Wave1Wave2Tests
             assert(!scrubbedJson.Contains("XYZZY99", StringComparison.Ordinal), "H2: JSON RaidCode leaked");
             assert(!scrubbedJson.Contains("Alice", StringComparison.Ordinal), "M1: JSON object key with user path leaked");
             assert(!scrubbedJson.Contains("6b2aad57d2767585fc94978b", StringComparison.OrdinalIgnoreCase), "M1: JSON object key with ProfileId leaked");
+            assert(r.GetProperty("baseline_session_id").GetString() == "20261225-060249_p1234",
+                $"Live-fix: baseline_session_id must not be over-redacted, got '{r.GetProperty("baseline_session_id").GetString()}'");
+            var at = r.GetProperty("all_targets");
+            var owners1 = at.GetProperty("Assembly-CSharp:EFT.TarkovApplication.LocalGameMatching(TimeAndWeatherSettings, Boolean, CancellationToken)");
+            assert(owners1[0].GetString() == "Fika.Core" && owners1[1].GetString() == "SPTushonka SinglePlayer",
+                "Live-fix: C# method signature key containing CancellationToken must not redact mod names");
+            var owners2 = at.GetProperty("Assembly-CSharp:Foo[[Bar, Assembly-CSharp, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null]].Run");
+            assert(owners2[0].GetString() == "EngineFixes",
+                "Live-fix: Assembly-qualified key containing PublicKeyToken must not redact mod names");
         }
+        assert(PrivacyScrubber.IsSensitiveConfigKey("Net", "API Key (optional)"),
+            "Live-fix: Real config keys with parentheses like 'API Key (optional)' must remain sensitive");
+        assert(PrivacyScrubber.IsSensitiveConfigKey(null, "bepinex:com.author.mod:Net:API Key (optional)"),
+            "Live-fix: BepInEx mutator target with sensitive key and parentheses must remain sensitive");
 
         // H3: Plain-text escaped quotes, FIKA 5.0 logs, IPv4-mapped IPv6, file:/// sibling paths
         string h3Logs = string.Join("\n", new[]
@@ -662,5 +680,7 @@ internal static class Wave1Wave2Tests
         string rsCs = File.ReadAllText(Path.Combine(modRoot, "Client", "Domains", "RenderStackDomain.cs"));
         assert(coreCs.Contains("handler.GetDisplayValue(target)", StringComparison.Ordinal) && rsCs.Contains("public object GetDisplayValue(string target)", StringComparison.Ordinal),
             "M3: CoreDomain and RenderStackDomain must use IMutatorHandler.GetDisplayValue for human-readable mutator output");
+        assert(rsCs.Contains("try { isDay = pbrSky.IsDay; } catch { }", StringComparison.Ordinal),
+            "Live-fix: RenderStackDomain.BuildSunState must guard pbrSky.IsDay against Fika.Headless NullReferenceException");
     }
 }

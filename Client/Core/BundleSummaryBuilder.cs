@@ -506,7 +506,7 @@ internal static class BundleSummaryBuilder
                                 ? $"Critical interop shadow DLL detected: {ws}"
                                 : $"Install hygiene warning: {ws}",
                             Detail = isInteropShadow
-                                ? "A managed DLL inside BepInEx/plugins has the same assembly name as an IL2CPP interop assembly in BepInEx/interop, shadowing it in BepInEx's assembly resolver and causing crashes (e.g. Fika.Core Il2CppReferenceArray or InterfaceMarshaler COMException)."
+                                ? "A managed DLL inside BepInEx/plugins has the same assembly name as an IL2CPP interop assembly in BepInEx/interop. On BepInXDX <= be.102 it shadows the interop DLL and breaks Fika.Core / other mods (Il2CppReferenceArray or InterfaceMarshaler COMException); on BepInXDX >= be.103 BepInXDX ignores the plugin copy and mods expecting managed APIs fail with MissingMethodException."
                                 : ws,
                             Recommendation = isInteropShadow
                                 ? "Delete the shadowed managed DLL (e.g. stale Newtonsoft.Json.dll) from BepInEx/plugins or update the mod to a System.Text.Json build."
